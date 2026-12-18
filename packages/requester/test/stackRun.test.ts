@@ -2,30 +2,11 @@
 // writing its transition, then making what the record owes true in order. Over the queue's front
 // and the requester's fake runner; each delivery through the consumer.
 import { describe, expect, it } from "@effect/vitest";
-import { NotPorted } from "@mergeloop/queue";
 import * as Effect from "effect/Effect";
-import * as Exit from "effect/Exit";
-import { make as makeAdapter } from "../src/adapter.ts";
-import { memoryJobLock } from "../src/jobLock.ts";
 import { FIRST, layerRowAttempt } from "../src/request.ts";
 import { restackRef } from "../src/stack.ts";
-import { FakeRunner } from "./fakeRunner.ts";
-import {
-  C1,
-  C2,
-  C3,
-  H1,
-  H2,
-  H3,
-  ID,
-  out,
-  REPO,
-  rid,
-  stack,
-  untagged,
-  world,
-} from "./stackWorld.ts";
-import { PLACE, TRUNK_SHA } from "./support.ts";
+import { C1, C2, C3, H1, H2, H3, ID, out, rid, stack, world } from "./stackWorld.ts";
+import { TRUNK_SHA } from "./support.ts";
 
 const ref = (pr: number) => restackRef(ID, pr);
 
@@ -169,45 +150,6 @@ describe("crates/mergepatrol/src/queue.rs rebase_layers: a stack's layers, one j
       expect(w.spent.map((s) => [s.jobKey, s.pr, s.attempt])).toEqual(
         [1, 2, 3].map((pr) => [ID, pr, layerRowAttempt(pr, FIRST, 1)]),
       );
-    }),
-  );
-});
-
-describe("a stack still starts nothing for real", () => {
-  it.effect("the adapter refuses a stack's job and leaves a layer's delivery", () =>
-    Effect.gen(function* () {
-      const fake = new FakeRunner();
-      const nothing = () => Effect.die("never asked");
-      const adapter = makeAdapter({
-        place: PLACE,
-        repo: REPO,
-        repoNodeId: Effect.succeed("R"),
-        runner: fake.port,
-        lock: memoryJobLock(),
-        github: {
-          behind: nothing,
-          branchRules: nothing,
-          branchSha: nothing,
-          commitTree: nothing,
-          commit: nothing,
-        },
-        gitData: { createCommit: nothing, forceUpdateBranch: nothing, setTitle: nothing },
-        onPlan: nothing,
-        hasKey: nothing,
-        job: nothing,
-        finished: nothing,
-        extended: nothing,
-        history: { record: nothing, spent: nothing },
-      });
-      expect(yield* Effect.exit(adapter.sandbox.start(stack()))).toEqual(
-        Exit.fail(new NotPorted({ feature: "sandbox", where: "a stack's job" })),
-      );
-      expect(fake.calls).toEqual([]);
-      const w = world();
-      yield* w.run.begin(stack());
-      yield* fake.port.start(untagged(w.runner.request(rid(1))));
-      const d = fake.delivery(rid(1), out(C1));
-      expect([yield* adapter.delivered(d), adapter.started(d.who)]).toEqual(["leave", false]);
     }),
   );
 });

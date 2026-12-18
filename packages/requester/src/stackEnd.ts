@@ -20,7 +20,7 @@ import type { Job as Events, RepoName } from "@mergeloop/core";
 import type { BranchMove, GitData, GitHub } from "@mergeloop/github";
 import type { JobResult, SandboxJob } from "@mergeloop/queue";
 import * as Effect from "effect/Effect";
-import type { History } from "./adapter.ts";
+import type { History } from "./queueJob.ts";
 import { FIRST, fromRequesterId } from "./request.ts";
 import { nextOf } from "./result.ts";
 import { layerFailure } from "./stack.ts";

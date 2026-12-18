@@ -24,6 +24,7 @@ import type { Delivered } from "../src/contract.ts";
 import { memoryJobLock } from "../src/jobLock.ts";
 import { FIRST, names, type Place, requesterIdOf } from "../src/request.ts";
 import { RETITLED } from "../src/result.ts";
+import { memoryStackRecords } from "../src/stackRun.ts";
 import { FakeRunner } from "./fakeRunner.ts";
 import {
   BASE,
@@ -112,6 +113,7 @@ const world = (
     // The repo's node id: the first part of each queue job's id (`ID`).
     repoNodeId: Effect.succeed("R"),
     lock: memoryJobLock(),
+    stacks: memoryStackRecords(),
     runner: {
       ...runner.port,
       // A merge's start, on its way to the runner.
@@ -158,6 +160,9 @@ const world = (
           return Effect.void;
         }),
       setTitle: (_, __, title) => Effect.sync(() => void titles.push(title)),
+      updateBranches: () => Effect.die("a one-PR job moves no stack"),
+      createRef: () => Effect.die("a one-PR job makes no restack ref"),
+      deleteRef: () => Effect.die("a one-PR job makes no restack ref"),
     },
     hasKey: () => Effect.succeed(o.keyed ?? true),
     onPlan: (provider) =>
@@ -487,10 +492,29 @@ describe("a job's start", () => {
     });
   });
 
-  it("of a stack's job, or a fork's rebase, is not ported: the PR leaves once, told why", async () => {
+  it("of a stack's fix or re-check, a stack with a fork's PR or none, two PRs unstacked, or a fork's job, is not ported", async () => {
     const w = world();
-    const stack = { ...rebaseJob(), stacked: true } as SandboxJob;
-    for (const job of [stack, rebaseJob({ fork: true }), fixJob({ fork: true })]) {
+    const stacked = (job: SandboxJob, fork = false) =>
+      ({
+        ...job,
+        stacked: true,
+        layers: [
+          { ...job.layers[0], number: 1, headRefName: "pr-1", isCrossRepository: false },
+          { ...job.layers[0], number: 2, headRefName: "pr-2", isCrossRepository: fork },
+        ],
+      }) as SandboxJob;
+    const recheck = { ...fixJob(), task: "recheck", layer: 0, head: "h" } as SandboxJob;
+    const notStacked = { ...stacked(rebaseJob()), stacked: false } as SandboxJob;
+    const noLayer = { ...rebaseJob(), stacked: true, layers: [] } as SandboxJob;
+    for (const job of [
+      stacked(fixJob()),
+      stacked(recheck),
+      stacked(rebaseJob(), true),
+      notStacked,
+      noLayer,
+      rebaseJob({ fork: true }),
+      fixJob({ fork: true }),
+    ]) {
       const exit = await exitOf(w.adapter.sandbox.start(job));
       expect(Exit.isFailure(exit) && JSON.stringify(exit.cause)).toContain("NotPorted");
     }
@@ -654,16 +678,18 @@ describe("a delivered attempt", () => {
     expect(w.runner.calls.at(-1)).toBe(`ack ${RID} 1`);
   });
 
-  it("of a stack layer's job is not a one-PR job's: left for its stack's run", async () => {
+  it("of a stack layer's job is its stack's run's, never a one-PR job's", async () => {
     const w = world();
     await w.open(rebaseJob());
     const d = w.runner.delivery(RID, output());
     const ofLayer = { ...d, who: { ...d.who, requesterId: requesterIdOf(ID, FIRST, 1) } };
+    // Its queue job is one PR's: dropped and acked by the stack's run, never taken as a one-PR job's.
     expect([await run(w.adapter.delivered(ofLayer)), w.adapter.started(ofLayer.who)]).toEqual([
-      "leave",
-      false,
+      "ack",
+      true,
     ]);
-    expect([w.finished, w.recorded, w.spent]).toEqual([[], [], []]);
+    // The run keeps what it told and spent, as for any delivery of its; the queue is told nothing.
+    expect(w.finished).toEqual([]);
   });
 
   it("is the queue's only for a rebase or a fix: any other task's is left for its own", async () => {

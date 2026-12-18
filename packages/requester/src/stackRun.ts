@@ -1,7 +1,7 @@
 // A stack's rebase, run from its record (`stackMachine.ts`): the part that talks to GitHub and the
 // runner. It runs in the repo's object, beside the queue, and the runner's messages are forwarded
 // there (the Worker only forwards), so every step of one run (`begin`, a delivery, `cancel`,
-// `sweep`) runs under the run's lock in that one instance (`StackRecords.exclusively`): steps of
+// `sweep`) runs under the run's lock in that one instance (`StackDeps.lock`, the adapter's own): steps of
 // one run never overlap. A step writes its transition, then makes what the record owes true in
 // order, writing each action's completion before the next begins. Under the lock, a write that
 // does not find the version it read is a defect, and fails the step.
@@ -13,8 +13,8 @@
 // layer stopped or never ran. A ref is only deleted because the record owes it gone, and stays
 // owed until GitHub says it is gone.
 //
-// The adapter still refuses a stack's job (`NotPorted`) and leaves a layer's delivery: nothing
-// runs this until a later step joins it to the adapter. Its `ended` is `stackEnd.ts`'s.
+// The queue's adapter (`adapter.ts`) starts a stack's rebase here, hands it each layer's delivery
+// and its cancel, and offers its sweep. Its `ended` is `stackEnd.ts`'s.
 import { RepoConfig, type RepoName, Spend } from "@mergeloop/core";
 import type { GitData, GitHub } from "@mergeloop/github";
 import type { SandboxJob } from "@mergeloop/queue";
@@ -22,10 +22,11 @@ import { Front } from "@mergeloop/sandbox";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-import { digestOf, type History, JOB_WAIT_MS, type QueueJob } from "./adapter.ts";
 import { ask, mayMergeOf, RequestRefused } from "./ask.ts";
 import { dropped } from "./consumer.ts";
 import { type Delivered, ownedBy, type RunnerPort, type Taken, type Who } from "./contract.ts";
+import type { JobLock } from "./jobLock.ts";
+import { digestOf, type History, JOB_WAIT_MS, type QueueJob } from "./queueJob.ts";
 import {
   FIRST,
   fromRequesterId,
@@ -56,6 +57,7 @@ import {
   type StackOutcome,
   type StackRecord,
   type Stop,
+  settled,
   stopped,
   taken,
   told,
@@ -76,8 +78,6 @@ import {
  *   commits as done, not as moved by someone else.
  */
 export interface StackRecords {
-  /** Runs `step` alone among the steps of queue job `id`'s run: one at a time, in order. */
-  readonly exclusively: <A, E>(id: string, step: Effect.Effect<A, E>) => Effect.Effect<A, E>;
   readonly read: (id: string) => Effect.Effect<StackRecord | undefined, unknown>;
   /** Writes `next` only while the record is at `version` (0: none yet), in one step: if it did. */
   readonly write: (
@@ -96,6 +96,21 @@ export const SWEEPS_MAX = 100;
 export const restackRefsOf = (id: string, layers: ReadonlyArray<number>): ReadonlyArray<string> =>
   layers.map((pr) => restackRef(id, pr));
 
+/** The records in memory: a test's, and an object's until its table holds them. */
+export const memoryStackRecords = (): StackRecords => {
+  const records = new Map<string, StackRecord>();
+  return {
+    read: (id) => Effect.sync(() => records.get(id)),
+    write: (id, version, next) =>
+      Effect.sync(() => {
+        if ((records.get(id)?.version ?? 0) !== version) return false;
+        records.set(id, next);
+        return true;
+      }),
+    owing: Effect.sync(() => [...records].filter(([, r]) => !settled(r)).map(([id]) => id)),
+  };
+};
+
 export interface StackDeps {
   readonly place: Place;
   readonly repo: RepoName;
@@ -111,6 +126,8 @@ export interface StackDeps {
   readonly job: (named: Named) => Effect.Effect<Option.Option<QueueJob>, unknown>;
   readonly history: History;
   readonly records: StackRecords;
+  /** One step of a queue job's at a time: the adapter's own lock, shared with its steps. */
+  readonly lock: JobLock;
   /**
    * The run ended: told at least once, from the record, under the run's lock (it must not call
    * back into the run); safe to call twice. A created run's branches move here (`stackEnd.ts`).
@@ -308,7 +325,7 @@ export const make = (deps: StackDeps) => {
 
   /** Begins the run of stack job `job` while the queue has the job open, else cancels it. */
   const begin = (job: SandboxJob): Effect.Effect<void, unknown> =>
-    records.exclusively(
+    deps.lock.exclusively(
       job.id,
       Effect.gen(function* () {
         if (!job.stacked || job.task !== "rebase") throw new Error("not a stack's rebase");
@@ -351,7 +368,7 @@ export const make = (deps: StackDeps) => {
         return "leave" as const;
       // The queue job's id, from the delivery: the lock's key, whether or not the row is kept.
       const id = `${yield* deps.repoNodeId}/${d.request.trunk}/${named.pr}/${named.run}/${named.job}`;
-      return yield* records.exclusively(
+      return yield* deps.lock.exclusively(
         id,
         Effect.gen(function* () {
           const q = Option.getOrUndefined(yield* deps.job(named));
@@ -370,6 +387,8 @@ export const make = (deps: StackDeps) => {
             });
           const spec = yield* stillQueued(id, q);
           if (spec === undefined) return yield* dropped(d, "its stack's job has ended");
+          if (!spec.stacked || spec.task !== "rebase")
+            return yield* dropped(d, "its queue job is not a stack's rebase");
           const r = yield* records.read(id);
           if (r === undefined) return "leave" as const;
           const now = yield* runner.status(Front.jobOf(d.who));
@@ -420,7 +439,7 @@ export const make = (deps: StackDeps) => {
   /** Stops the run of queue job `id`: never failing; what it could not do stays owed. */
   const cancel = (id: string): Effect.Effect<void> =>
     Effect.catchCause(
-      records.exclusively(
+      deps.lock.exclusively(
         id,
         Effect.gen(function* () {
           const r = yield* records.read(id);
@@ -434,7 +453,7 @@ export const make = (deps: StackDeps) => {
 
   /** Settles queue job `id`'s run again, or cancels it if its job closed: the sweep's call. */
   const sweep = (id: string): Effect.Effect<void, unknown> =>
-    records.exclusively(
+    deps.lock.exclusively(
       id,
       Effect.gen(function* () {
         const spec = yield* stillQueued(id, yield* queued(id));

@@ -346,5 +346,5 @@ export const settled = (r: StackRecord): boolean =>
   r.refs.owed.length === 0 &&
   r.refs.gone.length === 0;
 
-/** The variant a stack's rebase of a layer is asked as: its first; a merge's later rule moves it. */
+/** The variant a stack's rebase of a layer is first asked as; a merge's retry is `again`'s. */
 export const LAYER_VARIANT: Variant = FIRST;

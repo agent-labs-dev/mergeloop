@@ -1,7 +1,9 @@
 // The queue's `Sandbox` over the job runner, for a job on one PR: the Rust's `JobSandbox` as a
 // requester. It asks the runner for a rebase or a fix, answers at once what needs no run of its
 // own, stops a job its run ended without, and takes each delivered attempt back into the queue's
-// terms. A stack's job, and a fork's rebase, which the runner cannot push yet, are not ported here.
+// terms. A stack's rebase is its run's (`stackRun.ts`): its start, its layers' deliveries and its
+// cancel reach the run, under this adapter's lock. A stack's fix and re-check, and a fork's rebase,
+// which the runner cannot push yet, are not ported here.
 //
 // Where the Rust's job did more, this does not: nothing is told of the review after a rebase, a
 // fix or a re-check. The review gate compares the published head with the reviewed one itself.
@@ -18,15 +20,8 @@
 // failed: a start answers "not yet" (`SandboxNotYet`), which the queue asks again by the same id,
 // and a delivery whose meaning waits on it is left unacked ("leave"), which the runner tells
 // again.
-import {
-  type Metered,
-  Provider as Providers,
-  RepoConfig,
-  type RepoName,
-  Trailers,
-} from "@mergeloop/core";
+import { Provider as Providers, RepoConfig, type RepoName, Trailers } from "@mergeloop/core";
 import type { GitData, GitHub } from "@mergeloop/github";
-import type { JobEvent } from "@mergeloop/protocol";
 import {
   type JobResult,
   NotPorted,
@@ -35,7 +30,7 @@ import {
   type SandboxJob,
   SandboxNotYet,
 } from "@mergeloop/queue";
-import { Front, JobRunner, Runner } from "@mergeloop/sandbox";
+import { Front } from "@mergeloop/sandbox";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
@@ -51,6 +46,7 @@ import {
   type Who,
 } from "./contract.ts";
 import type { JobLock } from "./jobLock.ts";
+import { type History, JOB_WAIT_MS, type QueueJob } from "./queueJob.ts";
 import {
   FIRST,
   fixRequest,
@@ -67,30 +63,17 @@ import {
   type Variant,
 } from "./request.ts";
 import { nextOf, validTitle } from "./result.ts";
+import { ending } from "./stackEnd.ts";
+import { make as makeStack, type StackRecords } from "./stackRun.ts";
 
-/** What an attempt spent, as the requester writes it to history: once per attempt. */
-export interface Spent {
-  /** Its queue job's id, as billing counts the job, whichever of its requests ran. */
-  readonly jobKey: string;
-  /** The queue job's own numbering of its requests' attempts (`rowAttempt`). */
-  readonly attempt: number;
-  readonly pr: number;
-  readonly task: "rebase" | "fix";
-  readonly effort: string;
-  readonly metered: Metered.Summary;
-  readonly events: ReadonlyArray<JobEvent>;
-}
-
-/** Where a delivered attempt goes besides the queue: the PR's history. */
-export interface History {
-  /** Records `events` on PR `pr`, once for `key`. */
-  readonly record: (
-    pr: number,
-    events: ReadonlyArray<JobEvent>,
-    key: string,
-  ) => Effect.Effect<void, unknown>;
-  readonly spent: (spent: Spent) => Effect.Effect<void, unknown>;
-}
+export {
+  DELIVERY_MARGIN_MS,
+  digestOf,
+  type History,
+  JOB_WAIT_MS,
+  type QueueJob,
+  type Spent,
+} from "./queueJob.ts";
 
 export interface Deps {
   readonly place: Place;
@@ -104,7 +87,12 @@ export interface Deps {
     GitHub["Service"],
     "behind" | "branchRules" | "branchSha" | "commitTree" | "commit"
   >;
-  readonly gitData: Pick<GitData["Service"], "createCommit" | "forceUpdateBranch" | "setTitle">;
+  readonly gitData: Pick<
+    GitData["Service"],
+    "createCommit" | "forceUpdateBranch" | "setTitle" | "updateBranches" | "createRef" | "deleteRef"
+  >;
+  /** Each stack's run, kept beside its queue job's row. */
+  readonly stacks: StackRecords;
   /** Whether the workspace has a key, or a plan, for `provider`'s models. */
   readonly hasKey: (provider: Providers.Provider) => Effect.Effect<boolean, unknown>;
   /**
@@ -123,23 +111,6 @@ export interface Deps {
   readonly extended: (id: string, ms: number) => Effect.Effect<void, unknown>;
   readonly history: History;
 }
-
-/** A queue job, as the queue holds it. */
-export interface QueueJob {
-  readonly id: string;
-  readonly spec: SandboxJob;
-  /** It has no result yet. */
-  readonly open: boolean;
-}
-
-/**
- * How long the queue waits for a request it started, from the job's record: the runner's whole
- * allowance for a job (`JOB_CEILING_MS`) and a margin for its stopping and its delivery's first
- * tries. A rebase that ran out of time and is asked again as a merge, a second runner job, gives
- * its queue job as long again from then (`Deps.extended`).
- */
-export const DELIVERY_MARGIN_MS = 10 * 60_000;
-export const JOB_WAIT_MS = Runner.JOB_CEILING_MS + DELIVERY_MARGIN_MS;
 
 const decodeSettings = Schema.decodeUnknownSync(RepoConfig.RepoSettings);
 
@@ -174,6 +145,28 @@ export const noKey = (provider: Providers.Provider, settingsUrl: string | null):
 export const make = (deps: Deps) => {
   const { place, repo, runner } = deps;
   if (runner.tag !== REQUESTER_TAG) throw new Error("the queue's adapter is built over its front");
+  const stack = makeStack({
+    place,
+    repo,
+    repoNodeId: deps.repoNodeId,
+    runner,
+    github: deps.github,
+    refs: deps.gitData,
+    onPlan: deps.onPlan,
+    job: deps.job,
+    history: deps.history,
+    records: deps.stacks,
+    lock: deps.lock,
+    ended: ending({
+      repo,
+      repoNodeId: deps.repoNodeId,
+      github: deps.github,
+      git: deps.gitData,
+      history: deps.history,
+      finished: deps.finished,
+    }),
+    extended: deps.extended,
+  });
   const jobNamed = (id: string, variant: Variant): JobOf => ({
     installationId: place.installationId,
     repoId: place.repoId,
@@ -268,8 +261,20 @@ export const make = (deps: Deps) => {
     job: SandboxJob,
   ): Effect.Effect<JobResult | undefined, SandboxError | SandboxNotYet | NotPorted> =>
     Effect.gen(function* () {
-      if (job.stacked || job.layers.length !== 1)
-        return yield* new NotPorted({ feature: "sandbox", where: "a stack's job" });
+      if (job.stacked) {
+        // A stack's fix and re-check restack the layers above: their own seam, not yet ported.
+        if (job.task !== "rebase")
+          return yield* new NotPorted({ feature: "sandbox", where: "a stack's fix or re-check" });
+        if (job.layers.length === 0)
+          return yield* new NotPorted({ feature: "sandbox", where: "a stack with no layer" });
+        // The queue ejects a stack with a fork's PR before it asks.
+        if (job.layers.some((l) => l.isCrossRepository))
+          return yield* new NotPorted({ feature: "sandbox", where: "a stack with a fork's PR" });
+        yield* stack.begin(job).pipe(Effect.mapError(kept("the stack's start")));
+        return undefined;
+      }
+      if (job.layers.length !== 1)
+        return yield* new NotPorted({ feature: "sandbox", where: "a job on other than one PR" });
       const pr = layerOf(job);
       if (job.task === "recheck")
         return yield* recheck(job).pipe(Effect.mapError(transient("the re-check's commit")));
@@ -318,16 +323,20 @@ export const make = (deps: Deps) => {
     partsOf(id) === undefined
       ? Effect.void
       : // After any delivery's step of the job: one that started its merge has it stopped here.
-        deps.lock.exclusively(
-          id,
-          Effect.forEach(
-            VARIANTS,
-            (v) =>
-              Effect.flatMap(runner.status(jobNamed(id, v)), (s) =>
-                s === undefined ? Effect.void : runner.cancel(jobNamed(id, v), s.digest),
-              ).pipe(Effect.ignore),
-            { discard: true },
+        // A stack's run then stops its own, under the same lock (it takes it itself).
+        Effect.andThen(
+          deps.lock.exclusively(
+            id,
+            Effect.forEach(
+              VARIANTS,
+              (v) =>
+                Effect.flatMap(runner.status(jobNamed(id, v)), (s) =>
+                  s === undefined ? Effect.void : runner.cancel(jobNamed(id, v), s.digest),
+                ).pipe(Effect.ignore),
+              { discard: true },
+            ),
           ),
+          stack.cancel(id),
         );
 
   /** Whether `who` names a job of this requester, installation and repository. */
@@ -344,7 +353,7 @@ export const make = (deps: Deps) => {
    * repository's, its id one this requester makes. One whose queue job is gone since is still ours:
    * read, it is taken as changing nothing (`drop`).
    */
-  const started = (who: Who): boolean => oursOf(who) !== undefined;
+  const started = (who: Who): boolean => oursOf(who) !== undefined || stack.started(who);
 
   /**
    * Whether `d` is the attempt its queue job waits for: the runner's latest attempt of that very
@@ -368,6 +377,8 @@ export const make = (deps: Deps) => {
    */
   const delivered = (d: Delivered): Effect.Effect<Taken, unknown> =>
     Effect.gen(function* () {
+      // A stack layer's is its run's alone.
+      if (stack.started(d.who)) return yield* stack.delivered(d);
       const named = oursOf(d.who);
       const task = d.request.task;
       // Never acked here: its own requester is to have it. Only a rebase or a fix is the queue's.
@@ -406,6 +417,8 @@ export const make = (deps: Deps) => {
       if (record === undefined) return yield* dropped(d, "its queue job is gone");
       const job = record.spec;
       if (!record.open) return yield* dropped(d, "its queue job has ended");
+      // A stack's job takes its layers' deliveries alone (`stackRun.ts`): this is none of them.
+      if (job.stacked) return yield* dropped(d, "its queue job is a stack's");
       const waits = yield* awaited(d, named, id);
       // Left unacked: the runner brings it again, by when the merge has gone through or not.
       if (waits === "not yet") return "leave" as const;
@@ -477,8 +490,7 @@ export const make = (deps: Deps) => {
     sandbox: { start, cancel, waitsMs: JOB_WAIT_MS } satisfies Sandbox["Service"],
     delivered,
     started,
+    /** Settles a stack's run again, or cancels it: the sweep's, over `Deps.stacks.owing`. */
+    sweep: stack.sweep,
   };
 };
-
-/** The digest the runner keys a request's job by, as a requester computes it. */
-export const digestOf = JobRunner.digestOf;

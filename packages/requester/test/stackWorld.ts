@@ -17,13 +17,15 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Semaphore from "effect/Semaphore";
 import type { Spent } from "../src/adapter.ts";
+import { make as makeAdapter } from "../src/adapter.ts";
 import { consumer, dispatch } from "../src/consumer.ts";
 import type { Delivered, RunnerPort } from "../src/contract.ts";
+import type { JobLock } from "../src/jobLock.ts";
 import { FIRST, names, requesterIdOf } from "../src/request.ts";
 import { jobHash } from "../src/stack.ts";
-import { ending } from "../src/stackEnd.ts";
+import { type EndDeps, ending } from "../src/stackEnd.ts";
 import { type StackOutcome, type StackRecord, settled } from "../src/stackMachine.ts";
-import { make } from "../src/stackRun.ts";
+import { make, type StackDeps } from "../src/stackRun.ts";
 import { FakeRunner } from "./fakeRunner.ts";
 import { PLACE, rebaseJob, TRUNK_SHA } from "./support.ts";
 
@@ -131,15 +133,17 @@ export const world = (o: Options = {}) => {
     cancel: (j, digest) => act(`cancel ${j.requesterId}`, runner.port.cancel(j, digest)),
   };
   /** One step of a run at a time: a second for the same run waits for the first. */
-  const exclusively = <A, E>(id: string, step: Effect.Effect<A, E>) =>
-    Effect.suspend(() => {
-      let lock = locks.get(id);
-      if (lock === undefined) {
-        lock = Semaphore.makeUnsafe(1);
-        locks.set(id, lock);
-      }
-      return lock.withPermit(step);
-    });
+  const lock: JobLock = {
+    exclusively: (id, step) =>
+      Effect.suspend(() => {
+        let l = locks.get(id);
+        if (l === undefined) {
+          l = Semaphore.makeUnsafe(1);
+          locks.set(id, l);
+        }
+        return l.withPermit(step);
+      }),
+  };
   /** A branch's head, as GitHub reads it: not found once deleted. */
   const branchOf = (name: string) =>
     Effect.suspend(() => {
@@ -149,7 +153,7 @@ export const world = (o: Options = {}) => {
         : Effect.succeed(at);
     });
   /** The run's `ended`, the real one, over this world's branches and queue. */
-  const end = ending({
+  const endDeps: EndDeps = {
     repo: REPO,
     repoNodeId: Effect.succeed("R"),
     github: { branchSha: (_, name) => branchOf(name) },
@@ -193,8 +197,9 @@ export const world = (o: Options = {}) => {
           return Effect.void;
         }),
       ),
-  });
-  const run = make({
+  };
+  const end = ending(endDeps);
+  const runDeps: StackDeps = {
     place: PLACE,
     repo: REPO,
     repoNodeId: Effect.succeed("R"),
@@ -261,8 +266,8 @@ export const world = (o: Options = {}) => {
         }),
       spent: (s) => Effect.sync(() => void spent.push(s)),
     },
+    lock,
     records: {
-      exclusively,
       read: (id) => Effect.sync(() => records.get(id)),
       write: (id, version, next) =>
         Effect.flatMap(
@@ -291,6 +296,31 @@ export const world = (o: Options = {}) => {
         ),
       ),
     extended: (id, ms) => act(`extended ${id} ${ms}`, Effect.void),
+  };
+  const run = make(runDeps);
+  const never = () => Effect.die("a stack's run never asks this");
+  /** The queue's adapter over the same world: its lock and records the run's own. */
+  const adapter = makeAdapter({
+    place: PLACE,
+    repo: REPO,
+    repoNodeId: runDeps.repoNodeId,
+    runner: front,
+    lock,
+    stacks: runDeps.records,
+    github: { ...runDeps.github, commitTree: never },
+    gitData: {
+      ...runDeps.refs,
+      updateBranches: endDeps.git.updateBranches,
+      createCommit: never,
+      forceUpdateBranch: never,
+      setTitle: never,
+    },
+    hasKey: never,
+    onPlan: runDeps.onPlan,
+    job: runDeps.job,
+    finished: endDeps.finished,
+    extended: runDeps.extended,
+    history: runDeps.history,
   });
   /** The runs not settled, as the store's `owing` lists them. */
   const owing = Effect.sync(() => [...records].filter(([, r]) => !settled(r)).map(([id]) => id));
@@ -317,6 +347,7 @@ export const world = (o: Options = {}) => {
     runner,
     front,
     invalid,
+    adapter,
     refs,
     log,
     refusing,
@@ -334,7 +365,7 @@ export const world = (o: Options = {}) => {
     told,
     reads,
     run,
-    exclusively,
+    exclusively: lock.exclusively,
     take,
     deliver,
     restacks,

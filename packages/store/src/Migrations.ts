@@ -319,12 +319,33 @@ const OUTBOX_EFFECTS_DDL = [
   "CREATE INDEX label_reads_at ON label_reads (at)",
 ];
 
+// Getting a PR ready off the lane. Its jobs are rows of `jobs` under one key: `jobs_by_trunk`
+// reads one key's rows without a scan of the lane's finished jobs.
+//
+// `prep_marks`: what getting ready knows of a PR's head, by kind, each with when, kept with the
+// step that decides it: `conflict`, a conflict the lane found there that GitHub may not show yet;
+// `left`, a head it left to the lane; `unavailable`, a head whose agent the provider would not
+// run, and `why`; `since`, when its checks were first seen pending there.
+const PREP_DDL = [
+  "CREATE INDEX jobs_by_trunk ON jobs (trunk, started_at, id)",
+  `CREATE TABLE prep_marks (
+    pr INTEGER NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('conflict', 'left', 'unavailable', 'since')),
+    head TEXT NOT NULL,
+    at INTEGER NOT NULL,
+    why TEXT,
+    PRIMARY KEY (pr, kind)
+  ) STRICT`,
+  "CREATE INDEX prep_marks_at ON prep_marks (at)",
+];
+
 /** By `<id>_<name>`, as `Migrator.fromRecord` reads them: no files, so a Durable Object can run them. */
 export const migrations = {
   "1_repo_store": statements(...REPO_STORE_DDL),
   "2_heard": statements(...HEARD_DDL),
   "3_queue_steps": statements(...QUEUE_STEPS_DDL),
   "4_outbox_effects": statements(...OUTBOX_EFFECTS_DDL),
+  "5_prep": statements(...PREP_DDL),
 };
 
 /**

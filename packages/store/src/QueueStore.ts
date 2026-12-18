@@ -32,6 +32,17 @@ export interface JobRecord {
   readonly finishedAt: Option.Option<number>;
 }
 
+/** What getting ready knows of a PR's head: `prep_marks`. */
+export type PrepMarkKind = "conflict" | "left" | "unavailable" | "since";
+
+export interface PrepMark {
+  readonly pr: number;
+  readonly kind: PrepMarkKind;
+  readonly head: string;
+  readonly at: number;
+  readonly why: Option.Option<string>;
+}
+
 export interface OutboxEntry {
   readonly seq: number;
   readonly pr: number;
@@ -211,6 +222,10 @@ export class QueueStore extends Context.Service<
       now: number,
     ) => Effect.Effect<boolean, StoreError>;
     readonly job: (id: string) => Effect.Effect<Option.Option<JobRecord>, StoreError>;
+    /** The jobs recorded under `trunk`, finished or not, the oldest first. */
+    readonly jobsUnder: (trunk: string) => Effect.Effect<ReadonlyArray<JobRecord>, StoreError>;
+    /** Forgets job `id`, finished or not: whether it was recorded. */
+    readonly deleteJob: (id: string) => Effect.Effect<boolean, StoreError>;
     /**
      * Moves the deadline of job `id` to `deadline`, if later and the job has not finished: whether
      * it moved.
@@ -218,6 +233,15 @@ export class QueueStore extends Context.Service<
     readonly extendJob: (id: string, deadline: number) => Effect.Effect<boolean, StoreError>;
     /** Deletes the jobs that finished before `before`: how many. */
     readonly pruneJobs: (before: number) => Effect.Effect<number, StoreError>;
+
+    /** Every PR's marks of getting ready, by PR and kind. */
+    readonly prepMarks: Effect.Effect<ReadonlyArray<PrepMark>, StoreError>;
+    /** Sets PR `pr`'s mark of `kind`, in place of the one it had. */
+    readonly setPrepMark: (mark: PrepMark) => Effect.Effect<void, StoreError>;
+    /** Forgets PR `pr`'s mark of `kind`: whether it had one. */
+    readonly deletePrepMark: (pr: number, kind: PrepMarkKind) => Effect.Effect<boolean, StoreError>;
+    /** Forgets the marks set before `before`: how many. */
+    readonly prunePrepMarks: (before: number) => Effect.Effect<number, StoreError>;
 
     /**
      * Appends a GitHub write, to make once the transaction commits. A write with a `replaces` key
@@ -446,6 +470,17 @@ export class QueueStore extends Context.Service<
             ),
             wrap("read job"),
           ),
+        jobsUnder: (trunk) =>
+          sql<JobRow>`SELECT id, trunk, pr, spec, started_at, deadline, started, result, finished_at
+            FROM jobs WHERE trunk = ${trunk} ORDER BY started_at, id`.pipe(
+            Effect.flatMap((rows) => Effect.forEach(rows, jobRecord)),
+            wrap("read jobs"),
+          ),
+        deleteJob: (id) =>
+          sql<{ id: string }>`DELETE FROM jobs WHERE id = ${id} RETURNING id`.pipe(
+            Effect.map((rows) => rows.length === 1),
+            wrap("delete job"),
+          ),
         extendJob: (id, deadline) =>
           Effect.gen(function* () {
             yield* naturals({ deadline });
@@ -458,6 +493,46 @@ export class QueueStore extends Context.Service<
           sql<{ id: string }>`DELETE FROM jobs WHERE finished_at < ${before} RETURNING id`.pipe(
             Effect.map((rows) => rows.length),
             wrap("prune jobs"),
+          ),
+
+        prepMarks: sql<{
+          pr: number;
+          kind: PrepMarkKind;
+          head: string;
+          at: number;
+          why: string | null;
+        }>`SELECT pr, kind, head, at, why FROM prep_marks ORDER BY pr, kind`.pipe(
+          Effect.map((rows) =>
+            rows.map((r) => ({
+              pr: r.pr,
+              kind: r.kind,
+              head: r.head,
+              at: r.at,
+              why: Option.fromNullishOr(r.why),
+            })),
+          ),
+          wrap("read prep marks"),
+        ),
+        setPrepMark: (mark) =>
+          Effect.gen(function* () {
+            yield* naturals({ pr: mark.pr, at: mark.at });
+            const why = Option.getOrNull(mark.why);
+            yield* fits("prep_marks", { kind: mark.kind, head: mark.head, why });
+            yield* sql`INSERT INTO prep_marks (pr, kind, head, at, why)
+              VALUES (${mark.pr}, ${mark.kind}, ${mark.head}, ${mark.at}, ${why})
+              ON CONFLICT (pr, kind) DO UPDATE
+                SET head = excluded.head, at = excluded.at, why = excluded.why`;
+          }).pipe(wrap("set prep mark")),
+        deletePrepMark: (pr, kind) =>
+          sql<{ pr: number }>`DELETE FROM prep_marks WHERE pr = ${pr} AND kind = ${kind}
+            RETURNING pr`.pipe(
+            Effect.map((rows) => rows.length === 1),
+            wrap("delete prep mark"),
+          ),
+        prunePrepMarks: (before) =>
+          sql<{ pr: number }>`DELETE FROM prep_marks WHERE at < ${before} RETURNING pr`.pipe(
+            Effect.map((rows) => rows.length),
+            wrap("prune prep marks"),
           ),
 
         enqueue: (write, now) =>

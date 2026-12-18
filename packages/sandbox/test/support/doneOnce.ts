@@ -26,8 +26,8 @@ import type * as J from "../../src/job.ts";
 import * as M from "../../src/mailbox.ts";
 import type * as O from "../../src/RunnerObject.ts";
 import type * as R from "../../src/runner.ts";
+import { requestOf } from "../../src/testing.ts";
 import { CREDENTIALS, custodyStore } from "./custody.ts";
-import { requestOf } from "./request.ts";
 import { crossing } from "./times.ts";
 
 const request: J.Request = requestOf();

@@ -49,7 +49,7 @@ export const PUBLISHER: Spec = {
   ],
   program: "mergeloop-publisher",
   limit: "25m",
-  source: "stub/stub.mjs",
+  source: "publisher/program/mergeloop-publisher.mjs",
 };
 
 /** The job's own box: its program runs as the base image's `node`. */

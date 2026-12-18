@@ -1,7 +1,6 @@
 // The App and its installation tokens: `App` and the token half of `Installation` in
 // `crates/github/src/app.rs`. The client knows tokens only through `Tokens`, so where they are
 // kept is a layer's choice: in memory here; a Durable Object's storage later.
-import type { RepoName } from "@mergeloop/core";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -9,7 +8,8 @@ import { HttpClient } from "effect/http";
 import * as Layer from "effect/Layer";
 import * as Redacted from "effect/Redacted";
 import { type GitHubError, GitHubFailed, GitHubNotFound } from "../errors.ts";
-import { githubRequest, isSuccess, jsonOf, sendText } from "../http/transport.ts";
+import { githubRequest, isSuccess, jsonOf, type SendOptions, sendText } from "../http/transport.ts";
+import { utcMillis } from "../reads/checks.ts";
 import * as J from "../wire/json.ts";
 import { sharedFlight } from "./flight.ts";
 import { importPrivateKey, signJwt } from "./jwt.ts";
@@ -19,17 +19,55 @@ export type Token = Redacted.Redacted<string>;
 
 const token = (value: string): Token => Redacted.make(value, { label: "github-token" });
 
-/** A token GitHub minted, and when it stops taking it, as GitHub's RFC 3339 text. */
+/**
+ * A token GitHub minted, when it stops taking it, as GitHub's RFC 3339 text, and what GitHub says
+ * it granted.
+ */
 export interface MintedToken {
   readonly token: Token;
   readonly expiresAt: string;
+  /** `expiresAt` read strictly as GitHub's timestamp, in ms; none where it is not one. */
+  readonly expiresAtMs: number | undefined;
+  readonly granted: Granted;
 }
 
-/** What a token is limited to: `ScopedToken`'s request in the Rust. */
+/**
+ * What a mint's answer says the token was granted, each as GitHub gave it: `undefined` where the
+ * answer has none, or none of the shape GitHub documents.
+ */
+export interface Granted {
+  /** `all` or `selected`. */
+  readonly repositorySelection: string | undefined;
+  /** The ids of `repositories`. */
+  readonly repositoryIds: ReadonlyArray<number> | undefined;
+  /** Each permission and its level, as `contents: "read"`. */
+  readonly permissions: { readonly [permission: string]: string } | undefined;
+}
+
+/**
+ * What a token is limited to, sent as it is: repositories by their numeric ids, which a rename
+ * does not change.
+ */
 export interface Scope {
-  readonly repositories: ReadonlyArray<string>;
+  readonly repository_ids: ReadonlyArray<number>;
   readonly permissions: { readonly [permission: string]: "read" | "write" };
 }
+
+/** What `body`, a mint's answer, says the token was granted. */
+const grantedOf = (body: J.Json): Granted => {
+  const repos = J.arr(J.at(body, "repositories"));
+  const ids = repos?.map((r) => J.at(r, "id"));
+  const perms = J.obj(J.at(body, "permissions"));
+  return {
+    repositorySelection: J.str(J.at(body, "repository_selection")),
+    repositoryIds:
+      ids?.every((id): id is number => Number.isSafeInteger(id)) === true ? ids : undefined,
+    permissions:
+      perms !== undefined && Object.values(perms).every((v) => typeof v === "string")
+        ? (perms as { readonly [permission: string]: string })
+        : undefined,
+  };
+};
 
 /** The GitHub App itself, signing as itself with its JWT. */
 export class App extends Context.Service<
@@ -39,8 +77,12 @@ export class App extends Context.Service<
     /** A fresh JWT, valid 9 minutes. */
     readonly jwt: Effect.Effect<Token>;
     /**
-     * Mints a token of installation `installationId`, limited to `scope` if given. Retried: a
-     * repeat only mints another token. 404 is the installation not found.
+     * Mints a token of installation `installationId`, limited to `scope` if given. 404 is the
+     * installation not found. Without a scope, retried: a repeat only mints another of the
+     * installation's tokens. With one, one request, never repeated nor redirected, so a refusal,
+     * as a 404 or a rate limit, is this request's answer that nothing was minted; a redirect is a
+     * failure. A scoped token minted with no expiry read strictly is revoked, best effort, and
+     * the mint fails.
      */
     readonly mint: (
       installationId: number,
@@ -77,12 +119,18 @@ export class App extends Context.Service<
             token,
           ),
         );
-        const signed = (method: "GET" | "POST", path: string, body?: J.Json) =>
+        const signed = (
+          method: "GET" | "POST",
+          path: string,
+          body?: J.Json,
+          options?: SendOptions,
+        ) =>
           Effect.flatMap(
             sendText(
               client,
               `${method} ${path}`,
               Effect.map(jwt, (t) => githubRequest(method, path, t, body)),
+              options,
             ),
             (sent) => jsonOf(`${method} ${path}`, sent),
           );
@@ -90,13 +138,18 @@ export class App extends Context.Service<
           const path = `/app/installations/${installationId}/access_tokens`;
           const body = scope === undefined ? undefined : { ...scope };
           return Effect.flatMap(
-            signed("POST", path, body as J.Json),
+            signed("POST", path, body as J.Json, {
+              retries: scope === undefined,
+              redirects: scope === undefined,
+            }),
             ({ status, body }): Effect.Effect<MintedToken, GitHubError> => {
               if (status === 404) {
                 return Effect.fail(new GitHubNotFound({ what: `installation ${installationId}` }));
               }
               const minted = J.str(J.at(body, "token"));
               const expiresAt = J.str(J.at(body, "expires_at"));
+              const strict = expiresAt === undefined ? undefined : utcMillis(expiresAt);
+              const expiresAtMs = strict === undefined ? undefined : Date.parse(strict);
               if (!isSuccess(status) || minted === undefined) {
                 // The body of a refusal holds no token; the status says enough.
                 return Effect.fail(
@@ -105,13 +158,31 @@ export class App extends Context.Service<
                   }),
                 );
               }
-              // A scoped token's expiry is what its holder is told: the Rust requires it.
-              if (scope !== undefined && expiresAt === undefined) {
-                return Effect.fail(
-                  new GitHubFailed({ reason: `POST ${path}: the token has no \`expires_at\`` }),
+              // A scoped token's expiry is what its holder is told: the Rust requires it. One
+              // minted without it is not kept, so it is revoked.
+              if (scope !== undefined && expiresAtMs === undefined) {
+                return Effect.andThen(
+                  Effect.catchCause(
+                    Effect.provideService(
+                      revokeToken(token(minted)),
+                      HttpClient.HttpClient,
+                      client,
+                    ),
+                    () => Effect.void,
+                  ),
+                  Effect.fail(
+                    new GitHubFailed({
+                      reason: `POST ${path}: the token has no \`expires_at\` of GitHub's form`,
+                    }),
+                  ),
                 );
               }
-              return Effect.succeed({ token: token(minted), expiresAt: expiresAt ?? "" });
+              return Effect.succeed({
+                token: token(minted),
+                expiresAt: expiresAt ?? "",
+                expiresAtMs,
+                granted: grantedOf(body),
+              });
             },
           );
         };
@@ -151,23 +222,27 @@ export class App extends Context.Service<
 }
 
 /**
- * A token of `installationId` for `repo` alone, with `permissions` alone: `scoped_token`, which
- * the Rust's read, push and PR-read tokens call. GitHub ends its life after an hour.
+ * A token of `installationId` for the repository `repoId` alone, with `permissions` alone:
+ * `scoped_token`, which the Rust's read, push and PR-read tokens call. GitHub ends its life after
+ * an hour.
  */
 export const scopedToken = (
   installationId: number,
-  repo: RepoName,
+  repoId: number,
   permissions: Scope["permissions"],
 ): Effect.Effect<MintedToken, GitHubError, App> =>
-  App.use((app) => app.mint(installationId, { repositories: [repo.name], permissions }));
+  App.use((app) => app.mint(installationId, { repository_ids: [repoId], permissions }));
 
 /**
- * Revokes an installation token: the token itself is the credential. Retried: a repeat is a no-op.
+ * Revokes an installation token: the token itself is the credential. Retried unless `retries` is
+ * false: a repeat is a no-op. A redirect is not followed: only the answer to this request says the
+ * token is revoked.
  * A 401 succeeds: GitHub no longer takes the token, revoked before or expired, which is what
  * revoking it is for. Differs from the Rust on purpose, which fails it.
  */
 export const revokeToken = (
   revoked: Token,
+  options: { readonly retries?: boolean } = {},
 ): Effect.Effect<void, GitHubError, HttpClient.HttpClient> =>
   Effect.gen(function* () {
     const client = yield* HttpClient.HttpClient;
@@ -175,9 +250,11 @@ export const revokeToken = (
       client,
       "revoke a token",
       Effect.succeed(githubRequest("DELETE", "/installation/token", revoked)),
+      { retries: options.retries ?? true, redirects: false },
     );
     if (!isSuccess(sent.status) && sent.status !== 401) {
-      return yield* new GitHubFailed({ reason: `revoke a token: ${sent.status} ${sent.body}` });
+      // The status alone: the answer's body is not carried into the reason.
+      return yield* new GitHubFailed({ reason: `revoke a token: ${sent.status}` });
     }
   });
 

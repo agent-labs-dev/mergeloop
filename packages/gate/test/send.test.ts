@@ -303,8 +303,12 @@ describe("P3: object creation, with the write token", () => {
 
   it("is injected as Bearer on the job's repository's blobs, while publishing", async () => {
     const h = harness(P);
+    const box = pub("publishing", "job.mergeloop.internal");
+    await h.ask(box, "POST", "http://job.mergeloop.internal/jobs/self/fetched");
     await h.ask(P, "POST", BLOBS);
-    expect(h.sent).toEqual([{ url: BLOBS, auth: "Bearer fake-write-1", redirect: "manual" }]);
+    expect(h.sent.filter((s) => s.url === BLOBS)).toEqual([
+      { url: BLOBS, auth: "Bearer fake-write-1", redirect: "manual" },
+    ]);
   });
 
   it("is not sent to a ref, nor to another repository", async () => {

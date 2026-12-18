@@ -10,8 +10,8 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use tokio::io::AsyncWriteExt;
 
-/// The longest a fetch may take. A first fetch of a large repo is slow; a stalled one is cut
-/// short sooner, by `http.lowSpeedTime`.
+/// The longest a fetch may take. A first fetch of a large repo is slow; a dead connection is
+/// dropped sooner, by TCP keepalive.
 const FETCH_TIMEOUT: Duration = Duration::from_secs(20 * 60);
 
 /// How many times a fetch that git failed is run, and the wait before the second, doubled by
@@ -183,14 +183,11 @@ impl Git {
         timeout: Duration,
         backoff: Duration,
     ) -> Result<()> {
-        // A connection that stalls is dropped, rather than waited on.
-        let mut args = vec![
-            "-c",
-            "http.lowSpeedLimit=1000",
-            "-c",
-            "http.lowSpeedTime=60",
-        ];
-        args.extend(["fetch", "-q", "--no-tags", "--force", "origin"]);
+        // No `http.lowSpeedLimit`: while the server prepares a large pack, a quiet fetch gets only
+        // its keepalive, 5 bytes every 5 seconds (`uploadpack.keepAlive`), which curl rounds down
+        // to 0 bytes a second, so any limit cuts off a server still working. Git keeps TCP
+        // keepalive on, which drops a dead connection in about 10 minutes; `timeout` caps the rest.
+        let mut args = vec!["fetch", "-q", "--no-tags", "--force", "origin"];
         args.extend(refspecs);
         // A fetch changes nothing but the refs it updates, so it is safe to run again. Git exits
         // the same way for a dropped connection and for a missing ref, so every failure gets

@@ -17,6 +17,7 @@ const rebase = {
   head: A,
   onto: B,
   upstream: null,
+  baseSha: null,
   update: "either",
   refs: { head: "refs/heads/feature", onto: "refs/heads/main", upstream: null },
   parts: [HASH, HASH],
@@ -31,6 +32,7 @@ const fix = {
 const layer = {
   ...rebase,
   upstream: C,
+  baseSha: B,
   update: "rebase",
   refs: { ...rebase.refs, upstream: "refs/heads/below" },
 };
@@ -47,7 +49,7 @@ const push = {
 
 const { task: _task, parts: _parts, ...base } = rebase;
 const preparing = { ...base, phase: "preparing" };
-const preparingLayer = { ...preparing, upstream: C, refs: layer.refs };
+const preparingLayer = { ...preparing, upstream: C, baseSha: B, refs: layer.refs };
 
 const spec = (u: unknown) => Publisher.decodeSpec(JSON.stringify(u));
 const refused = (u: unknown) => expect(spec(u)._tag).toBe("Invalid");
@@ -74,23 +76,49 @@ describe("a preparing phase's spec", () => {
     refused({ ...preparingLayer, refs: { ...preparingLayer.refs, upstream: null } });
     refused({ ...preparing, refs: { ...preparing.refs, onto: preparing.refs.head } });
   });
+
+  it("names the commit a layer below's branch is pinned at exactly with an upstream", () => {
+    expect(spec({ ...preparingLayer, baseSha: C })._tag).toBe("Decoded");
+    refused({ ...preparingLayer, baseSha: null });
+    refused({ ...preparing, baseSha: B });
+    refused({ ...preparingLayer, baseSha: "B".repeat(40) });
+    refused({ ...preparingLayer, baseSha: "0".repeat(40) });
+    const { baseSha: _b, ...noBase } = preparingLayer;
+    refused(noBase);
+    refused({ ...layer, baseSha: null });
+    refused({ ...fix, baseSha: B });
+  });
 });
 
 describe("a preparing phase's report", () => {
   const report = (u: unknown) => Publisher.decodePrepareReport(JSON.stringify(u));
 
-  it("is a clean replay's head, or a conflict, exactly", () => {
+  it("is a clean replay's head, a conflict, or why it was rejected, exactly", () => {
     expect(report({ _tag: "Clean", created: A })).toEqual({
       _tag: "Decoded",
       value: { _tag: "Clean", created: A },
     });
     expect(report({ _tag: "Conflict" })).toEqual({ _tag: "Decoded", value: { _tag: "Conflict" } });
+    expect(report({ _tag: "Rejected", reason: "x" })).toEqual({
+      _tag: "Decoded",
+      value: { _tag: "Rejected", reason: "x" },
+    });
+    const most = "x".repeat(Publisher.REASON_MAX);
+    expect(report({ _tag: "Rejected", reason: most })).toEqual({
+      _tag: "Decoded",
+      value: { _tag: "Rejected", reason: most },
+    });
     for (const r of [
       { _tag: "Clean", created: "0".repeat(40) },
       { _tag: "Clean" },
       { _tag: "Clean", created: A, extra: 1 },
       { _tag: "Conflict", reason: "x" },
-      { _tag: "Rejected", reason: "x" },
+      { _tag: "Rejected" },
+      { _tag: "Rejected", reason: 1 },
+      { _tag: "Rejected", reason: "" },
+      { _tag: "Rejected", reason: "a\u0000b" },
+      { _tag: "Rejected", reason: `${most}x` },
+      { _tag: "Rejected", reason: "x", created: A },
       [],
     ])
       expect(report(r)._tag, JSON.stringify(r)).toBe("Invalid");
@@ -98,7 +126,11 @@ describe("a preparing phase's report", () => {
   });
 
   it("decodes as the encoder writes it", () => {
-    for (const r of [{ _tag: "Clean", created: A }, { _tag: "Conflict" }] as const)
+    for (const r of [
+      { _tag: "Clean", created: A },
+      { _tag: "Conflict" },
+      { _tag: "Rejected", reason: "the PR has no changes left after the rebase" },
+    ] as const)
       expect(Publisher.decodePrepareReport(Publisher.encodeReport(r))).toEqual({
         _tag: "Decoded",
         value: r,

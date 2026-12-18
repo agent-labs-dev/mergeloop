@@ -3,7 +3,7 @@
 // network. The image's build copies the file in; `pnpm bundle` makes it, and the images' tests make
 // it before they build.
 // The entry's own `#!` line stays the file's first.
-import { chmodSync } from "node:fs";
+import { chmodSync, rmSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { build } from "rolldown";
 
@@ -18,17 +18,37 @@ const ROOT = at("../../");
 /** Each program: its entry in the repository, and the file in this build context it becomes. */
 export const PROGRAMS: ReadonlyArray<{ readonly entry: string; readonly file: string }> = [
   { entry: "../job/src/main.ts", file: "jobbox/program/mergeloop-job.mjs" },
+  { entry: "../publisher/src/main.ts", file: "publisher/program/mergeloop-publisher.mjs" },
 ];
 
-/** Builds the program at `entry` into one executable file at `file`, each an absolute path. */
+/**
+ * Builds the program at `entry` into one executable file at `file`, each an absolute path. What
+ * was at `file` goes first; an import that does not resolve, or a file that would import anything
+ * but Node's own modules, fails the build and leaves no file: a program that cannot run is never
+ * made, to be copied into an image.
+ */
 export const bundleOne = async (entry: string, file: string): Promise<void> => {
-  await build({
-    input: entry,
-    cwd: ROOT,
-    platform: "node",
-    logLevel: "warn",
-    output: { file, format: "esm", codeSplitting: false },
-  });
+  rmSync(file, { force: true });
+  try {
+    const out = await build({
+      input: entry,
+      cwd: ROOT,
+      platform: "node",
+      logLevel: "warn",
+      onwarn: (w, warn) => {
+        if (w.code === "UNRESOLVED_IMPORT") throw new Error(w.message);
+        warn(w);
+      },
+      output: { file, format: "esm", codeSplitting: false },
+    });
+    for (const c of out.output)
+      if (c.type === "chunk")
+        for (const from of [...c.imports, ...c.dynamicImports])
+          if (!from.startsWith("node:")) throw new Error(`${file} would import ${from}`);
+  } catch (e) {
+    rmSync(file, { force: true });
+    throw e;
+  }
   chmodSync(file, 0o755);
 };
 

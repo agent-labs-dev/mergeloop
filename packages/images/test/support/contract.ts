@@ -54,13 +54,18 @@ export interface Contract {
   /** Changes to the Dockerfile that a pinned build must refuse: why, and the text replaced. */
   readonly changedPins: ReadonlyArray<readonly [string, string, string]>;
   /**
-   * For an image whose program is built, a spec its program takes, and what it then sends its
-   * mailbox after the spec, by path, with the report it posts.
+   * For an image whose program is built, a spec its program takes or refuses, and what it then
+   * sends its mailbox after the spec, by path: the report it posts, then done; or, refused with no
+   * report, nothing, its exit status and what it says on stderr.
    */
   readonly own?: {
     readonly spec: unknown;
     readonly sends: ReadonlyArray<string>;
-    readonly report: unknown;
+    readonly report?: unknown;
+    readonly status?: number;
+    readonly says?: string;
+    /** What the entrypoint itself writes to stderr before the program, line by line. */
+    readonly entrypointSays?: ReadonlyArray<string>;
   };
 }
 
@@ -254,17 +259,24 @@ export const describeImage = (c: Contract) => {
 
     if (c.own !== undefined) {
       const own = c.own;
-      it("runs its own program as the entrypoint runs it: its spec taken, its report, then done", async () => {
+      it("runs its own program as the entrypoint runs it: its spec taken, then its report and done, or why not", async () => {
         const { ran, taken } = await runOnce(image, own.spec, { ca: ca.path, env: CALLER });
-        expect(ran.status).toBe(0);
+        expect(ran.status).toBe(own.status ?? 0);
         expect(taken.map((t) => `${t.method} ${t.url}`)).toEqual([
           "GET /jobs/self/spec",
           ...own.sends.map((s) => `POST /jobs/self/${s}`),
-          "POST /jobs/self/done",
+          ...(own.report === undefined ? [] : ["POST /jobs/self/done"]),
         ]);
-        expect(JSON.parse(taken.find((t) => t.url.endsWith("/result.json"))?.body ?? "{}")).toEqual(
-          own.report,
-        );
+        if (own.report !== undefined)
+          expect(
+            JSON.parse(taken.find((t) => t.url.endsWith("/result.json"))?.body ?? "{}"),
+          ).toEqual(own.report);
+        // What it says, whole: the entrypoint's own lines named, then the program's, and no
+        // other line on either stream.
+        if (own.says !== undefined) {
+          expect(ran.stderr).toBe([...(own.entrypointSays ?? []), own.says, ""].join("\n"));
+          expect(ran.stdout).toBe("");
+        }
       });
     }
 

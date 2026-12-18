@@ -4,15 +4,16 @@
 // that wakes with some of its tables has the rest made, and is read as it was.
 import * as SqliteClient from "@effect/sql-sqlite-node/SqliteClient";
 import { describe, expect, it } from "@effect/vitest";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as SqlClient from "effect/sql/SqlClient";
 import * as C from "../src/custody.ts";
 import * as JR from "../src/JobRunner.ts";
 import * as Rows from "../src/JobRunnerRows.ts";
 import type * as R from "../src/runner.ts";
-import { harness } from "./support/custodyHarness.ts";
-import { requestOf } from "./support/request.ts";
+import { harness, requestOf } from "../src/testing.ts";
 
 const Db = SqliteClient.layer({ filename: ":memory:" });
 const key = { attempt: 1, run: 1, name: "result.json" as const, seq: 0 };
@@ -180,5 +181,59 @@ describe("an object that wakes", () => {
       expect(at).not.toBeNull();
       expect(yield* woken.storage.job).toMatchObject({ attempt: job.attempt });
     }).pipe(Effect.provide(Db)),
+  );
+});
+
+describe("the slots port's key", () => {
+  it.effect(
+    "is no key before one is written, and once written outlives the record, a purge and the rows that wrote it",
+    () =>
+      Effect.gen(function* () {
+        const first = yield* Rows.make;
+        expect(yield* first.slotsKey.get).toBeUndefined();
+        expect(yield* tables).toEqual([]);
+        yield* first.slotsKey.put("the runner's key");
+        expect(yield* first.slotsKey.get).toBe("the runner's key");
+        const job = { attempt: 1, phase: { _tag: "Delivered" } } as unknown as R.Job;
+        yield* first.storage.transaction(first.storage.putJob(job));
+        yield* first.storage.transaction(first.storage.purge(1));
+        yield* first.storage.transaction(first.storage.putJob(undefined));
+        expect(yield* first.storage.job).toBeUndefined();
+        expect(yield* first.slotsKey.get).toBe("the runner's key");
+        // The object woken again over the same storage reads it.
+        const again = yield* Rows.make;
+        expect(yield* again.slotsKey.get).toBe("the runner's key");
+      }).pipe(Effect.provide(Db)),
+  );
+
+  it.effect(
+    "written while the first transaction is open waits for it, and is kept when it is rolled back",
+    () =>
+      Effect.gen(function* () {
+        const { storage, slotsKey } = yield* Rows.make;
+        const open = yield* Deferred.make<void>();
+        const writing = yield* Deferred.make<void>();
+        // The first insert, which makes the tables, then fails: its tables go with it.
+        const failing = yield* Effect.forkChild(
+          Effect.exit(
+            storage.transaction(
+              Effect.gen(function* () {
+                yield* storage.putSpec("lost");
+                yield* Deferred.succeed(writing, undefined);
+                yield* Deferred.await(open);
+                return yield* Effect.die("crash");
+              }),
+            ),
+          ),
+        );
+        yield* Deferred.await(writing);
+        const put = yield* Effect.forkChild(Effect.exit(slotsKey.put("the runner's key")));
+        yield* Effect.yieldNow;
+        yield* Deferred.succeed(open, undefined);
+        expect(Exit.isFailure(yield* Fiber.join(failing))).toBe(true);
+        expect(Exit.isSuccess(yield* Fiber.join(put))).toBe(true);
+        expect(yield* storage.spec).toBeUndefined();
+        expect(yield* slotsKey.get).toBe("the runner's key");
+      }).pipe(Effect.provide(Db)),
   );
 });

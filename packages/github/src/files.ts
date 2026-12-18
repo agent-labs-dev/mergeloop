@@ -45,7 +45,7 @@ import { type GitHubError, GitHubFailed, GitHubNotFound } from "./errors.ts";
 import * as Q from "./graphql/queries.ts";
 import { Api, graphqlBody, type Response, statusError } from "./http/Api.ts";
 import { part } from "./http/paths.ts";
-import { arr, at, isNull, type Json, str, u64 } from "./wire/json.ts";
+import { arr, at, isNull, type Json, obj, str, u64 } from "./wire/json.ts";
 import { ok, writeError } from "./writes/failure.ts";
 
 type Api_ = Api["Service"];
@@ -614,12 +614,17 @@ const pushBranch = (
       { retries: true },
     );
     const errors = arr(at(res.body, "errors"));
-    if (ok(res) && (errors === undefined || errors.length === 0)) return;
+    const none = errors === undefined || errors.length === 0;
+    // Done only where the answer holds the mutation's object.
+    if (ok(res) && none && obj(at(res.body, "data", "updateRefs")) !== undefined) return;
     // Moved by someone, or by this very move gone through before a lost reply, or not moved.
     const now = Option.map(yield* branchHead(api, app, repo, branch), (h) => h.sha);
     if (Option.contains(now, commit)) return;
     if (!Option.contains(now, read.value)) return yield* movedMeanwhile(branch);
     if (!ok(res)) return yield* failed("update refs", res.status);
+    if (none) {
+      return yield* new GitHubFailed({ reason: "update refs: the answer has no updateRefs" });
+    }
     return yield* new PushRefused({ why: said(str(at(errors, 0, "message")), res.status) });
   });
 

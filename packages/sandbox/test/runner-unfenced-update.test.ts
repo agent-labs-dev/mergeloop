@@ -17,6 +17,8 @@ it("does not treat elapsed time as proof that a replayed update cannot still lan
     trunkSha: "7".repeat(40),
     base: null,
     upstream: null,
+    ontoRef: null,
+    baseSha: null,
     update: "rebase",
     settings: {
       provider: "anthropic",

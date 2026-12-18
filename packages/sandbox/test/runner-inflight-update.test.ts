@@ -17,6 +17,8 @@ it("does not report not moved while an update started before the deadline can st
     trunkSha: "7".repeat(40),
     base: null,
     upstream: null,
+    ontoRef: null,
+    baseSha: null,
     update: "rebase",
     settings: {
       provider: "anthropic",

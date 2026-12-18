@@ -115,6 +115,7 @@ const rebaseSpec = (
   head: h.head,
   onto: h.onto,
   upstream: null,
+  baseSha: null,
   update: "rebase",
   refs: { head: "refs/heads/pr", onto: "refs/heads/main", upstream: null },
   parts: parts.map(hash),
@@ -222,6 +223,44 @@ describe("a publishing phase", () => {
     expect(box.said).toEqual([]);
   });
 
+  it("ends before saying fetched when a stack layer's upstream moved, every ref pinned exactly", async () => {
+    const h = github();
+    const { parts } = bundled((g) => g.tree(`100644 blob ${h.A2}\ta`), h.onto, [h.onto]);
+    // The layer below's branch, since moved on from the head the request named for it.
+    at(gh.gitDir)(["update-ref", "refs/heads/lower", h.onto]);
+    const spec: Publisher.PublishingSpec = {
+      ...rebaseSpec(h, parts),
+      upstream: h.head,
+      baseSha: h.head,
+      refs: { head: "refs/heads/pr", onto: "refs/heads/main", upstream: "refs/heads/lower" },
+    };
+    const box = mailboxFor(spec, parts);
+    const failed = Publishing.publish(world(box), spec);
+    await expect(failed).rejects.toBeInstanceOf(Publishing.Moved);
+    await expect(failed).rejects.toThrow(
+      `refs/heads/lower was fetched at ${h.onto}, not ${h.head}`,
+    );
+    expect(box.said).toEqual([]);
+    // A ref at an annotated tag of the commit is not at the commit.
+    const tag = at(gh.gitDir)(
+      ["mktag"],
+      `object ${h.head}\ntype commit\ntag t\ntagger T <t@example.com> 1700000000 +0000\n\nt\n`,
+    );
+    at(gh.gitDir)(["update-ref", "refs/tags/t", tag]);
+    const tagged = { ...spec, refs: { ...spec.refs, upstream: "refs/tags/t" } };
+    const again = mailboxFor(tagged, parts);
+    const work = join(s.dir, "work-tag");
+    mkdirSync(work);
+    const tagWorld = {
+      mailbox: again.mailbox,
+      remote: Remote.remote("o/r", gh.send),
+      work,
+      fetch: fetchHere,
+    };
+    await expect(Publishing.publish(tagWorld, tagged)).rejects.toBeInstanceOf(Publishing.Moved);
+    expect(again.said).toEqual([]);
+  });
+
   it("creates a merge where the job merged and may, on the head and the base", async () => {
     const h = github();
     const { parts } = bundled(
@@ -277,6 +316,31 @@ describe("a publishing phase", () => {
     expect(box.said.slice(-2)).toEqual(["POST /files/result.json", "POST /done"]);
   });
 
+  it("reports a request GitHub refuses as it would again, as the preparing run does", async () => {
+    const h = github();
+    const { parts } = bundled(
+      (g) => g.tree(`100644 blob ${h.A2}\ta`, `100644 blob ${h.P}\tp`),
+      h.onto,
+      [h.onto, h.head],
+    );
+    const spec = rebaseSpec(h, parts);
+    const box = mailboxFor(spec, parts);
+    const said = JSON.stringify({ message: "Validation Failed" });
+    const refusing = (async (url: string, init: RequestInit) =>
+      url.endsWith("/git/commits")
+        ? new Response(said, { status: 422 })
+        : gh.send(url, init)) as unknown as typeof fetch;
+    const report = await Publishing.publish(
+      { ...world(box), remote: Remote.remote("o/r", refusing) },
+      spec,
+    );
+    expect(report).toEqual({
+      _tag: "Rejected",
+      reason: `POST /repos/o/r/git/commits: 422 ${said}`,
+    });
+    expect(box.said.slice(-2)).toEqual(["POST /files/result.json", "POST /done"]);
+  });
+
   it("reports a refusal naming many long paths within the report's bound, decodably", async () => {
     const h = github();
     const long = (i: number) => `${"d".repeat(200)}/${"e".repeat(200)}/${i}`;
@@ -309,14 +373,10 @@ describe("a publishing phase", () => {
     );
   });
 
-  it("fetches with git's own bounds: no tags, a minimum speed, each ref into itself", () => {
+  it("fetches with git's own bounds: no tags, each ref into itself", () => {
     expect(
       Publishing.fetchArgs("https://github.com/o/r.git", ["refs/heads/a", "refs/pull/7/head"]),
     ).toEqual([
-      "-c",
-      "http.lowSpeedLimit=1000",
-      "-c",
-      "http.lowSpeedTime=60",
       "fetch",
       "-q",
       "--no-tags",

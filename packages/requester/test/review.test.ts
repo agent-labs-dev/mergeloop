@@ -2,6 +2,7 @@
 // comes to: the review's spec as the Rust's `Reviewing::run` and `question` fill it, each request
 // one the runner takes, every ending the runner gives mapped, and the review's requester and the
 // queue's each refusing the other's deliveries.
+
 import { describe, expect, it } from "@effect/vitest";
 import { RepoName, Review } from "@mergeloop/core";
 import { type Front, Job, type Runner } from "@mergeloop/sandbox";
@@ -10,6 +11,7 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { make } from "../src/adapter.ts";
 import type { Delivered } from "../src/contract.ts";
+import { memoryJobLock } from "../src/jobLock.ts";
 import { fromRequesterId } from "../src/request.ts";
 import {
   answerEnded,
@@ -28,6 +30,7 @@ import {
   reviewIdOf,
   reviewRequest,
 } from "../src/review.ts";
+import { memoryStackRecords } from "../src/stackRun.ts";
 import { FakeRunner } from "./fakeRunner.ts";
 import {
   delivered,
@@ -764,6 +767,7 @@ describe("the review's requester and the queue's", () => {
         place: PLACE,
         repo: Option.getOrThrow(RepoName.parse("o/r")),
         repoNodeId: Effect.succeed("R"),
+        lock: memoryJobLock(),
         runner,
         github: {
           behind: nothing,
@@ -772,7 +776,15 @@ describe("the review's requester and the queue's", () => {
           commitTree: nothing,
           commit: nothing,
         },
-        gitData: { createCommit: nothing, forceUpdateBranch: nothing, setTitle: nothing },
+        gitData: {
+          createCommit: nothing,
+          forceUpdateBranch: nothing,
+          setTitle: nothing,
+          updateBranches: nothing,
+          createRef: nothing,
+          deleteRef: nothing,
+        },
+        stacks: memoryStackRecords(),
         onPlan: nothing,
         hasKey: nothing,
         job: nothing,

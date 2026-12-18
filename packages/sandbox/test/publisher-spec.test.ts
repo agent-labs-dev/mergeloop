@@ -7,7 +7,7 @@ import * as J from "../src/job.ts";
 import type * as M from "../src/mailbox.ts";
 import * as P from "../src/publisherSpec.ts";
 import type * as R from "../src/runner.ts";
-import { requestOf, TRUNK_SHA } from "./support/request.ts";
+import { RESTACK, requestOf, TRUNK_SHA } from "../src/testing.ts";
 
 const HEAD = "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0";
 const AFTER = "c".repeat(40);
@@ -71,6 +71,7 @@ describe("the Publisher's publishing spec", () => {
       head: HEAD,
       onto: null,
       upstream: null,
+      baseSha: null,
       update: null,
       refs: { head: "refs/heads/feat", onto: null, upstream: null },
       parts: ["1".repeat(64), "2".repeat(64)],
@@ -87,6 +88,7 @@ describe("the Publisher's publishing spec", () => {
       head: HEAD,
       onto: TRUNK_SHA,
       upstream: null,
+      baseSha: null,
       update: "merge",
       refs: { head: "refs/heads/feat", onto: "refs/heads/release/1", upstream: null },
       parts: ["1".repeat(64), "2".repeat(64)],
@@ -97,12 +99,28 @@ describe("the Publisher's publishing spec", () => {
     });
   });
 
-  it("refuses a stack layer's rebase, a task that publishes nothing, and a result with no bundle", () => {
-    const layer = requestOf("rebase", { base: "layer-1", upstream: "b".repeat(40) });
-    expect(P.publishingSpecOf(jobOf(layer), PARTS)).toEqual({
+  it("goes onto a stack layer's restack ref, the layer below as it was fetched from its branch", () => {
+    const layer = requestOf("rebase", {
+      base: "layer-1",
+      upstream: "b".repeat(40),
+      baseSha: "b".repeat(40),
+      ontoRef: RESTACK,
+    });
+    expect(decoded(P.publishingSpecOf(jobOf(layer), PARTS))).toMatchObject({
+      task: "rebase",
+      onto: TRUNK_SHA,
+      upstream: "b".repeat(40),
+      refs: { head: "refs/heads/feat", onto: RESTACK, upstream: "refs/heads/layer-1" },
+    });
+    // A record stored before requests named it has no ref at its onto.
+    const { ontoRef: _, ...older } = layer as J.Request & { ontoRef: string };
+    expect(P.publishingSpecOf(jobOf(older as J.Request), PARTS)).toEqual({
       _tag: "Refused",
       reason: "a stack layer's rebase: no ref is known at its onto",
     });
+  });
+
+  it("refuses a task that publishes nothing, and a result with no bundle", () => {
     // A fix of a stack layer is published onto its own head, as any fix.
     const layerFix = requestOf("fix", { base: "layer-1", upstream: "b".repeat(40) });
     expect(decoded(P.publishingSpecOf(jobOf(layerFix), PARTS))).toMatchObject({
@@ -144,20 +162,84 @@ describe("the Publisher's preparing spec", () => {
         head: HEAD,
         onto: TRUNK_SHA,
         upstream: null,
+        baseSha: null,
         update: "merge",
         refs: { head: "refs/heads/feat", onto: "refs/heads/release/1", upstream: null },
       },
     });
   });
 
-  it("is refused for a task that is not a rebase, and for a stack layer's rebase", () => {
+  it("is refused for a task that is not a rebase", () => {
     for (const task of ["fix", "review", "answer"] as const)
       expect(P.preparingSpecOf(jobOf(requestOf(task))), task).toEqual({
         _tag: "Refused",
         reason: `a ${task} is not prepared`,
       });
-    const layer = requestOf("rebase", { base: "layer-1", upstream: "b".repeat(40) });
-    expect(P.preparingSpecOf(jobOf(layer))).toEqual({
+  });
+
+  it("is a stack layer's replay onto its restack ref, from the layer below's branch", () => {
+    const layer = requestOf("rebase", {
+      base: "layer-1",
+      upstream: "b".repeat(40),
+      baseSha: "b".repeat(40),
+      ontoRef: RESTACK,
+    });
+    expect(decoded(P.preparingSpecOf(jobOf(layer)))).toEqual({
+      phase: "preparing",
+      repo: "o/r",
+      pr: 5,
+      head: HEAD,
+      onto: TRUNK_SHA,
+      upstream: "b".repeat(40),
+      baseSha: "b".repeat(40),
+      update: "rebase",
+      refs: { head: "refs/heads/feat", onto: RESTACK, upstream: "refs/heads/layer-1" },
+    });
+  });
+
+  it("of a layer whose layer below did not move names one commit by two refs, never one ref twice", () => {
+    // The layer below kept: what it goes onto is the layer below as it was.
+    const kept = requestOf("rebase", {
+      trunkSha: "b".repeat(40),
+      base: "layer-1",
+      upstream: "b".repeat(40),
+      baseSha: "b".repeat(40),
+      ontoRef: RESTACK,
+    });
+    for (const w of [P.preparingSpecOf(jobOf(kept)), P.publishingSpecOf(jobOf(kept), PARTS)])
+      expect(decoded(w)).toMatchObject({
+        onto: "b".repeat(40),
+        upstream: "b".repeat(40),
+        refs: { onto: RESTACK, upstream: "refs/heads/layer-1" },
+      });
+    // Its own branch named as the layer below's would fetch one ref twice: not written.
+    const own = { ...kept, base: "feat" } as J.Request;
+    expect(P.preparingSpecOf(jobOf(own))).toEqual({
+      _tag: "Refused",
+      reason: "the spec fetches a ref twice",
+    });
+  });
+});
+
+describe("a stack layer's specs", () => {
+  it("pin the layer below's branch at its baseSha, the layer's own commits starting at its upstream", () => {
+    const H = "c".repeat(40);
+    const F = "f".repeat(40);
+    const layer = requestOf("rebase", {
+      base: "layer-1",
+      upstream: H,
+      baseSha: F,
+      ontoRef: RESTACK,
+    });
+    for (const w of [P.preparingSpecOf(jobOf(layer)), P.publishingSpecOf(jobOf(layer), PARTS)])
+      expect(decoded(w)).toMatchObject({
+        upstream: H,
+        baseSha: F,
+        refs: { onto: RESTACK, upstream: "refs/heads/layer-1" },
+      });
+    // A record stored before requests named it has no commit to pin that branch at.
+    const { baseSha: _, ...older } = layer as J.Request & { baseSha: string };
+    expect(P.preparingSpecOf(jobOf(older as J.Request))).toEqual({
       _tag: "Refused",
       reason: "a stack layer's rebase: no ref is known at its onto",
     });

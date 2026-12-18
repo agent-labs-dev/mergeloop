@@ -1,31 +1,36 @@
 // The publishing phase, driven by the mailbox's spec (`Publisher.PublishingSpec`), in the
 // design's order:
 // 1. fetch the refs the spec names through the read row (`refs`), each of which must then be at
-//    the commit of the spec's it is named for, and say `fetched`, which closes the read window;
+//    the commit of the spec's it is named for, exactly (`fetchPinned`, which the preparing phase
+//    shares), and say `fetched`, which closes the read window;
 // 2. read the job's bundle, part by part, each part's hash the one the job committed;
 // 3. import it and check every commit of it (`Bundle`, `Checks`);
 // 4. create it on GitHub (`Create`): a fix's commit on the PR's head, a rebase's commits on its
 //    base, or a merge;
 // 5. report the new head, `Created`, or why the result was rejected, `Rejected`, then `done`.
-// A result the bundle's bounds or the checks refuse, or an object GitHub made other than the one
-// asked for (`Mismatch`, never transient), is reported `Rejected` with why, bounded. Anything else
-// that fails (a fetch, a part, GitHub past its retries or the phase's deadline) ends the phase with
-// no report: the runner sees the Publisher stop, and the phase did not happen.
+// A result the bundle's bounds or the checks refuse, an object GitHub made other than the one
+// asked for (`Mismatch`), or a request GitHub refuses as it would again (`Refused`), none of them
+// transient, is reported `Rejected` with why, bounded. Anything else that fails (a fetch, a part,
+// GitHub past its retries or the phase's deadline) ends the phase with no report: the runner sees
+// the Publisher stop, and the phase did not happen.
 import { join } from "node:path";
-import { Publisher } from "@mergeloop/protocol";
+import { Pins, Publisher } from "@mergeloop/protocol";
 import * as Bundle from "./bundle.ts";
 import * as Checks from "./checks.ts";
 import * as Create from "./create.ts";
 import * as Git from "./git.ts";
 import type { Mailbox } from "./mailbox.ts";
-import { Mismatch, type Remote } from "./remote.ts";
+import { Mismatch, Refused, type Remote } from "./remote.ts";
 
 /** How git fetches `refs` of the job's repository into `repo`. */
 export type Fetch = (repo: Git.Repo, url: string, refs: ReadonlyArray<string>) => Promise<void>;
 
 /**
- * The fetch through the read row: no tags, no token (the gate injects it), no slower than a
- * kilobyte a second for a minute, within the import's time, each ref fetched into itself.
+ * The fetch through the read row: no tags, no token (the gate injects it), within the import's
+ * time, each ref fetched into itself. No `http.lowSpeedLimit`: while the server prepares a large
+ * pack, a quiet fetch gets only its keepalive, 5 bytes every 5 seconds (`uploadpack.keepAlive`),
+ * which curl rounds down to 0 bytes a second, so any limit cuts off a server still working. Git
+ * keeps TCP keepalive on, which drops a dead connection in about 10 minutes.
  */
 export const fetchRefs: Fetch = async (repo, url, refs) => {
   await Git.run(repo, fetchArgs(url, refs), { ms: Bundle.FETCH_MS });
@@ -33,10 +38,6 @@ export const fetchRefs: Fetch = async (repo, url, refs) => {
 
 /** The fetch's arguments: `refs` of `url`, each into itself. */
 export const fetchArgs = (url: string, refs: ReadonlyArray<string>): ReadonlyArray<string> => [
-  "-c",
-  "http.lowSpeedLimit=1000",
-  "-c",
-  "http.lowSpeedTime=60",
   "fetch",
   "-q",
   "--no-tags",
@@ -47,6 +48,64 @@ export const fetchArgs = (url: string, refs: ReadonlyArray<string>): ReadonlyArr
 
 /** The job's repository, as git fetches it. */
 export const cloneUrl = (repo: string) => `https://github.com/${repo}.git`;
+
+/** A ref fetched at another commit than the spec's. */
+export class Moved extends Error {
+  readonly ref: string;
+  readonly at: string;
+  readonly wanted: string;
+  constructor(ref: string, at: string, wanted: string) {
+    super(Pins.moved(ref, at, wanted));
+    this.ref = ref;
+    this.at = at;
+    this.wanted = wanted;
+  }
+}
+
+/** What a spec fetches: its commits, each with the ref it names for it. */
+interface Fetched {
+  readonly repo: string;
+  readonly head: string;
+  readonly onto: string | null;
+  readonly upstream: string | null;
+  readonly baseSha: string | null;
+  readonly refs: Publisher.Refs;
+}
+
+/** A layer's `upstream` that is not on the layer below's branch as it is pinned. */
+export class NotBelow extends Error {}
+
+/**
+ * Fetches every ref `spec` names into `repo`, then pins each to the commit the spec names for it,
+ * exactly: the ref itself, not a tag of it peeled; the layer below's branch at `baseSha`. One at
+ * another commit is `Moved`, and an `upstream` not an ancestor of `baseSha` is `NotBelow`, each
+ * thrown before the caller says `fetched`. The list is the spec's refs, so none it names is left
+ * out.
+ */
+export const fetchPinned = async (
+  repo: Git.Repo,
+  fetch: Fetch | undefined,
+  spec: Fetched,
+): Promise<void> => {
+  // Each ref is fetched into itself, so it is read at its own name (`Pins`, the JobBox's rule too).
+  const pins = Pins.pinsOf(spec);
+  await (fetch ?? fetchRefs)(
+    repo,
+    cloneUrl(spec.repo),
+    pins.at.map(([ref]) => ref),
+  );
+  for (const [ref, sha] of pins.at) {
+    const fetched = await Git.text(repo, ["rev-parse", "--verify", "--end-of-options", ref]);
+    if (fetched !== sha) throw new Moved(ref, fetched, sha);
+  }
+  if (pins.below !== null) {
+    const { upstream, baseSha } = pins.below;
+    const r = await Git.run(repo, ["merge-base", "--is-ancestor", upstream, baseSha], {
+      exitIsAnswer: true,
+    });
+    if (r.code !== 0) throw new NotBelow(Pins.notBelow(upstream, baseSha));
+  }
+};
 
 export interface World {
   readonly mailbox: Mailbox;
@@ -62,33 +121,30 @@ export const publish = async (
   spec: Publisher.PublishingSpec,
 ): Promise<Publisher.PublishReport> => {
   const repo = await Git.init(join(world.work, "repo.git"));
-  // Each ref, then, at the commit of the spec's it is named for.
-  const wanted: Array<readonly [string, string]> = [[spec.refs.head, spec.head]];
-  if (spec.refs.onto !== null && spec.onto !== null) wanted.push([spec.refs.onto, spec.onto]);
-  if (spec.refs.upstream !== null && spec.upstream !== null)
-    wanted.push([spec.refs.upstream, spec.upstream]);
-  await (world.fetch ?? fetchRefs)(
-    repo,
-    cloneUrl(spec.repo),
-    wanted.map(([ref]) => ref),
-  );
-  for (const [ref, sha] of wanted) {
-    const at = await Git.text(repo, ["rev-parse", "--verify", `${ref}^{commit}`]);
-    if (at !== sha) throw new Error(`${ref} was fetched at ${at}, not ${sha}`);
-  }
+  await fetchPinned(repo, world.fetch, spec);
   await world.mailbox.fetched();
   const path = join(world.work, "result.bundle");
   await world.mailbox.bundle(spec.parts, path);
-  const report = await created(world, repo, spec, path).catch((e: unknown) => {
-    // A result the bounds or the checks refuse, or one GitHub would make other than it is: never
-    // transient, so reported, its reason within the report's bound.
-    if (e instanceof Bundle.Refused || e instanceof Checks.Rejected || e instanceof Mismatch)
-      return { _tag: "Rejected", reason: Publisher.reasonWithin(e.message) } as const;
-    throw e;
-  });
+  const report = await created(world, repo, spec, path).catch(rejection);
   await world.mailbox.report(report);
   await world.mailbox.done();
   return report;
+};
+
+/**
+ * A result the bounds or the checks refuse, one GitHub would make other than it is, or a request
+ * GitHub refuses as it would again (`Refused`): never transient, so reported, its reason within
+ * the report's bound. Anything else is thrown again: the phase ends with no report.
+ */
+export const rejection = (e: unknown): { readonly _tag: "Rejected"; readonly reason: string } => {
+  if (
+    e instanceof Bundle.Refused ||
+    e instanceof Checks.Rejected ||
+    e instanceof Mismatch ||
+    e instanceof Refused
+  )
+    return { _tag: "Rejected", reason: Publisher.reasonWithin(e.message) };
+  throw e;
 };
 
 const created = async (

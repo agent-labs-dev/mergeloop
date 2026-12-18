@@ -144,17 +144,48 @@ describe("hardening", () => {
     }),
   );
 
-  // A4. The Rust's `ScopedToken` requires `expires_at`.
-  it.effect("aScopedTokenWithoutAnExpiryFails", () =>
+  // A4. The Rust's `ScopedToken` requires `expires_at`; the token minted without one is revoked.
+  it.effect("aScopedTokenWithoutAnExpiryOfGitHubsFormIsRevokedAndFails", () =>
     Effect.gen(function* () {
-      const { http } = scripted([[201, "", '{"token":"ghs_scoped"}']]);
+      for (const expiry of [
+        {},
+        { expires_at: null },
+        { expires_at: 1_700_000_000 },
+        { expires_at: "1" },
+        { expires_at: "2026-02-30T00:00:00Z" },
+        { expires_at: "" },
+      ]) {
+        const { http, calls } = scripted([
+          [201, "", JSON.stringify({ token: "ghs_scoped", ...expiry })],
+          [204, "", ""],
+        ]);
+        const e = yield* Effect.flip(
+          App.use((app) =>
+            app.mint(9, { repository_ids: [501], permissions: { contents: "read" } }),
+          ).pipe(Effect.provide(appLayer(http))),
+        );
+        const what = JSON.stringify(expiry);
+        expect(e._tag === "GitHubFailed" && e.reason, what).toContain("expires_at");
+        expectNoSecret(e, ["ghs_scoped"]);
+        expect(
+          calls.map((c) => `${c.method} ${c.path} ${c.token}`),
+          what,
+        ).toEqual([
+          `POST /app/installations/9/access_tokens ${calls[0]?.token}`,
+          "DELETE /installation/token ghs_scoped",
+        ]);
+      }
+      // A revoke that fails leaves the mint's failure as it is.
+      const { http } = scripted([
+        [201, "", '{"token":"ghs_scoped"}'],
+        [403, "", '{"message":"no"}'],
+      ]);
       const e = yield* Effect.flip(
         App.use((app) =>
-          app.mint(9, { repositories: ["r"], permissions: { contents: "read" } }),
+          app.mint(9, { repository_ids: [501], permissions: { contents: "read" } }),
         ).pipe(Effect.provide(appLayer(http))),
       );
       expect(e._tag === "GitHubFailed" && e.reason).toContain("expires_at");
-      expectNoSecret(e, ["ghs_scoped"]);
     }),
   );
 

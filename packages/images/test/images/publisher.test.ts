@@ -29,8 +29,22 @@ describeImage({
   versions: [
     [["git", "--version"], "git version 2.47.3"],
     [["node", "--version"], "v24.23.0"],
+    // The program's process holder runs as Perl, at this path.
+    [["/usr/bin/perl", "-e", "print $^V"], "v5.40.1"],
   ],
   says: ["fetched"],
+  // A spec it refuses before any fetch: one of a phase it does not have. It says why, and ends
+  // with no report: the runner reads a Publisher gone before its fetch as a boot that failed.
+  own: {
+    spec: { phase: "rebuilding" },
+    sends: [],
+    status: 1,
+    says: "mergeloop-publisher: the spec: the spec's phase",
+    // Debian's rehash of the CA store, as the entrypoint installs the platform's CA.
+    entrypointSays: [
+      "rehash: warning: skipping ca-certificates.crt, it does not contain exactly one certificate or CRL",
+    ],
+  },
   // GnuTLS's self-test keys, compiled into the library.
   fixtures: ["/usr/lib/x86_64-linux-gnu/libgnutls.so."],
   configEnv: ["PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"],

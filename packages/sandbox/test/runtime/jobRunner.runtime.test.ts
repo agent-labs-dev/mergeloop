@@ -14,7 +14,7 @@ import * as Rows from "../../src/JobRunnerRows.ts";
 import type * as J from "../../src/job.ts";
 import * as M from "../../src/mailbox.ts";
 import * as R from "../../src/runner.ts";
-import { requestOf } from "../support/request.ts";
+import { requestOf } from "../../src/testing.ts";
 import type { World } from "./Runner.ts";
 import Stack from "./stack.ts";
 

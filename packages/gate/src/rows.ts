@@ -333,10 +333,10 @@ export const ROWS: ReadonlyArray<Row> = [
         query: NONE,
       },
     ],
-    phases: ["publishing"],
+    phases: ["preparing", "publishing"],
     credential: "write",
     headers: [...BODY_HEADERS, "x-github-api-version"],
-    why: "creating blobs, trees and commits in the job's repository; never a ref",
+    why: "creating blobs, trees and commits in the job's repository, from fetched to the report; never a ref",
   }),
   {
     id: "P4",

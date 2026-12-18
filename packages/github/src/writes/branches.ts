@@ -40,8 +40,9 @@ export const createBranch = (
   });
 
 /**
- * Deletes `branch`, if it is there: one gone already (404, 422) succeeds. Retried: deleting a
- * branch deleted is that success.
+ * Deletes `branch`, if it is there: one gone already (404, or a 422 saying it does not exist)
+ * succeeds; any other refusal, a ruleset's or a protection's, is a failure the caller sees.
+ * Retried: deleting a branch deleted is that success.
  */
 export const deleteBranch = (
   api: Api_,
@@ -53,7 +54,9 @@ export const deleteBranch = (
       api.request("DELETE", `/repos/${repo.toString()}/git/refs/heads/${ref}`),
     ),
     (res) =>
-      ok(res) || res.status === 404 || res.status === 422
+      ok(res) ||
+      res.status === 404 ||
+      (res.status === 422 && (str(at(res.body, "message")) ?? "").includes("does not exist"))
         ? Effect.void
         : Effect.fail(statusError(`delete branch ${branch}`, res)),
   );

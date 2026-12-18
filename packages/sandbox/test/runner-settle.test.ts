@@ -8,7 +8,7 @@
 import { describe, expect, it } from "@effect/vitest";
 import type * as J from "../src/job.ts";
 import * as R from "../src/runner.ts";
-import { requestOf } from "./support/request.ts";
+import { requestOf } from "../src/testing.ts";
 
 type Make = (j: R.Job) => R.Event;
 const SHA = "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0";

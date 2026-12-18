@@ -2,12 +2,20 @@
 // answers at once, what it stops, and how it takes a delivered attempt back to the queue.
 import { describe, expect, it } from "@effect/vitest";
 import { type Metered, RepoName, Trailers } from "@mergeloop/core";
-import { GitHubFailed } from "@mergeloop/github";
+import {
+  GitHubBudgetExceeded,
+  GitHubFailed,
+  GitHubNotFound,
+  GitHubRateLimited,
+} from "@mergeloop/github";
 import type { JobEvent } from "@mergeloop/protocol";
 import type { JobResult, SandboxJob } from "@mergeloop/queue";
 import { Job, Runner } from "@mergeloop/sandbox";
+import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Fiber from "effect/Fiber";
 import * as Option from "effect/Option";
 import {
   DELIVERY_MARGIN_MS,
@@ -19,8 +27,10 @@ import {
 } from "../src/adapter.ts";
 import { consumer, dispatch } from "../src/consumer.ts";
 import type { Delivered } from "../src/contract.ts";
+import { memoryJobLock } from "../src/jobLock.ts";
 import { FIRST, names, type Place, requesterIdOf } from "../src/request.ts";
 import { RETITLED } from "../src/result.ts";
+import { memoryStackRecords } from "../src/stackRun.ts";
 import { FakeRunner } from "./fakeRunner.ts";
 import {
   BASE,
@@ -54,6 +64,8 @@ const ON_TRUNK = `${TRUNK_SHA}..${HEAD}`;
 /** The queue job every test's job is, and its requests' ids at the runner. */
 const ID = "R/main/1/1/0";
 const RID = requesterIdOf(ID, FIRST);
+/** A branch deleted on GitHub: reading it is not found. */
+const GONE = "gone";
 const BEFORE_FIX = requesterIdOf(ID, { beforeFix: true, merge: false });
 const MERGE = requesterIdOf(ID, { beforeFix: false, merge: true });
 const RECHECK_COMMIT = "9".repeat(40);
@@ -73,8 +85,14 @@ const world = (
     /** The read of whether a credential is a ChatGPT login fails. */
     planFails?: boolean;
     moveFails?: boolean;
+    /** The move meets GitHub's rate limit, or the call's own budget of requests. */
+    moveLimited?: "rate" | "budget";
+    /** `behind` answers GitHub's 404 for these `base..head`: unrelated histories. */
+    unrelated?: ReadonlyArray<string>;
     /** As the move is made, an earlier try's commit, or one like it, is on the branch already. */
     movedFirst?: Made;
+    /** Where a delivery's step waits, as if on GitHub: at its merge's record, at the branch read. */
+    pause?: (at: "again" | "branch" | "merge") => Effect.Effect<void>;
     place?: Place;
     /** The tag of the front the adapter is built over: the queue's unless a test says. */
     tag?: string;
@@ -106,17 +124,39 @@ const world = (
     repo: REPO,
     // The repo's node id: the first part of each queue job's id (`ID`).
     repoNodeId: Effect.succeed("R"),
-    runner: runner.port,
+    lock: memoryJobLock(),
+    stacks: memoryStackRecords(),
+    runner: {
+      ...runner.port,
+      // A merge's start, on its way to the runner.
+      start: (r) =>
+        Effect.andThen(
+          r.requesterId.endsWith("~merge") && o.pause !== undefined
+            ? o.pause("merge")
+            : Effect.void,
+          runner.port.start(r),
+        ),
+    },
     github: {
       behind: (_, base, head) =>
-        Effect.sync(() => (o.behind ?? [ON_TRUNK]).includes(`${base}..${head}`)),
+        (o.unrelated ?? []).includes(`${base}..${head}`)
+          ? Effect.fail(new GitHubNotFound({ what: "compare" }))
+          : Effect.sync(() => (o.behind ?? [ON_TRUNK]).includes(`${base}..${head}`)),
       branchRules: () =>
         Effect.succeed({
           checks: [],
           strict: false,
           mergeMethods: ["squash", "merge", "rebase"],
         } as never),
-      branchSha: (_, name) => Effect.sync(() => (name === "main" ? TRUNK_SHA : branch)),
+      branchSha: (_, name) =>
+        Effect.andThen(
+          name === "main" || o.pause === undefined ? Effect.void : o.pause("branch"),
+          Effect.suspend(() =>
+            name !== "main" && branch === GONE
+              ? Effect.fail(new GitHubNotFound({ what: `branch ${name}` }))
+              : Effect.succeed(name === "main" ? TRUNK_SHA : branch),
+          ),
+        ),
       commitTree: (_, sha) => Effect.sync(() => commitOf(sha).tree),
       commit: (_, sha) => Effect.sync(() => commitOf(sha)),
     },
@@ -128,7 +168,10 @@ const world = (
           return RECHECK_COMMIT;
         }),
       forceUpdateBranch: (_, name, before, after) =>
-        Effect.suspend(() => {
+        Effect.suspend((): Effect.Effect<void, GitHubFailed | GitHubRateLimited> => {
+          if (o.moveLimited === "rate")
+            return Effect.fail(new GitHubRateLimited({ until: DateTime.makeUnsafe(0) }));
+          if (o.moveLimited === "budget") return Effect.fail(new GitHubBudgetExceeded(1));
           if (o.movedFirst !== undefined) put(EARLIER, o.movedFirst);
           // GitHub moves the branch only from the head the move expects.
           if (o.moveFails === true || branch !== before)
@@ -138,6 +181,9 @@ const world = (
           return Effect.void;
         }),
       setTitle: (_, __, title) => Effect.sync(() => void titles.push(title)),
+      updateBranches: () => Effect.die("a one-PR job moves no stack"),
+      createRef: () => Effect.die("a one-PR job makes no restack ref"),
+      deleteRef: () => Effect.die("a one-PR job makes no restack ref"),
     },
     hasKey: () => Effect.succeed(o.keyed ?? true),
     onPlan: (provider) =>
@@ -165,10 +211,13 @@ const world = (
       }),
     history: {
       record: (pr, events, key) =>
-        Effect.sync(() => {
-          log.push(`record ${key}`);
-          recorded.push([pr, events, key]);
-        }),
+        Effect.andThen(
+          key.endsWith(":again") && o.pause !== undefined ? o.pause("again") : Effect.void,
+          Effect.sync(() => {
+            log.push(`record ${key}`);
+            recorded.push([pr, events, key]);
+          }),
+        ),
       spent: (s) =>
         Effect.sync(() => {
           log.push(`spent ${s.jobKey} ${s.attempt}`);
@@ -196,6 +245,8 @@ const world = (
       ),
     /** Another's commit, of a tree of its own, on the branch. */
     setBranch: (b: string) => (branch = b),
+    /** The PR's branch deleted. */
+    deleteBranch: () => (branch = GONE),
     /** The branch moves to a re-check's own commit, as a try before this one made, or one like it. */
     ownRecheck: (m: Made = {}) => put(RECHECK_COMMIT, m),
   };
@@ -456,18 +507,53 @@ describe("a job's start", () => {
     }
   });
 
-  it("of a re-check whose move fails with the branch where it was is a failure", async () => {
+  it("of a re-check whose move fails with the branch where it was is a failure, told by GitHub's reason", async () => {
     const w = world({ moveFails: true });
-    expect(await w.open(recheckJob())).toMatchObject({
+    expect(await w.open(recheckJob())).toEqual({
       kind: "error",
-      reason: expect.stringContaining("publishing failed"),
+      reason: "publishing failed: refused",
+      agentUnavailable: null,
     });
   });
 
-  it("of a stack's job, or a fork's rebase, is not ported: the PR leaves once, told why", async () => {
+  it("of a re-check whose move meets the rate limit, or its budget spent, fails the start for now", async () => {
+    for (const limited of ["rate", "budget"] as const) {
+      const w = world({ moveLimited: limited });
+      const exit = await exitOf(w.adapter.sandbox.start(recheckJob()));
+      expect(Exit.isFailure(exit) && JSON.stringify(exit.cause)).toContain("SandboxError");
+      expect([w.finished, w.log.filter((l) => l.startsWith("move"))]).toEqual([[], []]);
+    }
+  });
+
+  it("of a fix whose head's history is unrelated to its base brings it up to the trunk first", async () => {
+    const w = world({ behind: [], unrelated: [`${BASE}..${HEAD}`] });
+    await w.open(fixJob());
+    expect(w.runner.request(BEFORE_FIX)).toMatchObject({ task: "rebase" });
+  });
+
+  it("of a stack with a fork's PR, its rebase, fix or re-check, or none, two PRs unstacked, or a fork's job, is not ported", async () => {
     const w = world();
-    const stack = { ...rebaseJob(), stacked: true } as SandboxJob;
-    for (const job of [stack, rebaseJob({ fork: true }), fixJob({ fork: true })]) {
+    const stacked = (job: SandboxJob, fork = false) =>
+      ({
+        ...job,
+        stacked: true,
+        layers: [
+          { ...job.layers[0], number: 1, headRefName: "pr-1", isCrossRepository: false },
+          { ...job.layers[0], number: 2, headRefName: "pr-2", isCrossRepository: fork },
+        ],
+      }) as SandboxJob;
+    const recheck = { ...fixJob(), task: "recheck", layer: 0, head: "h" } as SandboxJob;
+    const notStacked = { ...stacked(rebaseJob()), stacked: false } as SandboxJob;
+    const noLayer = { ...rebaseJob(), stacked: true, layers: [] } as SandboxJob;
+    for (const job of [
+      stacked(rebaseJob(), true),
+      stacked(fixJob(), true),
+      stacked(recheck, true),
+      notStacked,
+      noLayer,
+      rebaseJob({ fork: true }),
+      fixJob({ fork: true }),
+    ]) {
       const exit = await exitOf(w.adapter.sandbox.start(job));
       expect(Exit.isFailure(exit) && JSON.stringify(exit.cause)).toContain("NotPorted");
     }
@@ -602,6 +688,20 @@ describe("a delivered attempt", () => {
     expect(w.finished).toEqual([[ID, { kind: "event", event: { kind: "HeadMoved" } }]]);
   });
 
+  it("of a fix that proposes a title after its branch was deleted sets none: head moved, acked", async () => {
+    const w = world({ behind: [ON_TRUNK] });
+    await w.open(fixJob());
+    w.deleteBranch();
+    const d = w.runner.delivery(
+      RID,
+      failure("Unfinished"),
+      unfinished("failed", `${RETITLED}fix: t`),
+    );
+    expect(await run(take(w, d))).toBe("acked");
+    expect(w.titles).toEqual([]);
+    expect(w.finished).toEqual([[ID, { kind: "event", event: { kind: "HeadMoved" } }]]);
+  });
+
   it("not this requester's, installation's or repository's is left unacked for its own", async () => {
     const w = world();
     await w.open(rebaseJob());
@@ -629,6 +729,20 @@ describe("a delivered attempt", () => {
     expect(w.recorded).toEqual([[1, events, `${RID}:1`]]);
     expect(w.spent.map((x) => [x.jobKey, x.attempt, x.task])).toEqual([[ID, 1, "rebase"]]);
     expect(w.runner.calls.at(-1)).toBe(`ack ${RID} 1`);
+  });
+
+  it("of a stack layer's job is its stack's run's, never a one-PR job's", async () => {
+    const w = world();
+    await w.open(rebaseJob());
+    const d = w.runner.delivery(RID, output());
+    const ofLayer = { ...d, who: { ...d.who, requesterId: requesterIdOf(ID, FIRST, 1) } };
+    // Its queue job is one PR's: dropped and acked by the stack's run, never taken as a one-PR job's.
+    expect([await run(w.adapter.delivered(ofLayer)), w.adapter.started(ofLayer.who)]).toEqual([
+      "ack",
+      true,
+    ]);
+    // The run keeps what it told and spent, as for any delivery of its; the queue is told nothing.
+    expect(w.finished).toEqual([]);
   });
 
   it("is the queue's only for a rebase or a fix: any other task's is left for its own", async () => {
@@ -723,6 +837,124 @@ describe("a delivered attempt", () => {
     expect(w.runner.calls.filter((c) => c.startsWith("start"))).toEqual([`start ${RID}`]);
     expect(w.finished).toHaveLength(1);
   });
+});
+
+describe("a delivery's step and the job's closing, one step of a job at a time", () => {
+  /** A world whose delivery waits at `at` until `go` is done; `waiting` done once it waits. */
+  const paused = (at: "again" | "branch" | "merge", behind?: ReadonlyArray<string>) =>
+    Effect.gen(function* () {
+      const go = yield* Deferred.make<void>();
+      const waiting = yield* Deferred.make<void>();
+      let armed = false;
+      const w = world({
+        ...(behind === undefined ? {} : { behind }),
+        pause: (where) =>
+          armed && where === at
+            ? Effect.andThen(Deferred.succeed(waiting, undefined), Deferred.await(go))
+            : Effect.void,
+      });
+      const arm = () => {
+        armed = true;
+      };
+      return { w, go, waiting, arm };
+    });
+
+  it.effect("a merge retry is not started for a job that closed while its step waited", () =>
+    Effect.gen(function* () {
+      const { w, go, waiting, arm } = yield* paused("again");
+      yield* Effect.promise(() => w.open(rebaseJob()));
+      arm();
+      const d = w.runner.delivery(RID, failure("DeadlineExceeded", "past 42 min"));
+      const step = yield* Effect.forkChild(take(w, d));
+      yield* Deferred.await(waiting);
+      // The queue ends the job meanwhile, and asks it cancelled: the cancel waits for the step.
+      const j = w.jobs.get(ID);
+      if (j !== undefined) j.open = false;
+      const cancel = yield* Effect.forkChild(w.adapter.sandbox.cancel(ID));
+      yield* Deferred.succeed(go, undefined);
+      expect(yield* Fiber.join(step)).toBe("acked");
+      yield* Fiber.join(cancel);
+      expect(w.runner.calls.filter((c) => c.startsWith("start"))).toEqual([`start ${RID}`]);
+      expect(w.runner.maybe(MERGE)).toBeUndefined();
+    }),
+  );
+
+  it.effect("a cancel made while a merge's start is on its way stops that merge", () =>
+    Effect.gen(function* () {
+      const { w, go, waiting, arm } = yield* paused("merge");
+      yield* Effect.promise(() => w.open(rebaseJob()));
+      arm();
+      const d = w.runner.delivery(RID, failure("DeadlineExceeded", "past 42 min"));
+      const step = yield* Effect.forkChild(take(w, d));
+      yield* Deferred.await(waiting);
+      // The job still open when its step looked; the queue ends it now and asks it cancelled.
+      const j = w.jobs.get(ID);
+      if (j !== undefined) j.open = false;
+      const cancel = yield* Effect.forkChild(w.adapter.sandbox.cancel(ID));
+      for (let i = 0; i < 20; i++) yield* Effect.yieldNow;
+      yield* Deferred.succeed(go, undefined);
+      yield* Fiber.join(step);
+      yield* Fiber.join(cancel);
+      expect(w.runner.find(MERGE).state).toBe("Stopping");
+    }),
+  );
+
+  it.effect("two copies of a rebase's time-out start its merge once, and a later copy none", () =>
+    Effect.gen(function* () {
+      const { w, go, waiting, arm } = yield* paused("again");
+      yield* Effect.promise(() => w.open(rebaseJob()));
+      arm();
+      const d = w.runner.delivery(RID, failure("DeadlineExceeded", "past 42 min"));
+      const first = yield* Effect.forkChild(take(w, d));
+      yield* Deferred.await(waiting);
+      // The second copy waits for the first's step: it gets no further, however long it is given.
+      const second = yield* Effect.forkChild(take(w, d));
+      for (let i = 0; i < 20; i++) yield* Effect.yieldNow;
+      yield* Deferred.succeed(go, undefined);
+      yield* Fiber.join(first);
+      yield* Fiber.join(second);
+      expect(w.runner.calls.filter((c) => c === `start ${MERGE}`)).toEqual([`start ${MERGE}`]);
+      // The merge never started; told so, the job ends; a later copy starts nothing more.
+      yield* take(w, w.runner.delivery(MERGE, failure("NotStarted", "no room")));
+      const began = w.runner.began;
+      expect(yield* take(w, d)).toBe("acked");
+      expect(w.runner.began).toBe(began);
+    }),
+  );
+
+  it.effect("a title is not set for a job that closed while its step read the branch", () =>
+    Effect.gen(function* () {
+      const { w, go, waiting, arm } = yield* paused("branch", [ON_TRUNK]);
+      yield* Effect.promise(() => w.open(fixJob()));
+      arm();
+      const d = w.runner.delivery(
+        RID,
+        failure("Unfinished"),
+        unfinished("failed", `${RETITLED}fix: t`),
+      );
+      const step = yield* Effect.forkChild(take(w, d));
+      yield* Deferred.await(waiting);
+      const j = w.jobs.get(ID);
+      if (j !== undefined) j.open = false;
+      yield* Deferred.succeed(go, undefined);
+      expect(yield* Fiber.join(step)).toBe("acked");
+      expect([w.titles, w.finished]).toEqual([[], []]);
+    }),
+  );
+
+  it.effect("two copies of a title's delivery set it once", () =>
+    Effect.gen(function* () {
+      const w = world({ behind: [ON_TRUNK] });
+      yield* Effect.promise(() => w.open(fixJob()));
+      const d = w.runner.delivery(
+        RID,
+        failure("Unfinished"),
+        unfinished("failed", `${RETITLED}fix: t`),
+      );
+      yield* Effect.all([take(w, d), take(w, d)], { concurrency: 2 });
+      expect(w.titles).toEqual(["fix: t"]);
+    }),
+  );
 });
 
 describe("a delivery whose meaning waits on a merge the runner is still taking", () => {

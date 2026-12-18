@@ -13,9 +13,8 @@ import * as C from "../src/custody.ts";
 import * as JR from "../src/JobRunner.ts";
 import type * as O from "../src/RunnerObject.ts";
 import * as R from "../src/runner.ts";
+import { harness, requestOf, settle } from "../src/testing.ts";
 import { commitOf } from "./support/custody.ts";
-import { harness, settle } from "./support/custodyHarness.ts";
-import { requestOf } from "./support/request.ts";
 
 const caller = { attempt: 1, run: 1 };
 const fake = (token: string, now: number): Custody.Token => ({ token, expiresAt: now + 3_600_000 });
@@ -251,8 +250,8 @@ describe("a token custody learns of outside a live run", () => {
       yield* runner.publisherFetched(1, 1);
       expect(h.revoked).toEqual([]);
       yield* runner.prepared(1, 1, { _tag: "Clean", created: "c".repeat(40) });
-      // The report ends its run's windows: its read is revoked before the move.
-      expect(h.revoked).toEqual(["fake-read-1"]);
+      // The report ends its run's windows: its read and its write are revoked before the move.
+      expect(h.revoked).toEqual(["fake-read-1", "fake-write-2"]);
     }),
   );
 });

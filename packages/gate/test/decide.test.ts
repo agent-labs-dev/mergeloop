@@ -200,9 +200,10 @@ describe("a denied request", () => {
     ] as const) {
       expect(deny(p, method, `https://api.github.com${path}`), `${method} ${path}`).toBe("route");
     }
+    // A fork's push step creates no object.
     expect(
       deny(
-        { ...p, phase: "preparing" },
+        { ...p, phase: "push", fork: "someone/fork" },
         "POST",
         "https://api.github.com/repos/Owner/Repo/git/blobs",
       ),

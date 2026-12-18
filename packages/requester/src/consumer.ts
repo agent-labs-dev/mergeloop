@@ -93,7 +93,8 @@ export const consumer = (d: ConsumerDeps): Consumer => ({
 
 /**
  * The message `text`, read and handed to the consumer of the requester it names, by its tag; one
- * that does not decode, or names a tag no consumer has, is dropped.
+ * that does not decode, or names a tag no consumer has, is dropped. The consumers run in the repo's
+ * object: the Worker only forwards each message there, by the repository its `who` names.
  */
 export const dispatch = (consumers: ReadonlyArray<Consumer>) => {
   const byTag = new Map<string, Consumer>();

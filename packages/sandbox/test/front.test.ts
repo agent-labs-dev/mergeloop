@@ -7,9 +7,7 @@ import * as Exit from "effect/Exit";
 import * as F from "../src/front.ts";
 import * as JR from "../src/JobRunner.ts";
 import * as J from "../src/job.ts";
-import { memoryRunners } from "../src/testing.ts";
-import { harness } from "./support/custodyHarness.ts";
-import { requestOf } from "./support/request.ts";
+import { harness, memoryRunners, requestOf } from "../src/testing.ts";
 
 const NONE = { _tag: "None" };
 

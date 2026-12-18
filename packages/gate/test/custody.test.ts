@@ -44,6 +44,12 @@ const BLOB = decide(
   "https://api.github.com/repos/owner/repo/git/blobs",
 );
 
+const FETCHED = decide(
+  pub("publishing", "job.mergeloop.internal"),
+  "POST",
+  "http://job.mergeloop.internal/jobs/self/fetched",
+);
+
 const READ = { token: "fake-read", expiresAt: HOUR };
 const WRITE = { token: "fake-write", expiresAt: HOUR };
 const job = () => Custody.start(props(), 0, 1e12, { read: READ });
@@ -54,7 +60,7 @@ const request = (s: Custody.State, decision: Gate.Decision, now = 0, spent = fal
 describe("a run's start", () => {
   it("needs a token for each window its phase opens, minted before its container starts", () => {
     expect(Custody.needs(props())).toEqual(["read"]);
-    expect(Custody.needs(pub("preparing"))).toEqual(["read"]);
+    expect(Custody.needs(pub("preparing"))).toEqual(["read", "write"]);
     expect(Custody.needs(pub("publishing"))).toEqual(["read", "write"]);
     expect(Custody.needs(pub("push"))).toEqual(["read", "write"]);
   });
@@ -78,12 +84,17 @@ describe("a run's start", () => {
       }),
     ).toThrow("expires before its window closes");
     expect(() =>
-      Custody.start(pub("preparing"), 0, 100, { read: { token: "fake", expiresAt: 99 } }),
+      Custody.start(pub("preparing"), 0, 100, {
+        read: { token: "fake", expiresAt: 99 },
+        write: WRITE,
+      }),
     ).toThrow("expires before its window closes");
     // One that expires as its window closes covers it: the window is closed at that instant.
     expect(
-      Custody.start(pub("preparing"), 0, 100, { read: { token: "fake", expiresAt: 100 } }).creds
-        .read,
+      Custody.start(pub("preparing"), 0, 100, {
+        read: { token: "fake", expiresAt: 100 },
+        write: WRITE,
+      }).creds.read,
     ).toMatchObject({ _tag: "Held" });
   });
 });
@@ -140,11 +151,24 @@ describe("a window's end", () => {
     expect(s.owed).toEqual([READ]);
   });
 
-  it("by its phase's deadline, closes a Publisher's read and write together", () => {
+  it("by its phase's deadline, closes a read window and a write window still waiting together", () => {
     const s0 = Custody.start(pub("publishing", "api.github.com"), 0, 100, {
       read: READ,
       write: WRITE,
     });
+    const s = request(s0, BLOB, 100);
+    expect(s.answer).toEqual({ _tag: "Refused" });
+    expect(s.state.creds).toEqual({ read: { _tag: "Closed" }, write: { _tag: "Closed" } });
+    expect(s.state.owed).toEqual([READ, WRITE]);
+  });
+
+  it("by its phase's deadline, closes a Publisher's read and write together", () => {
+    const started = Custody.start(pub("publishing", "api.github.com"), 0, 100, {
+      read: READ,
+      write: WRITE,
+    });
+    // Its fetch over: the read window closes, the one for creating objects opens.
+    const s0 = request(started, FETCHED).state;
     expect(request(s0, BLOB, 99).answer).toEqual({
       _tag: "Inject",
       credential: "write",

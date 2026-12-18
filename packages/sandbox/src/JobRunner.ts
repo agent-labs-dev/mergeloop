@@ -463,15 +463,25 @@ export const world = <B extends Mailbox.Body>(ports: Ports<B>, storage: Storage)
             did: (pr) => ({ _tag: "PrRead", attempt, pr }),
             unknown: () => ({ _tag: "GitHubUnavailable", attempt }),
           });
-        case "StartContainer":
+        case "StartContainer": {
+          const record = yield* job;
+          // A preparing Publisher with no spec to be given (a stack layer's rebase) is never
+          // started, so nothing is minted for it: neither token, nor its window to create objects.
+          if (
+            c.container === "publisher" &&
+            record.phase._tag === "Preparing" &&
+            PS.preparingSpecOf(record)._tag === "Refused"
+          )
+            return { _tag: "NotStarted", attempt, run: c.run };
           // No container starts before its run's tokens are in custody: a failed mint is a start
           // that did not happen.
-          if (!(yield* inCustody(ports, storage, commit, c, yield* job)))
+          if (!(yield* inCustody(ports, storage, commit, c, record)))
             return { _tag: "NotStarted", attempt, run: c.run };
           return yield* heard(c, yield* asked(ports.containers.start(c)), {
             did: () => ({ _tag: "ContainerStarted", attempt, run: c.run }),
             didNot: () => ({ _tag: "NotStarted", attempt, run: c.run }),
           });
+        }
         case "DestroyRuns":
           return yield* heard(c, yield* asked(ports.containers.destroy(attempt, c.run)), {
             did: () => ({ _tag: "RunsDestroyed", attempt, run: c.run }),

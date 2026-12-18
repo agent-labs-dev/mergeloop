@@ -24,6 +24,8 @@ const request: J.Request = {
   trunkSha: "7".repeat(40),
   base: null,
   upstream: null,
+  ontoRef: null,
+  baseSha: null,
   update: "rebase",
   settings: {
     provider: "anthropic",

@@ -7,7 +7,7 @@ import * as Schema from "effect/Schema";
 import * as J from "../src/job.ts";
 import type * as R from "../src/runner.ts";
 import * as Spec from "../src/spec.ts";
-import { requestOf, TRUNK_SHA } from "./support/request.ts";
+import { RESTACK, requestOf, TRUNK_SHA } from "../src/testing.ts";
 
 const pr: J.Pr = {
   number: 5,
@@ -153,6 +153,7 @@ describe("the JobBox's spec", () => {
     const spec = specOf(requestOf("rebase"));
     expect(spec.base_ref).toEqual(Option.none());
     expect(spec.upstream).toEqual(Option.none());
+    expect([spec.onto_ref, spec.base_sha]).toEqual([Option.none(), Option.none()]);
     const fork = J.derive(requestOf("rebase"), { ...pr, headRepoId: 43, headFullName: "f/r" });
     if (fork._tag !== "Job") throw new Error(fork.reason);
     const job = { ...jobOf(requestOf("rebase")), derived: fork.job };
@@ -292,5 +293,19 @@ describe("the JobBox's spec", () => {
       ["a refspec of two branch names", 2 * 255 + "+refs/heads/:refs/remotes/origin/".length],
     ] as const)
       expect(bytes, what).toBeLessThan(Spec.ARG_LIMIT);
+  });
+
+  it("names a layer's restack ref for what it goes onto, and the commit its layer below's branch is pinned at", () => {
+    const [H, F] = ["c".repeat(40), "f".repeat(40)];
+    const spec = specOf(
+      requestOf("rebase", { base: "layer-1", upstream: H, baseSha: F, ontoRef: RESTACK }),
+    );
+    expect(spec).toMatchObject({
+      trunk_sha: TRUNK_SHA,
+      base_ref: Option.some("layer-1"),
+      upstream: Option.some(H),
+      onto_ref: Option.some(RESTACK),
+      base_sha: Option.some(F),
+    });
   });
 });

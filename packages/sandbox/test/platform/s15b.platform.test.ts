@@ -1,14 +1,15 @@
 // A rebase with a conflict, on the local platform (`platform.ts`, `README.md`), run by the real
-// programs: the runner's object in local workerd; the Publisher's own program prepares it,
-// answering `Conflict` from the spec without rebasing; the JobBox's own program (`mergeloop-job`,
-// bundled into its image) fetches the PR from a repository inside its box, stops at the conflict,
-// has a scripted fake `claude` resolve it, and hands back its bundle through the gate and the
-// mailbox; the runner checks done's files with the job program's own check, and takes the bundle
-// on to publishing.
+// programs: the runner's object in local workerd; the Publisher's own program prepares it, which
+// fetches the PR and its trunk from GitHub through the gate's read row and replays it, so this
+// waits for a GitHub behind the gate that this platform does not yet serve, and is skipped until
+// then (`waits`); the JobBox's own program (`mergeloop-job`, bundled into its image) fetches the
+// PR from a repository inside its box, stops at the conflict, has a scripted fake `claude` resolve
+// it, and hands back its bundle through the gate and the mailbox; the runner checks done's files
+// with the job program's own check, and takes the bundle on to publishing.
 //
-// What stands in for GitHub: the repository is a fixture bundle copied into the box, its path the
-// spec's clone URL, so no fetch goes through the gate; the Publisher publishes nothing (no upstream
-// for GitHub here). Both come later: GitHub through the gate, and the branch moved. The test's
+// What stands in for GitHub: the JobBox's repository is a fixture bundle copied into the box, its
+// path the spec's clone URL, so its fetch does not go through the gate; the Publisher's does, and
+// nothing answers it here yet. GitHub through the gate, and the branch moved, come later. The test's
 // fields go over the runner's spec (`README.md`).
 //
 // Docker: the JobBox and the Publisher built (cached while their files are unchanged), each with
@@ -27,11 +28,10 @@ import * as Effect from "effect/Effect";
 import * as HttpBody from "effect/http/HttpBody";
 import * as HttpClient from "effect/http/HttpClient";
 import { it } from "vitest";
-import { bundleOne } from "../../../images/bundle.ts";
 import { testCa } from "../../../images/test/support/docker.ts";
 import * as JR from "../../src/JobRunner.ts";
 import type * as R from "../../src/runner.ts";
-import { requestOf } from "../support/request.ts";
+import { requestOf } from "../../src/testing.ts";
 import { JOBBOX, jobbox, PUBLISHER, publisher, testLayer } from "./images.ts";
 import * as P from "./platform.ts";
 import Stack from "./stack.ts";
@@ -59,9 +59,14 @@ echo '{"type": "result", "result": "Resolved.", "modelUsage": {"claude-opus-5-5"
 `;
 
 const JOBBOX_FAKE = "mergeloop-images/jobbox:test-fake-claude";
-const PUBLISHER_REAL = "mergeloop-images/publisher:test-program";
 
-const absent = P.dockerAbsent();
+/**
+ * What it waits for before it can run: the Publisher's own program fetches the PR and its trunk
+ * from GitHub through the gate, and this platform has no GitHub there. Set it to `undefined` once
+ * one stands in for GitHub behind the gate.
+ */
+const waits: string | undefined = "a stand-in for GitHub behind the gate";
+const absent = waits === undefined ? P.dockerAbsent() : `it waits for ${waits}`;
 
 const { test, beforeAll, afterAll, deploy, destroy } = Test.make({
   providers: Cloudflare.providers(),
@@ -77,7 +82,7 @@ const sleep = (ms: number) => Effect.promise(() => new Promise((r) => setTimeout
 const setUp = beforeAll(
   Effect.gen(function* () {
     if (absent !== undefined) return;
-    const built = (yield* Effect.promise(jobbox)) + publisher();
+    const built = (yield* Effect.promise(jobbox)) + (yield* Effect.promise(publisher));
     // The JobBox with the fake in place of Claude Code, and the repository inside it.
     testLayer(
       JOBBOX,
@@ -93,27 +98,11 @@ const setUp = beforeAll(
       },
       JOBBOX_FAKE,
     );
-    // The Publisher with its own program in place of its stub, bundled as the JobBox's is.
-    const dir = mkdtempSync(join(tmpdir(), "mergeloop-publisher-program-"));
-    try {
-      const file = join(dir, "mergeloop-publisher.mjs");
-      yield* Effect.promise(() =>
-        bundleOne(fileURLToPath(new URL("../../../publisher/src/main.ts", import.meta.url)), file),
-      );
-      testLayer(
-        PUBLISHER,
-        ["COPY --chmod=0755 mergeloop-publisher.mjs /usr/local/bin/mergeloop-publisher"],
-        { "mergeloop-publisher.mjs": readFileSync(file) },
-        PUBLISHER_REAL,
-      );
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-    console.log(`the JobBox and the Publisher built in ${built} s, then their test layers`);
+    console.log(`the JobBox and the Publisher built in ${built} s, then the JobBox's test layer`);
     ca = testCa();
     platform = yield* Effect.promise(() =>
       P.start({
-        images: { jobbox: JOBBOX_FAKE, publisher: PUBLISHER_REAL },
+        images: { jobbox: JOBBOX_FAKE, publisher: PUBLISHER },
         ca: ca.path,
         relayImage: JOBBOX,
         gate: () => workerUrl,
@@ -148,7 +137,7 @@ const git = (cwd: string, ...args: Array<string>) =>
   execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
 
 if (absent !== undefined)
-  it.skip(`a rebase's conflict on the local platform needs Docker: ${absent}`, () => {});
+  it.skip(`a rebase's conflict on the local platform cannot run: ${absent}`, () => {});
 else {
   test(
     "a rebase's conflict is resolved by the job's own program and its agent, and its bundle is checked and handed on",

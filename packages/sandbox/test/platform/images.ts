@@ -1,5 +1,6 @@
-// The images the local platform's tests run (test only): the JobBox as built, with its program
-// bundled in; the same with the stub over that program, for the tests that read the stub's report;
+// The images the local platform's tests run (test only): the JobBox and the Publisher as built, each
+// with its program bundled in; the JobBox with the stub over its program, for the tests that read
+// the stub's report;
 // and layers of a test's own over an image, each with only what it copies and with no network.
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -31,8 +32,9 @@ export const jobbox = async (): Promise<number> => {
   return b.seconds + l.seconds;
 };
 
-/** Builds the Publisher's image, with its stub; how long it took. */
-export const publisher = (): number => {
+/** Builds the Publisher's image, its program bundled first; how long it took. */
+export const publisher = async (): Promise<number> => {
+  await bundle();
   const b = build(join(CONTEXT, "publisher/Dockerfile"), PUBLISHER);
   ok("the Publisher's build", b);
   return b.seconds;

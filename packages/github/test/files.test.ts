@@ -584,6 +584,22 @@ describe("a proposal", () => {
         const e = yield* passingTime(Effect.flip(failed.effect));
         expect(e).toMatchObject({ _tag: "GitHubFailed" });
         expect(JSON.stringify(e)).not.toContain("PLANTED");
+        // An answer without the mutation's object is no move: the branch read says what it is.
+        for (const answer of ['{"data":{"updateRefs":null}}', '{"data":null}', "{}"]) {
+          const unmoved = run([...upTo([200, "", answer]), branch("old")]);
+          expect(yield* Effect.flip(unmoved.effect), answer).toMatchObject({
+            _tag: "GitHubFailed",
+            reason: "update refs: the answer has no updateRefs",
+          });
+          const moved = run([
+            ...upTo([200, "", answer]),
+            branch("commit1"),
+            branch("commit1"),
+            created(pr(9, BOT)),
+            branch("commit1"),
+          ]);
+          expect((yield* moved.effect).number, answer).toBe(9);
+        }
         // A lost reply: the move went through.
         const lost = run([
           ...upTo(down),

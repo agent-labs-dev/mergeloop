@@ -3,7 +3,7 @@
 import { describe, expect, it } from "@effect/vitest";
 import * as P from "../src/proxyToken.ts";
 import type * as R from "../src/runner.ts";
-import { requestOf } from "./support/request.ts";
+import { requestOf } from "../src/testing.ts";
 
 /** A record of `attempt` whose JobBox run 1 is booting, its time far off. */
 const running = (attempt: number): R.Job =>

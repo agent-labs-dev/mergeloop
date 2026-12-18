@@ -27,8 +27,9 @@ RUN --network=none useradd --create-home --uid 1000 --user-group --shell /usr/sb
     && install -d -o git -g git -m 0700 /work \
     && chmod 0755 /var/tmp /run/lock
 COPY --chmod=0755 publisher/entrypoint.sh /usr/local/bin/entrypoint
-# A stub until the real program is bundled in: it proves the contract the program runs under.
-COPY --chmod=0755 stub/stub.mjs /usr/local/bin/mergeloop-publisher
+# The Publisher's program, one file of Node built from the repository by `bundle.ts` before the
+# build: it runs the git above, under `/work`, as `git`.
+COPY --chmod=0755 publisher/program/mergeloop-publisher.mjs /usr/local/bin/mergeloop-publisher
 ENTRYPOINT ["/usr/local/bin/entrypoint"]
 # The base image's command is not the entrypoint's: it takes none.
 CMD []

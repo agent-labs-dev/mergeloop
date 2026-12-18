@@ -52,46 +52,88 @@ describe("4. the routes that call a provider, cut between any two calls", () => 
 });
 
 describe("4. two tabs, a client gone", () => {
-  it.effect("two polls at once: one token set, the login written once, in either order", () => {
-    const a = app({ realProviders: { signIn: "entered", modes: { "auth.openai.com": "slow" } } });
-    return a.run(
-      Effect.gen(function* () {
-        yield* seed;
-        yield* startedNow;
-        const from = a.vaultCalls.length;
-        const both = yield* Effect.forkChild(
-          Effect.all([a.fetch(poll()), a.fetch(poll())], { concurrency: 2 }),
+  /**
+   * The vault as both polls write to it: what each write of the login or of the sign-in did, in
+   * order; and `held`'s write kept back until the other's has gone in, so the order is the test's,
+   * not the event loop's.
+   */
+  const ordered = (held: string) => {
+    const writes: Array<string> = [];
+    let other: () => void = () => {};
+    const otherIn = new Promise<void>((done) => (other = done));
+    const vault = (v: Vault["Service"]): Vault["Service"] => ({
+      ...v,
+      setWithHintReplacing: (scope, name, value, hint, replaced) => {
+        const write = Effect.tap(v.setWithHintReplacing(scope, name, value, hint, replaced), (ok) =>
+          Effect.sync(() => {
+            writes.push(`${name} ${ok ? "wrote" : "missed"}`);
+            if (name !== held) other();
+          }),
         );
-        // Both ask for the code before either is answered.
-        yield* until(() => a.providers?.sent.length === 2);
-        expect(a.providers?.sent.length).toBe(2);
-        for (let i = 0; i < 5; i++) {
-          yield* TestClock.adjust("1 second");
-          yield* until(() => both.pollUnsafe() !== undefined);
-        }
-        const answers = yield* Fiber.join(both);
-        expect(a.providers?.issued).toBe(1);
-        // One exchange is refused, the code spent: its tab is told so, and ends the sign-in
-        // without removing it. The other tab's login goes in in place of that sign-in, ended
-        // or not: in either order, the login is stored, once.
-        const statuses = answers.map((x) => x.status).sort();
-        expect(statuses).toEqual([200, 422]);
-        expect(
-          a.vaultCalls
-            .slice(from)
-            .filter((c) => c.startsWith("setWithHint") && c.endsWith(` ${CHATGPT_LOGIN}`)),
-        ).toEqual([`setWithHintReplacing ${CHATGPT_LOGIN}`]);
-        const view = yield* a.fetch(
-          req("GET", "/api/w/1/settings", { headers: headersOf("user") }),
-        );
-        expect(JSON.parse(view.text).chatgpt.login?.hint ?? null).toBe("ada@example.com");
-        const vault = yield* Vault;
-        expect(
-          Option.isNone(yield* vault.status(Scope.installation(1), CHATGPT_DEVICE_LOGIN)),
-        ).toBe(true);
-      }),
-    );
-  });
+        return name === held
+          ? Effect.andThen(
+              Effect.promise(() => otherIn),
+              write,
+            )
+          : write;
+      },
+    });
+    return { writes, vault };
+  };
+
+  // The login goes in only in place of the sign-in as its poll read it (a compare-and-set): where
+  // the other tab's refusal ended that sign-in first, the write misses, is made again over the
+  // sign-in as it is now, and goes in; where the login went in first, the refusal's write misses
+  // and is not made again. Either way one write of the login lands.
+  for (const [order, held, written] of [
+    [
+      "the refusal first",
+      CHATGPT_LOGIN,
+      [`${CHATGPT_DEVICE_LOGIN} wrote`, `${CHATGPT_LOGIN} missed`, `${CHATGPT_LOGIN} wrote`],
+    ],
+    [
+      "the login first",
+      CHATGPT_DEVICE_LOGIN,
+      [`${CHATGPT_LOGIN} wrote`, `${CHATGPT_DEVICE_LOGIN} missed`],
+    ],
+  ] as const)
+    it.effect(`two polls at once: one token set, the login written once: ${order}`, () => {
+      const o = ordered(held);
+      const a = app({
+        realProviders: { signIn: "entered", modes: { "auth.openai.com": "slow" } },
+        vault: o.vault,
+      });
+      return a.run(
+        Effect.gen(function* () {
+          yield* seed;
+          yield* startedNow;
+          const both = yield* Effect.forkChild(
+            Effect.all([a.fetch(poll()), a.fetch(poll())], { concurrency: 2 }),
+          );
+          // Both ask for the code before either is answered.
+          yield* until(() => a.providers?.sent.length === 2);
+          expect(a.providers?.sent.length).toBe(2);
+          for (let i = 0; i < 5; i++) {
+            yield* TestClock.adjust("1 second");
+            yield* until(() => both.pollUnsafe() !== undefined);
+          }
+          const answers = yield* Fiber.join(both);
+          expect(a.providers?.issued).toBe(1);
+          // One exchange is refused, the code spent: its tab is told so, and ends the sign-in
+          // without removing it. The other tab's login goes in in place of that sign-in.
+          expect(answers.map((x) => x.status).sort()).toEqual([200, 422]);
+          expect(o.writes).toEqual(written);
+          const view = yield* a.fetch(
+            req("GET", "/api/w/1/settings", { headers: headersOf("user") }),
+          );
+          expect(JSON.parse(view.text).chatgpt.login?.hint ?? null).toBe("ada@example.com");
+          const vault = yield* Vault;
+          expect(
+            Option.isNone(yield* vault.status(Scope.installation(1), CHATGPT_DEVICE_LOGIN)),
+          ).toBe(true);
+        }),
+      );
+    });
 
   it.effect("a client gone during the exchange: the tokens OpenAI issued are still stored", () => {
     const a = app({ realProviders: { signIn: "entered", exchange: "slow" } });

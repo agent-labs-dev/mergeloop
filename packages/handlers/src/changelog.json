@@ -1,5 +1,11 @@
 [
   {
+    "slug": "large-repo-fetches",
+    "title": "Reviews and rebases of large repos no longer fail on a slow start",
+    "date": "2026-12-18",
+    "kind": "fixed"
+  },
+  {
     "slug": "requeue-clears-failure-labels-and-retries-transient-failures",
     "title": "Requeued PRs start clean, and brief sandbox and fetch failures retry",
     "date": "2026-12-18",

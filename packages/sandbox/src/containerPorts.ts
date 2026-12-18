@@ -164,7 +164,7 @@ export const CONTAINERS: ReadonlyArray<R.Container> = ["jobbox", "publisher"];
 export const labelOf = (run: Run) => `${run.attempt}/${run.run}`;
 
 /** The run a label names, if it names one. */
-const runOfLabel = (label: string): Run | undefined => {
+export const runOfLabel = (label: string): Run | undefined => {
   const m = /^([1-9][0-9]*)\/([1-9][0-9]*)$/.exec(label);
   return m === null ? undefined : { attempt: Number(m[1]), run: Number(m[2]) };
 };

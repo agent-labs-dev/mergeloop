@@ -1,32 +1,40 @@
 // The container port's handles (`containerPorts.ts`'s `Handle`), over the platform's container
 // client, one for each image the runner's object binds: the JobBox's and the Publisher's.
 //
-// - What runs is read by inspecting the container: its image and its run's label. The platform's
+// - Every start labels its container twice: with its run, and with which of the two images it is.
+//   What runs is read by inspecting the container's labels, never its image's reference: a
+//   redeploy pins a rebuilt image to a new reference, and a container started before it is still
+//   the run's. Ours is a container labelled with this handle's image and a run's label of the
+//   run's form (`<attempt>/<run>`); anything else running is not ours to name. The platform's
 //   `running` flag is read beside it, and trusted only to say something runs: inspect seeing
-//   nothing while the flag says a process runs is a container not ours to name (the port destroys
-//   it and tries again), never nothing (on which the port would start, and the platform's start
-//   do nothing). Inspect seeing a container is trusted whatever the flag says.
-// - A start is labelled with its run, the internet off, its image's size, and an environment of
-//   its own that is empty: nothing of the runner's reaches it. The platform's call is synchronous,
-//   so once sent it is never taken back; the client's waits between its tries (no instance, rate
-//   limited) are interruptible, and its tries are bounded. Its refusals before the container ran
-//   are answered as values. The platform's monitor is watched after each start that went on: a
-//   refusal it reports later (no instance, rate limited) calls the start's `refused`, once; a
+//   nothing while the flag says a process runs is not ours (the port destroys it and tries again),
+//   never nothing (on which the port would start, and the platform's start do nothing).
+// - A start is also given the internet off, its image's size, and an environment of its own that
+//   is empty. With anything running, the platform's start does nothing: none is asked, and what
+//   runs is the port's to read back. The platform's call is synchronous, so once sent it is never
+//   taken back; the client's waits between its tries are interruptible. Its refusals before the
+//   container ran are answered as values. The start is bounded by `START_MS`, well inside the
+//   port's own bound: past it, its tries stop, and with nothing running it answers no instance.
+// - One watch of the platform's monitor per container, the handles' own: begun by a start that
+//   brought the container up, before the start answers, in the one step no interruption splits;
+//   ended by a destroy and before each new start on that container, through either handle. It
+//   reports only for the start that began it, and only while it is that container's watch: a
+//   refusal reported later (no instance, rate limited) calls that start's `refused`, once; a
 //   container that ran and ended is no refusal.
-// - Intercepts are registered one host at a time, for that host's own scheme, to the gate with
-//   that registration's props; never one for every host.
-// - Every other call is the client's, and interruptible.
+// - Intercepts are registered one host at a time, for that host's own scheme (plain or TLS, by
+//   name; any other fails), to the gate with that registration's props; never one for every host.
+// - Every other call is the client's, interruptible, and nothing is asked of it until it runs.
 import type * as Cloudflare from "@alchemy.run/cloudflare";
 import type { Register } from "@mergeloop/gate";
 import { RuntimeContext } from "alchemy/RuntimeContext";
 import * as Effect from "effect/Effect";
+import type * as Fiber from "effect/Fiber";
 import * as CP from "./containerPorts.ts";
 import type * as R from "./runner.ts";
 
 /** What a handle asks of the platform's client for one image's container. */
 export type Client = Pick<
   Cloudflare.ContainerClient,
-  | "image"
   | "running"
   | "start"
   | "destroy"
@@ -40,6 +48,11 @@ export type Client = Pick<
 
 /** The label a container carries its run's under. */
 export const LABEL = "mergeloop.run";
+/** The label a container carries which of the two images it is under. */
+export const IMAGE_LABEL = "mergeloop.image";
+
+/** How long a start may take, its platform's tries included: well inside the port's bound. */
+export const START_MS = 30_000;
 
 /**
  * The container each image's handle views. Both images are bound to the runner's own object, which
@@ -72,63 +85,109 @@ const refusal = (e: { readonly _tag: string }): CP.Started | undefined =>
       ? "rateLimited"
       : undefined;
 
+/** One container's watch of its monitor: the start that began it is this object. */
+interface Watch {
+  fiber?: Fiber.Fiber<void>;
+}
+
 /** The handles, run inside the object, with its `RuntimeContext`. */
 export const make = (deps: Deps) =>
   Effect.gen(function* () {
     const runtime = yield* RuntimeContext;
     const run = <A, E>(e: Effect.Effect<A, E, RuntimeContext>) =>
       Effect.provideService(e, RuntimeContext, runtime);
+    /** Each container's watch, by the container's name. */
+    const watches = new Map<string, Watch>();
+    /** The container's watch ended, if it has one. */
+    const unwatched = (id: string) =>
+      Effect.sync(() => {
+        const was = watches.get(id);
+        watches.delete(id);
+        was?.fiber?.interruptUnsafe();
+      });
+
     const handle = (image: R.Container): CP.Handle => {
       const client = deps.clients[image];
+      const id = CONTAINER_OF[image];
+      /** A watch of the container this start brought up, reporting for it alone. */
+      const watched = (refused: () => Effect.Effect<void>) =>
+        Effect.gen(function* () {
+          const watch: Watch = {};
+          watches.set(id, watch);
+          // Defence in depth: an ended watch is stopped as well, and never reports.
+          const mine = Effect.suspend(() => (watches.get(id) === watch ? refused() : Effect.void));
+          watch.fiber = yield* Effect.forkDetach(
+            run(client.monitor()).pipe(
+              Effect.catch((e) => (refusal(e) === undefined ? Effect.void : mine)),
+              Effect.ignore,
+            ),
+            { startImmediately: true },
+          );
+        });
       return {
-        container: CONTAINER_OF[image],
+        container: id,
         running: run(
           Effect.gen(function* () {
             const info = yield* client.inspect();
             if (info === null) return (yield* client.running) ? CP.OTHER : CP.NONE;
             const label = info.labels[LABEL];
-            return info.image === (yield* client.image) && label !== undefined
+            return info.labels[IMAGE_LABEL] === image &&
+              label !== undefined &&
+              CP.runOfLabel(label) !== undefined
               ? CP.runningAs(label)
               : CP.OTHER;
           }),
         ),
         start: (label, refused) =>
-          run(
-            client
-              .start({
-                labels: { [LABEL]: label },
-                enableInternet: false,
-                instance: SIZE[image],
-                env: {},
-              })
-              .pipe(
-                Effect.tap(() =>
-                  // Watched for as long as the object lives: a refusal reported later.
-                  Effect.forkDetach(
+          Effect.uninterruptibleMask((restore) =>
+            Effect.gen(function* () {
+              yield* unwatched(id);
+              // Anything running: the platform's start would do nothing.
+              if (yield* run(client.running)) return "started" as CP.Started;
+              const tried = yield* Effect.exit(
+                restore(
+                  Effect.timeoutOption(
                     run(
-                      client.monitor().pipe(
-                        Effect.catch((e) => (refusal(e) === undefined ? Effect.void : refused())),
-                        Effect.ignore,
-                      ),
+                      client.start({
+                        labels: { [LABEL]: label, [IMAGE_LABEL]: image },
+                        enableInternet: false,
+                        instance: SIZE[image],
+                        env: {},
+                      }),
                     ),
+                    START_MS,
                   ),
                 ),
-                Effect.as<CP.Started>("started"),
-                Effect.catch((e) => {
-                  const refused = refusal(e);
-                  return refused === undefined ? Effect.fail(e) : Effect.succeed(refused);
-                }),
-              ),
+              );
+              // Up now, and it was not before: this start brought it up, so it is watched first.
+              const up = yield* Effect.orElseSucceed(run(client.running), () => false);
+              if (up) yield* watched(refused);
+              if (tried._tag === "Success")
+                return tried.value._tag === "Some" || up ? "started" : ("noInstance" as CP.Started);
+              const e = tried.cause.reasons.find((r) => r._tag === "Fail")?.error as
+                | { readonly _tag: string }
+                | undefined;
+              const answered = e === undefined ? undefined : refusal(e);
+              return answered === undefined ? yield* Effect.failCause(tried.cause) : answered;
+            }),
           ),
-        signal: (signo) => run(client.signal(signo)),
-        destroy: run(client.destroy()),
-        setInactivityTimeout: (ms) => run(client.setInactivityTimeout(ms)),
+        signal: (signo) => Effect.suspend(() => run(client.signal(signo))),
+        destroy: Effect.suspend(() => Effect.andThen(unwatched(id), run(client.destroy()))),
+        setInactivityTimeout: (ms) => Effect.suspend(() => run(client.setInactivityTimeout(ms))),
         intercept: (r) =>
-          run(
-            r.scheme === "https:"
-              ? client.interceptOutboundHttps(r.host, deps.gate(r.props))
-              : client.interceptOutboundHttp(r.host, deps.gate(r.props)),
-          ),
+          Effect.suspend(() => {
+            if (r.scheme !== "https:" && r.scheme !== "http:")
+              return Effect.fail(new Error(`no intercept for the scheme ${String(r.scheme)}`));
+            return Effect.flatMap(
+              Effect.try(() => deps.gate(r.props)),
+              (gate) =>
+                run(
+                  r.scheme === "https:"
+                    ? client.interceptOutboundHttps(r.host, gate)
+                    : client.interceptOutboundHttp(r.host, gate),
+                ),
+            );
+          }),
       };
     };
     return { jobbox: handle("jobbox"), publisher: handle("publisher") } as const;

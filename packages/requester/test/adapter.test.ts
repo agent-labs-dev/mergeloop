@@ -492,7 +492,7 @@ describe("a job's start", () => {
     });
   });
 
-  it("of a stack's fix or re-check, a stack with a fork's PR, or a fork's job, is not ported", async () => {
+  it("of a stack's fix or re-check, a stack with a fork's PR or none, two PRs unstacked, or a fork's job, is not ported", async () => {
     const w = world();
     const stacked = (job: SandboxJob, fork = false) =>
       ({
@@ -504,10 +504,14 @@ describe("a job's start", () => {
         ],
       }) as SandboxJob;
     const recheck = { ...fixJob(), task: "recheck", layer: 0, head: "h" } as SandboxJob;
+    const notStacked = { ...stacked(rebaseJob()), stacked: false } as SandboxJob;
+    const noLayer = { ...rebaseJob(), stacked: true, layers: [] } as SandboxJob;
     for (const job of [
       stacked(fixJob()),
       stacked(recheck),
       stacked(rebaseJob(), true),
+      notStacked,
+      noLayer,
       rebaseJob({ fork: true }),
       fixJob({ fork: true }),
     ]) {
@@ -679,9 +683,9 @@ describe("a delivered attempt", () => {
     await w.open(rebaseJob());
     const d = w.runner.delivery(RID, output());
     const ofLayer = { ...d, who: { ...d.who, requesterId: requesterIdOf(ID, FIRST, 1) } };
-    // Its run has no record of it: left, and nothing of it taken as a one-PR job's.
+    // Its queue job is one PR's: dropped and acked by the stack's run, never taken as a one-PR job's.
     expect([await run(w.adapter.delivered(ofLayer)), w.adapter.started(ofLayer.who)]).toEqual([
-      "leave",
+      "ack",
       true,
     ]);
     // The run keeps what it told and spent, as for any delivery of its; the queue is told nothing.

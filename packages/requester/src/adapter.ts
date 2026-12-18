@@ -261,16 +261,20 @@ export const make = (deps: Deps) => {
     job: SandboxJob,
   ): Effect.Effect<JobResult | undefined, SandboxError | SandboxNotYet | NotPorted> =>
     Effect.gen(function* () {
-      if (job.stacked || job.layers.length !== 1) {
+      if (job.stacked) {
         // A stack's fix and re-check restack the layers above: their own seam, not yet ported.
         if (job.task !== "rebase")
           return yield* new NotPorted({ feature: "sandbox", where: "a stack's fix or re-check" });
+        if (job.layers.length === 0)
+          return yield* new NotPorted({ feature: "sandbox", where: "a stack with no layer" });
         // The queue ejects a stack with a fork's PR before it asks.
         if (job.layers.some((l) => l.isCrossRepository))
           return yield* new NotPorted({ feature: "sandbox", where: "a stack with a fork's PR" });
         yield* stack.begin(job).pipe(Effect.mapError(kept("the stack's start")));
         return undefined;
       }
+      if (job.layers.length !== 1)
+        return yield* new NotPorted({ feature: "sandbox", where: "a job on other than one PR" });
       const pr = layerOf(job);
       if (job.task === "recheck")
         return yield* recheck(job).pipe(Effect.mapError(transient("the re-check's commit")));
@@ -413,6 +417,8 @@ export const make = (deps: Deps) => {
       if (record === undefined) return yield* dropped(d, "its queue job is gone");
       const job = record.spec;
       if (!record.open) return yield* dropped(d, "its queue job has ended");
+      // A stack's job takes its layers' deliveries alone (`stackRun.ts`): this is none of them.
+      if (job.stacked) return yield* dropped(d, "its queue job is a stack's");
       const waits = yield* awaited(d, named, id);
       // Left unacked: the runner brings it again, by when the merge has gone through or not.
       if (waits === "not yet") return "leave" as const;

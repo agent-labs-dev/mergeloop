@@ -5,10 +5,12 @@ import { describe, expect, it } from "@effect/vitest";
 import type { Runner } from "@mergeloop/sandbox";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import { consumer, dispatch } from "../src/consumer.ts";
-import { C1, C2, C3, H1, H3, ID, rid, stack, world } from "./stackWorld.ts";
-import { TRUNK_SHA } from "./support.ts";
+import { FIRST, rebaseRequest, requesterIdOf } from "../src/request.ts";
+import { C1, C2, C3, H1, H3, ID, METERED, rid, stack, world } from "./stackWorld.ts";
+import { PLACE, rebaseJob, TRUNK_SHA } from "./support.ts";
 
 type World = ReturnType<typeof world>;
 
@@ -33,6 +35,55 @@ describe("a stack's rebase, through the queue's adapter", () => {
         [ID, { kind: "event", event: { kind: "Rebased", head: C3, base: TRUNK_SHA } }],
       ]);
       expect([w.refs.get("refs/heads/pr-1"), w.refs.get("refs/heads/pr-3")]).toEqual([C1, C3]);
+    }),
+  );
+
+  it.effect("a stack of one layer is a stack's run all the same", () =>
+    Effect.gen(function* () {
+      const w = world();
+      const one = { ...stack(), layers: stack().layers.slice(0, 1) };
+      w.jobs.set(ID, { spec: one, open: true });
+      yield* w.adapter.sandbox.start(one);
+      expect(w.starts()).toEqual([`start ${rid(1)}`]);
+      expect(w.records.get(ID)?.layers).toEqual([1]);
+    }),
+  );
+
+  it.effect("a layer the runner has not yet taken is not yet, for the queue to start again", () =>
+    Effect.gen(function* () {
+      const w = world();
+      w.runner.startsIn = "Accepting";
+      const exit = yield* Effect.exit(w.adapter.sandbox.start(stack()));
+      expect(Exit.isFailure(exit) && JSON.stringify(exit.cause)).toContain("SandboxNotYet");
+    }),
+  );
+
+  it.effect("a one-PR delivery for a stack's job is dropped and acked, its spend kept", () =>
+    Effect.gen(function* () {
+      const w = world();
+      yield* w.adapter.sandbox.start(stack());
+      // The runner holds a one-PR request under the stack job's name, and delivers it.
+      yield* w.front.start(
+        rebaseRequest(PLACE, { ...rebaseJob(), id: ID }, FIRST, false, TRUNK_SHA, false),
+      );
+      const d = w.runner.delivery(requesterIdOf(ID, FIRST), out(C1), null, METERED);
+      expect(yield* w.adapter.delivered(d)).toBe("ack");
+      expect([w.spent.length, w.finished, w.records.get(ID)?.progress.rebased]).toEqual([
+        1,
+        [],
+        [],
+      ]);
+    }),
+  );
+
+  it.effect("a layer's delivery for a one-PR job is dropped and acked, its spend kept", () =>
+    Effect.gen(function* () {
+      const w = world();
+      yield* w.adapter.sandbox.start(stack());
+      w.jobs.set(ID, { spec: rebaseJob(), open: true });
+      const d = w.runner.delivery(rid(1), out(C1), null, METERED);
+      expect(yield* w.adapter.delivered(d)).toBe("ack");
+      expect([w.spent.length, w.finished]).toEqual([1, []]);
     }),
   );
 

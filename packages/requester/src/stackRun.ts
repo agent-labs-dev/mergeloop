@@ -13,8 +13,8 @@
 // layer stopped or never ran. A ref is only deleted because the record owes it gone, and stays
 // owed until GitHub says it is gone.
 //
-// The adapter still refuses a stack's job (`NotPorted`) and leaves a layer's delivery: nothing
-// runs this until a later step joins it to the adapter. Its `ended` is `stackEnd.ts`'s.
+// The queue's adapter (`adapter.ts`) starts a stack's rebase here, hands it each layer's delivery
+// and its cancel, and offers its sweep. Its `ended` is `stackEnd.ts`'s.
 import { RepoConfig, type RepoName, Spend } from "@mergeloop/core";
 import type { GitData, GitHub } from "@mergeloop/github";
 import type { SandboxJob } from "@mergeloop/queue";
@@ -387,6 +387,8 @@ export const make = (deps: StackDeps) => {
             });
           const spec = yield* stillQueued(id, q);
           if (spec === undefined) return yield* dropped(d, "its stack's job has ended");
+          if (!spec.stacked || spec.task !== "rebase")
+            return yield* dropped(d, "its queue job is not a stack's rebase");
           const r = yield* records.read(id);
           if (r === undefined) return "leave" as const;
           const now = yield* runner.status(Front.jobOf(d.who));

@@ -4,9 +4,15 @@
 // tells. Every action on GitHub, the runner or the queue is counted, and the Nth can be made to
 // die just after it took effect, as a step killed part-way.
 import { type Metered, RepoName } from "@mergeloop/core";
-import { GitHubFailed, GitHubNotFound } from "@mergeloop/github";
-import type { SandboxJob } from "@mergeloop/queue";
+import {
+  type BranchMove,
+  GitHubFailed,
+  GitHubNotFound,
+  GitHubRateLimited,
+} from "@mergeloop/github";
+import type { JobResult, SandboxJob } from "@mergeloop/queue";
 import type { Front, Job, Runner } from "@mergeloop/sandbox";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Semaphore from "effect/Semaphore";
@@ -15,6 +21,7 @@ import { consumer, dispatch } from "../src/consumer.ts";
 import type { Delivered, RunnerPort } from "../src/contract.ts";
 import { FIRST, names, requesterIdOf } from "../src/request.ts";
 import { jobHash } from "../src/stack.ts";
+import { ending } from "../src/stackEnd.ts";
 import { type StackOutcome, type StackRecord, settled } from "../src/stackMachine.ts";
 import { make } from "../src/stackRun.ts";
 import { FakeRunner } from "./fakeRunner.ts";
@@ -54,6 +61,9 @@ export interface Options {
   readonly unreadable?: boolean;
 }
 
+/** How GitHub answers the branches' update: refused while unmoved, or moved and its answer lost. */
+export type UpdateFault = "refused" | "lost" | "limited";
+
 export const world = (o: Options = {}) => {
   const runner = new FakeRunner();
   const refs = new Map<string, string>([
@@ -71,6 +81,14 @@ export const world = (o: Options = {}) => {
     [ID, { spec: stack(), open: true }],
   ]);
   const ended: Array<[string, StackOutcome]> = [];
+  /** What the queue was told, by its job's id. */
+  const finished: Array<[string, JobResult]> = [];
+  /** Each update of the branches GitHub took, all or none. */
+  const updates: Array<ReadonlyArray<BranchMove>> = [];
+  /** How the next updates of the branches fail, in turn. */
+  const faults: Array<UpdateFault> = [];
+  /** How many tellings more the queue's store fails. */
+  let tellFails = 0;
   const spent: Array<Spent> = [];
   const recorded: Array<string> = [];
   /** The commits read of GitHub. */
@@ -80,6 +98,8 @@ export const world = (o: Options = {}) => {
   let killAt = 0;
   /** The step dies after the next action this says yes to. */
   let killWhen: ((what: string) => boolean) | undefined;
+  /** The queue closes the job, outside the run's lock, just after the action this says yes to. */
+  let closeWhen: ((what: string) => boolean) | undefined;
   /** Whether the workspace's credential is a ChatGPT login, as read now. */
   let plan = false;
   /** How many writes more lose to a writer outside the lock. */
@@ -89,6 +109,10 @@ export const world = (o: Options = {}) => {
     Effect.suspend(() => {
       actions += 1;
       log.push(what);
+      if (closeWhen?.(what) === true) {
+        closeWhen = undefined;
+        for (const [id, j] of jobs) jobs.set(id, { ...j, open: false });
+      }
       const kill = actions === killAt || (killWhen?.(what) ?? false);
       if (kill) killWhen = undefined;
       return kill ? Effect.die(new Killed(`killed after ${what}`)) : Effect.void;
@@ -109,6 +133,48 @@ export const world = (o: Options = {}) => {
       }
       return lock.withPermit(step);
     });
+  /** The run's `ended`, the real one, over this world's branches and queue. */
+  const end = ending({
+    repo: REPO,
+    repoNodeId: Effect.succeed("R"),
+    github: { branchSha: (_, name) => Effect.sync(() => refs.get(`refs/heads/${name}`) ?? "") },
+    git: {
+      updateBranches: (_, moves) =>
+        act(
+          "update branches",
+          Effect.suspend((): Effect.Effect<void, GitHubFailed | GitHubRateLimited> => {
+            const fault = faults.shift();
+            const failed = Effect.fail(new GitHubFailed({ reason: "update refs: refused" }));
+            if (fault === "refused") return failed;
+            if (fault === "limited")
+              return Effect.fail(new GitHubRateLimited({ until: DateTime.makeUnsafe(0) }));
+            if (moves.some((m) => refs.get(`refs/heads/${m.branch}`) !== m.before)) return failed;
+            for (const m of moves) refs.set(`refs/heads/${m.branch}`, m.after);
+            updates.push(moves);
+            return fault === "lost" ? failed : Effect.void;
+          }),
+        ),
+    },
+    history: {
+      record: (_, __, key) => Effect.sync(() => void recorded.push(key)),
+      spent: () => Effect.void,
+    },
+    finished: (id, result) =>
+      act(
+        `finished ${id}`,
+        Effect.suspend(() => {
+          if (tellFails > 0) {
+            tellFails -= 1;
+            return Effect.fail(new Error("the queue's store would not answer"));
+          }
+          // The queue's `jobFinished`: the job has its result, and is open no more.
+          finished.push([id, result]);
+          const j = jobs.get(id);
+          if (j !== undefined) jobs.set(id, { ...j, open: false });
+          return Effect.void;
+        }),
+      ),
+  });
   const run = make({
     place: PLACE,
     repo: REPO,
@@ -193,10 +259,13 @@ export const world = (o: Options = {}) => {
         ),
       owing: Effect.suspend(() => owing),
     },
-    ended: (id, outcome) =>
+    ended: (id, outcome, job) =>
       act(
         `ended ${id}`,
-        Effect.sync(() => void ended.push([id, outcome])),
+        Effect.andThen(
+          Effect.sync(() => void ended.push([id, outcome])),
+          end(id, outcome, job),
+        ),
       ),
     extended: () => Effect.void,
   });
@@ -230,6 +299,12 @@ export const world = (o: Options = {}) => {
     records,
     jobs,
     ended,
+    finished,
+    updates,
+    faults,
+    failTells: (n: number) => {
+      tellFails = n;
+    },
     spent,
     recorded,
     reads,
@@ -245,6 +320,9 @@ export const world = (o: Options = {}) => {
     actions: () => actions,
     killAt: (n: number) => {
       killAt = n;
+    },
+    closeWhen: (f: (what: string) => boolean) => {
+      closeWhen = f;
     },
     killWhen: (f: (what: string) => boolean) => {
       killWhen = f;

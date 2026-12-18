@@ -47,20 +47,22 @@ const must = (r: StackRecord | undefined): StackRecord => {
   return r;
 };
 /** Layer `index` asked, taken at `created`, replayed; its ref made. */
-const through = (r: StackRecord, index: number, created: string, resolved = false) => {
-  const top = index === 2;
-  const t = must(
-    taken(
-      must(asked(must(asking(r, flight(index))))),
-      delivery(`d${index}`, output(created)),
-      index + 1,
-      FIRST,
-      { sha: created, merged: false, resolved },
-      top ? null : ref(index + 1),
+const through = (r: StackRecord, index: number, created: string, resolved = false) =>
+  must(
+    made(
+      must(
+        taken(
+          must(asked(must(asking(r, flight(index))))),
+          delivery(`d${index}`, output(created)),
+          index + 1,
+          FIRST,
+          { sha: created, merged: false, resolved },
+          ref(index + 1),
+        ),
+      ),
+      ref(index + 1),
     ),
   );
-  return top ? t : must(made(t, ref(index + 1)));
-};
 
 describe("a stack's run, layer by layer, on its record", () => {
   it("asks each layer once the ref below is made, each completion written, and ends created", () => {
@@ -89,10 +91,25 @@ describe("a stack's run, layer by layer, on its record", () => {
     r = must(made(r, ref(1)));
     expect(owed(r).make).toEqual([]);
     r = through(r, 1, C2);
-    expect(r.refs).toEqual({ owed: [{ ref: ref(2), sha: C2, made: true }], gone: [ref(1)] });
-    r = through(must(gone(r, ref(1))), 2, C3);
-    expect(r.refs).toEqual({ owed: [], gone: [ref(2)] });
+    // Every ref is kept, each commit the run created held until the branches move to it.
+    expect(r.refs).toEqual({
+      owed: [
+        { ref: ref(1), sha: C1, made: true },
+        { ref: ref(2), sha: C2, made: true },
+      ],
+      gone: [],
+    });
+    r = through(r, 2, C3);
     r = must(finished(r));
+    expect([r.refs.owed.map((o) => [o.ref, o.sha]), r.refs.gone]).toEqual([
+      [
+        [ref(1), C1],
+        [ref(2), C2],
+        [ref(3), C3],
+      ],
+      [],
+    ]);
+    expect(owed(r)).toMatchObject({ make: [], gone: [] });
     expect(r.outcome).toEqual({
       kind: "created",
       trunkSha: T,
@@ -100,8 +117,15 @@ describe("a stack's run, layer by layer, on its record", () => {
       progress: { rebased: [C1, C2, C3], moved: [0, 1, 2], merged: [] },
       resolved: [0],
     });
-    r = must(told(must(gone(r, ref(2)))));
-    expect([r.phase, settled(r)]).toEqual(["done", true]);
+    // Told, the move known done: only then is every ref owed gone.
+    r = must(told(r));
+    expect([r.phase, r.refs, settled(r)]).toEqual([
+      "done",
+      { owed: [], gone: [ref(1), ref(2), ref(3)] },
+      false,
+    ]);
+    r = must(gone(must(gone(must(gone(r, ref(1))), ref(2))), ref(3)));
+    expect(settled(r)).toBe(true);
   });
 
   it("a layer already on its base is kept with no job, and owes a ref at its own head", () => {
@@ -110,7 +134,7 @@ describe("a stack's run, layer by layer, on its record", () => {
       { rebased: [H1], moved: [], merged: [] },
       [{ ref: ref(1), sha: H1, made: false }],
     ]);
-    expect([kept(r, 0, H1, null), kept(fresh(), 3, H1, null)]).toEqual([undefined, undefined]);
+    expect([kept(r, 0, H1, ref(1)), kept(fresh(), 3, H1, ref(4))]).toEqual([undefined, undefined]);
   });
 
   it("a delivery not the awaited one (its PR, its variant, its digest) changes nothing", () => {
@@ -128,7 +152,7 @@ describe("a stack's run, layer by layer, on its record", () => {
   it("a layer that fails ends the run with its delivery, every ref owed gone", () => {
     const r = must(asking(through(fresh(), 0, C1), flight(1)));
     const d = delivery("d1", failure("Unfinished", "out of turns"));
-    const f = must(taken(must(asked(r)), d, 2, FIRST, null, null));
+    const f = must(taken(must(asked(r)), d, 2, FIRST, null, ref(2)));
     expect(f.outcome).toEqual({
       kind: "failed",
       index: 1,
@@ -179,7 +203,7 @@ describe("a stack's run, layer by layer, on its record", () => {
   it("an ending is told until the telling returned; cancelled before it, not told", () => {
     const ending = must(
       finished(
-        must(kept(must(kept(must(kept(fresh(), 0, H1, ref(1))), 1, H2, ref(2))), 2, H3, null)),
+        must(kept(must(kept(must(kept(fresh(), 0, H1, ref(1))), 1, H2, ref(2))), 2, H3, ref(3))),
       ),
     );
     expect(owed(ending).action.kind).toBe("tell");
@@ -198,9 +222,9 @@ describe("a stack's run, layer by layer, on its record", () => {
 
   it("a layer is kept, a ref made, only once; a stop owed is not settled, refs or none", () => {
     const all = must(
-      kept(must(kept(must(kept(fresh(), 0, H1, ref(1))), 1, H2, ref(2))), 2, H3, null),
+      kept(must(kept(must(kept(fresh(), 0, H1, ref(1))), 1, H2, ref(2))), 2, H3, ref(3)),
     );
-    expect(kept(all, 3, H3, null)).toBeUndefined();
+    expect(kept(all, 3, H3, ref(4))).toBeUndefined();
     const once = must(made(must(kept(fresh(), 0, H1, ref(1))), ref(1)));
     expect(made(once, ref(1))).toBeUndefined();
     const stopping = must(cancelled(must(asked(must(asking(fresh(), flight(0)))))));
@@ -210,7 +234,13 @@ describe("a stack's run, layer by layer, on its record", () => {
   it("a layer is asked only as the layer its index names, and kept after a moved one owes its own ref", () => {
     expect(asking(fresh(), { ...flight(0), layer: 9 })).toBeUndefined();
     const r = must(kept(through(fresh(), 0, C1), 1, H2, ref(2)));
-    expect(r.refs).toEqual({ owed: [{ ref: ref(2), sha: H2, made: false }], gone: [ref(1)] });
+    expect(r.refs).toEqual({
+      owed: [
+        { ref: ref(1), sha: C1, made: true },
+        { ref: ref(2), sha: H2, made: false },
+      ],
+      gone: [],
+    });
   });
 });
 
@@ -219,7 +249,9 @@ describe("a layer the runner refuses, as it is not on the layer below as it is n
 
   it("ends the run with the runner's reason as it is, named once", () => {
     const r = must(asked(must(asking(must(kept(fresh(), 0, H1, ref(1))), flight(1)))));
-    const ended = must(taken(r, delivery("d1", failure("Refused", NOT_ON)), 2, FIRST, null, null));
+    const ended = must(
+      taken(r, delivery("d1", failure("Refused", NOT_ON)), 2, FIRST, null, ref(2)),
+    );
     expect(ended.outcome).toMatchObject({ kind: "failed", index: 1, reason: NOT_ON });
     expect(layerFailure(2, NOT_ON)).toBe(NOT_ON);
   });

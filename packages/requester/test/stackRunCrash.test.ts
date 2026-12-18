@@ -148,14 +148,18 @@ describe("a stack's run, its step killed after each action and each write in tur
               expect(times, `${path.name}, killed after ${killed}: ${action}`).toBeLessThanOrEqual(
                 (once.get(action) ?? 0) + (action === killed ? 1 : 0),
               );
-            const where = `${path.name}, killed after ${n}: ${w.log[w.actions() - total + n - 1] ?? "?"}`;
+            const where = `${path.name}, killed after ${n}: ${killed}`;
             const r = w.records.get(ID);
-            expect(r?.phase, where).toBe(path.ends);
+            // Killed once the queue was told: its job is closed, and the replay tells nothing
+            // more; the run is cancelled, the queue having its result.
+            const afterTelling = killed === `finished ${ID}` || killed === `ended ${ID}`;
+            expect(r?.phase, where).toBe(afterTelling ? "cancelled" : path.ends);
             expect(r?.stop, where).toBeNull();
             expect(w.restacks(), where).toEqual([]);
             expect(w.running(), where).toEqual([]);
             if (path.outcome !== undefined) {
               expect(w.ended.length, where).toBeGreaterThanOrEqual(1);
+              expect(w.finished.length, where).toBe(1);
               expect(new Set(w.ended.map(([, o]) => o.kind)), where).toEqual(
                 new Set([path.outcome]),
               );

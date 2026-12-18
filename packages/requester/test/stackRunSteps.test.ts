@@ -124,12 +124,39 @@ describe("a run's record outlives the run", () => {
       yield* w.run.begin(stack());
       yield* w.deliver(1, out(C1));
       yield* w.deliver(2, out(C2));
-      // The step dies once the queue has been told, before the telling is written done.
+      // The queue's store fails the telling: the branches moved, the queue not told.
+      w.failTells(1);
+      expect(Exit.isFailure(yield* Effect.exit(w.deliver(3, out(C3))))).toBe(true);
+      expect([w.finished.length, w.updates.length, w.records.get(ID)?.phase]).toEqual([
+        0,
+        1,
+        "ending",
+      ]);
+      yield* w.run.sweep(ID);
+      // Told again; the branches, at the run's commits, read as moved, not moved again.
+      expect([w.finished.length, w.updates.length, w.records.get(ID)?.phase]).toEqual([
+        1,
+        1,
+        "done",
+      ]);
+    }),
+  );
+
+  it.effect("an ending told, its step dying before it is written, is told no more", () =>
+    Effect.gen(function* () {
+      const w = world();
+      yield* w.run.begin(stack());
+      yield* w.deliver(1, out(C1));
+      yield* w.deliver(2, out(C2));
       w.killWhen((what) => what === `ended ${ID}`);
       expect(Exit.isFailure(yield* Effect.exit(w.deliver(3, out(C3))))).toBe(true);
-      expect([w.ended.length, w.records.get(ID)?.phase]).toEqual([1, "ending"]);
       yield* w.run.sweep(ID);
-      expect([w.ended.length, w.records.get(ID)?.phase]).toEqual([2, "done"]);
+      // The telling closed the queue's job: the replay finds it closed, and cancels.
+      expect([w.finished.length, w.records.get(ID)?.phase, w.restacks()]).toEqual([
+        1,
+        "cancelled",
+        [],
+      ]);
     }),
   );
 

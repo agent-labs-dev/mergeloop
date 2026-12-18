@@ -14,7 +14,7 @@
 // owed until GitHub says it is gone.
 //
 // The adapter still refuses a stack's job (`NotPorted`) and leaves a layer's delivery: nothing
-// runs this until the next step joins it to the adapter and moves the branches (`ended`).
+// runs this until a later step joins it to the adapter. Its `ended` is `stackEnd.ts`'s.
 import { RepoConfig, type RepoName, Spend } from "@mergeloop/core";
 import type { GitData, GitHub } from "@mergeloop/github";
 import type { SandboxJob } from "@mergeloop/queue";
@@ -91,7 +91,7 @@ export const SWEEPS_MAX = 100;
 
 /** Every restack ref the run of queue job `id`, on `layers`, could ever make: ours, by name. */
 export const restackRefsOf = (id: string, layers: ReadonlyArray<number>): ReadonlyArray<string> =>
-  layers.slice(0, -1).map((pr) => restackRef(id, pr));
+  layers.map((pr) => restackRef(id, pr));
 
 export interface StackDeps {
   readonly place: Place;
@@ -110,9 +110,13 @@ export interface StackDeps {
   readonly records: StackRecords;
   /**
    * The run ended: told at least once, from the record, under the run's lock (it must not call
-   * back into the run); safe to call twice.
+   * back into the run); safe to call twice. A created run's branches move here (`stackEnd.ts`).
    */
-  readonly ended: (id: string, outcome: StackOutcome) => Effect.Effect<void, unknown>;
+  readonly ended: (
+    id: string,
+    outcome: StackOutcome,
+    job: SandboxJob,
+  ) => Effect.Effect<void, unknown>;
   /** The queue's `jobExtended`: the run may take `ms` more. When to ask is the next step's rule. */
   readonly extended: (id: string, ms: number) => Effect.Effect<void, unknown>;
 }
@@ -186,7 +190,15 @@ export const make = (deps: StackDeps) => {
             continue;
           }
           case "tell": {
-            yield* deps.ended(id, a.outcome);
+            if (job === undefined) return;
+            // Read again before anything is written of it: the queue closes a job outside the
+            // lock, and a closed job's branches are not the run's to move.
+            const q = yield* queued(id);
+            if (q?.open !== true) {
+              yield* write(id, r, cancelled(r));
+              continue;
+            }
+            yield* deps.ended(id, a.outcome, q.spec);
             yield* write(id, r, told(r));
             continue;
           }
@@ -217,8 +229,7 @@ export const make = (deps: StackDeps) => {
               yield* write(id, r, finished(r));
               continue;
             }
-            const above = r.layers[at.index + 1];
-            const ref = above === undefined ? null : restackRef(id, at.pr.number);
+            const ref = restackRef(id, at.pr.number);
             // Unrelated histories: GitHub's compare finds no base, which the Rust's ancestry read
             // as not on it.
             const behind = yield* github
@@ -350,9 +361,7 @@ export const make = (deps: StackDeps) => {
               resolved: events.some((e) => e.kind === RESOLVED),
             };
           }
-          const index = (r.inFlight as { index: number }).index;
-          const ref = r.layers[index + 1] === undefined ? null : restackRef(id, layer);
-          yield* write(id, r, taken(r, d, layer, named.variant, created, ref));
+          yield* write(id, r, taken(r, d, layer, named.variant, created, restackRef(id, layer)));
           yield* settle(id, spec);
           return "ack" as const;
         }),

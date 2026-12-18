@@ -423,6 +423,14 @@ const inFlight = (storage: Storage, attempt: number, at: number) =>
     (row) => [...Meter.keptFor(row, attempt).leases.values()].filter((until) => at < until).length,
   );
 
+/** What a requester asking for an attempt is told (`result`). */
+export type Told =
+  | { readonly _tag: "Delivered"; readonly delivered: D.Delivered }
+  | { readonly _tag: "Gone" }
+  | { readonly _tag: "None" };
+const GONE: Told = { _tag: "Gone" };
+const NONE: Told = { _tag: "None" };
+
 /** Runs each command on its port; what it learned, as the machine's event. */
 export const world = <B extends Mailbox.Body>(ports: Ports<B>, storage: Storage): O.World => ({
   keep: (now) => keep(storage, now),
@@ -589,6 +597,41 @@ export const make = <B extends Mailbox.Body = Mailbox.Body>(
       storage.transaction(
         Effect.flatMap(storage.job, (job) => Effect.asVoid(withMeter(job, caller.attempt, f))),
       );
+
+    /**
+     * The delivery of `attempt`, in the caller's transaction, once the machine tells its result
+     * (`Meter.ended`): the record's result, what the JobBox handed back at done (`handed`, none
+     * when no JobBox said done) and what the proxy's record metered, all read in that one
+     * transaction. None before then, or for another attempt than the record's; a failure when a
+     * part its done names is not stored.
+     */
+    const deliveryIn = (attempt: number) =>
+      Effect.gen(function* () {
+        const job = yield* storage.job;
+        if (job?.attempt !== attempt || !Meter.ended(job) || !("result" in job.phase))
+          return undefined;
+        // The JobBox's done, by the run that said it: its parts' keys are that run's.
+        const box = yield* storage.box;
+        const done = box?.attempt === attempt ? Mailbox.storedAnswer(box, box) : undefined;
+        let handed: D.Handed | null = null;
+        if (box !== undefined && done?._tag === "Done") {
+          const files: Record<string, Uint8Array | true> = {};
+          for (const p of done.parts.toSorted((a, b) => a.seq - b.seq)) {
+            if (p.name === BUNDLE_FILE) {
+              files[p.name] = true;
+              continue;
+            }
+            const key = { attempt, run: box.run, name: p.name, seq: p.seq };
+            const bytes = yield* ports.parts.read(key);
+            if (bytes === undefined)
+              return yield* new DeliveryUnreadable({ part: Mailbox.partKey(key) });
+            const had = files[p.name];
+            files[p.name] = had instanceof Uint8Array ? concat(had, bytes) : bytes;
+          }
+          handed = ports.handed(job, files);
+        }
+        return D.deliveredOf(job, job.phase.result, handed, yield* meteredIn(job, attempt));
+      });
 
     return {
       /**
@@ -821,39 +864,28 @@ export const make = <B extends Mailbox.Body = Mailbox.Body>(
        */
       metered: (attempt: number) =>
         storage.transaction(Effect.flatMap(storage.job, (job) => meteredIn(job, attempt))),
+      /** The delivery of `attempt` (`deliveryIn`), in a transaction of its own. */
+      delivery: (attempt: number) => storage.transaction(deliveryIn(attempt)),
       /**
-       * The delivery of `attempt`, once the machine tells its result (`Meter.ended`): the record's
-       * result, what the JobBox handed back at done (`handed`, none when no JobBox said done), and
-       * what the proxy's record metered, read with the result in one transaction. None before
-       * then, or for another attempt than the record's.
+       * What a requester asking for `attempt` is told, read in one transaction with the delivery
+       * it carries. The object is the asker's own: it is addressed by the key of the asker the
+       * platform binds (`J.keyOf`), so another asker reaches another object, and is told what an
+       * attempt never begun is told.
+       * - `Delivered`: the delivery, once the machine tells the result (`deliveryIn`), whole.
+       * - `Gone`: an attempt begun here of which no result is kept: its record purged, or replaced.
+       *   Told apart from one never begun by the last attempt's number alone, which a purge keeps
+       *   (`O.Storage.lastAttempt`); nothing of the job itself is kept.
+       * - `None`: not yet told, or never begun here.
        */
-      delivery: (attempt: number) =>
+      result: (attempt: number) =>
         storage.transaction(
           Effect.gen(function* () {
+            const told = yield* deliveryIn(attempt);
+            if (told !== undefined) return { _tag: "Delivered", delivered: told } as Told;
             const job = yield* storage.job;
-            if (job?.attempt !== attempt || !Meter.ended(job) || !("result" in job.phase))
-              return undefined;
-            // The JobBox's done, by the run that said it: its parts' keys are that run's.
-            const box = yield* storage.box;
-            const done = box?.attempt === attempt ? Mailbox.storedAnswer(box, box) : undefined;
-            let handed: D.Handed | null = null;
-            if (box !== undefined && done?._tag === "Done") {
-              const files: Record<string, Uint8Array | true> = {};
-              for (const p of done.parts.toSorted((a, b) => a.seq - b.seq)) {
-                if (p.name === BUNDLE_FILE) {
-                  files[p.name] = true;
-                  continue;
-                }
-                const key = { attempt, run: box.run, name: p.name, seq: p.seq };
-                const bytes = yield* ports.parts.read(key);
-                if (bytes === undefined)
-                  return yield* new DeliveryUnreadable({ part: Mailbox.partKey(key) });
-                const had = files[p.name];
-                files[p.name] = had instanceof Uint8Array ? concat(had, bytes) : bytes;
-              }
-              handed = ports.handed(job, files);
-            }
-            return D.deliveredOf(job, job.phase.result, handed, yield* meteredIn(job, attempt));
+            const last = yield* storage.lastAttempt;
+            const begun = Number.isSafeInteger(attempt) && attempt >= 1 && attempt <= last;
+            return begun && job?.attempt !== attempt ? GONE : NONE;
           }),
         ),
       /**

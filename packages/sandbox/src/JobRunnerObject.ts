@@ -17,12 +17,16 @@ import * as Rows from "./JobRunnerRows.ts";
 import type * as Mailbox from "./mailbox.ts";
 import type * as O from "./RunnerObject.ts";
 
+/** Done's check, and the delivery's reading of what was handed back by the same check. */
+type Check = Pick<JR.Ports, "check" | "handed">;
+
 /**
  * The ports the object is given: the part store is its own rows, and done's check, unless given,
- * is the job program's own over them (`checkPorts.ts`).
+ * is the job program's own over them (`checkPorts.ts`). The check is given whole or not at all:
+ * never one half beside the other's own.
  */
 export type Ports = Omit<JR.Ports<Rows.StreamBody>, "parts" | "check" | "handed"> &
-  Partial<Pick<JR.Ports, "check" | "handed">>;
+  (Check | { readonly check?: undefined; readonly handed?: undefined });
 
 /** The object's ports: `ports`, its own check over its rows where `ports` gives none. */
 export const withOwnCheck = (
@@ -32,8 +36,11 @@ export const withOwnCheck = (
     readonly parts: Pick<JR.Ports<Rows.StreamBody>["parts"], "read">;
   },
 ): Omit<JR.Ports<Rows.StreamBody>, "parts"> => {
-  const own = CheckPorts.make({ transaction: rows.storage.transaction, read: rows.parts.read });
-  return { ...ports, check: ports.check ?? own.check, handed: ports.handed ?? own.handed };
+  const check: Check =
+    ports.check === undefined
+      ? CheckPorts.make({ transaction: rows.storage.transaction, read: rows.parts.read })
+      : { check: ports.check, handed: ports.handed };
+  return { ...ports, ...check };
 };
 
 /**

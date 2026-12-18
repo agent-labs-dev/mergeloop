@@ -620,7 +620,7 @@ export const make = <B extends Mailbox.Body = Mailbox.Body>(
         if (box !== undefined && done?._tag === "Done") {
           const keyOf = (p: Mailbox.Part) => ({ attempt, run: box.run, name: p.name, seq: p.seq });
           const read = yield* D.filesOf(done.parts, (p) => ports.parts.read(keyOf(p)));
-          if (read._tag === "Missing")
+          if (read._tag === "Unreadable")
             return yield* new DeliveryUnreadable({ part: Mailbox.partKey(keyOf(read.part)) });
           handed = ports.handed(job, read.files);
         }

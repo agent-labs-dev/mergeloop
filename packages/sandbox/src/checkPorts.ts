@@ -50,8 +50,8 @@ export const make = (deps: Deps): Pick<JR.Ports, "check" | "handed"> => ({
       const run = job.phase.run;
       const keyOf = (p: Mailbox.Part) => ({ attempt: job.attempt, run, name: p.name, seq: p.seq });
       const read = yield* deps.transaction(D.filesOf(parts, (p) => deps.read(keyOf(p))));
-      if (read._tag === "Missing")
-        return yield* Effect.die(`the part ${Mailbox.partKey(keyOf(read.part))} is not stored`);
+      if (read._tag === "Unreadable")
+        return yield* Effect.die(`the part ${Mailbox.partKey(keyOf(read.part))} ${read.why}`);
       return D.endingOf(checkedOf(job, read.files), parts);
     }),
   handed: (job, files) => {

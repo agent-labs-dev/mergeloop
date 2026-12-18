@@ -12,7 +12,7 @@ export default defineConfig({
         test: {
           name: "unit",
           include: sweeps ? ["test/sweeps/**/*.test.ts"] : ["test/**/*.test.ts"],
-          exclude: sweeps ? [] : ["test/runtime/**", "test/sweeps/**"],
+          exclude: sweeps ? [] : ["test/runtime/**", "test/platform/**", "test/sweeps/**"],
           testTimeout: sweeps ? 600_000 : 30_000,
         },
       },
@@ -27,6 +27,18 @@ export default defineConfig({
           fileParallelism: false,
           testTimeout: 120_000,
           hookTimeout: 300_000,
+        },
+      },
+      // The local platform on Docker (`test/platform`): its own command, `pnpm test:platform`.
+      {
+        extends: true,
+        test: {
+          name: "platform",
+          include: ["test/platform/**/*.platform.test.ts"],
+          globalSetup: ["test/runtime/setup.ts"],
+          fileParallelism: false,
+          testTimeout: 300_000,
+          hookTimeout: 900_000,
         },
       },
     ],

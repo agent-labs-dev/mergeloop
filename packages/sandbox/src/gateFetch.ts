@@ -170,6 +170,8 @@ export const make = <E, R>(deps: Deps<E, R>) => {
           timer = setTimeout(() => fiber.interruptUnsafe(), 0);
         };
         call.signal.addEventListener("abort", stop, { once: true });
+        // The effect begins as it is forked: a signal it aborted then was before the listener.
+        if (call.signal.aborted) stop();
         fiber.addObserver((ended) => {
           call.signal.removeEventListener("abort", stop);
           clearTimeout(timer);

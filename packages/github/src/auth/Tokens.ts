@@ -26,7 +26,10 @@ const token = (value: string): Token => Redacted.make(value, { label: "github-to
 export interface MintedToken {
   readonly token: Token;
   readonly expiresAt: string;
-  /** `expiresAt` read strictly as GitHub's timestamp, in ms; none where it is not one. */
+  /**
+   * `expiresAt` read strictly as GitHub's timestamp, in ms. None where it is not one: then the
+   * token is not to be used, and its holder owes its revoke.
+   */
   readonly expiresAtMs: number | undefined;
   readonly granted: Granted;
 }
@@ -81,8 +84,8 @@ export class App extends Context.Service<
      * installation not found. Without a scope, retried: a repeat only mints another of the
      * installation's tokens. With one, one request, never repeated nor redirected, so a refusal,
      * as a 404 or a rate limit, is this request's answer that nothing was minted; a redirect is a
-     * failure. A scoped token minted with no expiry read strictly is revoked, best effort, and
-     * the mint fails.
+     * failure. A scoped token minted with no expiry read strictly comes back with `expiresAtMs`
+     * none: not to be used, and its revoke the caller's to owe, as for any token it does not take.
      */
     readonly mint: (
       installationId: number,
@@ -156,25 +159,6 @@ export class App extends Context.Service<
                   new GitHubFailed({
                     reason: `POST ${path}: ${status} ${J.show(J.at(body, "message"))}`,
                   }),
-                );
-              }
-              // A scoped token's expiry is what its holder is told: the Rust requires it. One
-              // minted without it is not kept, so it is revoked.
-              if (scope !== undefined && expiresAtMs === undefined) {
-                return Effect.andThen(
-                  Effect.catchCause(
-                    Effect.provideService(
-                      revokeToken(token(minted)),
-                      HttpClient.HttpClient,
-                      client,
-                    ),
-                    () => Effect.void,
-                  ),
-                  Effect.fail(
-                    new GitHubFailed({
-                      reason: `POST ${path}: the token has no \`expires_at\` of GitHub's form`,
-                    }),
-                  ),
                 );
               }
               return Effect.succeed({

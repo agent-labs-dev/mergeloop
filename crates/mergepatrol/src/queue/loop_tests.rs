@@ -954,6 +954,8 @@ struct Scripted {
     conflicts_on: Vec<PrNumber>,
     /// A PR rebased once sits on the trunk: a later rebase leaves it as it is.
     rebases_once: bool,
+    /// Every rebase takes this long, and GitHub changes by this action halfway.
+    slow_rebase: Option<(Duration, Mutex<Option<Action>>)>,
 }
 
 impl Scripted {
@@ -973,6 +975,7 @@ impl Scripted {
             recheck_skipped: false,
             conflicts_on: Vec::new(),
             rebases_once: false,
+            slow_rebase: None,
         }
     }
 
@@ -1005,6 +1008,13 @@ impl Sandbox for Scripted {
             );
             *n
         };
+        if let Some((takes, meanwhile)) = &self.slow_rebase {
+            tokio::time::sleep(*takes / 2).await;
+            if let Some(action) = meanwhile.lock().unwrap().take() {
+                self.gh.with_mut(action);
+            }
+            tokio::time::sleep(*takes / 2).await;
+        }
         if let Some(reason) = &self.fail {
             return Ok(Event::RebaseFailed(reason.clone(), self.gh.fetched(unit)));
         }
@@ -3828,6 +3838,22 @@ async fn a_pr_labeled_while_another_waits_for_checks_takes_its_place_at_once() {
     assert_eq!(
         run.kinds(2),
         ["enqueued", "rebasing", "published", "merged"]
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pr_labeled_while_another_rebases_takes_its_place_before_the_rebase_ends() {
+    let mut run = Run::on_the_lane(Fake::new(|s| s.add_pr(1)));
+    run.rebase.slow_rebase = Some((
+        Duration::from_secs(30 * 60),
+        Mutex::new(Some(Box::new(|s: &mut State| s.add_pr(2)))),
+    ));
+    run.tick().await;
+    let events = run.store.events.lock().unwrap().clone();
+    let at = |n: PrNumber, kind: &str| events.iter().position(|(m, k, _)| *m == n && k == kind);
+    assert!(
+        at(2, "enqueued").unwrap() < at(1, "published").unwrap(),
+        "{events:?}"
     );
 }
 

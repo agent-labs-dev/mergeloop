@@ -64,6 +64,8 @@ const ON_TRUNK = `${TRUNK_SHA}..${HEAD}`;
 /** The queue job every test's job is, and its requests' ids at the runner. */
 const ID = "R/main/1/1/0";
 const RID = requesterIdOf(ID, FIRST);
+/** A branch deleted on GitHub: reading it is not found. */
+const GONE = "gone";
 const BEFORE_FIX = requesterIdOf(ID, { beforeFix: true, merge: false });
 const MERGE = requesterIdOf(ID, { beforeFix: false, merge: true });
 const RECHECK_COMMIT = "9".repeat(40);
@@ -149,7 +151,11 @@ const world = (
       branchSha: (_, name) =>
         Effect.andThen(
           name === "main" || o.pause === undefined ? Effect.void : o.pause("branch"),
-          Effect.sync(() => (name === "main" ? TRUNK_SHA : branch)),
+          Effect.suspend(() =>
+            name !== "main" && branch === GONE
+              ? Effect.fail(new GitHubNotFound({ what: `branch ${name}` }))
+              : Effect.succeed(name === "main" ? TRUNK_SHA : branch),
+          ),
         ),
       commitTree: (_, sha) => Effect.sync(() => commitOf(sha).tree),
       commit: (_, sha) => Effect.sync(() => commitOf(sha)),
@@ -239,6 +245,8 @@ const world = (
       ),
     /** Another's commit, of a tree of its own, on the branch. */
     setBranch: (b: string) => (branch = b),
+    /** The PR's branch deleted. */
+    deleteBranch: () => (branch = GONE),
     /** The branch moves to a re-check's own commit, as a try before this one made, or one like it. */
     ownRecheck: (m: Made = {}) => put(RECHECK_COMMIT, m),
   };
@@ -676,6 +684,20 @@ describe("a delivered attempt", () => {
         w.runner.delivery(RID, failure("Unfinished"), unfinished("failed", `${RETITLED}fix: t`)),
       ),
     );
+    expect(w.titles).toEqual([]);
+    expect(w.finished).toEqual([[ID, { kind: "event", event: { kind: "HeadMoved" } }]]);
+  });
+
+  it("of a fix that proposes a title after its branch was deleted sets none: head moved, acked", async () => {
+    const w = world({ behind: [ON_TRUNK] });
+    await w.open(fixJob());
+    w.deleteBranch();
+    const d = w.runner.delivery(
+      RID,
+      failure("Unfinished"),
+      unfinished("failed", `${RETITLED}fix: t`),
+    );
+    expect(await run(take(w, d))).toBe("acked");
     expect(w.titles).toEqual([]);
     expect(w.finished).toEqual([[ID, { kind: "event", event: { kind: "HeadMoved" } }]]);
   });

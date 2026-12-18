@@ -9,11 +9,12 @@ import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
 import { TestClock } from "effect/testing";
 import { Auth } from "../src/Auth.ts";
-import { CHECK_HOLD, MAX_STALE, RECHECK } from "../src/constants.ts";
+import { CHECK_HOLD, MAX_STALE, NOT_INSTALLED_FOR, RECHECK } from "../src/constants.ts";
 import { hash } from "../src/crypto.ts";
 import type { Headers } from "../src/http.ts";
 import { Seen } from "../src/Seen.ts";
 import {
+  asRepo,
   bearer,
   bodyOf,
   type Call,
@@ -50,7 +51,9 @@ const github = (call: Call): Scripted => {
   if (call.path.endsWith("/installation")) return [404, "", "{}"];
   if (!live) return [401, "", '{"message":"Bad credentials"}'];
   if (call.path.startsWith("/user/installations/1/repositories")) {
-    return ok({ repositories: READABLE.map((full_name) => ({ full_name })) });
+    return ok({
+      repositories: READABLE.map((full_name) => ({ ...asRepo(`/repos/${full_name}`), full_name })),
+    });
   }
   if (call.path === "/user" && call.token === "ghs_bot") {
     return [403, "", "Resource not accessible by integration"];
@@ -58,7 +61,7 @@ const github = (call: Call): Scripted => {
   if (call.path === "/user") return ok({ login: call.token.slice(4), avatar_url: "" });
   if (call.path === "/repos/o/r" || call.path === "/repos/o/off") {
     if (call.token === "ghs_bot" && call.path === "/repos/o/off") return [404, "", "{}"];
-    return ok({ permissions: { push: true, admin: call.token === "ghp_y" } });
+    return ok({ ...asRepo(call.path), permissions: { push: true, admin: call.token === "ghp_y" } });
   }
   return [404, "", "{}"];
 };
@@ -476,9 +479,15 @@ describe("lib.rs workspaces and repos", () => {
       return w.run(
         Effect.gen(function* () {
           const y = yield* caller(bearer("ghp_y"));
-          // `ghp_y` reads the repo from the cache; the admin question is asked now.
+          // `ghp_y` reads the repo, and its installation, from the cache; the admin question is
+          // asked now.
           yield* Effect.flatMap(Seen, (seen) =>
-            Effect.flatMap(hash("ghp_y"), (h) => seen.reads.put(`${h} o/r`, true)),
+            Effect.flatMap(hash("ghp_y"), (h) =>
+              Effect.andThen(
+                seen.reads.put(`${h} o/r`, { repoId: asRepo("/repos/o/r").id, name: repo("o/r") }),
+                seen.installations.put(String(asRepo("/repos/o/r").id), 1),
+              ),
+            ),
           );
           expect(yield* refusal(y.repoAdminNow(1, repo("o/r")))).toEqual({
             status: 401,
@@ -500,7 +509,10 @@ describe("lib.rs workspaces and repos", () => {
         if (call.path === "/rate_limit") return ok({});
         if (call.path === "/repos/o/r/installation") return ok({ id: 1 });
         if (call.path === "/repos/o/r")
-          return ok({ permissions: { push: true, admin: call.token === "ghp_admin" } });
+          return ok({
+            ...asRepo(call.path),
+            permissions: { push: true, admin: call.token === "ghp_admin" },
+          });
         return [404, "", "{}"];
       },
     });
@@ -550,32 +562,38 @@ describe("lib.rs workspaces and repos", () => {
     );
   });
 
-  it.effect("aRepoJustInstalledIsReachedAtOnce", () => {
-    // The Rust keeps "not installed" for 5 minutes: whoever asked just before the install is
-    // refused that long after it. Differs on purpose: only an installation is kept.
-    let installed = false;
-    const w = world({
-      github: (call) =>
-        call.path === "/repos/o/new/installation"
-          ? installed
-            ? ok({ id: 1 })
-            : [404, "", "{}"]
-          : call.path === "/repos/o/new"
-            ? ok({ permissions: {} })
-            : github(call),
-    });
-    return w.run(
-      Effect.gen(function* () {
-        const y = yield* caller(bearer("ghp_y"));
-        expect(yield* refusal(y.workspaceOf(repo("o/new")))).toEqual({
-          status: 404,
-          message: "MergeLoop is not installed on o/new.",
-        });
-        installed = true;
-        expect(yield* y.workspaceOf(repo("o/new"))).toBe(1);
-      }),
-    );
-  });
+  it.effect(
+    "aRepoJustInstalledIsReachedWithinAMinute (differs from the Rust on purpose, whose is 5 minutes)",
+    () => {
+      // The Rust keeps "not installed" for 5 minutes: whoever asked just before the install is
+      // refused that long after it. Here, `NOT_INSTALLED_FOR`, a minute.
+      let installed = false;
+      const w = world({
+        github: (call) =>
+          call.path === "/repos/o/new/installation"
+            ? installed
+              ? ok({ id: 1 })
+              : [404, "", "{}"]
+            : call.path === "/repos/o/new"
+              ? ok({ ...asRepo(call.path), permissions: {} })
+              : github(call),
+      });
+      return w.run(
+        Effect.gen(function* () {
+          const y = yield* caller(bearer("ghp_y"));
+          expect(yield* refusal(y.workspaceOf(repo("o/new")))).toEqual({
+            status: 404,
+            message: "MergeLoop is not installed on o/new.",
+          });
+          installed = true;
+          // Kept a minute: asked again at once, still not installed, and the App not asked.
+          expect((yield* refusal(y.workspaceOf(repo("o/new")))).status).toBe(404);
+          yield* TestClock.adjust(NOT_INSTALLED_FOR);
+          expect(yield* y.workspaceOf(repo("o/new"))).toBe(1);
+        }),
+      );
+    },
+  );
 
   it.effect("aGitHubTokenThatCannotSeeTheRepoItNamesReachesNothing", () => {
     const w = world({ github });
@@ -807,4 +825,351 @@ describe("the hourly check", () => {
       }),
     ),
   );
+});
+
+/** A repo as GitHub answers `GET /repos/{owner}/{name}`: its id and its name today. */
+const repoAs = (id: number, fullName: string): Scripted =>
+  ok({ id, full_name: fullName, permissions: { push: true, admin: false } });
+
+describe("what is kept of a repo, by id (differs from the Rust on purpose, which keeps it by name)", () => {
+  it.effect(
+    "the App's installation: each caller gets the one of the repo GitHub named to them",
+    () => {
+      // `o/r` is 501 to `ghp_a`, in installation 1; then it is 1501, in installation 2, to `ghp_b`.
+      let holder = 1;
+      const w = world({
+        github: (call) =>
+          call.path === "/rate_limit"
+            ? ok({})
+            : call.path === "/repos/o/r/installation"
+              ? ok({ id: holder })
+              : call.path === "/repos/o/r"
+                ? repoAs(call.token === "ghp_a" ? 501 : 1501, "o/r")
+                : [404, "", "{}"],
+      });
+      return w.run(
+        Effect.gen(function* () {
+          const a = yield* caller(bearer("ghp_a"));
+          const b = yield* caller(bearer("ghp_b"));
+          expect(yield* a.installationOn(repo("o/r"))).toEqual(Option.some(1));
+          holder = 2;
+          expect(yield* b.installationOn(repo("o/r"))).toEqual(Option.some(2));
+          // A's repo is still the one A was told of, kept by its id.
+          expect(yield* a.installationOn(repo("o/r"))).toEqual(Option.some(1));
+          expect(w.calls.filter((c) => c.path === "/repos/o/r/installation").length).toBe(2);
+        }),
+      );
+    },
+  );
+
+  it.effect("the App's absence: another caller's repo at the name is asked of the App", () => {
+    let installed = false;
+    const w = world({
+      github: (call) =>
+        call.path === "/rate_limit"
+          ? ok({})
+          : call.path === "/repos/o/r/installation"
+            ? installed
+              ? ok({ id: 1 })
+              : [404, "", "{}"]
+            : call.path === "/repos/o/r"
+              ? repoAs(call.token === "ghp_a" ? 501 : 1501, "o/r")
+              : [404, "", "{}"],
+    });
+    return w.run(
+      Effect.gen(function* () {
+        const a = yield* caller(bearer("ghp_a"));
+        const b = yield* caller(bearer("ghp_b"));
+        expect(yield* a.installationOn(repo("o/r"))).toEqual(Option.none());
+        installed = true;
+        // Within the minute A's "not installed" is kept, but it is of 501, not of B's 1501.
+        expect(yield* b.installationOn(repo("o/r"))).toEqual(Option.some(1));
+        expect(yield* a.installationOn(repo("o/r"))).toEqual(Option.none());
+      }),
+    );
+  });
+
+  it.effect("a read: two tokens never share what GitHub told either", () => {
+    const w = world({
+      github: (call) =>
+        call.path === "/rate_limit"
+          ? ok({})
+          : call.path === "/repos/o/r/installation"
+            ? ok({ id: 1 })
+            : call.path === "/repos/o/r" && call.token === "ghp_a"
+              ? repoAs(501, "o/r")
+              : [404, "", "{}"],
+    });
+    return w.run(
+      Effect.gen(function* () {
+        const a = yield* caller(bearer("ghp_a"));
+        const b = yield* caller(bearer("ghp_b"));
+        expect(yield* a.workspaceOf(repo("o/r"))).toBe(1);
+        expect(yield* refusal(b.workspaceOf(repo("o/r")))).toEqual({
+          status: 404,
+          message: "No repo o/r.",
+        });
+        const seen = yield* Seen;
+        expect(seen.reads.size()).toBe(1);
+      }),
+    );
+  });
+
+  it.effect(
+    "a renamed repo asked by its old name: a token reaches it by GitHub's id; a user, judged by the listing's names, does not",
+    () => {
+      const w = world({
+        github: (call) => {
+          if (call.path === "/rate_limit") return ok({});
+          if (call.path.startsWith("/user/installations/1/repositories"))
+            return ok({ repositories: [{ id: 1501, full_name: "o/new" }] });
+          // GitHub follows the old name to the repo.
+          if (call.path === "/repos/o/old") return repoAs(1501, "o/new");
+          // The App is asked under the name GitHub gives it today.
+          if (call.path === "/repos/o/new/installation") return ok({ id: 1 });
+          return [404, "", "{}"];
+        },
+      });
+      return w.run(
+        Effect.gen(function* () {
+          yield* session("ses");
+          const user = yield* caller(withCookies("mp_session=ses"));
+          const token = yield* caller(bearer("ghp_a"));
+          expect(yield* token.repo(1, repo("o/old"))).toBe(1);
+          // The routes behind the user's rule read our rows by the name asked: the rule judges it.
+          expect(yield* refusal(user.repo(1, repo("o/old")))).toEqual({
+            status: 404,
+            message: "No repo o/old.",
+          });
+          expect(w.calls.some((c) => c.path === "/repos/o/old/installation")).toBe(false);
+        }),
+      );
+    },
+  );
+
+  it.effect(
+    "a signed-in user whose GitHub token is refused signs in again; a token is refused",
+    () => {
+      const w = world({
+        github: (call) =>
+          call.path === "/rate_limit"
+            ? ok({})
+            : call.path.startsWith("/user/installations/1/repositories")
+              ? ok({ repositories: [] })
+              : call.path === "/repos/o/r"
+                ? [401, "", "{}"]
+                : [404, "", "{}"],
+      });
+      return w.run(
+        Effect.gen(function* () {
+          yield* session("ses");
+          const user = yield* caller(withCookies("mp_session=ses"));
+          expect(yield* refusal(user.repoOn(repo("o/r")))).toEqual({
+            status: 401,
+            message: "Sign in again first.",
+          });
+          const token = yield* caller(bearer("ghp_a"));
+          expect(yield* refusal(token.repoOn(repo("o/r")))).toEqual({
+            status: 401,
+            message: "GitHub does not take this token.",
+          });
+        }),
+      );
+    },
+  );
+});
+
+describe("the App is asked under a name only when GitHub gave it for that id in the same call", () => {
+  it.effect(
+    "a remembered read whose name moved to another repo is read again before the App is asked",
+    () => {
+      // A user reads `o/old`, which GitHub follows to repo 501 at `o/r`; a route that only reads the
+      // repo remembers that. Then 501 is renamed `o/moved`, and `o/r` is another repo, 1501, in
+      // installation 2.
+      let moved = false;
+      const w = world({
+        github: (call) => {
+          if (call.path === "/rate_limit") return ok({});
+          if (call.path.startsWith("/user/installations/1/repositories"))
+            return ok({ repositories: [{ id: 501, full_name: moved ? "o/moved" : "o/r" }] });
+          if (call.path === "/repos/o/old") return repoAs(501, moved ? "o/moved" : "o/r");
+          if (call.path === "/repos/o/moved") return repoAs(501, "o/moved");
+          if (call.path === "/repos/o/r") return repoAs(moved ? 1501 : 501, "o/r");
+          if (call.path === "/repos/o/r/installation") return ok({ id: moved ? 2 : 1 });
+          if (call.path === "/repos/o/moved/installation") return ok({ id: 1 });
+          return [404, "", "{}"];
+        },
+      });
+      return w.run(
+        Effect.gen(function* () {
+          yield* session("ses");
+          const user = yield* caller(withCookies("mp_session=ses"));
+          // A read of `o/old` the user's token made and remembered, with no answer of the App kept.
+          yield* Effect.flatMap(Seen, (seen) =>
+            Effect.flatMap(hash(`ghu_ses`), (h) =>
+              seen.reads.put(`${h} o/old`, { repoId: 501, name: repo("o/r") }),
+            ),
+          );
+          moved = true;
+          // `/api/v1`'s call: the read again, and the App asked under the name GitHub gives now.
+          expect(yield* user.repoOn(repo("o/old"))).toEqual({
+            repoId: 501,
+            name: repo("o/moved"),
+            installation: Option.some(1),
+          });
+          expect(w.calls.some((c) => c.path === "/repos/o/r/installation")).toBe(false);
+          // Another caller asking of the first repo by its new name reads its real installation.
+          const other = yield* caller(bearer("ghp_b"));
+          expect(yield* other.installationOn(repo("o/moved"))).toEqual(Option.some(1));
+        }),
+      );
+    },
+  );
+
+  it.effect(
+    "a remembered read outliving the App's absence is read again: the answer goes to the id GitHub gives now",
+    () => {
+      let moved = false;
+      const w = world({
+        github: (call) => {
+          if (call.path === "/rate_limit") return ok({});
+          if (call.path === "/repos/o/r") return repoAs(moved ? 1501 : 501, "o/r");
+          if (call.path === "/repos/o/r/installation")
+            return moved ? ok({ id: 2 }) : [404, "", "{}"];
+          if (call.path === "/repos/o/moved") return repoAs(501, "o/moved");
+          return [404, "", "{}"];
+        },
+      });
+      return w.run(
+        Effect.gen(function* () {
+          const a = yield* caller(bearer("ghp_a"));
+          expect(yield* a.installationOn(repo("o/r"))).toEqual(Option.none());
+          moved = true;
+          // 61 seconds: the App's absence ran out, A's read of `o/r` (5 minutes) still stands.
+          yield* TestClock.adjust(NOT_INSTALLED_FOR + 1000);
+          expect(yield* a.repoOn(repo("o/r"))).toEqual({
+            repoId: 1501,
+            name: repo("o/r"),
+            installation: Option.some(2),
+          });
+          // Repo 501, now `o/moved`, is still not installed to anyone who asks of it.
+          const other = yield* caller(bearer("ghp_b"));
+          expect(yield* other.installationOn(repo("o/moved"))).toEqual(Option.none());
+        }),
+      );
+    },
+  );
+
+  it.effect(
+    "a read again that names another id takes that id's shared answer, the App not asked",
+    () => {
+      let moved = false;
+      const w = world({
+        github: (call) => {
+          if (call.path === "/rate_limit") return ok({});
+          if (call.path === "/repos/o/r") return repoAs(moved ? 1501 : 501, "o/r");
+          if (call.path === "/repos/o/r/installation")
+            return moved ? ok({ id: 2 }) : [404, "", "{}"];
+          return [404, "", "{}"];
+        },
+      });
+      return w.run(
+        Effect.gen(function* () {
+          const a = yield* caller(bearer("ghp_a"));
+          const b = yield* caller(bearer("ghp_b"));
+          expect(yield* a.installationOn(repo("o/r"))).toEqual(Option.none());
+          moved = true;
+          // B is told of 1501, and its installation is kept for everyone by that id.
+          expect(yield* b.installationOn(repo("o/r"))).toEqual(Option.some(2));
+          yield* TestClock.adjust(NOT_INSTALLED_FOR + 1000);
+          expect(yield* a.installationOn(repo("o/r"))).toEqual(Option.some(2));
+          expect(w.calls.filter((c) => c.path === "/repos/o/r/installation").length).toBe(2);
+        }),
+      );
+    },
+  );
+
+  it.effect(
+    "a cold call reads the repo and asks the App once each; a warm one asks neither",
+    () => {
+      const w = world({
+        github: (call) =>
+          call.path === "/rate_limit"
+            ? ok({})
+            : call.path === "/repos/o/r"
+              ? repoAs(501, "o/r")
+              : call.path === "/repos/o/r/installation"
+                ? ok({ id: 1 })
+                : [404, "", "{}"],
+      });
+      return w.run(
+        Effect.gen(function* () {
+          const a = yield* caller(bearer("ghp_a"));
+          const count = () =>
+            ["/repos/o/r", "/repos/o/r/installation"].map(
+              (p) => w.calls.filter((c) => c.path === p).length,
+            );
+          yield* a.repoOn(repo("o/r"));
+          expect(count()).toEqual([1, 1]);
+          yield* a.repoOn(repo("o/r"));
+          expect(count()).toEqual([1, 1]);
+        }),
+      );
+    },
+  );
+
+  it.effect("without the App, refuses before GitHub reads the repo with the caller's token", () => {
+    const w = world({ github, hostedApp: false });
+    return w.run(
+      Effect.gen(function* () {
+        const a = yield* caller(bearer("ghp_y"));
+        expect(yield* refusal(a.repoOn(repo("o/r")))).toEqual({
+          status: 409,
+          message: "No GitHub App yet.",
+        });
+        expect(w.calls.filter((c) => c.path.startsWith("/repos/"))).toEqual([]);
+      }),
+    );
+  });
+});
+
+describe("a read GitHub forbids (an organization that wants SSO), as the Rust answers it", () => {
+  const w = () =>
+    world({
+      github: (call) =>
+        call.path === "/rate_limit"
+          ? ok({})
+          : call.path.startsWith("/user/installations/1/repositories")
+            ? ok({ repositories: [] })
+            : call.path === "/repos/o/sso"
+              ? [403, "", '{"message":"Resource protected by organization SAML enforcement"}']
+              : [404, "", "{}"],
+    });
+
+  it.effect(
+    "a signed-in user's call on the repo is no repo, 404: the Rust reads no repo there",
+    () => {
+      const world_ = w();
+      return world_.run(
+        Effect.gen(function* () {
+          yield* session("ses");
+          const user = yield* caller(withCookies("mp_session=ses"));
+          expect(yield* refusal(user.repo(1, repo("o/sso")))).toEqual({
+            status: 404,
+            message: "No repo o/sso.",
+          });
+        }),
+      );
+    },
+  );
+
+  it.effect("a token's read of it fails, 500, as the Rust's `can_read` does", () => {
+    const world_ = w();
+    return world_.run(
+      Effect.gen(function* () {
+        const a = yield* caller(bearer("ghp_a"));
+        expect((yield* refusal(a.repo(1, repo("o/sso")))).status).toBe(500);
+      }),
+    );
+  });
 });

@@ -310,6 +310,25 @@ export const ROUTES: ReadonlyArray<Route> = [
     tool: { name: "get_changelog", args: {} },
   },
   {
+    group: "v1",
+    endpoint: "pull",
+    method: "GET",
+    path: `/api/v1/repos/${REPOS.readable.name}/pulls/1`,
+  },
+  {
+    group: "v1",
+    endpoint: "pulls",
+    method: "GET",
+    path: `/api/v1/repos/${REPOS.readable.name}/pulls?numbers=1,2`,
+  },
+  {
+    group: "v1",
+    endpoint: "pull",
+    variant: "unread",
+    method: "GET",
+    path: `/api/v1/repos/${REPOS.unread.name}/pulls/1`,
+  },
+  {
     group: "auth",
     endpoint: "session",
     method: "GET",

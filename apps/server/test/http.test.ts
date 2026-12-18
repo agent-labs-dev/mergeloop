@@ -46,7 +46,7 @@ import {
   secretKeyForStack,
   setupTokenForStack,
 } from "../src/Secrets.ts";
-import { handlerServices } from "../src/Services.ts";
+import { handlerServices, pullStatusOver } from "../src/Services.ts";
 import { Workspaces } from "../src/Workspaces.ts";
 
 // The router the Worker serves, over in-memory services: no Worker, no D1, no Durable Object.
@@ -76,6 +76,7 @@ const serve = (
   } = {},
 ) => {
   const services = webhookServices.pipe(
+    Layer.provideMerge(pullStatusOver("https://mergeloop.test")),
     Layer.provideMerge(
       Layer.mergeAll(
         handlerServices({
@@ -561,8 +562,11 @@ describe("the Worker mounts every route", () => {
     expect(await cacheOf("/zz-not-ours")).toBeNull();
   });
 
-  it("writes down no route yet that a cache may keep", () => {
-    expect(OWN_CACHE_CONTROL).toEqual([]);
+  it("writes down only `/api/v1`'s 200 and 304 as answers a cache may keep", () => {
+    expect(OWN_CACHE_CONTROL.map((o) => [o.route, o.statuses, o.sets])).toEqual([
+      ["v1.pull", [200, 304], "private, no-cache"],
+      ["v1.pulls", [200, 304], "private, no-cache"],
+    ]);
   });
 
   // Every route but the changelog's that is not ported yet wants a caller first, and a caller

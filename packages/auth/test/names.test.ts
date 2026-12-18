@@ -8,7 +8,15 @@ import * as Option from "effect/Option";
 import { Auth } from "../src/Auth.ts";
 import type { AuthError } from "../src/errors.ts";
 import { fullNameKey, repoKey, validOwner } from "../src/names.ts";
-import { bearer, type Call, type Scripted, session, withCookies, world } from "./support.ts";
+import {
+  asRepo,
+  bearer,
+  type Call,
+  type Scripted,
+  session,
+  withCookies,
+  world,
+} from "./support.ts";
 
 const ok = (body: unknown): Scripted => [200, "", JSON.stringify(body)];
 const repo = (s: string) => Option.getOrThrow(RepoName.parse(s));
@@ -68,7 +76,7 @@ describe("repository names", () => {
       github: (call: Call): Scripted => {
         if (call.path === "/rate_limit") return ok({});
         if (call.path === "/repos/acme/kernel")
-          return ok({ permissions: { push: true, admin: true } });
+          return ok({ ...asRepo(call.path), permissions: { push: true, admin: true } });
         if (call.path === "/repos/acme/kernel/installation") return ok({ id: 1 });
         if (call.path.startsWith("/user/installations/1/repositories")) {
           return ok({ repositories: [{ full_name: "acme/kernel" }] });

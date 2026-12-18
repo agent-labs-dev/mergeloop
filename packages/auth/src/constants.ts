@@ -67,3 +67,10 @@ export const NAME_MAX = 100;
  * until then, but changes nothing: the labels go on with the token itself.
  */
 export const SEEN_FOR = 5 * MINUTE;
+
+/**
+ * How long "the App is not installed on this repo" is kept: a minute, so a caller polling one
+ * repo without the App asks the App once a minute, and a repo the App was installed on a moment
+ * ago reads as not installed for at most that long.
+ */
+export const NOT_INSTALLED_FOR = MINUTE;

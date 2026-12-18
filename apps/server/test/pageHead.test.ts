@@ -10,7 +10,7 @@ import { expect, it } from "vitest";
 import { ApiLive } from "../src/Http.ts";
 import { webhookServices } from "../src/Mount.ts";
 import { RepoQueues } from "../src/RepoQueues.ts";
-import { handlerServices } from "../src/Services.ts";
+import { handlerServices, pullStatusOver } from "../src/Services.ts";
 import { Workspaces } from "../src/Workspaces.ts";
 
 it("preserves HEAD on existing GET routes when the dashboard fallback is mounted", async () => {
@@ -20,6 +20,7 @@ it("preserves HEAD on existing GET routes when the dashboard fallback is mounted
     Layer.provideMerge(SqliteClient.layer({ filename: ":memory:" })),
   );
   const services = webhookServices.pipe(
+    Layer.provideMerge(pullStatusOver("https://mergeloop.test")),
     Layer.provideMerge(
       Layer.mergeAll(
         handlerServices({

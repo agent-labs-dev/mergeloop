@@ -31,7 +31,7 @@ import {
   Site,
 } from "../src/Page.ts";
 import { RepoQueues } from "../src/RepoQueues.ts";
-import { handlerServices } from "../src/Services.ts";
+import { handlerServices, pullStatusOver } from "../src/Services.ts";
 import { Workspaces } from "../src/Workspaces.ts";
 
 const KEY = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
@@ -87,6 +87,7 @@ const serve = (fetcher: AssetFetcher | undefined) => {
     Layer.provideMerge(SqliteClient.layer({ filename: ":memory:" })),
   );
   const services = webhookServices.pipe(
+    Layer.provideMerge(pullStatusOver(URL_)),
     Layer.provideMerge(
       Layer.mergeAll(
         handlerServices({

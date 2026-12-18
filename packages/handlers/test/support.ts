@@ -51,6 +51,7 @@ import {
   ReviewStatsLive,
   SettingsLive,
   type Stripe,
+  V1Live,
   WebhooksLive,
 } from "../src/index.ts";
 import { FakeGitHub, type RepoSeed } from "./fakeGitHub.ts";
@@ -281,6 +282,7 @@ const LIVE = {
   billing: BillingLive,
   webhooks: WebhooksLive,
   changelog: ChangelogLive,
+  v1: V1Live,
 } as const;
 
 export interface AppOptions extends Options {

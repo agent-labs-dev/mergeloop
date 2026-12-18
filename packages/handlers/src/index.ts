@@ -170,6 +170,7 @@ import { ReposLive } from "./repos.ts";
 import { ReviewSettingsLive } from "./reviewSettings.ts";
 import { ReviewStatsLive } from "./reviewStats.ts";
 import { SettingsLive } from "./settings.ts";
+import { V1Live } from "./v1Routes.ts";
 import { WebhooksLive } from "./webhooks.ts";
 
 export { AuthLive } from "./auth.ts";
@@ -306,6 +307,7 @@ export {
 export { ATTEMPTS, budgetSpent, StripeBudget, withBudget } from "./StripeHttp.ts";
 export { providerView, SettingsLive } from "./settings.ts";
 export { V1_LIMITED, V1BudgetLive } from "./v1.ts";
+export { MAX_BATCH, numbersOf, V1Live } from "./v1Routes.ts";
 export { stripeRoute, WebhooksLive } from "./webhooks.ts";
 
 /** The groups this package serves, by their name in `RoutesApi`. */
@@ -320,6 +322,7 @@ export const GROUPS = [
   "billing",
   "webhooks",
   "changelog",
+  "v1",
 ] as const;
 
 /** Every port of `GROUPS`, real. */
@@ -334,4 +337,5 @@ export const HandlersLive = Layer.mergeAll(
   BillingLive,
   WebhooksLive,
   ChangelogLive,
+  V1Live,
 );

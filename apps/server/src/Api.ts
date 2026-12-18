@@ -23,7 +23,7 @@ import {
   secretKeyAtRuntime,
   secretKeyForStack,
 } from "./Secrets.ts";
-import { handlerServices, storesOn } from "./Services.ts";
+import { handlerServices, pullStatusOver, storesOn } from "./Services.ts";
 
 export { DEV_ROUTES } from "./DevRoutes.ts";
 
@@ -85,6 +85,7 @@ export default class Api extends Cloudflare.Worker<Api>()(
     const queues = yield* RepoQueue;
 
     const services = webhookServices.pipe(
+      Layer.provideMerge(pullStatusOver(url)),
       Layer.provideMerge(
         Layer.mergeAll(
           handlerServices({ publicUrl: url, secretKey: yield* secretKey, limiter }),

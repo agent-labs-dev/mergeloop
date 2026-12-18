@@ -52,8 +52,8 @@ export const CookieOrigin = HttpRouter.middleware(
 /**
  * The routes that set a `Cache-Control` of their own, and what and why: the one list of answers a
  * cache may keep, so each is a decision written down. A test walks every route and holds each
- * answer to `no-store` or to this list. None does yet: the consent page and the token set
- * `no-store` themselves, which is the rule's own answer.
+ * answer to `no-store` or to this list. The consent page and the token set `no-store`
+ * themselves, which is the rule's own answer, so they are not here.
  */
 export const OWN_CACHE_CONTROL: ReadonlyArray<{
   /** The route, as `group.endpoint` of `RoutesApi`. */
@@ -62,7 +62,15 @@ export const OWN_CACHE_CONTROL: ReadonlyArray<{
   readonly statuses: ReadonlyArray<number>;
   readonly sets: string;
   readonly why: string;
-}> = [];
+}> = ["v1.pull", "v1.pulls"].map((route) => ({
+  route,
+  statuses: [200, 304],
+  sets: "private, no-cache",
+  why:
+    "Another app polls `/api/v1` with the ETag it holds (`v1.ts`): a 304 spares it the body. " +
+    "`private` keeps it out of shared caches; `no-cache` has the client ask again each time. " +
+    "Every other answer of the route is `no-store`.",
+}));
 
 /**
  * `no-store` on every answer under the server's own prefixes (`SERVER_PREFIXES`), as the router

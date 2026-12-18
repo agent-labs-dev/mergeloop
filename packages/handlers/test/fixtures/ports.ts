@@ -57,6 +57,7 @@ import {
   ReviewSettingsLive,
   ReviewStatsLive,
   SettingsLive,
+  V1Live,
   WebhooksLive,
 } from "../../src/index.ts";
 import { QueueLanes, make as queuePort } from "../../src/queue.ts";
@@ -79,6 +80,7 @@ const LIVE = {
   billing: BillingLive,
   webhooks: WebhooksLive,
   changelog: ChangelogLive,
+  v1: V1Live,
 } as const;
 type AnyPort = Record<
   string,
@@ -117,6 +119,15 @@ const everyone = {
     ]),
   repo: (id: number) => Effect.succeed(id),
   repoAdmin: (id: number) => Effect.succeed(id),
+  // The repo of that name, as the seed has it: GitHub's id, on the installation that holds it.
+  repoOn: (repo: RepoName) =>
+    Effect.succeed({
+      repoId: seededId(repo),
+      name: repo,
+      installation: Option.fromNullishOr(
+        Object.values(REPOS).find((r) => r.name === repo.toString())?.installationId,
+      ),
+    }),
   // Any repo of that name, as the seed's: its id, whichever workspace holds it.
   repoAdminNow: (id: number, repo: RepoName) =>
     Effect.succeed({ installationId: id, repoId: seededId(repo), name: repo }),

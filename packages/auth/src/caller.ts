@@ -160,10 +160,23 @@ export interface CallerOps {
    * first: that MergeLoop is on a repo is the business of those who can read it.
    */
   readonly installationOn: (repo: RepoName) => Effect.Effect<Option.Option<number>, AuthError>;
+  /**
+   * `installationOn`, with which repo it is: the repo GitHub names to the caller at `repo` now, by
+   * its id and its name today, as GitHub answered the caller's own read of it. A status read is of
+   * that repo, whatever name a store keeps.
+   */
+  readonly repoOn: (repo: RepoName) => Effect.Effect<RepoOn, AuthError>;
   /** The GitHub token to act with, so GitHub checks what the caller may do. */
   readonly githubToken: Effect.Effect<Redacted.Redacted<string>, AuthError>;
   /** The caller's GitHub login. A token of no user, as an installation token, is refused. */
   readonly login: Effect.Effect<string, AuthError>;
+}
+
+/** A repo as GitHub names it to the caller, and the App's installation on it, if any. */
+export interface RepoOn {
+  readonly repoId: number;
+  readonly name: RepoName;
+  readonly installation: Option.Option<number>;
 }
 
 export type Caller =
@@ -184,24 +197,39 @@ const installationNow = (d: Deps, creds: User.AppCredentials, repo: RepoName) =>
   );
 
 /**
- * The installation of the App on the repo, if it has one: as the App reads it, an installation
- * kept `SEEN_FOR`. Asking the App takes one of `who`'s `lookups` first (`appBudget.ts`).
+ * What every caller shares of the App on repo `repoId`, kept by the repo's id: its installation
+ * (`SEEN_FOR`), or that it has none (`NOT_INSTALLED_FOR`). `None` when nothing is kept.
  */
-const installationOf = (
+const keptInstallation = (d: Deps, repoId: number) =>
+  Effect.gen(function* () {
+    const key = String(repoId);
+    const kept = yield* d.seen.installations.get(key);
+    if (Option.isSome(kept)) return Option.some(kept);
+    if (Option.isSome(yield* d.seen.uninstalled.get(key)))
+      return Option.some(Option.none<number>());
+    return Option.none<Option.Option<number>>();
+  });
+
+/**
+ * The App's installation on the repo GitHub just named to the caller (`seen`, from GitHub's answer
+ * in this same call, never from memory): asked of the App under that name, and kept for every
+ * caller by the repo's id. Asking the App takes one of `who`'s `lookups` first (`appBudget.ts`),
+ * so a caller polling one repo asks the App, and spends a lookup, at most once a minute.
+ */
+const installationNowOf = (
   d: Deps,
   who: Who,
   creds: User.AppCredentials,
-  repo: RepoName,
-  key: string,
+  seen: { readonly repoId: number; readonly name: RepoName },
 ) =>
   Effect.gen(function* () {
-    const seen = yield* d.seen.installations.get(key);
-    if (Option.isSome(seen)) return seen;
+    const key = String(seen.repoId);
     yield* spendApp(d.budget, who, "lookups");
-    const id = yield* installationNow(d, creds, repo);
-    // Differs on purpose: the Rust keeps "not installed" too, so a repo whose App was just
-    // installed is refused for up to 5 minutes. Only an installation is kept.
+    const id = yield* installationNow(d, creds, seen.name);
+    // Differs on purpose: the Rust keeps "not installed" as long as an installation, 5 minutes,
+    // so a repo whose App was just installed is refused that long. Here, a minute.
     if (Option.isSome(id)) yield* d.seen.installations.put(key, id.value);
+    else yield* d.seen.uninstalled.put(key, true);
     return id;
   });
 
@@ -222,21 +250,72 @@ const makeCaller = (
         );
   const githubToken = who._tag === "User" ? who.signedIn.githubToken : Effect.succeed(who.token);
 
-  const installationOn = (repo: RepoName) =>
+  /**
+   * The repo GitHub names to the caller at `repo`, by its id and its name today: GitHub's answer
+   * to the caller's own read, kept per token and name asked (`seen.reads`). It asks nothing of
+   * the App. A signed-in user whose token GitHub refuses signs in again; a bare token is refused.
+   */
+  const readKey = (repo: RepoName) =>
     Effect.gen(function* () {
       const name = yield* known(repo);
+      const token = yield* githubToken;
+      return { token, key: `${yield* hash(Redacted.value(token))} ${name}` };
+    });
+
+  /**
+   * GitHub's answer to the caller's read of `repo` now, remembered under `key`. GitHub forbidding
+   * the read (an organization that wants SSO) fails it, as the Rust's `can_read` does.
+   */
+  const readNow = (repo: RepoName, token: Redacted.Redacted<string>, key: string) =>
+    Effect.gen(function* () {
+      const asSeen = yield* User.seenAs(d.http, token, repo).pipe(
+        userCall(who._tag === "User" ? signInAgain : tokenRefused),
+      );
+      if (Option.isNone(asSeen)) return yield* noRepo(repo);
+      const it = { repoId: asSeen.value.repoId, name: asSeen.value.name };
+      yield* d.seen.reads.put(key, it);
+      return it;
+    });
+
+  /** GitHub's answer to the caller's read of `repo`, and whether it came in this call (`fresh`). */
+  const seenWith = (repo: RepoName) =>
+    Effect.gen(function* () {
+      const { token, key } = yield* readKey(repo);
+      const kept = yield* d.seen.reads.get(key);
+      if (Option.isSome(kept)) return { seen: kept.value, fresh: false };
+      return { seen: yield* readNow(repo, token, key), fresh: true };
+    });
+
+  /**
+   * The App is asked under a name only when GitHub gave this caller that name for that id in the
+   * same call: a remembered read whose id has no shared answer is read again first, and the
+   * answer GitHub gives now (its id too, should it have moved) is what the App is asked of and
+   * what is kept. So a name since given to another repo never fills the first repo's shared
+   * answer. A remembered read with a shared answer asks GitHub nothing. What remains: a rename
+   * between the read and the App's answer, the two calls in a row.
+   */
+  const repoOn = (repo: RepoName) =>
+    Effect.gen(function* () {
+      yield* known(repo);
       // Without the App, before GitHub hears of the token.
       const creds = yield* appCredentials(d);
       if (Option.isNone(creds)) return yield* refused(409, "No GitHub App yet.");
-      const token = yield* githubToken;
-      const key = `${yield* hash(Redacted.value(token))} ${name}`;
-      if (Option.isNone(yield* d.seen.reads.get(key))) {
-        const reads = yield* User.canRead(d.http, token, repo).pipe(userCall(tokenRefused));
-        if (!reads) return yield* noRepo(repo);
-        yield* d.seen.reads.put(key, true);
-      }
-      return yield* installationOf(d, who, creds.value, repo, name);
+      const first = yield* seenWith(repo);
+      const shared = yield* keptInstallation(d, first.seen.repoId);
+      if (Option.isSome(shared))
+        return { ...first.seen, installation: shared.value } satisfies RepoOn;
+      const seen = first.fresh
+        ? first.seen
+        : yield* Effect.flatMap(readKey(repo), ({ token, key }) => readNow(repo, token, key));
+      const now =
+        seen.repoId === first.seen.repoId ? Option.none() : yield* keptInstallation(d, seen.repoId);
+      const installation = Option.isSome(now)
+        ? now.value
+        : yield* installationNowOf(d, who, creds.value, seen);
+      return { repoId: seen.repoId, name: seen.name, installation } satisfies RepoOn;
     });
+
+  const installationOn = (repo: RepoName) => Effect.map(repoOn(repo), (on) => on.installation);
 
   const workspaceOf = (repo: RepoName) =>
     Effect.flatMap(installationOn(repo), (id) =>
@@ -245,6 +324,13 @@ const makeCaller = (
         : Effect.fail(refused(404, `MergeLoop is not installed on ${repo}.`)),
     );
 
+  /**
+   * The workspace rule: a user's, when the installation's repos GitHub lists to them hold the name
+   * asked, as the Rust's, with no read of the repo (one the listing lacks is no repo, 404, an SSO
+   * organization's too); a token's, when the App's installation on the repo GitHub names to it is
+   * this one. A user's is judged by the name, so a route behind it reads by that name: a renamed
+   * repo asked by its old name is no repo to a user until every route reads by the id judged.
+   */
   const repoCall = (installationId: number, repo: RepoName): Effect.Effect<number, AuthError> =>
     who._tag === "User"
       ? Effect.flatMap(
@@ -303,6 +389,7 @@ const makeCaller = (
       }),
     workspaceOf,
     installationOn,
+    repoOn,
     githubToken,
     login:
       who._tag === "User"

@@ -24,19 +24,21 @@ export const windows = (from: number, to: number, periodSecs: number) =>
 
 /** A token that reads `p/q`, a repo MergeLoop is not on; GitHub otherwise as the walk's. */
 export const strangerGitHub = (call: Call) => {
-  if (call.path === "/repos/p/q") {
+  // `p/q`, and `p/q1`, `p/q2`…: repos anyone reads, which the App is not on.
+  const q = /^\/repos\/p\/q(\d*)(\/installation)?$/.exec(call.path);
+  if (q !== null && q[2] !== undefined) return [404, "", "{}"] as const;
+  if (q !== null) {
     return [
       200,
       "",
       JSON.stringify({
-        id: 900,
-        full_name: "p/q",
+        id: 900 + Number(q[1] === "" ? 0 : q[1]),
+        full_name: `p/q${q[1]}`,
         private: false,
         permissions: { pull: true, push: false, admin: false },
       }),
     ] as const;
   }
-  if (call.path === "/repos/p/q/installation") return [404, "", "{}"] as const;
   return github(call);
 };
 

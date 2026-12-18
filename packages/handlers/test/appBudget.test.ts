@@ -41,7 +41,50 @@ repeatsPastTheAllowance(GROUPS.flatMap((g) => ROUTES.find((r) => r.group === g) 
 
 describe("the App's credential, bounded per caller", () => {
   it.effect(
-    "a stranger's token on a repo MergeLoop is not on: the App asked ten times a minute",
+    "a stranger's token on repos MergeLoop is not on: the App asked ten times a minute",
+    () =>
+      Effect.gen(function* () {
+        const a = app({ github: strangerGitHub });
+        yield* a.run(
+          Effect.gen(function* () {
+            let n = 0;
+            const ask = () =>
+              req("GET", `/api/w/1/repos/p/q${++n}/config`, {
+                headers: { authorization: `Bearer ${TOKENS.token}` },
+              });
+            const steps = yield* repeat(a, POLICIES.lookups.limit + 15, ask);
+            const lookups = steps.flatMap((s) => s.calls).filter(isLookup).length;
+            // Ten: a caller who has shown no right is bounded tighter than `app`'s thirty.
+            expect(lookups).toBe(10);
+            const first = steps[0]?.answer;
+            expect([first?.status, first?.text]).toEqual([
+              404,
+              "MergeLoop is not installed on p/q1.",
+            ]);
+            const past = steps[POLICIES.lookups.limit]?.answer;
+            expect([past?.status, past?.text, past?.headers["retry-after"]]).toEqual([
+              429,
+              LOOKUPS_LIMITED,
+              "60",
+            ]);
+            // A repo asked of a moment ago is answered from memory, for anyone: the App not asked.
+            const again = yield* repeat(a, 1, () =>
+              req("GET", "/api/w/1/repos/p/q1/config", {
+                headers: { authorization: "Bearer ghp_y" },
+              }),
+            );
+            expect([again[0]?.answer.status, again[0]?.answer.text]).toEqual([
+              404,
+              "MergeLoop is not installed on p/q1.",
+            ]);
+            expect(again[0]?.calls.filter(isLookup).length).toBe(0);
+          }),
+        );
+      }),
+  );
+
+  it.effect(
+    "one repo MergeLoop is not on, asked again and again: the App asked once a minute",
     () =>
       Effect.gen(function* () {
         const a = app({ github: strangerGitHub });
@@ -52,31 +95,8 @@ describe("the App's credential, bounded per caller", () => {
                 headers: { authorization: `Bearer ${TOKENS.token}` },
               });
             const steps = yield* repeat(a, POLICIES.lookups.limit + 15, ask);
-            const lookups = steps.flatMap((s) => s.calls).filter(isLookup).length;
-            // Ten: a caller who has shown no right is bounded tighter than `app`'s thirty.
-            expect(lookups).toBe(10);
-            const first = steps[0]?.answer;
-            expect([first?.status, first?.text]).toEqual([
-              404,
-              "MergeLoop is not installed on p/q.",
-            ]);
-            const past = steps[POLICIES.lookups.limit]?.answer;
-            expect([past?.status, past?.text, past?.headers["retry-after"]]).toEqual([
-              429,
-              LOOKUPS_LIMITED,
-              "60",
-            ]);
-            // Another stranger's are their own: asked, and answered as the first was at first.
-            const theirs = yield* repeat(a, 1, () =>
-              req("GET", "/api/w/1/repos/p/q/config", {
-                headers: { authorization: "Bearer ghp_y" },
-              }),
-            );
-            expect([theirs[0]?.answer.status, theirs[0]?.answer.text]).toEqual([
-              404,
-              "MergeLoop is not installed on p/q.",
-            ]);
-            expect(theirs[0]?.calls.filter(isLookup).length).toBe(1);
+            expect(steps.flatMap((s) => s.calls).filter(isLookup).length).toBe(1);
+            expect(steps.every((s) => s.answer.status === 404)).toBe(true);
           }),
         );
       }),

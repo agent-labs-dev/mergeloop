@@ -82,6 +82,35 @@ describe("QueueStore", () => {
     }).pipe(Effect.provide(Stores)),
   );
 
+  it.effect("theJobsUnderAKeyAreReadOldestFirstAndOneIsForgottenAlone", () =>
+    Effect.gen(function* () {
+      const q = yield* QueueStore;
+      const job = (id: string, trunk: string, startedAt: number) => ({
+        id,
+        trunk,
+        pr: 7,
+        spec: { task: "fix" },
+        startedAt,
+        deadline: startedAt + 10,
+      });
+      yield* q.addJob(job("b", "prep:main", T0 + 1));
+      yield* q.addJob(job("a", "prep:main", T0 + 1));
+      yield* q.addJob(job("c", "prep:main", T0));
+      yield* q.addJob(job("lane", "main", T0));
+      yield* q.finishJob("a", { event: "Fixed" }, T0 + 2);
+      const under = yield* q.jobsUnder("prep:main");
+      expect(under.map((j) => [j.id, Option.isSome(j.result)])).toEqual([
+        ["c", false],
+        ["a", true],
+        ["b", false],
+      ]);
+      expect(yield* q.jobsUnder("prep:other")).toEqual([]);
+      expect([yield* q.deleteJob("a"), yield* q.deleteJob("a")]).toEqual([true, false]);
+      expect((yield* q.jobsUnder("prep:main")).map((j) => j.id)).toEqual(["c", "b"]);
+      expect(Option.isSome(yield* q.job("lane"))).toBe(true);
+    }).pipe(Effect.provide(Stores)),
+  );
+
   it.effect("theOutboxKeepsItsOrderAndRollsBackWithItsStep", () =>
     Effect.gen(function* () {
       const q = yield* QueueStore;

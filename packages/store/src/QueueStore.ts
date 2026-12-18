@@ -211,6 +211,10 @@ export class QueueStore extends Context.Service<
       now: number,
     ) => Effect.Effect<boolean, StoreError>;
     readonly job: (id: string) => Effect.Effect<Option.Option<JobRecord>, StoreError>;
+    /** The jobs recorded under `trunk`, finished or not, the oldest first. */
+    readonly jobsUnder: (trunk: string) => Effect.Effect<ReadonlyArray<JobRecord>, StoreError>;
+    /** Forgets job `id`, finished or not: whether it was recorded. */
+    readonly deleteJob: (id: string) => Effect.Effect<boolean, StoreError>;
     /**
      * Moves the deadline of job `id` to `deadline`, if later and the job has not finished: whether
      * it moved.
@@ -445,6 +449,17 @@ export class QueueStore extends Context.Service<
                 : Effect.map(jobRecord(rows[0]), Option.some),
             ),
             wrap("read job"),
+          ),
+        jobsUnder: (trunk) =>
+          sql<JobRow>`SELECT id, trunk, pr, spec, started_at, deadline, started, result, finished_at
+            FROM jobs WHERE trunk = ${trunk} ORDER BY started_at, id`.pipe(
+            Effect.flatMap((rows) => Effect.forEach(rows, jobRecord)),
+            wrap("read jobs"),
+          ),
+        deleteJob: (id) =>
+          sql<{ id: string }>`DELETE FROM jobs WHERE id = ${id} RETURNING id`.pipe(
+            Effect.map((rows) => rows.length === 1),
+            wrap("delete job"),
           ),
         extendJob: (id, deadline) =>
           Effect.gen(function* () {

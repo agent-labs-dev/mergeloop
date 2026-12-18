@@ -290,6 +290,13 @@ export type Request =
        * `base` is. `null` for a PR or a stack's bottom, whose onto is the trunk's branch.
        */
       readonly ontoRef: string | null;
+      /**
+       * A stack layer's: the layer below's branch (`base`) head as the requester read it, which the
+       * Publisher pins that branch's ref at. `upstream`, where the layer's own commits start, is an
+       * ancestor of it: the same commit, or the layer below's head before commits MergeLoop added
+       * to it (a fix's). Set exactly when `base` is.
+       */
+      readonly baseSha: string | null;
     })
   | (Asked & { readonly task: "fix"; readonly params: FixParams })
   | (Asked & { readonly task: "review"; readonly params: ReviewParams })
@@ -423,7 +430,7 @@ const shaped = (
   if (task !== "rebase" && task !== "fix" && task !== "review" && task !== "answer")
     return invalid("task");
   const withParams = task !== "rebase";
-  if (!exactly(u, withParams ? [...ASKED, "params"] : [...ASKED, "ontoRef"]))
+  if (!exactly(u, withParams ? [...ASKED, "params"] : [...ASKED, "ontoRef", "baseSha"]))
     return invalid("fields");
   if (!isText(u.requesterTag, TAG_MAX) || !isText(u.requesterId, TAG_MAX))
     return invalid("a text field");
@@ -445,6 +452,8 @@ const shaped = (
   // A rebased layer goes onto the layer below as rebased, by the restack ref at it.
   if (task === "rebase" && (u.base === null ? u.ontoRef !== null : !isRestackRef(u.ontoRef)))
     return invalid("ontoRef");
+  if (task === "rebase" && (u.base === null ? u.baseSha !== null : !isCommit(u.baseSha)))
+    return invalid("baseSha");
   if (u.update !== "rebase" && u.update !== "merge" && u.update !== "either")
     return invalid("update");
   const settings = settingsInvalid(u.settings);

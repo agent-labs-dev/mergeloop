@@ -62,6 +62,7 @@ describe("a clean rebase's report", () => {
           publishMode: "createOnly",
           base: "layer-1",
           upstream: "b".repeat(40),
+          baseSha: "b".repeat(40),
           ontoRef: RESTACK,
         });
         const { h, runner, updates } = yield* fetched(undefined, layer);
@@ -108,6 +109,7 @@ describe("a clean rebase's report", () => {
           publishMode: "createOnly",
           base: "layer-1",
           upstream: "b".repeat(40),
+          baseSha: "b".repeat(40),
           ontoRef: RESTACK,
         });
         const { h, runner, updates } = yield* fetched(undefined, layer);

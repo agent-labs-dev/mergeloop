@@ -68,13 +68,19 @@ interface Fetched {
   readonly head: string;
   readonly onto: string | null;
   readonly upstream: string | null;
+  readonly baseSha: string | null;
   readonly refs: Publisher.Refs;
 }
 
+/** A layer's `upstream` that is not on the layer below's branch as it is pinned. */
+export class NotBelow extends Error {}
+
 /**
  * Fetches every ref `spec` names into `repo`, then pins each to the commit the spec names for it,
- * exactly: the ref itself, not a tag of it peeled. One at another commit is `Moved`, thrown before
- * the caller says `fetched`. The list is the spec's refs, so none it names is left out.
+ * exactly: the ref itself, not a tag of it peeled; the layer below's branch at `baseSha`. One at
+ * another commit is `Moved`, and an `upstream` not an ancestor of `baseSha` is `NotBelow`, each
+ * thrown before the caller says `fetched`. The list is the spec's refs, so none it names is left
+ * out.
  */
 export const fetchPinned = async (
   repo: Git.Repo,
@@ -82,9 +88,11 @@ export const fetchPinned = async (
   spec: Fetched,
 ): Promise<void> => {
   const wanted: Array<readonly [string, string]> = [];
+  // The layer below's branch is pinned at `baseSha`, which holds `upstream`.
+  const at = { head: spec.head, onto: spec.onto, upstream: spec.baseSha };
   for (const name of ["head", "onto", "upstream"] as const) {
     const ref = spec.refs[name];
-    const sha = spec[name];
+    const sha = at[name];
     if ((ref === null) !== (sha === null))
       throw new Error(`the spec's ${name} has no ref, or no commit`);
     if (ref !== null && sha !== null) wanted.push([ref, sha]);
@@ -95,8 +103,15 @@ export const fetchPinned = async (
     wanted.map(([ref]) => ref),
   );
   for (const [ref, sha] of wanted) {
-    const at = await Git.text(repo, ["rev-parse", "--verify", "--end-of-options", ref]);
-    if (at !== sha) throw new Moved(ref, at, sha);
+    const fetched = await Git.text(repo, ["rev-parse", "--verify", "--end-of-options", ref]);
+    if (fetched !== sha) throw new Moved(ref, fetched, sha);
+  }
+  if (spec.upstream !== null && spec.baseSha !== null) {
+    const r = await Git.run(repo, ["merge-base", "--is-ancestor", spec.upstream, spec.baseSha], {
+      exitIsAnswer: true,
+    });
+    if (r.code !== 0)
+      throw new NotBelow(`${spec.upstream} is not on the layer below's branch at ${spec.baseSha}`);
   }
 };
 

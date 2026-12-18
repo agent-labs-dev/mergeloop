@@ -695,6 +695,7 @@ describe("its fetch", () => {
     head,
     onto,
     upstream: null,
+    baseSha: null,
     update: "rebase" as const,
     refs: { head: "refs/heads/pr", onto: "refs/heads/main", upstream: null },
   });

@@ -18,6 +18,7 @@ it("does not report not moved while an update started before the deadline can st
     base: null,
     upstream: null,
     ontoRef: null,
+    baseSha: null,
     update: "rebase",
     settings: {
       provider: "anthropic",

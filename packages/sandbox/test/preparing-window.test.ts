@@ -85,7 +85,12 @@ describe("the preparing Publisher's window to create objects", () => {
         const runner = yield* JR.make(h.storage, h.alarm, h.ports);
         // A stack layer over the PR's own branch: its spec would fetch one ref twice, and is
         // not written.
-        const layer = { base: "feat", upstream: "c".repeat(40), ontoRef: RESTACK };
+        const layer = {
+          base: "feat",
+          upstream: "c".repeat(40),
+          baseSha: "c".repeat(40),
+          ontoRef: RESTACK,
+        };
         expect((yield* runner.start(requestOf("rebase", layer)))._tag).toBe("Accepted");
         yield* runner.settled;
         expect([h.minted, h.started]).toEqual([[], []]);

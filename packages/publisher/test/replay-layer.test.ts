@@ -131,6 +131,7 @@ const preparing = async (onto: string, upstream: string, head: string) => {
       head,
       onto,
       upstream,
+      baseSha: upstream,
       update: "rebase",
       refs: {
         head: `refs/keep/${head}`,

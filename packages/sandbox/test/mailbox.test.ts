@@ -217,7 +217,7 @@ describe("who may speak", () => {
       undefined,
       {
         _tag: "Start",
-        request: { ...request, task: "rebase", ontoRef: null },
+        request: { ...request, task: "rebase", ontoRef: null, baseSha: null },
         digest: "d",
         attempt: 1,
       },

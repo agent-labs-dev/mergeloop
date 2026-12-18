@@ -25,6 +25,7 @@ const request: J.Request = {
   base: null,
   upstream: null,
   ontoRef: null,
+  baseSha: null,
   update: "rebase",
   settings: {
     provider: "anthropic",

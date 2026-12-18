@@ -192,9 +192,10 @@ impl Git {
         ];
         args.extend(["fetch", "-q", "--no-tags", "--force", "origin"]);
         args.extend(refspecs);
-        // A fetch changes nothing but the refs it updates, so one that failed on the wire (a
-        // dropped connection, a bad pack) is safe to run again; one that failed for good, as on
-        // a missing ref, fails the same way each time and ends the attempts.
+        // A fetch changes nothing but the refs it updates, so it is safe to run again. Git exits
+        // the same way for a dropped connection and for a missing ref, so every failure gets
+        // the attempts: one that failed for good fails the same way each time and surfaces
+        // after the last. A timeout is not retried: it already spent `timeout`.
         for attempt in 1..=FETCH_ATTEMPTS {
             let mut cmd = self.git(repo, &args);
             authorize(&mut cmd, token);

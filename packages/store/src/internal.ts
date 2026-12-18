@@ -108,6 +108,7 @@ export const TABLE_COLUMNS = {
   merged_recently: ["pr", "until"],
   fork_waits: ["pr", "since"],
   job_errors: ["trunk", "pr", "since", "spent"],
+  prep_marks: ["pr", "kind", "head", "at", "why"],
   sticky_comments: ["pr", "comment_id"],
 } as const;
 

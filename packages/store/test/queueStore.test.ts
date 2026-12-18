@@ -3,9 +3,9 @@ import { describe, expect, it } from "@effect/vitest";
 import { Lane } from "@mergeloop/core";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
-import { FORK_FAILURES, QueueStore } from "../src/QueueStore.ts";
+import { FORK_FAILURES, type PrepMarkKind, QueueStore } from "../src/QueueStore.ts";
 import { RepoStore } from "../src/RepoStore.ts";
-import { Stores, T0 } from "./support.ts";
+import { exec, Stores, T0 } from "./support.ts";
 
 const write = (pr: number, op: unknown) => ({ pr, op });
 
@@ -107,7 +107,51 @@ describe("QueueStore", () => {
       expect(yield* q.jobsUnder("prep:other")).toEqual([]);
       expect([yield* q.deleteJob("a"), yield* q.deleteJob("a")]).toEqual([true, false]);
       expect((yield* q.jobsUnder("prep:main")).map((j) => j.id)).toEqual(["c", "b"]);
+      // One not finished goes as well.
+      expect(yield* q.deleteJob("c")).toBe(true);
+      expect((yield* q.jobsUnder("prep:main")).map((j) => j.id)).toEqual(["b"]);
       expect(Option.isSome(yield* q.job("lane"))).toBe(true);
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("theJobsUnderAKeyAreReadByTheirIndexWithNoSort", () =>
+    Effect.gen(function* () {
+      const plan = (yield* exec(
+        "EXPLAIN QUERY PLAN SELECT id, trunk, pr, spec, started_at, deadline, started, result, finished_at FROM jobs WHERE trunk = ? ORDER BY started_at, id",
+        ":prep",
+      )) as ReadonlyArray<{ detail: string }>;
+      const detail = plan.map((r) => r.detail).join("\n");
+      expect(detail).toContain("jobs_by_trunk");
+      expect(detail).not.toContain("TEMP B-TREE");
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("aPrepMarkIsOnePerPrAndKindAndGoesAloneOrOnceOld", () =>
+    Effect.gen(function* () {
+      const q = yield* QueueStore;
+      const mark = (pr: number, kind: PrepMarkKind, head: string, at: number, why?: string) => ({
+        pr,
+        kind,
+        head,
+        at,
+        why: Option.fromNullishOr(why),
+      });
+      yield* q.setPrepMark(mark(7, "conflict", "h1", T0));
+      yield* q.setPrepMark(mark(7, "unavailable", "h1", T0, "no key"));
+      yield* q.setPrepMark(mark(3, "left", "h0", T0 + 5));
+      // A new head takes the old one's place.
+      yield* q.setPrepMark(mark(7, "conflict", "h2", T0 + 1));
+      expect(yield* q.prepMarks).toEqual([
+        mark(3, "left", "h0", T0 + 5),
+        mark(7, "conflict", "h2", T0 + 1),
+        mark(7, "unavailable", "h1", T0, "no key"),
+      ]);
+      expect([
+        yield* q.deletePrepMark(7, "conflict"),
+        yield* q.deletePrepMark(7, "conflict"),
+      ]).toEqual([true, false]);
+      expect(yield* q.prunePrepMarks(T0 + 5)).toBe(1);
+      expect(yield* q.prepMarks).toEqual([mark(3, "left", "h0", T0 + 5)]);
     }).pipe(Effect.provide(Stores)),
   );
 

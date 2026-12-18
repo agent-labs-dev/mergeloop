@@ -150,8 +150,9 @@ test(
     });
     expect(yield* r.call("done", first)).toMatchObject({ _tag: "Done" });
     const log = (yield* r.world).log;
-    // The run's read token, minted as its container started, is revoked as the job ends.
-    expect(log.filter((l) => l.startsWith("mint "))).toEqual(["mint read"]);
+    // The PR read's token, minted for its stretch; then the run's read token, minted as its
+    // container started, which is revoked as the job ends.
+    expect(log.filter((l) => l.startsWith("mint "))).toEqual(["mint pr", "mint read"]);
     expect(log.slice(-5)).toEqual([
       "stop 1/1",
       "status 1/1",
@@ -307,7 +308,12 @@ test(
     yield* sleep(1_000);
     expect(yield* r.state).toBe("Running:working");
     const log = (yield* r.world).log;
-    expect(log.filter((l) => /^(revoke|release|deliver)/.test(l))).toEqual([]);
+    // Nothing of the run let go: the PR read's own token, revoked as its stretch ended, aside.
+    expect(
+      log.filter(
+        (l) => /^(revoke|release|deliver)/.test(l) && !l.startsWith("revoke-token fake-pr-"),
+      ),
+    ).toEqual([]);
   }),
 );
 
@@ -328,7 +334,7 @@ test(
     // Told only once the run was stopped, by a check asked after the stop.
     const log = (yield* r.world).log;
     expect(log.indexOf("stop 1/1")).toBeGreaterThan(-1);
-    expect(log.findIndex((l) => l.startsWith("revoke-token "))).toBeGreaterThan(
+    expect(log.findIndex((l) => l.startsWith("revoke-token fake-read-"))).toBeGreaterThan(
       log.indexOf("stop 1/1"),
     );
     expect((yield* r.world).up).toEqual([]);

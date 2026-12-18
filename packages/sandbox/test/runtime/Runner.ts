@@ -227,7 +227,7 @@ export default class TestRunner extends Cloudflare.DurableObject<TestRunner>()(
             const job = (yield* one("job")) as R.Job | undefined;
             const owed = yield* sql<{ command: string }>`SELECT command FROM runner_owed`;
             const revoking = owed.some((o) => JSON.parse(o.command)._tag === "Revoke");
-            return revoking || !C.owes(ledger, C.live(job, now()), now());
+            return revoking || !C.owes(ledger, C.liveOf(job, now()), now());
           }),
         ),
       );

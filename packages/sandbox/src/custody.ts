@@ -13,10 +13,84 @@
 // that minted it, and lives out its hour unrevoked. It spans one mint, of one credential: each is
 // written before the next is asked for. A mint that answers after its start gave up on it is
 // written here when it answers, and owed a revoke then.
+//
+// The record's own calls to GitHub hold tokens here too, one for each stretch of the record that
+// makes them (`Stretch`), written before the first call uses it, reused while good, and owed a
+// revoke once the record leaves the stretch: by the same rule, the same `Revoke` and the same
+// alarm. A token the runner will not use (`refused`) goes straight to the loose, owed.
 import { Custody, type Rows } from "@mergeloop/gate";
 import * as R from "./runner.ts";
 
 export type Credential = Rows.Credential;
+
+/**
+ * A stretch of the record that calls GitHub, and holds one token while it lasts:
+ * - `pr`: reading the PR, while the attempt is accepted, leased and waits on it (`Leased`);
+ * - `branch`: reading the branch, while the record is `Moving`;
+ * - `move`: moving the branch, while the record is `Moving`.
+ */
+export type Stretch = "pr" | "branch" | "move";
+
+/** What a token is minted for: a run's window, by its credential, or a stretch. */
+export type Need = Credential | Stretch;
+
+export type Permissions = { readonly [permission: string]: "read" | "write" };
+
+/**
+ * The one permission a need's token asks for, of the job's repository alone: the one place it is
+ * decided, from what the runner knows of the job (where `workflows: write` will be added for a
+ * job whose own changes touch workflow files).
+ */
+export const permissionsOf = (need: Need, _job: R.Job): Permissions =>
+  need === "pr"
+    ? { pull_requests: "read" }
+    : need === "write" || need === "move"
+      ? { contents: "write" }
+      : { contents: "read" };
+
+/** A stretch's token, held while the record is in it. */
+export interface Held {
+  readonly attempt: number;
+  readonly stretch: Stretch;
+  readonly token: Custody.Token;
+}
+
+/** How long before its expiry a stretch's token is let go of and another minted. */
+export const RENEW_MS = 300_000;
+
+/**
+ * How long GitHub takes a token it minted. A token owed a revoke is owed for at least this long
+ * from when it is owed, whatever expiry it carries: this clock is no proof GitHub no longer takes
+ * it, and a revoke of one it no longer takes is answered at once.
+ */
+export const TOKEN_LIFE_MS = 3_600_000;
+
+/** `t` owed from `now`: its expiry no earlier than `TOKEN_LIFE_MS` on. */
+const owedFrom = (t: Custody.Token, now: number): Custody.Token => ({
+  ...t,
+  expiresAt: Math.max(t.expiresAt, now + TOKEN_LIFE_MS),
+});
+
+/** The stretches the record is in, of its attempt. */
+export const stretchesOf = (job: R.Job | undefined): ReadonlyArray<Stretch> => {
+  const p = job?.phase;
+  if (p?._tag === "Accepting" && p.leased) return ["pr"];
+  if (p?._tag === "Moving") return ["branch", "move"];
+  return [];
+};
+
+/** What the record holds open at `now`: its live run, and its stretches. */
+export interface Live {
+  readonly run: Of | undefined;
+  readonly attempt: number | undefined;
+  readonly stretches: ReadonlyArray<Stretch>;
+}
+
+export const liveOf = (job: R.Job | undefined, now: number): Live => ({
+  run: live(job, now),
+  attempt: job?.attempt,
+  stretches: stretchesOf(job),
+});
 export type Tokens = Partial<Readonly<Record<Credential, Custody.Token>>>;
 type Start = Extract<R.Command, { readonly _tag: "StartContainer" }>;
 
@@ -43,6 +117,8 @@ export interface Ledger {
   readonly pending: ReadonlyArray<Pending>;
   readonly loose: ReadonlyArray<Custody.Token>;
   readonly owing: boolean;
+  /** The stretches' tokens. None in a ledger written before stretches held any: read as empty. */
+  readonly held?: ReadonlyArray<Held>;
 }
 
 export const EMPTY: Ledger = { runs: [], pending: [], loose: [], owing: false };
@@ -141,6 +217,45 @@ export const abandoned = (l: Ledger, of: Of): Ledger => ({
 
 const tokensOf = (tokens: Tokens) => Object.values(tokens).filter((t) => t !== undefined);
 
+const heldIn = (l: Ledger): ReadonlyArray<Held> => l.held ?? [];
+const isOf = (h: Held, attempt: number, stretch: Stretch) =>
+  h.attempt === attempt && h.stretch === stretch;
+
+/** The stretch's token, if one is held. */
+export const heldOf = (l: Ledger, attempt: number, stretch: Stretch): Custody.Token | undefined =>
+  heldIn(l).find((h) => isOf(h, attempt, stretch))?.token;
+
+/** Whether a stretch's token is good to use at `now`: not within `RENEW_MS` of its expiry. */
+export const good = (t: Custody.Token, now: number) => t.expiresAt > now + RENEW_MS;
+
+/** The ledger at `now` with the stretch's token let go of, if one is held: owed a revoke. */
+export const letGo = (l: Ledger, attempt: number, stretch: Stretch, now: number): Ledger => {
+  const gone = heldIn(l).filter((h) => isOf(h, attempt, stretch));
+  return {
+    ...l,
+    held: heldIn(l).filter((h) => !isOf(h, attempt, stretch)),
+    loose: [...l.loose, ...gone.map((h) => owedFrom(h.token, now))],
+  };
+};
+
+/** The ledger at `now` holding `token` for the stretch, any it held before owed a revoke. */
+export const hold = (
+  l: Ledger,
+  attempt: number,
+  stretch: Stretch,
+  token: Custody.Token,
+  now: number,
+): Ledger => {
+  const let_ = letGo(l, attempt, stretch, now);
+  return { ...let_, held: [...heldIn(let_), { attempt, stretch, token }] };
+};
+
+/** The ledger at `now` with `token`, which no run or stretch will use, owed a revoke. */
+export const owe = (l: Ledger, token: Custody.Token, now: number): Ledger => ({
+  ...l,
+  loose: [...l.loose, owedFrom(token, now)],
+});
+
 /**
  * The ledger with the run's custody begun at `now`, with what was minted for it. Throws for a token
  * it cannot take: one missing, or one that expires before its window closes.
@@ -161,31 +276,39 @@ export const orphaned = (l: Ledger, tokens: Tokens): Ledger => ({
   loose: [...l.loose, ...tokensOf(tokens)],
 });
 
-const kept = (k: Kept) =>
+const keptRun = (k: Kept) =>
   k.state.owed.length > 0 || Object.values(k.state.creds).some((c) => c?._tag === "Held");
 
 /**
- * The ledger at `now` with the live run `alive` alone left open: every other run's windows closed,
- * and the start of every other run given up, their tokens owed; tokens past their expiry owed no more.
+ * The ledger at `now` with what the record holds open (`liveOf`) alone left open: every other run's
+ * windows closed, the start of every other run given up, and every stretch the record has left let
+ * go of, their tokens owed; tokens past their expiry owed no more.
  */
-export const ended = (l: Ledger, alive: Of | undefined, now: number): Ledger => {
+export const ended = (l: Ledger, open: Live, now: number): Ledger => {
+  const alive = open.run;
   const left = l.pending.filter((p) => alive !== undefined && same(p, alive));
   const gone = l.pending.filter((p) => !(alive !== undefined && same(p, alive)));
+  const kept = (h: Held) => h.attempt === open.attempt && open.stretches.includes(h.stretch);
   return {
     ...l,
     pending: left,
-    loose: [...l.loose, ...gone.flatMap((p) => tokensOf(p.tokens))].filter(
-      (t) => t.expiresAt > now,
-    ),
+    held: heldIn(l).filter(kept),
+    loose: [
+      ...l.loose,
+      ...gone.flatMap((p) => tokensOf(p.tokens)),
+      ...heldIn(l)
+        .filter((h) => !kept(h))
+        .map((h) => owedFrom(h.token, now)),
+    ].filter((t) => t.expiresAt > now),
     runs: l.runs
       .map((k) => {
-        const open =
+        const state =
           alive !== undefined && same(k, alive)
             ? k.state
             : Custody.step(k.state, { _tag: "End" }).state;
-        return { ...k, state: Custody.step(open, { _tag: "Tick", now }).state };
+        return { ...k, state: Custody.step(state, { _tag: "Tick", now }).state };
       })
-      .filter(kept),
+      .filter(keptRun),
   };
 };
 
@@ -196,17 +319,19 @@ export const owed = (l: Ledger, now: number): ReadonlyArray<string> => [
 ];
 
 /**
- * Whether a revoke is owed: a token GitHub still takes at `now` that the live run does not hold in
- * an open window, among the runs, the starts and the loose.
+ * Whether a revoke is owed: a token GitHub still takes at `now` that the record does not hold open
+ * (its live run's open windows, its stretches), among the runs, the starts, the stretches and the
+ * loose.
  */
-export const owes = (l: Ledger, alive: Of | undefined, now: number): boolean =>
-  owed(ended(l, alive, now), now).length > 0;
+export const owes = (l: Ledger, open: Live, now: number): boolean =>
+  owed(ended(l, open, now), now).length > 0;
 
 /** The ledger with `token` revoked: owed no more, and a run with nothing left to keep let go. */
 export const revoked = (l: Ledger, token: string): Ledger => ({
   ...l,
   loose: l.loose.filter((t) => t.token !== token),
+  held: heldIn(l).filter((h) => h.token.token !== token),
   runs: l.runs
     .map((k) => ({ ...k, state: Custody.step(k.state, { _tag: "Revoked", token }).state }))
-    .filter(kept),
+    .filter(keptRun),
 });

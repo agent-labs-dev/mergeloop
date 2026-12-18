@@ -1,54 +1,44 @@
 // The runner's GitHub and its credentials (`JobRunner.ts`'s `GitHub` and `Credentials` ports), over
-// the GitHub App (`@mergeloop/github`): each call made with a token of the job's installation for
-// the job's repository alone, named by its numeric id, with only the permission the call needs.
-// The ports are made before the object holds a job, so each call reads the job from the object's
-// own record (`job`).
+// the GitHub App (`@mergeloop/github`). Every token is of the job's installation for the job's
+// repository alone, named by its numeric id, with the one permission `C.permissionsOf` gives what
+// it is for. The ports are made before the object holds a job, so each reads the job from the
+// object's own record (`job`).
+//
+// The ports neither keep nor revoke a token on their own: the runner's custody does (`custody.ts`).
+// `mint` answers each token minted, so custody holds it or owes its revoke; the GitHub calls are
+// each given the token of the stretch they belong to. No revoke is waited on by a call.
 //
 // Every token is minted in one request (`scoped`), and taken only if GitHub says it granted what
 // was asked: that repository alone, the permission as asked, and nothing else but `metadata: read`,
-// with an expiry of GitHub's form. Any other grant is revoked, best effort, and nothing is known.
-// The mint and that check are one stretch no interrupt splits, so a token that reached the ports is
-// either taken or handed to its revoke, whatever ends the call. A revoke, of a refused grant or at
-// a call's end, is handed off as it is owed: started on a fiber of its own that outlives the call,
-// one request with a bound of its own, and never waited on. A revoke's failure, defect or slowness
-// changes no answer and holds no command: the token expires within the hour.
+// with an expiry of GitHub's form. Any other is answered `refused`: custody owes its revoke, and the
+// runner does not use it. The mint and that check are one stretch no interrupt splits.
 //
 // What each answers, and why:
-// - `readPr`: GitHub's REST record of the PR (`GET /repositories/{id}/pulls/{n}`), with a
-//   `pull_requests: read` token, each field the runner reads as GitHub documents it. A failed
-//   call, or an answer without them, is `Unknown`. A head branch the runner cannot take is read
-//   as it is: the job's `derive` refuses it by name.
-// - `branchSha`: a branch's commit (`GET /repositories/{id}/git/ref/heads/…`), with a
-//   `contents: read` token, only where the answer is that ref and a commit. A ref that is no branch
-//   the runner's check takes is `Unknown`, with no call made. A fork's `refs/pull/<n>/head` is not
-//   read here: the runner refuses a fork's push.
+// - `readPr`: GitHub's REST record of the PR (`GET /repositories/{id}/pulls/{n}`), each field the
+//   runner reads as GitHub documents it. A failed call, or an answer without them, is `Unknown`. A
+//   head branch the runner cannot take is read as it is: the job's `derive` refuses it by name.
+// - `branchSha`: a branch's commit (`GET /repositories/{id}/git/ref/heads/…`), only where the
+//   answer is that ref and a commit. A ref that is no branch the runner's check takes is `Unknown`,
+//   with no call made. A fork's `refs/pull/<n>/head` is not read here: the runner refuses a fork's
+//   push.
 // - `updateBranch`: the branch moved only from the commit the intent expects (GraphQL's
-//   `updateRefs`, as `GitData.forceUpdateBranch` makes it), with a `contents: write` token. Any
-//   failure is `Unknown`, never `DidNot`: the client's error does not tell GitHub's refusal from an
-//   answer lost after the move landed, and the runner reads the branch after either.
-// - Each of the three mints its token for its call alone and hands it to its revoke when the call
-//   ends: the ports are told of no step's or job's end to hold one longer.
-// - `mint`: a token with `contents` read or write, as the Rust's read token. `DidNot` only where
-//   nothing was minted: no job, or GitHub's refusal of the one request, as the installation not
-//   found or a rate limit; any other failure is `Unknown`, as a mint may have landed.
-// - `revoke`: GitHub's `DELETE /installation/token`; a token it no longer takes is revoked (as
-//   `revokeToken` reads a 401). A failure is `Unknown`.
+//   `updateRefs`, as `GitData.forceUpdateBranch` makes it). Any failure is `Unknown`, never
+//   `DidNot`: the client's error does not tell GitHub's refusal from an answer lost after the move
+//   landed, and the runner reads the branch after either.
+// - `mint`: a token for what custody needs. `DidNot` only where nothing was minted: no job, or
+//   GitHub's refusal of the one request, as the installation not found or a rate limit; any other
+//   failure is `Unknown`, as a mint may have landed.
+// - `revoke`: GitHub's `DELETE /installation/token`, one request; a token it no longer takes is
+//   revoked (as `revokeToken` reads a 401). A failure is `Unknown`: the revoke stays owed.
 import { RepoName } from "@mergeloop/core";
-import type { Custody } from "@mergeloop/gate";
-import {
-  Api,
-  type App,
-  GitData,
-  type Granted,
-  revokeToken,
-  type Token,
-  Tokens,
-} from "@mergeloop/github";
+import { Api, type App, GitData, type Granted, revokeToken, Tokens } from "@mergeloop/github";
+import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import { HttpClient } from "effect/http";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
+import * as C from "./custody.ts";
 import * as JR from "./JobRunner.ts";
 import * as J from "./job.ts";
 import type * as R from "./runner.ts";
@@ -115,25 +105,14 @@ export const branchOf = (ref: string): string | undefined => {
   return J.isBranch(branch) ? branch : undefined;
 };
 
-/** How long a handed-off revoke waits on its one request. */
-export const REVOKE_WITHIN_MS = 10_000;
-
 /** What every call is about. */
 interface About {
   readonly installationId: number;
   readonly repoId: number;
 }
 
-type Permissions = { readonly [permission: string]: "read" | "write" };
-
-/** A token GitHub granted as asked. */
-interface Taken {
-  readonly token: Token;
-  readonly expiresAt: number;
-}
-
 /** Whether GitHub granted exactly `permissions` on `repoId` alone, and `metadata: read` at most. */
-const asAsked = (granted: Granted, repoId: number, permissions: Permissions): boolean => {
+const asAsked = (granted: Granted, repoId: number, permissions: C.Permissions): boolean => {
   const given = granted.permissions;
   if (granted.repositorySelection !== "selected" || given === undefined) return false;
   const ids = granted.repositoryIds;
@@ -154,32 +133,14 @@ export const make = (deps: Deps): { github: JR.GitHub; credentials: JR.Credentia
       : { installationId: job.request.installationId, repoId: job.request.repoId },
   );
   const http = Layer.succeed(HttpClient.HttpClient, deps.http);
-  const revoke = (token: Token) => Effect.provide(revokeToken(token), http);
-
-  /**
-   * `token`'s revoke, handed off: started detached, so neither the call's end, its interrupt nor
-   * its timeout waits for it or stops it; one request, no retries, within `REVOKE_WITHIN_MS`.
-   * Best effort: a revoke lost here leaves the token to its expiry.
-   */
-  const handOff = (token: Token) =>
-    Effect.asVoid(
-      Effect.forkDetach(
-        Effect.catchCause(
-          Effect.timeout(
-            Effect.provide(revokeToken(token, { retries: false }), http),
-            REVOKE_WITHIN_MS,
-          ),
-          () => Effect.void,
-        ),
-      ),
-    );
 
   /**
    * A token of `a`'s repository alone with `permissions` alone, in one request. `DidNot` where
-   * GitHub refused it before minting; `Unknown` where one may have been minted and is not taken.
-   * Uninterruptible: a token minted is taken, or handed to its revoke, before it ends.
+   * GitHub refused it before minting; `Unknown` where one may have been minted and is not known.
+   * A token GitHub granted other than as asked, or with no expiry of its form, is `refused`: the
+   * runner owes its revoke. Uninterruptible: a token minted is answered, so its holder knows of it.
    */
-  const scoped = (a: About, permissions: Permissions) =>
+  const scoped = (a: About, permissions: C.Permissions) =>
     Effect.uninterruptible(
       Effect.gen(function* () {
         const minted = yield* Effect.result(
@@ -192,49 +153,46 @@ export const make = (deps: Deps): { github: JR.GitHub; credentials: JR.Credentia
             : JR.Unknown;
         }
         const m = minted.success;
-        const expiresAt = m.expiresAtMs;
-        if (!asAsked(m.granted, a.repoId, permissions) || expiresAt === undefined) {
-          yield* handOff(m.token);
-          return JR.Unknown;
+        const token = Redacted.value(m.token);
+        if (!asAsked(m.granted, a.repoId, permissions) || m.expiresAtMs === undefined) {
+          const now = yield* Clock.currentTimeMillis;
+          const refused: JR.Minted = {
+            token,
+            // Owed whatever expiry GitHub gave: no earlier than the hour it takes a token for.
+            expiresAt: Math.max(m.expiresAtMs ?? 0, now + C.TOKEN_LIFE_MS),
+            refused: true,
+          };
+          return JR.Did(refused);
         }
-        const taken: Taken = { token: m.token, expiresAt };
+        const taken: JR.Minted = { token, expiresAt: m.expiresAtMs };
         return JR.Did(taken);
       }),
     );
 
-  /**
-   * `use` made with a token of `permissions` minted for this call alone, handed to its revoke as
-   * the call ends however it ends: answered, failed, a defect, or interrupted. The mint is the
-   * acquire, so no interrupt lands between it and the hand-off being armed.
-   */
+  /** `use` made with `token`, its stretch's: any failure, as nothing known. */
   const withToken = <A>(
-    a: About,
-    permissions: Permissions,
+    installationId: number,
+    token: string,
     use: Effect.Effect<JR.Answer<A, never>, unknown, Api | GitData>,
   ): Effect.Effect<JR.Answer<A, never>> =>
     Effect.catch(
-      Effect.acquireUseRelease(
-        scoped(a, permissions),
-        (got) =>
-          got._tag !== "Did"
-            ? Effect.succeed(JR.Unknown)
-            : Effect.provide(
-                use,
-                Layer.mergeAll(Api.layer, GitData.layer).pipe(
-                  Layer.provide(Tokens.layerFixed(a.installationId, got.value.token)),
-                  Layer.provide(http),
-                ),
-              ),
-        (got) => (got._tag === "Did" ? handOff(got.value.token) : Effect.void),
+      Effect.provide(
+        use,
+        Layer.mergeAll(Api.layer, GitData.layer).pipe(
+          Layer.provide(
+            Tokens.layerFixed(installationId, Redacted.make(token, { label: "github-token" })),
+          ),
+          Layer.provide(http),
+        ),
       ),
       () => Effect.succeed(JR.Unknown),
     );
 
   const github: JR.GitHub = {
-    readPr: (request) =>
+    readPr: (request, token) =>
       withToken(
-        { installationId: request.installationId, repoId: request.repoId },
-        { pull_requests: "read" },
+        request.installationId,
+        token,
         Effect.gen(function* () {
           const api = yield* Api;
           const pr = prOf(
@@ -243,15 +201,15 @@ export const make = (deps: Deps): { github: JR.GitHub; credentials: JR.Credentia
           return pr === undefined ? JR.Unknown : JR.Did(pr);
         }),
       ),
-    branchSha: (ref) =>
+    branchSha: (ref, token) =>
       Effect.gen(function* () {
         const a = yield* about;
         const branch = branchOf(ref);
         if (a === undefined || branch === undefined) return JR.Unknown;
         const path = branch.split("/").map(encodeURIComponent).join("/");
         return yield* withToken(
-          a,
-          { contents: "read" },
+          a.installationId,
+          token,
           Effect.gen(function* () {
             const api = yield* Api;
             const read = yield* api.rest("GET", `/repositories/${a.repoId}/git/ref/heads/${path}`);
@@ -265,14 +223,14 @@ export const make = (deps: Deps): { github: JR.GitHub; credentials: JR.Credentia
           }),
         );
       }),
-    updateBranch: (intent) =>
+    updateBranch: (intent, token) =>
       Effect.gen(function* () {
         const a = yield* about;
         const branch = branchOf(intent.ref);
         if (a === undefined || branch === undefined) return JR.Unknown;
         return yield* withToken(
-          a,
-          { contents: "write" },
+          a.installationId,
+          token,
           Effect.gen(function* () {
             const api = yield* Api;
             const repo = yield* api.rest("GET", `/repositories/${a.repoId}`);
@@ -288,21 +246,23 @@ export const make = (deps: Deps): { github: JR.GitHub; credentials: JR.Credentia
   };
 
   const credentials: JR.Credentials = {
-    mint: (credential) =>
+    mint: (need) =>
       Effect.gen(function* () {
-        const a = yield* about;
-        if (a === undefined) return JR.DidNot();
-        const got = yield* scoped(a, { contents: credential });
-        if (got._tag !== "Did") return got;
-        const token: Custody.Token = {
-          token: Redacted.value(got.value.token),
-          expiresAt: got.value.expiresAt,
-        };
-        return JR.Did(token);
+        const job = yield* deps.job;
+        if (job === undefined) return JR.DidNot();
+        const a = { installationId: job.request.installationId, repoId: job.request.repoId };
+        return yield* scoped(a, C.permissionsOf(need, job));
       }),
+    // One request: a revoke not answered is owed still, and the runner's alarm asks again.
     revoke: (token) =>
       Effect.catch(
-        Effect.as(revoke(Redacted.make(token, { label: "github-token" })), JR.Did()),
+        Effect.as(
+          Effect.provide(
+            revokeToken(Redacted.make(token, { label: "github-token" }), { retries: false }),
+            http,
+          ),
+          JR.Did(),
+        ),
         () => Effect.succeed(JR.Unknown),
       ),
   };

@@ -95,22 +95,33 @@ export interface Slots {
   readonly release: (attempt: number, acceptedAt: number) => Effect.Effect<Answer>;
 }
 
+/** GitHub, each call made with `token`, its stretch's, from custody (`C.Stretch`). */
 export interface GitHub {
   /** GitHub's record of the PR. */
-  readonly readPr: (request: J.Request) => Effect.Effect<Answer<J.Pr>>;
+  readonly readPr: (request: J.Request, token: string) => Effect.Effect<Answer<J.Pr>>;
   /** Moves the branch under the intent; did not: GitHub refused. Unknown: it may still land. */
-  readonly updateBranch: (intent: R.Intent) => Effect.Effect<Answer<undefined, undefined>>;
+  readonly updateBranch: (
+    intent: R.Intent,
+    token: string,
+  ) => Effect.Effect<Answer<undefined, undefined>>;
   /** The ref's commit. */
-  readonly branchSha: (ref: string) => Effect.Effect<Answer<string>>;
+  readonly branchSha: (ref: string, token: string) => Effect.Effect<Answer<string>>;
 }
 
 /**
- * The tokens a run's windows need, minted as its container starts, and revoked as custody owes:
- * GitHub's installation tokens, each scoped to the job's repository, a read's or a write's.
+ * A token minted. `refused`: one the runner will not use (GitHub granted other than was asked,
+ * or gave no expiry of its form), which custody owes a revoke all the same.
+ */
+export type Minted = Custody.Token & { readonly refused?: true };
+
+/**
+ * The tokens a run's windows and the record's stretches need, minted as each begins, and revoked
+ * as custody owes: GitHub's installation tokens, each scoped to the job's repository, with the
+ * permission `C.permissionsOf` gives its need.
  */
 export interface Credentials {
-  /** Mints one token for `credential`; did not: GitHub refused, and nothing was minted. */
-  readonly mint: (credential: C.Credential) => Effect.Effect<Answer<Custody.Token, undefined>>;
+  /** Mints one token for `need`; did not: GitHub refused, and nothing was minted. */
+  readonly mint: (need: C.Need) => Effect.Effect<Answer<Minted, undefined>>;
   /** Revokes a token; did: GitHub no longer takes it, revoked now or before. */
   readonly revoke: (token: string) => Effect.Effect<Answer>;
 }
@@ -279,9 +290,9 @@ const inCustody = <B extends Mailbox.Body>(
         yield* Effect.forkDetach(
           Effect.flatMap(Fiber.join(minting), (a) =>
             a._tag === "Did"
-              ? commit(() =>
+              ? commit((now) =>
                   Effect.flatMap(ledgerOf(storage), (l) =>
-                    storage.putCustody(C.orphaned(l, { [credential]: a.value })),
+                    storage.putCustody(C.owe(l, tokenOf(a.value), now)),
                   ),
                 )
               : Effect.void,
@@ -295,6 +306,15 @@ const inCustody = <B extends Mailbox.Body>(
         return false;
       }
       const token = answer.value.value;
+      if (token.refused === true) {
+        yield* commit((now) =>
+          Effect.flatMap(ledgerOf(storage), (l) =>
+            storage.putCustody(C.owe(l, tokenOf(token), now)),
+          ),
+        );
+        yield* giveUp;
+        return false;
+      }
       const kept = yield* commit((now) =>
         Effect.gen(function* () {
           const job = yield* storage.job;
@@ -328,6 +348,84 @@ const inCustody = <B extends Mailbox.Body>(
     );
   });
 
+/** A minted token as custody keeps it: its text and expiry alone. */
+const tokenOf = (m: Minted): Custody.Token => ({ token: m.token, expiresAt: m.expiresAt });
+
+/**
+ * The token of the record's `stretch` for command `c`, while the record still owes `c` in that
+ * stretch: the one custody holds while good, else one minted and written to custody before it is
+ * used. One held that is no longer good is let go of, owed a revoke, in the same write. No token,
+ * and no call, once the record no longer owes `c` in the stretch, before the mint or after it. A
+ * token minted and not used (answered past `PORT_MS`, refused, not good, or no longer owed) is owed
+ * a revoke at once; the call answers `Unknown` and is not made.
+ */
+const stretchToken = <B extends Mailbox.Body>(
+  ports: Ports<B>,
+  storage: Storage,
+  commit: O.Commit,
+  c: R.Command & { readonly attempt: number },
+  stretch: C.Stretch,
+): Effect.Effect<Answer<string, undefined>> =>
+  Effect.gen(function* () {
+    const attempt = c.attempt;
+    /** Whether the record still owes `c` at `now`, in the stretch. */
+    const owes = (job: R.Job | undefined, now: number) =>
+      job !== undefined &&
+      job.attempt === attempt &&
+      R.current(job, c, now) &&
+      C.stretchesOf(job).includes(stretch);
+    const held = yield* commit((now) =>
+      Effect.gen(function* () {
+        if (!owes(yield* storage.job, now)) return null;
+        const l = yield* ledgerOf(storage);
+        const t = C.heldOf(l, attempt, stretch);
+        if (t !== undefined && C.good(t, now)) return t.token;
+        if (t !== undefined) yield* storage.putCustody(C.letGo(l, attempt, stretch, now));
+        return undefined;
+      }),
+    );
+    if (held === null) return Unknown;
+    if (held !== undefined) return Did(held);
+    const owed = (m: Minted) =>
+      commit((now) =>
+        Effect.flatMap(ledgerOf(storage), (l) => storage.putCustody(C.owe(l, tokenOf(m), now))),
+      );
+    const minting = yield* Effect.forkDetach(ports.credentials.mint(stretch));
+    const answer = yield* Effect.timeoutOption(Fiber.join(minting), PORT_MS);
+    if (answer._tag === "None") {
+      yield* Effect.forkDetach(
+        Effect.flatMap(Fiber.join(minting), (a) =>
+          a._tag === "Did" ? owed(a.value) : Effect.void,
+        ),
+      );
+      return Unknown;
+    }
+    if (answer.value._tag !== "Did") return Unknown;
+    const minted = answer.value.value;
+    if (minted.refused === true) {
+      yield* owed(minted);
+      return Unknown;
+    }
+    return yield* commit((now) =>
+      Effect.gen(function* () {
+        const l = yield* ledgerOf(storage);
+        const token = tokenOf(minted);
+        if (!owes(yield* storage.job, now) || !C.good(token, now)) {
+          yield* storage.putCustody(C.owe(l, token, now));
+          return Unknown;
+        }
+        // Another call held one meanwhile: that one is used, this one owed.
+        const other = C.heldOf(l, attempt, stretch);
+        if (other !== undefined && C.good(other, now)) {
+          yield* storage.putCustody(C.owe(l, token, now));
+          return Did(other.token);
+        }
+        yield* storage.putCustody(C.hold(l, attempt, stretch, token, now));
+        return Did(minted.token);
+      }),
+    );
+  });
+
 /** How many times one revoke reads the ledger again for tokens owed since it last read it. */
 const REVOKE_ROUNDS = 4;
 
@@ -341,7 +439,7 @@ const revokeOwed = <B extends Mailbox.Body>(ports: Ports<B>, storage: Storage, c
     for (let round = 0; round < REVOKE_ROUNDS; round++) {
       const owed = yield* commit((now) =>
         Effect.gen(function* () {
-          const l = C.ended(yield* ledgerOf(storage), C.live(yield* storage.job, now), now);
+          const l = C.ended(yield* ledgerOf(storage), C.liveOf(yield* storage.job, now), now);
           const owed = C.owed(l, now);
           // While it owes, this command reads the ledger again; once it finds none, a token owed
           // after owes another (`keep`).
@@ -377,7 +475,7 @@ const keep = (storage: Storage, now: number) =>
     const l = yield* storage.custody;
     if (l === undefined || l.owing) return;
     const job = yield* storage.job;
-    if (!C.owes(l, C.live(job, now), now)) return;
+    if (!C.owes(l, C.liveOf(job, now), now)) return;
     yield* storage.owe([{ _tag: "Revoke", attempt: job?.attempt ?? 0 }], now);
     yield* storage.putCustody({ ...l, owing: true });
   });
@@ -449,12 +547,19 @@ export const world = <B extends Mailbox.Body>(ports: Ports<B>, storage: Storage)
           return yield* heard(c, yield* asked(ports.slots.release(attempt, c.acceptedAt)), {
             did: none,
           });
-        case "ReadPr":
-          // GitHub not answering is the machine's own event: the start is refused for now.
-          return yield* heard(c, yield* asked(ports.github.readPr((yield* job).request)), {
+        case "ReadPr": {
+          // GitHub not answering is the machine's own event: the start is refused for now. No
+          // token for the read is GitHub not answering too.
+          const token = yield* stretchToken(ports, storage, commit, c, "pr");
+          const read =
+            token._tag === "Did"
+              ? yield* asked(ports.github.readPr((yield* job).request, token.value))
+              : Unknown;
+          return yield* heard(c, read, {
             did: (pr) => ({ _tag: "PrRead", attempt, pr }),
             unknown: () => ({ _tag: "GitHubUnavailable", attempt }),
           });
+        }
         case "StartContainer": {
           const record = yield* job;
           // A preparing Publisher with no spec to be given (a stack layer's rebase) is never
@@ -496,15 +601,27 @@ export const world = <B extends Mailbox.Body>(ports: Ports<B>, storage: Storage)
               }),
             },
           );
-        case "UpdateBranch":
-          return yield* heard(c, yield* asked(ports.github.updateBranch(c.intent)), {
+        case "UpdateBranch": {
+          const token = yield* stretchToken(ports, storage, commit, c, "move");
+          const moved =
+            token._tag === "Did"
+              ? yield* asked(ports.github.updateBranch(c.intent, token.value))
+              : Unknown;
+          return yield* heard(c, moved, {
             did: () => ({ _tag: "BranchUpdated", attempt, update: c.update }),
             didNot: () => ({ _tag: "BranchUpdateFailed", attempt, update: c.update }),
           });
-        case "ReadBranch":
-          return yield* heard(c, yield* asked(ports.github.branchSha(c.ref)), {
+        }
+        case "ReadBranch": {
+          const token = yield* stretchToken(ports, storage, commit, c, "branch");
+          const read =
+            token._tag === "Did"
+              ? yield* asked(ports.github.branchSha(c.ref, token.value))
+              : Unknown;
+          return yield* heard(c, read, {
             did: (sha) => ({ _tag: "BranchRead", attempt, read: c.read, sha }),
           });
+        }
         case "Revoke":
           // The proxy's token is the object's own, taken nowhere else: let go first, whatever
           // GitHub answers of the rest.

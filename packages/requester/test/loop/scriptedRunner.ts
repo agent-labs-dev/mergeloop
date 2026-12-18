@@ -314,7 +314,12 @@ const through = (run: Run) => {
       // A stack rebased once sits on the trunk: a later rebase creates each layer as it is.
       const head = script.rebasesOnce && n > 1 ? h.request.expectedHead : `${pr.headRefName}-r${n}`;
       if (head !== h.request.expectedHead) {
-        s.made.set(head, { parents: [h.request.trunkSha], message: "rebased" });
+        // A merge keeps the layer's head as its first parent; a replay sits on what it went onto.
+        const parents =
+          h.request.update === "merge"
+            ? [h.request.expectedHead, h.request.trunkSha]
+            : [h.request.trunkSha];
+        s.made.set(head, { parents, message: "rebased" });
         script.publishedFrom.set(head, pr.headRefOid);
       }
       return owe(k, at, { _tag: "Output", output: head }, null);

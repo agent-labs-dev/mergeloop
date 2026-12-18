@@ -115,9 +115,20 @@ describe("a stack through the queue's loop, the adapter and the stack's run", ()
       Effect.gen(function* () {
         yield* wake;
         yield* until(run, 30);
-        // The bottom's replay, its merge, and the layer above, which may not merge over a replay.
-        expect(runnerOf(run).began()).toBe(3);
-        expect(github(run).moves).toHaveLength(1);
+        // Each layer's replay, then its merge: the bottom came as a merge, so the layer above may
+        // merge too, and a merge moves its branch without force.
+        expect(runnerOf(run).began()).toBe(4);
+        expect(run.gh.state.made.get("pr-1-r1")?.parents).toEqual(["pr-1-v0", "trunk-0"]);
+        expect(run.gh.state.made.get("pr-2-r1")?.parents).toEqual(["pr-2-v0", "pr-1-r1"]);
+        expect(github(run)).toEqual({
+          moves: [
+            [
+              ["pr-1", "pr-1-r1", false],
+              ["pr-2", "pr-2-r1", false],
+            ],
+          ],
+          refs: [],
+        });
         expect(run.merged()).toEqual([1, 2]);
       }),
       run.layer,

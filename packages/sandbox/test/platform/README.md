@@ -57,18 +57,36 @@ From the design note's platform facts and the live containers spike:
   recorded as the runner records a denial.
 - **A container that is stopped is gone,** its disk with it: stop and destroy remove it.
 
+## The images it runs (`images.ts`)
+
+- **The JobBox as built,** its program bundled in by the images' `bundle.ts`, and the same with the
+  stub copied over that program, for the tests that read the stub's report (`docker`, `s15a`).
+- **For a run of the real programs (`s15b`),** test-only layers that copy and remove, with no
+  network: the JobBox with a scripted fake `claude` in place of Claude Code and a fixture repository
+  inside the box as the spec's clone URL; the Publisher with its own program, bundled the same way,
+  in place of its stub. Done's files are then checked by the job program's own check.
+
 ## What the stand-in does not close, and what the platform does there
 
 - **The gateway of a box's own network** (the Docker machine's address on it) answers a box that
   reaches for it: any service listening on every address of the Docker machine is reachable there.
   On the platform, a container's only way out is the platform's interception; there is no gateway.
 - **IPv6 link-local** addresses on a box's own network reach only the relay there.
+- **The run of the real programs (`s15b`) has its spec overridden.** The test's fields go over the
+  runner's JobBox spec: the clone URL is a repository inside the box, so the values the runner
+  derives for it, the fetch through the gate, the GitHub token and its window are not exercised.
+  The platform runs the spec as the runner makes it.
+- **The Publisher's preparing run answers `Conflict` without rebasing.** Its program decides from
+  the spec alone; the rebase that would find the conflict is not run, and the conflict the JobBox
+  resolves is the fixture's. On the platform the Publisher rebases the PR on its base.
 
 ## What it cannot imitate
 
 - **HTTPS interception.** The platform terminates a box's HTTPS with its own CA. The relay carries
   plain HTTP only, which is all the mailbox, the proxy and the parts use. External hosts (GitHub,
   registries) are not reachable here at all: the Worker has no upstream for them yet.
+  So the run's repository is a bundle inside the box, never fetched through the gate, and the
+  Publisher publishes nothing.
 - **The platform's scheduling and limits:** cold starts, the instance's real CPU and memory, its
   disk size, the inactivity timeout (ignored here), eviction of the container itself.
 - **The platform's own isolation.** Docker on a laptop under emulation is not the platform's VM.

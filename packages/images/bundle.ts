@@ -20,22 +20,21 @@ export const PROGRAMS: ReadonlyArray<{ readonly entry: string; readonly file: st
   { entry: "../job/src/main.ts", file: "jobbox/program/mergeloop-job.mjs" },
 ];
 
+/** Builds the program at `entry` into one executable file at `file`, each an absolute path. */
+export const bundleOne = async (entry: string, file: string): Promise<void> => {
+  await build({
+    input: entry,
+    cwd: ROOT,
+    platform: "node",
+    logLevel: "warn",
+    output: { file, format: "esm", codeSplitting: false },
+  });
+  chmodSync(file, 0o755);
+};
+
 /** Builds every program; the files it wrote. */
 export const bundle = async (): Promise<ReadonlyArray<string>> => {
-  for (const p of PROGRAMS) {
-    await build({
-      input: at(p.entry),
-      cwd: ROOT,
-      platform: "node",
-      logLevel: "warn",
-      output: {
-        file: at(p.file),
-        format: "esm",
-        codeSplitting: false,
-      },
-    });
-    chmodSync(at(p.file), 0o755);
-  }
+  for (const p of PROGRAMS) await bundleOne(at(p.entry), at(p.file));
   return PROGRAMS.map((p) => at(p.file));
 };
 

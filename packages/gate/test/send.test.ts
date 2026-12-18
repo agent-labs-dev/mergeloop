@@ -122,7 +122,7 @@ const harness = (
       if (x.answer !== undefined) answer = x.answer;
     },
     end: async () => {
-      apply({ _tag: "End" });
+      apply({ _tag: "End", now: 0 });
     },
   };
 };

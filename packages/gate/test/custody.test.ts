@@ -51,6 +51,12 @@ const FETCHED = decide(
 );
 
 const READ = { token: "fake-read", expiresAt: HOUR };
+
+/** `t` as custody owes it once closed at `now`: for `OWED_FOR_MS` at the least. */
+const owedAt = (t: Custody.Token, now: number): Custody.Token => ({
+  ...t,
+  expiresAt: Math.max(t.expiresAt, now + Custody.OWED_FOR_MS),
+});
 const WRITE = { token: "fake-write", expiresAt: HOUR };
 const job = () => Custody.start(props(), 0, 1e12, { read: READ });
 
@@ -148,7 +154,7 @@ describe("a window's end", () => {
   it("by its time, at the runner's tick at that instant, closes its credential and owes the revoke", () => {
     const s = Custody.step(job(), { _tag: "Tick", now: Windows.FETCH_WINDOW_MS }).state;
     expect(s.creds.read).toEqual({ _tag: "Closed" });
-    expect(s.owed).toEqual([READ]);
+    expect(s.owed).toEqual([owedAt(READ, Windows.FETCH_WINDOW_MS)]);
   });
 
   it("by its phase's deadline, closes a read window and a write window still waiting together", () => {
@@ -159,7 +165,7 @@ describe("a window's end", () => {
     const s = request(s0, BLOB, 100);
     expect(s.answer).toEqual({ _tag: "Refused" });
     expect(s.state.creds).toEqual({ read: { _tag: "Closed" }, write: { _tag: "Closed" } });
-    expect(s.state.owed).toEqual([READ, WRITE]);
+    expect(s.state.owed).toEqual([owedAt(READ, 100), owedAt(WRITE, 100)]);
   });
 
   it("by its phase's deadline, closes a Publisher's read and write together", () => {
@@ -176,20 +182,22 @@ describe("a window's end", () => {
     });
     const s = request(s0, BLOB, 100);
     expect(s.answer).toEqual({ _tag: "Refused" });
-    expect(s.state.owed).toEqual([READ, WRITE]);
+    // The read closed at its fetched, the write at the deadline.
+    expect(s.state.owed).toEqual([owedAt(READ, 0), owedAt(WRITE, 100)]);
   });
 
   it("when the job ends, closes every credential once", () => {
     const s = Custody.step(Custody.start(pub("publishing"), 0, 100, { read: READ, write: WRITE }), {
       _tag: "End",
+      now: 0,
     }).state;
     expect(s.creds).toEqual({ read: { _tag: "Closed" }, write: { _tag: "Closed" } });
     expect(s.owed).toEqual([READ, WRITE]);
-    expect(Custody.step(s, { _tag: "End" }).state.owed).toEqual([READ, WRITE]);
+    expect(Custody.step(s, { _tag: "End", now: 0 }).state.owed).toEqual([READ, WRITE]);
   });
 
   it("leaves its token owed until revoked, closed still after", () => {
-    let s = Custody.step(job(), { _tag: "End" }).state;
+    let s = Custody.step(job(), { _tag: "End", now: 0 }).state;
     expect(Custody.owed(s, 0)).toEqual(["fake-read"]);
     s = Custody.step(s, { _tag: "Revoked", token: "fake-read" }).state;
     expect(Custody.owed(s, 0)).toEqual([]);
@@ -199,15 +207,17 @@ describe("a window's end", () => {
 
   it("clears, on one token's revoke, that token alone: another owed stays owed", () => {
     let s = Custody.start(pub("publishing"), 0, 100, { read: READ, write: WRITE });
-    s = Custody.step(s, { _tag: "End" }).state;
+    s = Custody.step(s, { _tag: "End", now: 0 }).state;
     s = Custody.step(s, { _tag: "Revoked", token: "fake-read" }).state;
     expect(Custody.owed(s, 0)).toEqual(["fake-write"]);
   });
 
-  it("owes no revoke for a token past its expiry, and a tick drops it", () => {
-    const s = Custody.step(job(), { _tag: "End" }).state;
-    expect(Custody.owed(s, HOUR)).toEqual([]);
-    expect(Custody.step(s, { _tag: "Tick", now: HOUR }).state.owed).toEqual([]);
+  it("owes a token's revoke for an hour from its close, past its expiry by this clock; a tick then drops it", () => {
+    const s = Custody.step(job(), { _tag: "End", now: 10 }).state;
+    expect(Custody.owed(s, HOUR)).toEqual(["fake-read"]);
+    expect(Custody.step(s, { _tag: "Tick", now: HOUR }).state.owed).toHaveLength(1);
+    expect(Custody.owed(s, HOUR + 10)).toEqual([]);
+    expect(Custody.step(s, { _tag: "Tick", now: HOUR + 10 }).state.owed).toEqual([]);
   });
 
   it("owes nothing for a token whose window is open: a tick revokes nothing held", () => {
@@ -245,7 +255,7 @@ describe("any order of events", () => {
                   ? { _tag: "Tick", now }
                   : r < 0.9
                     ? { _tag: "Revoked", token: "fake-read" }
-                    : { _tag: "End" };
+                    : { _tag: "End", now };
         const was = s.creds.read?._tag;
         const out = Custody.step(s, event);
         if (out.answer._tag === "Inject")

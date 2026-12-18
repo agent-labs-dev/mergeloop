@@ -194,7 +194,7 @@ describe("a token custody learns of outside a live run", () => {
                   ? commit(() =>
                       Effect.flatMap(h.storage.custody, (l) =>
                         h.storage.putCustody(
-                          C.orphaned(l ?? C.EMPTY, { read: fake("fake-late", 0) }),
+                          C.orphaned(l ?? C.EMPTY, { read: fake("fake-late", 0) }, 0),
                         ),
                       ),
                     )
@@ -288,8 +288,8 @@ describe("a start given up", () => {
   );
 });
 
-describe("a token past its expiry", () => {
-  it.effect("is owed no revoke: GitHub no longer takes it", () =>
+describe("a token past its expiry by this clock", () => {
+  it.effect("is owed a revoke all the same, from when it was owed: this clock is no proof", () =>
     Effect.gen(function* () {
       const h = harness();
       const runner = yield* JR.make(h.storage, h.alarm, h.ports);
@@ -298,7 +298,7 @@ describe("a token past its expiry", () => {
       yield* h.storage.transaction(
         Effect.flatMap(h.storage.custody, (l) =>
           h.storage.putCustody(
-            C.orphaned(l ?? C.EMPTY, { read: { token: "fake-old", expiresAt: 1_000 } }),
+            C.orphaned(l ?? C.EMPTY, { read: { token: "fake-old", expiresAt: 1_000 } }, 0),
           ),
         ),
       );
@@ -308,7 +308,7 @@ describe("a token past its expiry", () => {
         job,
         commitOf(h.storage),
       );
-      expect(h.revoked).not.toContain("fake-old");
+      expect(h.revoked).toContain("fake-old");
       expect((yield* h.storage.custody)?.loose).toEqual([]);
     }),
   );
@@ -374,4 +374,22 @@ describe("the job's revoke", () => {
       refuse = false;
     }),
   );
+});
+
+describe("a start's tokens given up", () => {
+  it("are owed a revoke for an hour from when given up, though this clock passes their expiry", () => {
+    const of = { attempt: 1, run: 1 };
+    const token = { token: "fake-pending", expiresAt: 60 * 60_000 };
+    const pending = C.minted(C.EMPTY, of, "read", token);
+    const at = 30 * 60_000;
+    const past = token.expiresAt + 60_000;
+    // Given up as the start is abandoned, or as the record leaves the run.
+    for (const l of [C.abandoned(pending, of, at), C.ended(pending, C.liveOf(undefined, at), at)])
+      expect(C.owed(C.ended(l, C.liveOf(undefined, past), past), past)).toEqual(["fake-pending"]);
+    // An hour on from when it was given up, it is owed no more.
+    const later = at + C.TOKEN_LIFE_MS;
+    expect(
+      C.owed(C.ended(C.abandoned(pending, of, at), C.liveOf(undefined, later), later), later),
+    ).toEqual([]);
+  });
 });

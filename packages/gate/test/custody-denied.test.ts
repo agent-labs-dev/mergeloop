@@ -29,7 +29,10 @@ describe("a denied request's custody answer", () => {
         spent,
       });
       expect(out.state.creds.read).toEqual({ _tag: "Closed" });
-      expect(out.state.owed).toEqual([token]);
+      // Owed for the hour from its close at the least, whatever its expiry.
+      expect(out.state.owed).toEqual([
+        { ...token, expiresAt: Math.max(token.expiresAt, 1 + Custody.OWED_FOR_MS) },
+      ]);
       expect(out.answer).toEqual({ _tag: "Refused" });
     });
   }

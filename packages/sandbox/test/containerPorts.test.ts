@@ -795,6 +795,69 @@ describe("the port's own exclusion", () => {
   );
 });
 
+describe("the port's own exclusion, beside a start in flight", () => {
+  it.live(
+    "waits while a start that will not yield is in flight, given up on at its bound; runs once it ends",
+    () =>
+      Effect.gen(function* () {
+        const w = world();
+        w.jobbox.stubborn = true;
+        w.jobbox.holds.start = yield* holdOf();
+        const hold = w.jobbox.holds.start;
+        expect((yield* Effect.timeoutOption(w.port.start(startOf("jobbox")), 20))._tag).toBe(
+          "None",
+        );
+        let ran = false;
+        const mark = Effect.sync(() => {
+          ran = true;
+        });
+        // The wake's bound fires while it waits: it never runs beside the flight.
+        expect((yield* Effect.timeoutOption(w.port.exclusive(mark), 20))._tag).toBe("None");
+        expect(ran).toBe(false);
+        const waiting = yield* Effect.forkChild(w.port.exclusive(mark));
+        yield* Effect.sleep(10);
+        expect(ran).toBe(false);
+        yield* Deferred.succeed(hold.go, undefined);
+        yield* Fiber.join(waiting);
+        expect(ran).toBe(true);
+        expect(w.jobbox.starting).toBe(0);
+      }),
+  );
+});
+
+describe("every container tried, whatever the one before it did", () => {
+  it.effect("a stop whose first signal dies still signals the other; unknown", () =>
+    Effect.gen(function* () {
+      const w = world();
+      w.boxes.jobbox.c = { image: "jobbox", label: "1/1" };
+      w.boxes.publisher.c = { image: "publisher", label: "1/1" };
+      const real = w.deps.handles.jobbox;
+      const port = CP.make({
+        ...w.deps,
+        handles: { ...w.deps.handles, jobbox: { ...real, signal: () => Effect.die("boom") } },
+      });
+      expect(yield* port.stop(1, 1)).toEqual(JR.Unknown);
+      expect(w.log).toEqual(["publisher signal 15"]);
+    }),
+  );
+
+  it.effect("a start whose first leftover's destroy dies still destroys the other; unknown", () =>
+    Effect.gen(function* () {
+      const w = world(record("Running", 2, 1));
+      w.boxes.jobbox.c = { image: "jobbox", label: "1/1" };
+      w.boxes.publisher.c = { image: "publisher", label: "1/1" };
+      const real = w.deps.handles.jobbox;
+      const port = CP.make({
+        ...w.deps,
+        handles: { ...w.deps.handles, jobbox: { ...real, destroy: Effect.die("boom") } },
+      });
+      expect(yield* port.start(startOf("jobbox", 2, 1))).toEqual(JR.Unknown);
+      expect(w.log).toEqual(["publisher destroy"]);
+      expect(w.boxes.publisher.c).toBe(null);
+    }),
+  );
+});
+
 describe("a start in flight", () => {
   /** The caller's bound, as the runner's. */
   const BOUND = 20;

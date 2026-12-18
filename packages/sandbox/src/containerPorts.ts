@@ -51,6 +51,7 @@
 //   that try: what the runner may hear of it later. Nothing the port answers is read from it.
 // Every other failure is `Unknown`: the runner asks again.
 import { Register } from "@mergeloop/gate";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Semaphore from "effect/Semaphore";
@@ -149,7 +150,10 @@ export interface Deps {
 
 /** The port, and what runs one at a time with its starts. */
 export interface Port extends JR.Containers {
-  /** `effect` run as a start is: never beside one. */
+  /**
+   * `effect` run as a start is: never beside one, nor beside a platform start still in flight
+   * whose caller gave up on it. Waiting for that is interruptible, so a caller's bound still ends it.
+   */
   readonly exclusive: <A, E>(effect: Effect.Effect<A, E>) => Effect.Effect<A, E>;
 }
 
@@ -204,8 +208,15 @@ export const make = (deps: Deps): Port => {
   const row = Effect.map(deps.row.get, (r) => r ?? {});
   /** One start at a time. */
   const starting = Semaphore.makeUnsafe(1);
-  /** The platform's start in flight, if any: the port's own, until it ends. */
-  let inFlight: object | undefined;
+  /** The platform's start in flight, if any: the port's own, until it ends, then `ended` done. */
+  let inFlight: { readonly ended: Deferred.Deferred<void> } | undefined;
+  /** Until no platform start is in flight; interruptible. */
+  const noneInFlight = Effect.whileLoop({
+    while: () => inFlight !== undefined,
+    body: () =>
+      Effect.suspend(() => (inFlight === undefined ? Effect.void : Deferred.await(inFlight.ended))),
+    step: () => {},
+  });
 
   /** The containers: each the images whose handles view it. */
   const boxes: ReadonlyArray<ReadonlyArray<R.Container>> = (() => {
@@ -265,7 +276,8 @@ export const make = (deps: Deps): Port => {
       );
       if (written._tag === "Failure" && everyUnwritten) {
         // No one could track a container left: every one goes.
-        yield* Effect.forEach(boxes, (b) => Effect.ignore(destroyBox(b)), { discard: true });
+        // Each container's destroy tried, whatever the one before it did.
+        yield* Effect.forEach(boxes, (b) => Effect.exit(destroyBox(b)), { discard: true });
         return JR.Unknown as JR.Answer<undefined, undefined>;
       }
       let failed = written._tag === "Failure";
@@ -298,7 +310,21 @@ export const make = (deps: Deps): Port => {
     });
 
   return {
-    exclusive: (effect) => starting.withPermits(1)(effect),
+    // Begun only with no platform start in flight, and none begun beside it.
+    exclusive: <A, E>(effect: Effect.Effect<A, E>) =>
+      Effect.gen(function* () {
+        for (;;) {
+          yield* noneInFlight;
+          const ran = yield* starting.withPermits(1)(
+            Effect.suspend(() =>
+              inFlight === undefined
+                ? Effect.map(effect, (a) => ({ a }))
+                : Effect.succeed(undefined),
+            ),
+          );
+          if (ran !== undefined) return ran.a;
+        }
+      }),
     start: (c) =>
       known(
         starting.withPermits(1)(
@@ -320,17 +346,24 @@ export const make = (deps: Deps): Port => {
               return JR.Did();
             }
             // Anything else running is no run the record is on: destroyed, and tried again.
+            // Every container tried, whatever the one before it did.
             let left = false;
             for (const box of boxes) {
-              const seen = yield* read(box);
-              if (seen._tag === "None") continue;
-              left = true;
-              // Read again just before: the record still on this run, the container not this run's.
-              if (!current(yield* deps.job, c)) return JR.DidNot();
-              const again = yield* read(box);
-              // Defence in depth: nothing running now is nothing to destroy.
-              if (again._tag === "None" || isRun(again, c, c.container)) continue;
-              yield* destroyBox(box);
+              const tried = yield* Effect.exit(
+                Effect.gen(function* () {
+                  const seen = yield* read(box);
+                  if (seen._tag === "None") return "clear" as const;
+                  // Read again just before: the record still on this run, the container not its.
+                  if (!current(yield* deps.job, c)) return "moved" as const;
+                  const again = yield* read(box);
+                  // Defence in depth: nothing running now is nothing to destroy.
+                  if (again._tag === "None" || isRun(again, c, c.container)) return "left" as const;
+                  yield* destroyBox(box);
+                  return "left" as const;
+                }),
+              );
+              if (tried._tag === "Success" && tried.value === "moved") return JR.DidNot();
+              if (tried._tag === "Failure" || tried.value === "left") left = true;
             }
             if (left) return JR.Unknown;
             const tried = yield* deps.row.update((r) => {
@@ -371,7 +404,7 @@ export const make = (deps: Deps): Port => {
             // by any exit, even one before its first turn. A caller that gives up interrupts it.
             const started = yield* Effect.uninterruptibleMask((restore) =>
               Effect.gen(function* () {
-                const token = {};
+                const token = { ended: Deferred.makeUnsafe<void>() };
                 inFlight = token;
                 const flight = yield* Effect.forkDetach(
                   Effect.uninterruptibleMask((inner) =>
@@ -387,6 +420,7 @@ export const make = (deps: Deps): Port => {
                 );
                 flight.addObserver(() => {
                   if (inFlight === token) inFlight = undefined;
+                  Deferred.doneUnsafe(token.ended, Effect.void);
                 });
                 return yield* restore(Fiber.join(flight)).pipe(
                   Effect.onInterrupt(() => Effect.sync(() => flight.interruptUnsafe())),
@@ -417,12 +451,19 @@ export const make = (deps: Deps): Port => {
     stop: (attempt, run) =>
       known(
         Effect.gen(function* () {
+          // Every container tried, whatever the one before it did.
+          let failed = false;
           for (const box of boxes) {
-            const seen = yield* read(box);
-            if (seen._tag === "Run" && isRun(seen, { attempt, run }))
-              yield* deps.handles[seen.image].signal(SIGTERM);
+            const tried = yield* Effect.exit(
+              Effect.gen(function* () {
+                const seen = yield* read(box);
+                if (seen._tag === "Run" && isRun(seen, { attempt, run }))
+                  yield* deps.handles[seen.image].signal(SIGTERM);
+              }),
+            );
+            if (tried._tag === "Failure") failed = true;
           }
-          return JR.Did();
+          return failed ? (JR.Unknown as JR.Answer<undefined, never>) : JR.Did();
         }),
       ),
     status: (attempt, run, inactivityTimeoutMs) =>

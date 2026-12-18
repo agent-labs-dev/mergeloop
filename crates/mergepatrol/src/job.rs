@@ -2211,7 +2211,12 @@ mod tests {
             .unwrap();
         assert_eq!(res.status(), 204);
         assert_eq!(received.await.unwrap().unwrap(), "http://orch/jobs/t");
-        let again = http.post(&url).body("http://orch/jobs/t").send().await.unwrap();
+        let again = http
+            .post(&url)
+            .body("http://orch/jobs/t")
+            .send()
+            .await
+            .unwrap();
         assert_eq!(again.status(), 204, "the same link is taken again");
         let other = http.post(&url).body("x").send().await.unwrap();
         assert_eq!(other.status(), 409, "another link is refused");

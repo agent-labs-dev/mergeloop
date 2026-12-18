@@ -24,8 +24,10 @@
 // - Prep: off, as the Rust with `MERGEPATROL_PREP=false`: the lane's own job rebases a PR and
 //   waits for its checks before it merges, so nothing passes unchecked. No deployment here turns
 //   it on.
-// - Flakes, Builders, Analytics: off. They gate nothing: the merge comment's flaky-job notes, the
-//   build lane's authors, the product's analytics.
+// - Flakes: the object's memory (`Given.flakes`), as the Rust kept it in its process: the failed
+//   jobs run again, their merge comment's notes, the heads GitHub refused to run them again on.
+// - Builders, Analytics: off. They gate nothing: the build lane's authors, the product's
+//   analytics.
 // - Sandbox: none yet. Every job's start is refused as not ported (`NotPorted`, `sandbox`): the
 //   PR leaves once, told MergeLoop cannot run a job in this deployment yet.
 // - QueueConfig: the Rust's, its `webhooks` as `webhooksOn` says.
@@ -45,6 +47,7 @@ import {
   Billing,
   Builders,
   Flakes,
+  FlakyJobs,
   NotPorted,
   Prep,
   QueueConfig,
@@ -178,6 +181,11 @@ export interface Given {
   readonly billing: BillingSetup;
   /** Where users reach the dashboard: the plan's hold comments link to it. */
   readonly publicUrl: string;
+  /**
+   * The failed jobs the queue ran again, and the heads GitHub refused to run them again on: the
+   * object's, for as long as it stays in memory.
+   */
+  readonly flakes: FlakyJobs.FlakesMemory;
   /** A dev stack's test's sandbox; by default none (`noSandbox`). */
   readonly sandbox?: Sandbox["Service"];
 }
@@ -281,7 +289,7 @@ export const queueEnv = (held: Held, given: Given) =>
         yield* billing(held, given),
         Analytics.off,
         Prep.off,
-        Flakes.off,
+        Layer.succeed(Flakes, FlakyJobs.flakesOn(given.flakes)),
         Builders.off,
         given.sandbox === undefined ? noSandbox : Layer.succeed(Sandbox, given.sandbox),
         QueueConfig.layer({ webhooks: given.webhooks }),

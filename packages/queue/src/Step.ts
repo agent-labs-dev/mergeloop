@@ -112,6 +112,8 @@ export class Pending {
     readonly prs: ReadonlyArray<PrNumber>;
     readonly write: Effect.Effect<void, GitHubRateLimited, GitHub>;
   }> = [];
+  /** What memory outside the store forgets or keeps once the step has committed, in order. */
+  private readonly committed: Array<Effect.Effect<void>> = [];
   /** The review gate's decision each PR's writes are of, by its key. */
   private current = new Map<PrNumber, string>();
   /** The PRs the step refused: nothing it held for after its commit is said of them. */
@@ -155,6 +157,11 @@ export class Pending {
     readonly key: string,
     readonly now: number,
   ) {}
+
+  /** Runs `e` once the step has committed, and never for a step that did not. */
+  whenCommitted(e: Effect.Effect<void>): void {
+    this.committed.push(e);
+  }
 
   // Reads, through what the step wrote.
 
@@ -476,6 +483,7 @@ export class Pending {
     this.spends.push(...other.spends);
     this.metas.push(...other.metas);
     this.marks.push(...other.marks);
+    this.committed.push(...other.committed);
     for (const w of other.writes) if (!same.has(w.pr)) this.writes.push(w);
     for (const a of other.after) {
       this.after = [...this.after.filter((b) => !b.prs.some((pr) => a.prs.includes(pr))), a];
@@ -641,6 +649,7 @@ export class Pending {
       self.stood = stood;
       // Nothing of it was written: the lane's wakeup stays due, and its next step reads the job again.
       if (!stood) return Option.none();
+      for (const e of self.committed) yield* e;
       for (const l of self.log) {
         if (l.kind === "event") yield* analytics.queueEvent(l.pr, l.event);
         else yield* analytics.queueExit(l.pr, l.outcome, l.reason);

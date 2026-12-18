@@ -1,3 +1,4 @@
+export * as FlakyJobs from "./Flakes.ts";
 export * as Loop from "./Loop.ts";
 export * as Outbox from "./Outbox.ts";
 export * as GettingReady from "./Prep.ts";

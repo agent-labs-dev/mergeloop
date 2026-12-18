@@ -37,8 +37,7 @@ export type Missing =
   | "fixes"
   | "reruns"
   | "billing"
-  | "job slots"
-  | "git cache"
+  | "a push that stops a running job"
   | "repo status"
   | "a runner's publish that asks the queue";
 

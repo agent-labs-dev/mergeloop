@@ -4,6 +4,12 @@
 import { describe } from "@effect/vitest";
 import { todo } from "../support/conformance.ts";
 
+// Not declared here: the Rust's tests of its in-process job slots and its local git cache. Each
+// job runs in its own container, under a lease the runner takes as it accepts the job, and reads
+// the PR's head then (`packages/sandbox`): `onlyTheSandboxTakesAJobSlot`,
+// `aJobWhosePrMovedWhileItWaitedForASlotNeverStarts` and `aPushToldDropsAJobWaitingForASlot` are
+// held there. `aMergedPrLeavesNoRefsInTheCache` has no local clone to hold refs.
+
 describe("loop_tests", () => {
   todo("aSuspectOfAFailedBatchIsRebased", "batches");
   todo("aMergeClosesTheIssuesThePrsCommitsClose", "batches");
@@ -28,23 +34,13 @@ describe("loop_tests", () => {
   todo("anUnresolvedThreadHoldsAnApprovedPrUntilItIsResolved", "reviews");
   todo("anAuthorPushDuringItsChecksWaitsForAReviewBeforeTheMerge", "reviews");
   todo("withTheReviewOffNothingWaitsForIt", "reviews");
-  todo("onlyTheSandboxTakesAJobSlot", "job slots");
   todo("aTickKeepsWhatTheStatusTellsBeforeAPrIsQueued", "repo status");
   todo("aBatchWhoseChecksNeverFinishCountsAsFailed", "batches");
   todo("aBatchWhoseRequiredCheckNeverReportsFailsOnceCiIsDone", "batches");
   todo("aBatchWhoseChecksStartAgainAsItsMergeIsAskedForWaitsForThem", "batches");
-  todo("aFailedJobRunsAgainOnceAndAFlakyOneMergesWithNoFix", "reruns");
-  todo("aMergeRetriedAfterALabelErrorKeepsTheFlakyJobsInItsComment", "reruns");
-  todo("aMergeRetriedAfterALaneSaveErrorKeepsTheFlakyJobsInItsComment", "reruns");
-  todo("aJobThatPassesAfterALostRunnerReportsAnInfrastructureFailure", "reruns");
-  todo("aJobThatFailsAgainReportsNoFlake", "reruns");
-  todo("aJobThatFailsAgainIsFixedAndTheFixRunsAgainOnItsOwnHead", "reruns");
-  todo("withNoFixesAFailedJobRunsAgainBeforeThePrIsEjected", "reruns");
-  todo("aRerunGithubRefusesGoesOnToTheFix", "reruns");
   todo("aFailedJobRunsAgainOffTheLaneBeforeAFix", "reruns");
   todo("withNoFixesLeftAFailedJobStillRunsAgainOffTheLane", "reruns");
   todo("aRerunGithubRefusedOffTheLaneIsNotAskedAgainOnThatHead", "reruns");
-  todo("aMergedPrLeavesNoRefsInTheCache", "git cache");
   todo("aPrSaysItJoinedTheQueueWhileItsReviewRuns", "reviews");
   todo("aBatchPrRunsItsChecksWithTheLabelsItsPrsCarry", "batches");
   todo("greenPrsAreTestedTogetherAndMergedWithoutARebase", "batches");
@@ -69,10 +65,11 @@ describe("loop_tests", () => {
   todo("prsIntoAnotherBranchAreTestedTogether", "batches");
   todo("whileAPrWaitsForChecksTheOtherLanesSyncButNotOneARestartCutShort", "batches");
   todo("aStackStartsEveryLayerReviewBeforeReportingTheFirstHold", "reviews");
-  todo("aJobWhosePrMovedWhileItWaitedForASlotNeverStarts", "job slots");
-  todo("aPushToldDropsAJobWaitingForASlot", "job slots");
-  todo("aPushToldStopsARunningJobAndFreesItsSlot", "job slots");
-  todo("aWebhookForAHeadGithubDoesNotShowLeavesTheJobRunning", "job slots");
-  todo("aTickThatSeesAPushedHeadStopsTheJobOnTheOldOne", "job slots");
-  todo("aWebhookBeforeGithubShowsThePushStopsTheJobOnALaterTick", "job slots");
+  todo("aPushToldStopsARunningJobAndFreesItsSlot", "a push that stops a running job");
+  todo("aWebhookForAHeadGithubDoesNotShowLeavesTheJobRunning", "a push that stops a running job");
+  todo("aTickThatSeesAPushedHeadStopsTheJobOnTheOldOne", "a push that stops a running job");
+  todo(
+    "aWebhookBeforeGithubShowsThePushStopsTheJobOnALaterTick",
+    "a push that stops a running job",
+  );
 });

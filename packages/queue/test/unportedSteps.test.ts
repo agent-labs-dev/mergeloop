@@ -20,50 +20,6 @@ const ticks = (run: Run, n: number) =>
     }
   });
 
-/** The steps not yet ported here, each with how a PR comes to it and what its comment says. */
-const STEPS: ReadonlyArray<[string, (s: State) => void, string]> = [
-  [
-    "Reruns",
-    (s) => {
-      s.checks.set("ci", "Failed");
-      s.actions = true;
-    },
-    "run a PR's failed jobs again",
-  ],
-];
-
-describe("a step not yet ported", () => {
-  for (const [step, setup, cannot] of STEPS) {
-    it.effect(`ejectsOnceAt${step}`, () => {
-      const run = Run.onTheLane(
-        new Fake((s) => {
-          s.addPr(1);
-          s.required = ["ci"];
-          setup(s);
-        }),
-      );
-      return against(
-        run,
-        Effect.gen(function* () {
-          yield* ticks(run, 5);
-          const said = `Ejected: MergeLoop cannot yet ${cannot}.`;
-          const kinds = yield* run.kinds(1);
-          expect(kinds.filter((k) => k === "ejected" || k === "enqueued")).toEqual([
-            "enqueued",
-            "ejected",
-          ]);
-          expect(kinds.at(-1)).toBe("ejected");
-          expect(yield* run.messages(1, "ejected")).toEqual([said]);
-          expect(run.commentsOn(1).at(-1)?.startsWith(said)).toBe(true);
-          expect(run.labels(1)).toEqual([FAILED]);
-          expect(run.rebase.rebases).toBeLessThanOrEqual(1);
-          expect(run.merged()).toEqual([]);
-        }),
-      );
-    });
-  }
-});
-
 // A deployment with no sandbox: a job's start is refused as not ported, once, and the unit leaves
 // saying so. A start the sandbox refuses for now (down, at capacity, a timeout) is transient: the
 // job runs again, as on any failure outside the PR, until `JOB_ERRORS_FOR` ejects it.

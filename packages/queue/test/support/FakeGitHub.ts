@@ -209,6 +209,8 @@ export class State {
   flaky = false;
   /** Why GitHub refuses to run failed jobs again, if it does. */
   rerunRefused: Option.Option<string> = Option.none();
+  /** GitHub takes a rerun's ask, and never starts it: the run stays one to run again. */
+  rerunNeverStarts = false;
   /** What ended the failed jobs: no step, as a lost runner does, or by default `test`. */
   lostRunner = false;
   /** The comments on the PRs, MergeLoop's status comments among them, by id. */
@@ -641,6 +643,7 @@ export class State {
   /** GitHub Actions runs the failed jobs of `run` again: a flaky one passes now. */
   rerun(run: number): Option.Option<string> {
     if (Option.isSome(this.rerunRefused)) return this.rerunRefused;
+    if (this.rerunNeverStarts) return Option.none();
     const sha = this.workflowRuns[run - 1];
     if (sha === undefined) throw new Error(`no workflow run ${run}`);
     if (this.reran.includes(sha)) throw new Error(`${sha} ran again twice`);

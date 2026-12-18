@@ -11,7 +11,6 @@
 
 import type { Price } from "@mergeloop/core";
 import type { Custody, Gate, Rows } from "@mergeloop/gate";
-import { BUNDLE_FILE } from "@mergeloop/protocol";
 import {
   type Admission,
   type Kept,
@@ -218,13 +217,6 @@ const asked = <D, N>(call: Effect.Effect<Answer<D, N>>): Effect.Effect<Answer<D,
 export class DeliveryUnreadable extends Data.TaggedError("DeliveryUnreadable")<{
   readonly part: string;
 }> {}
-
-const concat = (a: Uint8Array, b: Uint8Array) => {
-  const out = new Uint8Array(a.length + b.length);
-  out.set(a);
-  out.set(b, a.length);
-  return out;
-};
 
 export class Unanswered extends Data.TaggedError("Unanswered")<{ readonly command: string }> {}
 
@@ -626,20 +618,11 @@ export const make = <B extends Mailbox.Body = Mailbox.Body>(
         const done = box?.attempt === attempt ? Mailbox.storedAnswer(box, box) : undefined;
         let handed: D.Handed | null = null;
         if (box !== undefined && done?._tag === "Done") {
-          const files: Record<string, Uint8Array | true> = {};
-          for (const p of done.parts.toSorted((a, b) => a.seq - b.seq)) {
-            if (p.name === BUNDLE_FILE) {
-              files[p.name] = true;
-              continue;
-            }
-            const key = { attempt, run: box.run, name: p.name, seq: p.seq };
-            const bytes = yield* ports.parts.read(key);
-            if (bytes === undefined)
-              return yield* new DeliveryUnreadable({ part: Mailbox.partKey(key) });
-            const had = files[p.name];
-            files[p.name] = had instanceof Uint8Array ? concat(had, bytes) : bytes;
-          }
-          handed = ports.handed(job, files);
+          const keyOf = (p: Mailbox.Part) => ({ attempt, run: box.run, name: p.name, seq: p.seq });
+          const read = yield* D.filesOf(done.parts, (p) => ports.parts.read(keyOf(p)));
+          if (read._tag === "Unreadable")
+            return yield* new DeliveryUnreadable({ part: Mailbox.partKey(keyOf(read.part)) });
+          handed = ports.handed(job, read.files);
         }
         return D.deliveredOf(job, job.phase.result, handed, yield* meteredIn(job, attempt));
       });

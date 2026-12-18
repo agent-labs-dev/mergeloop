@@ -418,10 +418,13 @@ export const make = (deps: Deps) => {
             return "leave" as const;
           break;
         case "retitle": {
-          const branch = yield* deps.github.branchSha(repo, layerOf(job).headRefName);
+          const branch = yield* deps.github
+            .branchSha(repo, layerOf(job).headRefName)
+            .pipe(Effect.catchTag("GitHubNotFound", () => Effect.succeed(undefined)));
           const result =
             branch !== d.request.expectedHead
-              ? // The author pushed while the fix ran: their head is to be tested, their title kept.
+              ? // The author pushed while the fix ran, or the branch is gone: their head is to be
+                // tested, their title kept.
                 event({ kind: "HeadMoved" })
               : !validTitle(next.title)
                 ? event({

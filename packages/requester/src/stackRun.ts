@@ -31,7 +31,7 @@ import {
   Trailers,
 } from "@mergeloop/core";
 import type { GitData, GitHub } from "@mergeloop/github";
-import type { JobResult, SandboxJob } from "@mergeloop/queue";
+import { commitOnly, type JobResult, type SandboxJob } from "@mergeloop/queue";
 import { Front } from "@mergeloop/sandbox";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -457,11 +457,7 @@ export const make = (deps: StackDeps) => {
                 );
           // Counted as the run begins, where it asks the runner for a run: never for a result
           // decided at once, nor for a top layer's re-check, which is only its commit.
-          const commitOnly =
-            "task" in decided &&
-            decided.task.kind === "recheck" &&
-            decided.task.index === job.layers.length - 1;
-          if ("task" in decided && !commitOnly) yield* counted;
+          if ("task" in decided && !commitOnly(job)) yield* counted;
           yield* write(job.id, { ...fresh, version: 0 }, fresh);
         }
         yield* settle(job.id, job);

@@ -134,7 +134,20 @@ export type JobRunnerShape = Pick<
 
 export class JobRunnerObject extends Cloudflare.DurableObject<JobRunnerObject, JobRunnerShape>()(
   "JobRunner",
+  // Its calls' typed failures, so a caller across the object's boundary gets each as its class.
+  { errors: [JR.InvalidRequest, JR.DeliveryUnreadable, JR.Unanswered] },
 ) {}
+
+/** The Worker's own default fetch, the gate, as a binding handed `props` with each request. */
+export const gateOf =
+  (state: Pick<Cloudflare.DurableObjectState["Service"], "exports">) =>
+  (props: object) =>
+    Effect.suspend(() => {
+      const gate = state.exports.default;
+      return gate === undefined
+        ? Effect.fail(new Error("the Worker's default fetch is not exported"))
+        : gate({ props: { ...props } });
+    });
 
 /**
  * The object over its own rows and alarm, its ports each the one built for it (`runnerPorts.ts`)
@@ -147,17 +160,7 @@ export const implementation = <Rq>(bindings: Effect.Effect<RP.Bindings, never, R
       const bound = yield* bindings;
       const state = yield* Cloudflare.DurableObjectState;
       return Effect.gen(function* () {
-        const runner = yield* activate(
-          state,
-          RP.make(bound, (props) =>
-            Effect.suspend(() => {
-              const gate = state.exports.default;
-              return gate === undefined
-                ? Effect.fail(new Error("the Worker's default fetch is not exported"))
-                : gate({ props: { ...props } });
-            }),
-          ),
-        );
+        const runner = yield* activate(state, RP.make(bound, gateOf(state)));
         return {
           start: runner.start,
           cancel: runner.cancel,

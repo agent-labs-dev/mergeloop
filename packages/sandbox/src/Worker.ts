@@ -38,15 +38,21 @@ export const internet: Internet = (url, init) => {
     init.body === null || init.length === null
       ? init.body
       : init.body.pipeThrough(new fixed(init.length));
-  return globalThis.fetch(url, {
-    method: init.method,
-    headers: init.headers.map(([k, v]) => [k, v] as [string, string]),
-    body,
-    redirect: init.redirect,
-    signal: init.signal,
-    encodeResponseBody: "manual",
-    ...(body === null ? {} : { duplex: "half" }),
-  } as RequestInit);
+  try {
+    return globalThis.fetch(url, {
+      method: init.method,
+      headers: init.headers.map(([k, v]) => [k, v] as [string, string]),
+      body,
+      redirect: init.redirect,
+      signal: init.signal,
+      encodeResponseBody: "manual",
+      ...(body === null ? {} : { duplex: "half" }),
+    } as RequestInit);
+  } catch (e) {
+    // Piped, the request's body is no longer the gate's to cancel: this call's own is.
+    void body?.cancel().catch(() => {});
+    throw e;
+  }
 };
 
 /** The gate, over the runners and the internet; the model proxy's host refused. */

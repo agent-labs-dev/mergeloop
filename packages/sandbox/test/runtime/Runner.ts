@@ -125,6 +125,8 @@ export interface RunnerShape {
     method: string,
     url: string,
   ) => Effect.Effect<{ status: number; body: string }>;
+  /** The attempt of the record the object's ports read, through what they were built over. */
+  readonly portsSee: () => Effect.Effect<number | null>;
   readonly world: () => Effect.Effect<World>;
   readonly setWorld: (patch: Partial<World>) => Effect.Effect<World>;
   /**
@@ -403,7 +405,17 @@ export default class TestRunner extends Cloudflare.DurableObject<TestRunner>()(
           Effect.succeed({ _tag: "Output", output: parts.map((p) => p.sha256).join(",") }),
       };
 
-      const runner: Runner = yield* timed(JO.activate(state, ports));
+      // Built over the object's own, as the Worker's object builds its ports: what they read of the
+      // object's record is kept to ask.
+      let own: JO.Own | undefined;
+      const runner: Runner = yield* timed(
+        JO.activate(state, (o) =>
+          Effect.sync(() => {
+            own = o;
+            return ports;
+          }),
+        ),
+      );
 
       return {
         start: (request) => timed(Effect.orDie(runner.start(request))),
@@ -614,6 +626,8 @@ export default class TestRunner extends Cloudflare.DurableObject<TestRunner>()(
               : [],
           ),
 
+        portsSee: () =>
+          Effect.map(own?.job ?? Effect.succeed(undefined), (j) => j?.attempt ?? null),
         viaGate: (props, method, url) =>
           Effect.gen(function* () {
             const gate = yield* (

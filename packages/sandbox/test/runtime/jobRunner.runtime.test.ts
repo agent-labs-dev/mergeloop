@@ -574,3 +574,14 @@ test(
   }),
   { timeout: 120_000 },
 );
+
+test(
+  "the ports built over the object's own read the record it holds: none, then the job started",
+  Effect.gen(function* () {
+    const r = yield* runner("ports-see");
+    expect(yield* r.call("portsSee")).toBeNull();
+    yield* r.call("start", request());
+    expect(yield* r.call("portsSee")).toBe(1);
+  }),
+  { timeout: 120_000 },
+);

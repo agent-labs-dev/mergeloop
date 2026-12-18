@@ -1,11 +1,13 @@
 // The Sandbox Worker's default fetch and the runner object's ports as the Worker builds them, over
 // fakes: a request with no props, or props that name no run, gets the gate's bare 404 and reaches
-// no runner, through the Worker's own fetch; the model proxy's host answers one fixed refusal, its
-// request's body let go of; and the object's ports are each the one built for it, done's check
-// given by none of them.
+// no runner, through the Worker's own fetch, which hands the gate the request's own signal; the
+// model proxy's host answers one fixed refusal, its request's body let go of, behind the gate's
+// own refusals; the internet is asked as the gate means it; the object's gate binding carries each
+// intercept's props; and the object's ports are each the one built for it, over the job the object
+// holds, done's check given by none of them.
 import * as Cloudflare from "@alchemy.run/cloudflare";
 import { describe, expect, it } from "@effect/vitest";
-import type { App } from "@mergeloop/github";
+import type { App, Scope } from "@mergeloop/github";
 import { RuntimeContext } from "alchemy/RuntimeContext";
 import * as Effect from "effect/Effect";
 import type { HttpClient } from "effect/http";
@@ -13,10 +15,13 @@ import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import type * as GF from "../src/gateFetch.ts";
 import * as JR from "../src/JobRunner.ts";
-import type * as JO from "../src/JobRunnerObject.ts";
+import * as JO from "../src/JobRunnerObject.ts";
+import * as J from "../src/job.ts";
+import type * as R from "../src/runner.ts";
 import * as RP from "../src/runnerPorts.ts";
 import * as S from "../src/sender.ts";
 import * as Spec from "../src/spec.ts";
+import { PR, requestOf } from "../src/testing.ts";
 import * as W from "../src/Worker.ts";
 
 /** A runner that passes every grant, and dies at anything else. */
@@ -109,20 +114,179 @@ describe("the Worker's own fetch", () => {
         } as RequestInit),
       );
       expect([response.status, yield* Effect.promise(() => response.text())]).toEqual([
-        W.MODELS_REFUSED.status,
-        W.MODELS_REFUSED.body,
+        503,
+        "mergeloop: the model proxy is not served",
       ]);
       expect(log).toContain("runner fake-runner-key");
       expect(s.cancelled).toBe(true);
+      const head = yield* served(
+        gate,
+        { ...RUN, host: "models.mergeloop.internal" },
+        new Request("http://models.mergeloop.internal/anthropic/api/hello", { method: "HEAD" }),
+      );
+      expect(head.status).toBe(503);
+    }),
+  );
+
+  it.effect("refuses, by the gate, a route on the model proxy's host the gate does not allow", () =>
+    Effect.gen(function* () {
+      const gate = W.gateOf(namespace([]), () => Promise.reject(new Error("no internet here")));
+      const response = yield* served(
+        gate,
+        { ...RUN, host: "models.mergeloop.internal" },
+        new Request("http://models.mergeloop.internal/other"),
+      );
+      expect(response.status).toBe(403);
+    }),
+  );
+
+  it.effect("hands the gate the request's own signal", () =>
+    Effect.gen(function* () {
+      const hangUp = new AbortController();
+      let seen: AbortSignal | undefined;
+      const gate = (_props: unknown, request: Request) =>
+        Effect.sync(() => {
+          seen = request.signal;
+          return new Response(null, { status: 204 });
+        });
+      yield* served(
+        gate as never,
+        RUN,
+        new Request("http://job.mergeloop.internal/jobs/self/spec", { signal: hangUp.signal }),
+      );
+      expect(seen?.aborted).toBe(false);
+      hangUp.abort();
+      expect(seen?.aborted).toBe(true);
+    }),
+  );
+});
+
+describe("the internet, as the gate sends to it", () => {
+  /** `fetch` and the platform's fixed-length stream, faked for the test's turn. */
+  const faked = <A>(
+    body: (calls: Array<{ url: string; init: RequestInit }>, lengths: Array<number>) => A,
+    o: { throws?: boolean } = {},
+  ): A => {
+    const calls: Array<{ url: string; init: RequestInit }> = [];
+    const lengths: Array<number> = [];
+    const g = globalThis as unknown as Record<string, unknown>;
+    const was = { fetch: g.fetch, fixed: g.FixedLengthStream };
+    g.fetch = (url: string, init: RequestInit) => {
+      calls.push({ url, init });
+      if (o.throws) throw new Error("the platform refused at once");
+      return Promise.resolve(new Response("upstream"));
+    };
+    g.FixedLengthStream = class extends TransformStream {
+      constructor(n: number) {
+        super();
+        lengths.push(n);
+      }
+    };
+    try {
+      return body(calls, lengths);
+    } finally {
+      g.fetch = was.fetch;
+      g.FixedLengthStream = was.fixed;
+    }
+  };
+  const base = {
+    method: "POST",
+    headers: [["content-type", "application/json"]] as ReadonlyArray<readonly [string, string]>,
+    redirect: "manual" as const,
+    signal: new AbortController().signal,
+  };
+  const stream = (s: { cancelled: boolean }) =>
+    new ReadableStream<Uint8Array>({
+      cancel: () => {
+        s.cancelled = true;
+      },
+    });
+
+  it("sends a declared length as that length, its redirects not followed, its answer encoded", () =>
+    faked((calls, lengths) => {
+      const body = stream({ cancelled: false });
+      void W.internet("https://registry.npmjs.org/a", { ...base, body, length: 12 });
+      expect(lengths).toEqual([12]);
+      const init = calls[0]?.init as RequestInit & Record<string, unknown>;
+      expect(calls[0]?.url).toBe("https://registry.npmjs.org/a");
+      expect(init.method).toBe("POST");
+      expect(init.headers).toEqual([["content-type", "application/json"]]);
+      expect(init.redirect).toBe("manual");
+      expect(init.encodeResponseBody).toBe("manual");
+      expect(init.signal).toBe(base.signal);
+      expect(init.duplex).toBe("half");
+      expect(init.body).not.toBe(body);
+      expect(init.body).toBeInstanceOf(ReadableStream);
+    }));
+
+  it("sends a body of no declared length chunked, as it is; none, with no body", () =>
+    faked((calls, lengths) => {
+      const body = stream({ cancelled: false });
+      void W.internet("https://registry.npmjs.org/a", { ...base, body, length: null });
+      void W.internet("https://registry.npmjs.org/b", {
+        ...base,
+        method: "GET",
+        body: null,
+        length: null,
+      });
+      expect(lengths).toEqual([]);
+      expect(calls[0]?.init.body).toBe(body);
+      expect(calls[1]?.init.body).toBe(null);
+      expect("duplex" in (calls[1]?.init ?? {})).toBe(false);
+    }));
+
+  it("cancels the body it piped when the platform throws at once", async () => {
+    const s = { cancelled: false };
+    faked(
+      () => {
+        expect(() =>
+          W.internet("https://registry.npmjs.org/a", { ...base, body: stream(s), length: 4 }),
+        ).toThrow();
+      },
+      { throws: true },
+    );
+    await new Promise((r) => setTimeout(r, 5));
+    expect(s.cancelled).toBe(true);
+  });
+});
+
+describe("the object's gate binding", () => {
+  it.effect("carries each intercept's props to the Worker's own default fetch", () =>
+    Effect.gen(function* () {
+      const asked: Array<unknown> = [];
+      const state = {
+        exports: {
+          default: (o?: { props?: Record<string, unknown> }) =>
+            Effect.sync(() => {
+              asked.push(o?.props);
+              return {} as Cloudflare.Fetcher;
+            }),
+        },
+      } as never;
+      const props = { ...RUN, host: "job.mergeloop.internal" };
+      yield* Effect.provideService(JO.gateOf(state)(props), RuntimeContext, {} as never);
+      expect(asked).toEqual([props]);
     }),
   );
 });
 
 describe("the runner object's ports, as the Worker builds them", () => {
-  it.effect("are each the one built for it, with no check of done's given", () =>
+  /** A job the object holds: a rebase of the fixture PR, derived. */
+  const jobOf = (): R.Job => {
+    const request = requestOf("rebase");
+    const d = J.derive(request, PR);
+    if (d._tag !== "Job") throw new Error(d.reason);
+    return { request, digest: "d", attempt: 1, acceptedAt: 0, derived: d.job } as unknown as R.Job;
+  };
+
+  /** The ports over fakes, the object holding `job`; what each fake was asked. */
+  const built = (job: R.Job | undefined) =>
     Effect.gen(function* () {
       const asked: Array<string> = [];
-      const sent: Array<string> = [];
+      const sent: Array<readonly [string, unknown]> = [];
+      const acquires: Array<unknown> = [];
+      const mints: Array<readonly [number, Scope | undefined]> = [];
+      let key: string | undefined;
       const client = new Proxy(
         {},
         {
@@ -134,19 +298,40 @@ describe("the runner object's ports, as the Worker builds them", () => {
       );
       const bindings: RP.Bindings = {
         clients: { jobbox: client as never, publisher: client as never },
-        slots: { getByName: () => ({}) as never },
-        app: {} as App["Service"],
+        slots: {
+          getByName: () => ({
+            acquire: (req) =>
+              Effect.sync(() => {
+                acquires.push(req);
+                return { _tag: "Acquired" } as never;
+              }),
+            release: () => Effect.succeed(true),
+          }),
+        },
+        app: {
+          mint: (installationId: number, scope?: Scope) =>
+            Effect.sync(() => {
+              mints.push([installationId, scope]);
+              return Effect.fail(new Error("no token in this test"));
+            }).pipe(Effect.flatten),
+        } as unknown as App["Service"],
         http: {} as HttpClient.HttpClient,
         queue: {
-          send: (body) =>
+          send: (body, options) =>
             Effect.sync(() => {
-              sent.push(body);
+              sent.push([body, options]);
             }),
         },
       };
       const own: JO.Own = {
-        job: Effect.succeed(undefined),
-        slotsKey: { get: Effect.succeed(undefined), put: () => Effect.void },
+        job: Effect.succeed(job),
+        slotsKey: {
+          get: Effect.sync(() => key),
+          put: (k) =>
+            Effect.sync(() => {
+              key = k;
+            }),
+        },
         containers: { get: Effect.succeed(undefined), update: () => Effect.die("no") },
       };
       const ports = yield* Effect.provideService(
@@ -154,6 +339,14 @@ describe("the runner object's ports, as the Worker builds them", () => {
         RuntimeContext,
         {} as never,
       );
+      return { ports, asked, sent, acquires, mints, key: () => key };
+    });
+
+  it.effect("are each the one built for it, with no check of done's given", () =>
+    Effect.gen(function* () {
+      const job = jobOf();
+      const b = yield* built(job);
+      const { ports } = b;
       expect(Object.keys(ports).sort()).toEqual([
         "containers",
         "credentials",
@@ -166,11 +359,28 @@ describe("the runner object's ports, as the Worker builds them", () => {
       expect(ports.specOf).toBe(Spec.jobSpecOf);
       // The container port over the handles: a destroy asks the platform's client.
       expect(yield* ports.containers.destroyAttempt(1)).toEqual(JR.Unknown);
-      expect(asked.length).toBeGreaterThan(0);
-      // The deliver port over the queue.
+      expect(b.asked.length).toBeGreaterThan(0);
+      // The slots port, over the slots object, its key the job's, written to the object's row.
+      expect(yield* ports.slots.acquire(1, 0)).toEqual(JR.Did());
+      expect(b.acquires).toHaveLength(1);
+      expect(b.key()).toBe(yield* J.keyOf(job.request));
+      // GitHub and its credentials, over the App: a mint of the job's installation and repository.
+      yield* ports.credentials.mint("read");
+      expect(b.mints).toHaveLength(1);
+      expect(b.mints[0]?.[0]).toBe(job.request.installationId);
+      // The deliver port over the queue, its message as text.
       const message = { who: { asker: "a" } as never, attempt: 1 };
       expect(yield* ports.deliver(message)).toEqual(JR.Did());
-      expect(sent).toEqual([S.encode(message)]);
+      expect(b.sent).toEqual([[S.encode(message), { contentType: "text" }]]);
+    }),
+  );
+
+  it.effect("read the job the object holds: holding none, they ask nothing", () =>
+    Effect.gen(function* () {
+      const b = yield* built(undefined);
+      expect(yield* b.ports.slots.acquire(1, 0)).toEqual(JR.Unknown);
+      expect((yield* b.ports.credentials.mint("read"))._tag).toBe("DidNot");
+      expect([b.acquires, b.mints]).toEqual([[], []]);
     }),
   );
 });

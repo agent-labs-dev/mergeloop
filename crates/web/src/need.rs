@@ -443,7 +443,7 @@ fn brief(need: &Need, status: &PullStateView, then: &str) -> String {
             "#{pr} is a draft{on}. If its work is done, publish it with `gh pr ready {pr} --repo {repo}`. If not, finish it first, or tell the user it waits on them. Then run `{then}`."
         ),
         NeedKind::ReviewFailed => format!(
-            "MergeLoop's review{on} failed. Read why with `mergeloop call get_agent_review {args}`. If it says `refused`, the agent does not review #{pr} at all and a retry gives the same answer: tell the user to split it into smaller PRs or have a human review it on GitHub, then run `{then}` in the background. If it has `ran_out`, the agent ran out of its time or turns, and a retry on the same budget fails the same way: skip the retry, and tell the user a human reviews #{pr} on GitHub, then run `{then}` in the background. Otherwise, if you authored #{pr}, retry the review with `mergeloop call retry_agent_review {args}`, then run `{then}`. If the retry is refused, as when you are not its author or its retries are spent, a human reviews #{pr} on GitHub instead, approving it or requesting changes: tell the user, then run `{then}` in the background."
+            "MergeLoop's review{on} failed. Read why with `mergeloop call get_agent_review {args}`. If it says `refused`, the agent does not review #{pr} at all and a retry gives the same answer: tell the user to split it into smaller PRs or have a human review it on GitHub, then run `{then}` in the background. If it has `ran_out`, the agent ran out of its time or turns, and a retry on the same budget fails the same way: skip the retry, and tell the user a human reviews #{pr} on GitHub, then run `{then}` in the background. Otherwise, if you authored #{pr}, retry the review with `mergeloop call retry_agent_review {args}`, as yourself: with `mergeloop login`, or `MERGELOOP_TOKEN=$(gh auth token)` in front of the command, because an App's installation token names no user and is refused. Then run `{then}`. If the retry is refused, as when you are not its author or its retries are spent, a human reviews #{pr} on GitHub instead, approving it or requesting changes: tell the user, then run `{then}` in the background."
         ),
         NeedKind::Human => format!(
             "It waits on a human: {detail}. Nothing here is yours to do. Tell the user what it waits for, then run `{then}` in the background: it returns once something changes."
@@ -1089,6 +1089,22 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_failed_reviews_brief_says_the_retry_needs_the_authors_own_token() {
+        let brief = view(
+            status(held(HoldReasonView::ReviewFailed, None)),
+            None,
+            None,
+            None,
+        )
+        .brief;
+        assert!(
+            brief.contains("MERGELOOP_TOKEN=$(gh auth token)"),
+            "{brief}"
+        );
+        assert!(brief.contains("mergeloop login"), "{brief}");
     }
 
     #[test]

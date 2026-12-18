@@ -20,7 +20,7 @@
 // failed: a start answers "not yet" (`SandboxNotYet`), which the queue asks again by the same id,
 // and a delivery whose meaning waits on it is left unacked ("leave"), which the runner tells
 // again.
-import { Provider as Providers, RepoConfig, type RepoName, Trailers } from "@mergeloop/core";
+import { Provider as Providers, RepoConfig, type RepoName } from "@mergeloop/core";
 import type { GitData, GitHub } from "@mergeloop/github";
 import {
   type JobResult,
@@ -47,6 +47,7 @@ import {
 } from "./contract.ts";
 import type { JobLock } from "./jobLock.ts";
 import { type History, JOB_WAIT_MS, type QueueJob } from "./queueJob.ts";
+import { pushRecheck } from "./recheck.ts";
 import {
   FIRST,
   fixRequest,
@@ -209,53 +210,17 @@ export const make = (deps: Deps) => {
       return undefined;
     });
 
-  /**
-   * Whether `sha` is this re-check's own commit, as a replay finds one an earlier try made and
-   * moved the branch to: read by its sha, which never lags a push, it is made on `head` alone, of
-   * `head`'s tree, with the re-check's message.
-   */
-  const ownRecheck = (job: Extract<SandboxJob, { task: "recheck" }>, sha: string, tree: string) =>
-    Effect.map(
-      deps.github.commit(repo, sha),
-      (c) =>
-        c.parents.length === 1 &&
-        c.parents[0] === job.head &&
-        c.tree === tree &&
-        c.message === Trailers.RECHECK_MESSAGE,
-    );
-
-  /**
-   * The Rust's `push_recheck`: a new commit of `head`'s tree on it, for the checks to run again.
-   * Safe to replay: a branch already at a commit an earlier try made is that try's, never moved by
-   * anyone else, and no second commit is made.
-   */
+  /** The Rust's `push_recheck` on the PR's branch, as the queue's job names it. */
   const recheck = (job: Extract<SandboxJob, { task: "recheck" }>) =>
-    Effect.gen(function* () {
-      const branch = layerOf(job).headRefName;
-      const tree = yield* deps.github.commitTree(repo, job.head);
-      const moved = (now: string) =>
-        Effect.map(ownRecheck(job, now, tree), (own) =>
-          own ? event({ kind: "Fixed", head: now }) : event({ kind: "HeadMoved" }),
-        );
-      const now = yield* deps.github.branchSha(repo, branch);
-      if (now !== job.head) return yield* moved(now);
-      const sha = yield* deps.gitData.createCommit(repo, Trailers.RECHECK_MESSAGE, tree, [
-        job.head,
-      ]);
-      const node = yield* deps.repoNodeId;
-      const updated = yield* Effect.result(
-        deps.gitData.forceUpdateBranch(node, branch, job.head, sha),
-      );
-      if (updated._tag === "Success") return event({ kind: "Fixed", head: sha });
-      // The move is refused when the branch moved: the author pushed, or a try before this one.
-      const after = yield* deps.github.branchSha(repo, branch);
-      if (after !== job.head) return yield* moved(after);
-      return {
-        kind: "error",
-        reason: `publishing failed: ${String(updated.failure)}`,
-        agentUnavailable: null,
-      } satisfies JobResult;
-    });
+    Effect.map(
+      pushRecheck(deps, layerOf(job).headRefName, job.head),
+      (r): JobResult =>
+        r.kind === "pushed"
+          ? event({ kind: "Fixed", head: r.sha })
+          : r.kind === "moved"
+            ? event({ kind: "HeadMoved" })
+            : { kind: "error", reason: r.reason, agentUnavailable: null },
+    );
 
   const start = (
     job: SandboxJob,
@@ -295,6 +260,9 @@ export const make = (deps: Deps) => {
       // checks again: CI ran the PR merged into the trunk, so a failure may be the trunk's.
       const behind = yield* deps.github
         .behind(repo, job.base, job.head)
+        // Unrelated histories: GitHub's compare finds no base, which the Rust's ancestry read as
+        // not on it.
+        .pipe(Effect.catchTag("GitHubNotFound", () => Effect.succeed(true)))
         .pipe(Effect.mapError(transient("the fix's start")));
       if (behind)
         return yield* rebase(job, { beforeFix: true, merge: false }).pipe(

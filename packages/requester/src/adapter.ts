@@ -206,13 +206,25 @@ export const make = (deps: Deps) => {
   const planOf = (job: SandboxJob, task: "rebase" | "fix") =>
     deps.onPlan(RepoConfig.agentModel(decodeSettings(job.settings).agent, task)[0]);
 
-  /** Asks `request` of the runner as a run of `job`, counted first. */
+  /**
+   * Asks `request` of the runner as a run of `job`, counted first. A job with no `private` in its
+   * spec, written before the spec said, counts as public.
+   */
   const asked = (job: SandboxJob, request: Front.Asked) =>
     askCounted(runner, deps.runs, job.id, job.private ?? false, request);
 
   const rebase = (job: SandboxJob, variant: Variant) =>
     Effect.gen(function* () {
       const onto = yield* deps.github.branchSha(repo, job.trunk);
+      // As the Rust's `restack`: a PR already on its trunk is kept, as it is, asked of no runner and
+      // counted nothing. A fix's rebase first was asked because its head is behind.
+      if (!variant.beforeFix) {
+        const head = layerOf(job).headRefOid;
+        const behind = yield* deps.github
+          .behind(repo, onto, head)
+          .pipe(Effect.catchTag("GitHubNotFound", () => Effect.succeed(true)));
+        if (!behind) return event({ kind: "Rebased", head, base: onto });
+      }
       const plan = yield* planOf(job, "rebase");
       const mayMerge = yield* mayMergeOf(deps.github, repo, job);
       // Counted only once nothing is left to read before the runner is asked.
@@ -413,9 +425,8 @@ export const make = (deps: Deps) => {
             [{ kind: "merging-base", message: next.why }],
             `${key}:again`,
           );
-          // The same rebase, onto the same head, as a merge: a second runner job, with as long
-          // again from now. One the runner is still taking leaves this unacked, to come again.
-          yield* deps.extended(id, JOB_WAIT_MS);
+          // The same rebase, onto the same head, as a merge: a second runner job. One the runner
+          // is still taking, or one whose ask failed, leaves this unacked, to come again.
           // Closed meanwhile (the queue ends a job outside this lock): no merge for it.
           if (!(yield* open(named))) return yield* dropped(d, "its queue job has ended");
           if (
@@ -438,6 +449,8 @@ export const make = (deps: Deps) => {
             )
           )
             return "leave" as const;
+          // As long again from now, once the merge is asked: an ask that failed moves no deadline.
+          yield* deps.extended(id, JOB_WAIT_MS);
           break;
         case "retitle": {
           const branch = yield* deps.github

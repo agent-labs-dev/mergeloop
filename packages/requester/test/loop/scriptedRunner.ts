@@ -290,6 +290,8 @@ const through = (run: Run) => {
   const stackFixes = new Map<string, number>();
   /** The heads of the stacks' layers as their jobs found them. */
   const stackHeads = new Set<string>();
+  /** One PR's rebase is starting: the script rebases its head whatever it is on. */
+  let rebaseStarting = false;
   /** The restack refs GitHub holds, and each move of a stack's branches it made. */
   const restackRefs = new Map<string, string>();
   const stackMoves: Array<ReadonlyArray<readonly [string, string, boolean]>> = [];
@@ -538,17 +540,22 @@ const through = (run: Run) => {
     runs: {
       counted: (key, isPrivate) =>
         Effect.suspend(() => run.billing?.jobStarted(isPrivate, key) ?? Effect.void),
-      // The test's billing takes back what it is told: why is the server's binding's to tell.
-      takenBack: (key, isPrivate) =>
-        Effect.suspend(() => run.billing?.jobEnded(isPrivate, key) ?? Effect.void),
+      // A refused run taken back as the billing's own refusal, never as a run not run.
+      takenBack: (key, isPrivate, why) =>
+        Effect.suspend(() =>
+          why === "refused"
+            ? (run.billing?.jobRefused?.(isPrivate, key) ?? Effect.void)
+            : (run.billing?.jobEnded(isPrivate, key) ?? Effect.void),
+        ),
     },
     runner,
     github: {
       ...gh,
       // The script rebases every layer of a stack each time, as the Rust's fake did: a stack
       // layer's head is behind what it goes onto, as the script's every other head the trunk.
+      // So is the head of one PR's rebase as it starts: the script rebases it whatever it is on.
       behind: (repo, base, head) =>
-        stackHeads.has(head) ? Effect.succeed(true) : gh.behind(repo, base, head),
+        stackHeads.has(head) || rebaseStarting ? Effect.succeed(true) : gh.behind(repo, base, head),
     },
     gitData: {
       // A re-check, as the script's: `<head>-c` on the PR's branch, its checks as the script says.
@@ -707,7 +714,17 @@ const through = (run: Run) => {
           for (const l of job.layers.slice(job.task === "rebase" ? 0 : job.layer + 1))
             stackHeads.add(l.headRefOid);
         // The script logs each start; a job the adapter answers itself is one too.
-        return Effect.map(adapter.sandbox.start(job), (answered) => {
+        const starting = Effect.acquireUseRelease(
+          Effect.sync(() => {
+            rebaseStarting = job.task === "rebase" && !job.stacked;
+          }),
+          () => adapter.sandbox.start(job),
+          () =>
+            Effect.sync(() => {
+              rebaseStarting = false;
+            }),
+        );
+        return Effect.map(starting, (answered) => {
           if (answered !== undefined) {
             run.gh.log.push(["sandbox.start", job.number, job.id]);
             const j = jobs.get(job.id);

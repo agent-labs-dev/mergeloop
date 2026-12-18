@@ -217,26 +217,33 @@ export const world = (o: Options = {}) => {
   };
   const runsCounted: Array<[string, number]> = [];
   const takenBack: Array<[string, string]> = [];
-  const counts = { down: false };
+  const counts = { down: false, backDown: false };
+  /** Whether each count and take-back was told of a private repo. */
+  const privately: Array<[string, boolean]> = [];
   const end = ending(endDeps);
   const runDeps: StackDeps = {
     place: PLACE,
     repo: REPO,
     repoNodeId: Effect.succeed("R"),
     runs: {
-      counted: (run) =>
+      counted: (run, isPrivate) =>
         Effect.suspend(() =>
           counts.down
             ? Effect.fail(new Unavailable({ reason: "the plan's store is down" }))
-            : Effect.sync(
-                () =>
-                  void runsCounted.push([
-                    run,
-                    runner.calls.filter((c) => c.startsWith("start")).length,
-                  ]),
-              ),
+            : Effect.sync(() => {
+                runsCounted.push([run, runner.calls.filter((c) => c.startsWith("start")).length]);
+                privately.push(["counted", isPrivate]);
+              }),
         ),
-      takenBack: (run, _, why) => Effect.sync(() => void takenBack.push([run, why])),
+      takenBack: (run, isPrivate, why) =>
+        Effect.suspend(() =>
+          counts.backDown
+            ? Effect.fail(new Unavailable({ reason: "the plan's store is down" }))
+            : Effect.sync(() => {
+                takenBack.push([run, why]);
+                privately.push(["takenBack", isPrivate]);
+              }),
+        ),
     },
     runner: front,
     github: {
@@ -399,8 +406,9 @@ export const world = (o: Options = {}) => {
     runsCounted,
     /** Each run taken back, by its key. */
     takenBack,
-    /** Whether the plan's store is down: each count fails. */
+    /** Whether the plan's store is down: each count fails, or each take-back. */
     counts,
+    privately,
     runner,
     front,
     invalid,

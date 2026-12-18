@@ -563,12 +563,14 @@ describe("the adapter's runs", () => {
           Effect.sync(() => void told.push(`refused ${run} ${isPrivate}`)),
       });
       yield* runs.counted("R/main/1/1/0 q/1/1/0", false);
+      yield* runs.counted("R/main/1/1/0 q/1/1/0", true);
       yield* runs.takenBack("R/main/1/1/0 q/1/1/0", true, "not run");
-      yield* runs.takenBack("R/main/1/1/0 q/1/1/0", false, "refused");
+      yield* runs.takenBack("R/main/1/1/0 q/1/1/0", true, "refused");
       expect(told).toEqual([
         "counted R/main/1/1/0 q/1/1/0 false",
+        "counted R/main/1/1/0 q/1/1/0 true",
         "not run R/main/1/1/0 q/1/1/0 true",
-        "refused R/main/1/1/0 q/1/1/0 false",
+        "refused R/main/1/1/0 q/1/1/0 true",
       ]);
     }),
   );

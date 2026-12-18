@@ -48,7 +48,9 @@ export interface RunCounts {
   /**
    * The run's own count taken back, no other's: `not run`, its agent the provider would not run,
    * as the proxy's record of it must show; `refused`, its start the runner refused for now, by the
-   * runner's own answer to the ask just made, never a job's word or a delivery's.
+   * runner's own answer to the ask just made, never a job's word or a delivery's. A `not run` is
+   * asked only after the run's spend is written (`History.spent`), which must have committed it
+   * where billing reads it, as that record is the take-back's evidence.
    */
   readonly takenBack: (
     run: string,

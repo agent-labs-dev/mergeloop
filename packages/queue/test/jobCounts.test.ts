@@ -41,6 +41,8 @@ const plan = (run: Run) => {
       down.jobEnded
         ? Effect.fail(unavailable())
         : Effect.sync(() => void (isPrivate || ended.add(id))),
+    // A refused run's take-back, on the runner's answer.
+    jobRefused: (isPrivate, id) => Effect.sync(() => void (isPrivate || ended.add(id))),
   };
   // Each run's count, by the job it is of.
   return {

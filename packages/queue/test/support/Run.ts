@@ -280,8 +280,13 @@ export class Run {
     this.rebase.runs = {
       counted: (run, isPrivate) =>
         Effect.suspend(() => this.billing?.jobStarted(isPrivate, run) ?? Effect.void),
-      takenBack: (run, isPrivate) =>
-        Effect.suspend(() => this.billing?.jobEnded(isPrivate, run) ?? Effect.void),
+      // A refused run taken back as the billing's own refusal, never as a run not run.
+      takenBack: (run, isPrivate, why) =>
+        Effect.suspend(() =>
+          why === "refused"
+            ? (this.billing?.jobRefused?.(isPrivate, run) ?? Effect.void)
+            : (this.billing?.jobEnded(isPrivate, run) ?? Effect.void),
+        ),
     };
     const through = jobsThrough.current?.sandbox(this);
     const sandbox = Layer.succeed(

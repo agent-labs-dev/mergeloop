@@ -232,6 +232,48 @@ describe("a stack's run and the fair-use count of its runs", () => {
       }),
   );
 
+  it.effect("is told of a private repo's stack as private, counted and taken back", () =>
+    Effect.gen(function* () {
+      const w = world();
+      const job = { ...stack(), private: true };
+      // The queue's own record of the job, as it began.
+      w.jobs.set(ID, { spec: job, open: true });
+      yield* w.run.begin(job);
+      yield* w.take(
+        w.runner.delivery(
+          rid(1),
+          failure("Unfinished"),
+          unfinished("unavailable", "credit balance is too low"),
+          METERED,
+        ),
+      );
+      expect(w.privately).toEqual([
+        ["counted", true],
+        ["takenBack", true],
+      ]);
+    }),
+  );
+
+  it.effect("a layer's delivery whose take-back fails is left unacked, to come again", () =>
+    Effect.gen(function* () {
+      const w = world();
+      yield* w.run.begin(stack());
+      w.counts.backDown = true;
+      const exit = yield* Effect.exit(
+        w.take(
+          w.runner.delivery(
+            rid(1),
+            failure("Unfinished"),
+            unfinished("unavailable", "credit balance is too low"),
+            METERED,
+          ),
+        ),
+      );
+      const acked = w.runner.calls.some((c) => c.startsWith(`ack ${rid(1)}`));
+      expect([Exit.isFailure(exit) || exit.value !== "acked", acked]).toEqual([true, false]);
+    }),
+  );
+
   it.effect(
     "takes back the run of a layer whose agent the provider would not run, and that layer's alone",
     () =>

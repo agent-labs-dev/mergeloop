@@ -330,6 +330,8 @@ describe("every failure of the store is exactly one answer (generated)", () => {
             // A job that ran starts; one the provider would not run ends.
             outcome(yield* Effect.exit(loop.jobStarted(isPrivate, "ran"))),
             outcome(yield* Effect.exit(loop.jobEnded(isPrivate, "refused"))),
+            // A run its runner refused to start: its count taken back, unverified.
+            outcome(yield* Effect.exit(loop.jobRefused(isPrivate, "refused"))),
           ];
           // What each reads and writes: a private repo's enqueue its seats, a public one's its
           // count; a job on a public repo its verdict and count, on a private one nothing.
@@ -342,6 +344,9 @@ describe("every failure of the store is exactly one answer (generated)", () => {
               : "done",
             !isPrivate && (down === "notRun" || down === "uncount")
               ? `unavailable: the job's count could not be taken back: ${down} down`
+              : "done",
+            !isPrivate && down === "uncount"
+              ? `unavailable: the refused run's count could not be taken back: ${down} down`
               : "done",
           ];
           expect([down, isPrivate, got]).toEqual([down, isPrivate, expected]);

@@ -46,7 +46,7 @@ import {
   secretKeyForStack,
   setupTokenForStack,
 } from "../src/Secrets.ts";
-import { handlerServices } from "../src/Services.ts";
+import { handlerServices, pullStatusOver } from "../src/Services.ts";
 import { Workspaces } from "../src/Workspaces.ts";
 
 // The router the Worker serves, over in-memory services: no Worker, no D1, no Durable Object.
@@ -76,6 +76,7 @@ const serve = (
   } = {},
 ) => {
   const services = webhookServices.pipe(
+    Layer.provideMerge(pullStatusOver("https://mergeloop.test")),
     Layer.provideMerge(
       Layer.mergeAll(
         handlerServices({

@@ -11,11 +11,13 @@ import {
   FAIR_USE_JOBS,
   FAIR_USE_PRS,
   GitHubAccess,
+  gateLive,
   InstanceDefaults,
   type Limiter,
   ModelProviders,
   Owners,
   PRICE_USD,
+  PullStatus,
   QueueWake,
   Stripe,
   TRIAL_DAYS,
@@ -122,3 +124,10 @@ export const handlerServices = (options: HandlerOptions) =>
       ),
     ),
   );
+
+/**
+ * The read of a PR's status (`PullStatus`), over `handlerServices`, the stores and the repos'
+ * objects (`QueueLanes`), with billing's gate where Stripe's bindings are set.
+ */
+export const pullStatusOver = (publicUrl: string) =>
+  PullStatus.layer({ publicUrl }).pipe(Layer.provide(gateLive({ publicUrl })));

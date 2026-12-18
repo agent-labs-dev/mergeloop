@@ -38,7 +38,7 @@ import { handlersWith, routesWith } from "../../src/Http.ts";
 import { drainAfterDelivery } from "../../src/Mount.ts";
 import { objectRead } from "../../src/RepoQueue.ts";
 import { QueueUnavailable, RepoQueues } from "../../src/RepoQueues.ts";
-import { handlerServices } from "../../src/Services.ts";
+import { handlerServices, pullStatusOver } from "../../src/Services.ts";
 import { Background, Drain, logged, WebhooksLive } from "../../src/Webhooks.ts";
 import { Workspaces } from "../../src/Workspaces.ts";
 
@@ -344,6 +344,7 @@ export const makeWorld = async (options: Options = {}) => {
     options.background ?? background,
     drain,
   ).pipe(
+    Layer.provideMerge(pullStatusOver("https://mergeloop.test")),
     Layer.provideMerge(
       Layer.mergeAll(
         handlerServices({

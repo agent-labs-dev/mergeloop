@@ -57,6 +57,7 @@ import {
   ReviewSettingsLive,
   ReviewStatsLive,
   SettingsLive,
+  V1Live,
   WebhooksLive,
 } from "../../src/index.ts";
 import { QueueLanes, make as queuePort } from "../../src/queue.ts";
@@ -79,6 +80,7 @@ const LIVE = {
   billing: BillingLive,
   webhooks: WebhooksLive,
   changelog: ChangelogLive,
+  v1: V1Live,
 } as const;
 type AnyPort = Record<
   string,

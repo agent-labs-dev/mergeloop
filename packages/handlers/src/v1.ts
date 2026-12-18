@@ -19,13 +19,43 @@
 // - `x-ratelimit-limit` goes on every answer, its refusals too, as the Rust's.
 import { isApiError, rejection, toResponse } from "@mergeloop/api/errors";
 import { V1Budget } from "@mergeloop/api/routes";
-import { AuthConfig, CurrentCaller } from "@mergeloop/auth";
+import { AuthConfig, CurrentCaller, hash } from "@mergeloop/auth";
 import { Vault } from "@mergeloop/vault";
 import * as Effect from "effect/Effect";
-import { HttpServerResponse } from "effect/http";
+import { HttpServerRequest, HttpServerResponse } from "effect/http";
 import * as HttpApiError from "effect/http-api/HttpApiError";
 import * as Layer from "effect/Layer";
 import { callerKey, Limiter, POLICIES, scoped, TOKEN_KEY_LABEL } from "./Limiter.ts";
+
+/** The ETag of a JSON answer: its SHA-256's first 32 hex digits, quoted, as the Rust's `tagged`. */
+const etagOf = (json: Uint8Array) =>
+  Effect.map(hash(new TextDecoder().decode(json)), (h) => `"${h.slice(0, 32)}"`);
+
+/** Whether `If-None-Match` names `etag`, or any: weak or strong, in a list. */
+export const fresh = (ifNoneMatch: string | undefined, etag: string): boolean =>
+  (ifNoneMatch ?? "")
+    .split(",")
+    .map((t) => t.trim().replace(/^W\//, ""))
+    .some((t) => t === etag || t === "*");
+
+/**
+ * A 200's JSON with its ETag, and caches told to ask again each time; a 304 with the same headers
+ * when the caller has it already. A refusal goes as it is.
+ */
+const taggedAnswer = (answer: HttpServerResponse.HttpServerResponse) =>
+  Effect.gen(function* () {
+    if (answer.status !== 200 || answer.body._tag !== "Uint8Array") return answer;
+    const etag = yield* etagOf(answer.body.body);
+    const cache = {
+      etag,
+      "cache-control": "private, no-cache",
+      vary: "authorization, cookie",
+    };
+    const request = yield* HttpServerRequest.HttpServerRequest;
+    return fresh(request.headers["if-none-match"], etag)
+      ? HttpServerResponse.empty({ status: 304, headers: cache })
+      : HttpServerResponse.setHeaders(answer, cache);
+  });
 
 /** What a caller past the allowance is told: the Rust's words. */
 export const V1_LIMITED = "Rate limit used up. Try again after `retry-after` seconds.";
@@ -76,7 +106,8 @@ export const V1BudgetLive: Layer.Layer<V1Budget, never, Limiter | AuthConfig | V
               toResponse(e),
             );
           });
-          return HttpServerResponse.setHeader(answer, "x-ratelimit-limit", LIMIT);
+          const tagged = yield* taggedAnswer(answer);
+          return HttpServerResponse.setHeader(tagged, "x-ratelimit-limit", LIMIT);
         }),
       );
     }),

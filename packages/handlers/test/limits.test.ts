@@ -50,6 +50,26 @@ const refusing = (how: "spent" | "down") =>
     }),
   );
 
+/**
+ * A limiter down for `/api/v1`'s count alone; the rest, as the caller's GitHub lookups, counted in
+ * memory, as before the route read GitHub.
+ */
+const v1Down = () => {
+  const inner = Limiter.memory();
+  let real: LimiterShape | undefined;
+  return Layer.effect(
+    Limiter,
+    Effect.gen(function* () {
+      real ??= yield* Effect.provide(Limiter, inner);
+      const r = real;
+      return Limiter.of({
+        take: (p, k) =>
+          p === "v1" ? Effect.fail(new LimiterDown({ reason: "the test's" })) : r.take(p, k),
+      });
+    }),
+  );
+};
+
 /** An exact limiter in memory that also says every key it was asked about. */
 const recording = () => {
   const keys: Array<string> = [];
@@ -134,8 +154,7 @@ describe("/api/v1, past its bound", () => {
     Effect.gen(function* () {
       const a = world();
       const r = yield* a.run(Effect.andThen(sessions, a.fetch(v1("user"))));
-      // Not ported yet: 501, as before, and the Rust's header on it.
-      expect([r.status, r.headers["x-ratelimit-limit"]]).toEqual([501, String(POLICIES.v1.limit)]);
+      expect([r.status, r.headers["x-ratelimit-limit"]]).toEqual([200, String(POLICIES.v1.limit)]);
     }),
   );
 
@@ -158,12 +177,12 @@ describe("/api/v1, past its bound", () => {
     }),
   );
 
-  it.effect("the limiter down: served as it would be, with its header, logged, never a 500", () =>
+  it.effect("its count down: served as it would be, with its header, logged, never a 500", () =>
     Effect.gen(function* () {
       for (const kind of ["user", "token"] as const) {
         const before = world();
         const was = yield* before.run(Effect.andThen(sessions, before.fetch(v1(kind))));
-        const later = world("owner", { limiter: refusing("down") });
+        const later = world("owner", { limiter: v1Down() });
         const now = yield* later.run(Effect.andThen(sessions, later.fetch(v1(kind))));
         expect([kind, now.status, now.text, now.headers["x-ratelimit-limit"]]).toEqual([
           kind,

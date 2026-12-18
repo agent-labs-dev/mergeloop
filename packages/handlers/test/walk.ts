@@ -45,7 +45,7 @@ import {
   TOKENS,
   WALK_SEED,
 } from "./routes.ts";
-import { CURSOR_IN_PAGE, leaked, seedHistory } from "./seed.ts";
+import { CURSOR_IN_PAGE, leaked, REPOS, seedHistory } from "./seed.ts";
 import type { Call } from "./support.ts";
 import {
   type Answer,
@@ -298,6 +298,39 @@ const storedOf = (step: Step, id: number) =>
     .map((r) => JSON.parse(r) as Record<string, unknown>)
     .find((r) => r.installation_id === id);
 
+/**
+ * `/api/v1`: `caller.installation_on(repo)`, any caller who reads the repo on GitHub, whichever
+ * workspace they are of, a GitHub token or a session's. Who cannot read it, 404.
+ */
+const v1Rule = (readable: boolean, view: (json: unknown) => string | undefined): Rule => ({
+  rust: "Caller, then caller.installation_on(repo): GitHub says who reads it; then statuses",
+  status: readable
+    ? { none: 401, setup: 401, user: 200, other: 200, token: 200 }
+    : { none: 401, setup: 401, user: 404, other: 404, token: 404 },
+  holds: (_kind, a) => {
+    if (a.status !== 200) return undefined;
+    if (a.headers.etag === undefined) return "no ETag";
+    try {
+      return view(JSON.parse(a.text) as unknown);
+    } catch {
+      return `not the view: ${a.text.slice(0, 80)}`;
+    }
+  },
+});
+
+/** One PR's state of the readable repo, installed: its queue as its object has it, none here. */
+const pullState = (j: unknown, number: number) => {
+  const p = j as {
+    repo: string;
+    number: number;
+    mergeloop: { installed: boolean };
+    queue: unknown;
+  };
+  return p.repo === REPOS.readable.name && p.number === number && p.mergeloop.installed
+    ? undefined
+    : `not #${number} of the installed repo: ${JSON.stringify(j).slice(0, 80)}`;
+};
+
 /** Stripe's webhook: no caller, the same for every kind. */
 const hookRule = (
   rust: string,
@@ -328,6 +361,16 @@ const asStripeHasIt = (step: Step) => {
 const newest = entries[0]?.slug;
 
 export const RULES: Readonly<Record<string, Rule>> = {
+  "v1.pull": v1Rule(true, (j) => pullState(j, 1)),
+  "v1.pulls": v1Rule(true, (j) => {
+    const pulls = (j as { pulls: Array<unknown> }).pulls;
+    return (
+      pullState(pulls[0], 1) ??
+      pullState(pulls[1], 2) ??
+      (pulls.length === 2 ? undefined : "not two")
+    );
+  }),
+  "v1.pull/unread": v1Rule(false, () => "a repo the caller cannot read answered"),
   "auth.session": {
     rust: "no Caller: the view of whatever session the request holds; a token or a setup session is no user",
     status: all(200),

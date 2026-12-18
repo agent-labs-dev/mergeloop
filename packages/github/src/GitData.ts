@@ -17,7 +17,7 @@ import { type GitHubError, GitHubFailed } from "./errors.ts";
 import { createBlob, createCommitOf, createTree, type TreeEntry, UPDATE_REFS } from "./files.ts";
 import { Api, statusError } from "./http/Api.ts";
 import { refPath } from "./http/paths.ts";
-import { at, str } from "./wire/json.ts";
+import { at, obj, str } from "./wire/json.ts";
 import { ok, writeError } from "./writes/failure.ts";
 
 type Api_ = Api["Service"];
@@ -115,7 +115,8 @@ const deleteRef = (api: Api_, repo: RepoName, name: string): Effect.Effect<void,
 /**
  * Makes each move, all or none: `updateRefs` is atomic. It fails if a branch is not at its
  * `before`, also one whose `after` is the same. Each move is from one commit to another: any
- * other value is refused before anything is sent. No moves sends nothing.
+ * other value is refused before anything is sent. No moves sends nothing. Moved only when the
+ * answer holds the mutation's object: an answer without it, errors or not, is a failure.
  *
  * Requests: 1.
  */
@@ -134,7 +135,7 @@ const updateBranches = (
   }
   return moves.length === 0
     ? Effect.void
-    : Effect.asVoid(
+    : Effect.flatMap(
         api.graphql("update refs", UPDATE_REFS, {
           repo: repoId,
           updates: moves.map((m) => ({
@@ -144,6 +145,10 @@ const updateBranches = (
             force: m.force,
           })),
         }),
+        (data) =>
+          obj(at(data, "updateRefs")) === undefined
+            ? Effect.fail(new GitHubFailed({ reason: "update refs: the answer has no updateRefs" }))
+            : Effect.void,
       );
 };
 

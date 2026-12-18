@@ -427,6 +427,26 @@ describe("GitData: moving branches", () => {
     }),
   );
 
+  it.effect("a move is made only when the answer holds the mutation's object", () =>
+    Effect.gen(function* () {
+      for (const answer of ['{"data":{"updateRefs":null}}', '{"data":{}}', '{"data":null}', "{}"]) {
+        for (const move of [
+          (g: GitData["Service"]) => g.forceUpdateBranch("R_1", "pr", SHA.a0, SHA.a1),
+          (g: GitData["Service"]) =>
+            g.updateBranches("R_1", [
+              { branch: "pr", before: SHA.a0, after: SHA.a1, force: false },
+            ]),
+        ]) {
+          const t = run([[200, "", answer]], move);
+          const e = yield* Effect.flip(t.effect);
+          expect(e._tag, answer).toBe("GitHubFailed");
+          expect(reason(e), answer).toBe("update refs: the answer has no updateRefs");
+          expect(t.lines()).toEqual(["POST /graphql"]);
+        }
+      }
+    }),
+  );
+
   it.effect(
     "a move is from one commit to another: no value can make it a deletion or a creation",
     () =>

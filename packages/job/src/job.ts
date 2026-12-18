@@ -569,7 +569,9 @@ export const runTo = async (spec: JobSpec, out: string) => {
             ? { type: "unavailable", reason }
             : { type: "failed", reason };
   }
-  await rm(dir, { recursive: true, force: true });
+  // A checkout it cannot remove changes nothing of how the job ended, as the Rust's: a directory a
+  // command left read-only with something in it is a checkout like any other.
+  await rm(dir, { recursive: true, force: true }).catch(() => undefined);
   // As serde_json writes it, pretty.
   await writeFile(join(out, RESULT_FILE), JSON.stringify({ outcome, events }, null, 2));
 };

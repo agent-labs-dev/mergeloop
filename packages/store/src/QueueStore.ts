@@ -291,8 +291,6 @@ export class QueueStore extends Context.Service<
     readonly setPrepMark: (mark: PrepMark) => Effect.Effect<void, StoreError>;
     /** Forgets PR `pr`'s mark of `kind`: whether it had one. */
     readonly deletePrepMark: (pr: number, kind: PrepMarkKind) => Effect.Effect<boolean, StoreError>;
-    /** Forgets the marks set before `before`: how many. */
-    readonly prunePrepMarks: (before: number) => Effect.Effect<number, StoreError>;
 
     /** Every PR's flakes, by PR, head and kind. */
     readonly flakes: Effect.Effect<ReadonlyArray<Flake>, StoreError>;
@@ -643,11 +641,6 @@ export class QueueStore extends Context.Service<
             RETURNING pr`.pipe(
             Effect.map((rows) => rows.length === 1),
             wrap("delete prep mark"),
-          ),
-        prunePrepMarks: (before) =>
-          sql<{ pr: number }>`DELETE FROM prep_marks WHERE at < ${before} RETURNING pr`.pipe(
-            Effect.map((rows) => rows.length),
-            wrap("prune prep marks"),
           ),
 
         flakes: sql<Flake>`SELECT pr, head, kind, at, body FROM flakes

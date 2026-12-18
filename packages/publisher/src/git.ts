@@ -63,6 +63,14 @@ export interface Call {
   readonly bytes?: number;
   /** Its exit status is an answer the caller reads, not a failure. */
   readonly exitIsAnswer?: boolean;
+  /** Who a commit it writes is by, and who commits it: the only addition to its environment. */
+  readonly identity?: Identity;
+}
+
+/** A commit's author, as it was, and its committer. */
+export interface Identity {
+  readonly author: { readonly name: string; readonly email: string; readonly date: string };
+  readonly committer: { readonly name: string; readonly email: string };
 }
 
 /** A git that failed: by its exit, or past a bound of its call. */
@@ -117,7 +125,18 @@ const spawn = async (
     args: argv(repo, args),
     // Not the repository: git finds it by `--git-dir` alone.
     cwd: "/",
-    env: env(),
+    env: {
+      ...env(),
+      ...(call.identity === undefined
+        ? {}
+        : {
+            GIT_AUTHOR_NAME: call.identity.author.name,
+            GIT_AUTHOR_EMAIL: call.identity.author.email,
+            GIT_AUTHOR_DATE: call.identity.author.date,
+            GIT_COMMITTER_NAME: call.identity.committer.name,
+            GIT_COMMITTER_EMAIL: call.identity.committer.email,
+          }),
+    },
     ...(call.input === undefined ? {} : { input: call.input }),
     budget,
     stdout: take,

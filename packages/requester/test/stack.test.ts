@@ -4,12 +4,13 @@
 // the request is held here, by its name.
 import { describe, expect, it } from "@effect/vitest";
 import type { SandboxJob } from "@mergeloop/queue";
-import { Job } from "@mergeloop/sandbox";
+import { type Front, Job } from "@mergeloop/sandbox";
 import * as Effect from "effect/Effect";
 import {
   FIRST,
   fixRequest,
   fromRequesterId,
+  layerRowAttempt,
   REQUESTER_TAG,
   requesterIdOf,
 } from "../src/request.ts";
@@ -20,6 +21,7 @@ import {
   nextLayer,
   restackBranch,
   startAt,
+  withOntoBranch,
 } from "../src/stack.ts";
 import { FakeRunner } from "./fakeRunner.ts";
 import { fixJob, PLACE, rebaseJob, TRUNK_SHA, takenTag } from "./support.ts";
@@ -46,16 +48,35 @@ const stack = (conflicts: "resolve" | "leave" = "resolve"): SandboxJob => ({
   layers: LAYERS,
 });
 
-/** Its layer at `index`'s rebase, the layers below it up to date as `came` says. */
-const asked = (came: ReadonlyArray<"kept" | "replayed" | "merged">, mayMerge = true) => {
+/** The next layer of its rebase, the layers below up to date as `came` says. */
+const progressOf = (came: ReadonlyArray<"kept" | "replayed" | "merged">) => {
   let p = startAt(HEADS, 0);
   came.forEach((c, i) => {
     p = advance(p, c === "kept" ? (HEADS[i] as string) : ([R1, R2][i] as string), c);
   });
-  const at = nextLayer(stack(), HEADS, p, TRUNK_SHA);
-  if (at === undefined) throw new Error("no layer left");
-  return layerRebaseRequest(PLACE, stack(), at, FIRST, mayMergeAt(mayMerge, p), false);
+  return p;
 };
+const atOf = (came: ReadonlyArray<"kept" | "replayed" | "merged">) => {
+  const at = nextLayer(stack(), HEADS, progressOf(came), TRUNK_SHA);
+  if (at === undefined) throw new Error("no layer left");
+  return at;
+};
+
+/** Its next layer's rebase, the layers below it up to date as `came` says. */
+const asked = (came: ReadonlyArray<"kept" | "replayed" | "merged">, mayMerge = true) =>
+  layerRebaseRequest(
+    PLACE,
+    stack(),
+    atOf(came),
+    FIRST,
+    mayMergeAt(mayMerge, progressOf(came)),
+    false,
+  );
+
+// The join of `ontoBranch` (`withOntoBranch`): the runner's request names no such field yet. Once
+// its type has it, this does not compile until the join passes it on and this line says so.
+type OntoJoined = "ontoBranch" extends keyof Front.Asked ? "passed on" : "not yet";
+const ONTO_JOINED: OntoJoined = "not yet";
 
 describe("crates/mergepatrol/src/queue.rs rebase_layers: a stack's request of each layer", () => {
   it("the bottom layer goes onto the trunk, its own commits all that is not on it", () => {
@@ -75,28 +96,31 @@ describe("crates/mergepatrol/src/queue.rs rebase_layers: a stack's request of ea
     expect(takenTag(r)).toBe("Request");
   });
 
-  it("a layer over one a job moved goes onto it, on the branch it waits on, from the head it had", () => {
+  it("a layer over one a job moved goes onto it, on the branch made at it, from its own branch's head", () => {
     const r = asked(["replayed"]);
     expect(r).toMatchObject({
       requesterId: "q/1/1/0/2",
       prNumber: 2,
       expectedHead: H2,
       trunkSha: R1,
-      base: restackBranch(1),
+      base: "pr-1",
       upstream: H1,
     });
-    expect(restackBranch(1)).toBe("mergeloop/restack-1");
+    expect(atOf(["replayed"]).ontoBranch).toBe("mergeloop/restack-1");
     expect(takenTag(r)).toBe("Request");
   });
 
   it("a layer over one already up to date goes onto it as it is, on its own branch", () => {
     expect(asked(["kept"])).toMatchObject({ trunkSha: H1, base: "pr-1", upstream: H1 });
+    expect(atOf(["kept"]).ontoBranch).toBe("pr-1");
     expect(asked(["kept", "replayed"])).toMatchObject({
       prNumber: 3,
       trunkSha: R2,
-      base: restackBranch(2),
+      base: "pr-2",
       upstream: H2,
     });
+    expect(atOf(["kept", "replayed"]).ontoBranch).toBe(restackBranch(2));
+    expect(atOf([]).ontoBranch).toBeNull();
   });
 
   // `getting_ready.rs`: its request's part. The layer below was replayed, so the one above it
@@ -153,12 +177,19 @@ describe("crates/mergepatrol/src/queue.rs rebase_layers: a stack's request of ea
       expect(yield* fake.port.start(r)).toMatchObject({ _tag: "Accepted" });
       expect(fake.request("q/1/1/0/2")).toMatchObject({
         requesterTag: REQUESTER_TAG,
-        base: restackBranch(1),
+        base: "pr-1",
         upstream: H1,
         publishMode: "createOnly",
       });
     }),
   );
+
+  it("names the branch it goes onto in one place, which the runner's request does not take yet", () => {
+    expect(ONTO_JOINED).toBe("not yet");
+    // Once the runner decodes the field, a request without it is refused here.
+    expect(takenTag(asked(["replayed"]))).toBe("Request");
+    expect(withOntoBranch(restackBranch(1), asked(["replayed"]))).toEqual(asked(["replayed"]));
+  });
 
   it("refuses a stack with a PR from a fork, which the queue ejects before it asks", () => {
     const forked = {
@@ -243,5 +274,16 @@ describe("a stack layer's requester id", () => {
       999_999_999_999_999,
     );
     expect(Job.bytesOf(longest)).toBeLessThanOrEqual(82);
+  });
+});
+
+describe("a stack layer's spend key", () => {
+  it("is its own: no two layers' attempts, nor two attempts of one layer, share one", () => {
+    const keys = new Set<number>();
+    for (const pr of [1, 2, 3, 40, 41])
+      for (const merge of [false, true])
+        for (const attempt of [1, 2, 3])
+          keys.add(layerRowAttempt(pr, { beforeFix: false, merge }, attempt));
+    expect(keys.size).toBe(5 * 2 * 3);
   });
 });

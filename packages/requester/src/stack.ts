@@ -4,9 +4,10 @@
 //
 // Layer `i` goes onto the trunk's head, or onto layer `i - 1` as the rebase left it: rebased, or as
 // it was where it was already up to date. Its own commits start at the layer below as it was on
-// GitHub (`upstream`), and the branch that holds what it goes onto (`base`) is the layer below's
-// own, or, for one a job moved, the branch it waits on until every layer moves together
-// (`restackBranch`). A layer may merge its base in only while the repo's merge method allows it
+// GitHub (`upstream`), on the layer below's own branch (`base`), which stays where it was until
+// every layer moves together. What it goes onto sits on `ontoBranch`: the layer below's own branch
+// where it was already up to date, or, for one a job moved, the branch the requester made at the
+// commit that job created (`restackBranch`). A layer may merge its base in only while the repo's merge method allows it
 // and no layer below was replayed: a merge would keep the commits that replay replaced.
 //
 // Each layer's job only creates its commits (`createOnly`): the layers' branches move together,
@@ -60,8 +61,10 @@ export interface LayerAt {
   readonly pr: LayerSpec;
   readonly head: string;
   readonly onto: string;
-  /** The layer below's: the branch that holds `onto`, and its head as it was. None at the bottom. */
+  /** The layer below's: its own branch, and its head as it was there. None at the bottom. */
   readonly below: { readonly branch: string; readonly upstream: string } | null;
+  /** The branch that holds `onto`: none at the bottom, which goes onto the trunk. */
+  readonly ontoBranch: string | null;
 }
 
 /**
@@ -81,16 +84,15 @@ export const nextLayer = (
   if (pr === undefined) return undefined;
   const head = heads[index] as string;
   const lower = job.layers[index - 1];
-  if (lower === undefined) return { index, pr, head, onto: trunkSha, below: null };
+  if (lower === undefined)
+    return { index, pr, head, onto: trunkSha, below: null, ontoBranch: null };
   return {
     index,
     pr,
     head,
     onto: p.rebased[index - 1] as string,
-    below: {
-      branch: p.moved.includes(index - 1) ? restackBranch(lower.number) : lower.headRefName,
-      upstream: heads[index - 1] as string,
-    },
+    below: { branch: lower.headRefName, upstream: heads[index - 1] as string },
+    ontoBranch: p.moved.includes(index - 1) ? restackBranch(lower.number) : lower.headRefName,
   };
 };
 
@@ -109,7 +111,7 @@ export const layerRebaseRequest = (
 ): Front.Asked => {
   if (job.layers.some((l) => l.isCrossRepository)) throw new Error("a stack with a fork's PR");
   const resolve = variant.beforeFix || job.task !== "rebase" || job.conflicts === "resolve";
-  return {
+  return withOntoBranch(at.ontoBranch, {
     ...asked(place, job, requesterIdOf(job.id, variant, at.pr.number), at.pr.number),
     publishMode: "createOnly",
     task: "rebase",
@@ -120,5 +122,13 @@ export const layerRebaseRequest = (
     upstream: at.below?.upstream ?? null,
     update: variant.merge ? "merge" : mayMerge ? "either" : "rebase",
     settings: settingsOf(place, job, "rebase", false, onPlan),
-  };
+  });
 };
+
+/**
+ * Where a layer's `ontoBranch` joins its request: the one place. The runner's request does not
+ * name it yet, and until it does, a layer above the bottom is refused there; once its type has the
+ * field, a test fails until this passes it on.
+ */
+export const withOntoBranch = (_ontoBranch: string | null, request: Front.Asked): Front.Asked =>
+  request;

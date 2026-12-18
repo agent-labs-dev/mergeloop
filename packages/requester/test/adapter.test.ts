@@ -631,6 +631,18 @@ describe("a delivered attempt", () => {
     expect(w.runner.calls.at(-1)).toBe(`ack ${RID} 1`);
   });
 
+  it("of a stack layer's job is not a one-PR job's: left for its stack's run", async () => {
+    const w = world();
+    await w.open(rebaseJob());
+    const d = w.runner.delivery(RID, output());
+    const ofLayer = { ...d, who: { ...d.who, requesterId: requesterIdOf(ID, FIRST, 1) } };
+    expect([await run(w.adapter.delivered(ofLayer)), w.adapter.started(ofLayer.who)]).toEqual([
+      "leave",
+      false,
+    ]);
+    expect([w.finished, w.recorded, w.spent]).toEqual([[], [], []]);
+  });
+
   it("is the queue's only for a rebase or a fix: any other task's is left for its own", async () => {
     const w = world();
     await w.open(rebaseJob());

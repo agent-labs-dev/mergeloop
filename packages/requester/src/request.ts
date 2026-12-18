@@ -102,6 +102,16 @@ export const names = (named: Named, id: string): boolean => {
 export const rowAttempt = (variant: Variant, attempt: number): number =>
   4 * (attempt - 1) + Number(variant.beforeFix) + 2 * Number(variant.merge) + 1;
 
+/**
+ * The attempt a stack layer's run row is written under, in its stack's queue job: the layer's PR
+ * and `rowAttempt`'s number paired one to one (Cantor's pairing), so no two layers' attempts share
+ * a key, however many layers or attempts there are, and the layer is known from its name alone.
+ */
+export const layerRowAttempt = (layer: number, variant: Variant, attempt: number): number => {
+  const k = rowAttempt(variant, attempt) - 1;
+  return ((layer + k) * (layer + k + 1)) / 2 + k + 1;
+};
+
 /** Where the requests are made: the repo, as the runner keys it, and the dashboard's address. */
 export interface Place {
   readonly installationId: number;

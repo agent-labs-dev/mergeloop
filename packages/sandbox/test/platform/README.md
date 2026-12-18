@@ -23,11 +23,13 @@ Docker Engine the relay is told where `host.docker.internal` is; that path has n
 
 ## The pieces
 
-| Piece       | Where                       | What it does                                                                                                                                              |
-| ----------- | --------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| The control | `platform.ts`, on the host  | starts, checks, stops and removes containers on Docker, each on an internal network of its own, and keeps each box's props by that network                |
-| The relay   | `relay.mjs`, in a container | the one peer on each box's network: named there as the hosts that box's role has, it hands each request to the router with the address it came from       |
-| The router  | `platform.ts`, on the host  | hands each request to the Worker's gate with the props bound to the box whose network it came over; it refuses only what the platform would never deliver |
+| Piece               | Where                         | What it does                                                                                                                                                          |
+| ------------------- | ----------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| The runner's object | `Runner.ts`, in local workerd | `JobRunnerObject.activate`, its containers port calling the platform's control over HTTP; other ports faked and logged                                                |
+| The Worker          | `Worker.ts`, in local workerd | `/gate`: the real gate's sender (`Send.sender`), with the runner's `grant` and `budgets`, and the mailbox over HTTP as the upstream for the platform's internal hosts |
+| The control         | `platform.ts`, on the host    | starts, checks, stops and removes containers on Docker, each on an internal network of its own, and keeps each box's props by that network                            |
+| The relay           | `relay.mjs`, in a container   | the one peer on each box's network: named there as the hosts that box's role has, it hands each request to the router with the address it came from                   |
+| The router          | `platform.ts`, on the host    | hands each request to the Worker's gate with the props bound to the box whose network it came over; it refuses only what the platform would never deliver             |
 
 ## What it imitates
 
@@ -48,6 +50,11 @@ From the design note's platform facts and the live containers spike:
   box, each by why it failed: the router behind the relay unresolved by name and unreachable by its
   address (a listener that answers whoever reaches it); a name outside unresolved; another box
   neither resolved nor reachable.
+- **Every request goes through the real gate:** `decide`, the sender (one per container run), the
+  runner's grant from custody, and its budgets; the mailbox's requests reach the runner's object
+  only through the mailbox over HTTP. The tests show the gate refusing a route its rows do not
+  allow, a route of the other role's, and an external request whose window has closed, each
+  recorded as the runner records a denial.
 - **A container that is stopped is gone,** its disk with it: stop and destroy remove it.
 
 ## What the stand-in does not close, and what the platform does there

@@ -34,6 +34,7 @@ const holdOf = () =>
 /** A fake image's handle over `box`: its calls logged, as `<image> <call>`. */
 const fakeHandle = (
   image: R.Container,
+  container: string,
   box: Box,
   log: Array<string>,
   intercepted: Map<string, Record<string, unknown>>,
@@ -50,6 +51,7 @@ const fakeHandle = (
   const failing = (step: Step) =>
     s.fails.has(step) ? Effect.fail(new Error("the platform failed")) : Effect.void;
   const handle: CP.Handle = {
+    container,
     running: Effect.gen(function* () {
       yield* held("running");
       yield* failing("running");
@@ -102,8 +104,9 @@ const woke = (task: "review" | "rebase", o: { shared?: boolean } = {}) =>
     const intercepted = new Map<string, Record<string, unknown>>();
     const boxes = { jobbox: { c: null } as Box, publisher: { c: null } as Box };
     if (o.shared === true) boxes.publisher = boxes.jobbox;
-    const jobbox = fakeHandle("jobbox", boxes.jobbox, log, intercepted);
-    const publisher = fakeHandle("publisher", boxes.publisher, log, intercepted);
+    const id = (k: R.Container) => (o.shared === true ? "box" : `box-${k}`);
+    const jobbox = fakeHandle("jobbox", id("jobbox"), boxes.jobbox, log, intercepted);
+    const publisher = fakeHandle("publisher", id("publisher"), boxes.publisher, log, intercepted);
     let row: CP.Row = {};
     const deps: CP.Deps = {
       handles: { jobbox: jobbox.handle, publisher: publisher.handle },
@@ -140,6 +143,7 @@ const woke = (task: "review" | "rebase", o: { shared?: boolean } = {}) =>
       start,
       handles: { jobbox: jobbox.s, publisher: publisher.s },
       wake: CB.woken(deps, port),
+      wakeWithin: (bound: number) => CB.woken(deps, port, bound),
       setRow: (r: CP.Row) => {
         row = r;
       },
@@ -295,7 +299,7 @@ describe("the box as the object wakes, beside the port's other work", () => {
     }),
   );
 
-  it.effect("the record going on as it registers: no timer is set", () =>
+  it.effect("the run destroyed as it registers: no timer is set", () =>
     Effect.gen(function* () {
       const w = yield* woke("review");
       w.handles.jobbox.holds.intercept = yield* holdOf();
@@ -311,6 +315,55 @@ describe("the box as the object wakes, beside the port's other work", () => {
       expect(yield* Fiber.join(waking)).toEqual(JR.Did(false));
       expect(w.log.some((l) => l.includes("timeout"))).toBe(false);
     }),
+  );
+
+  it.effect("the record going on to its next run as it registers: no timer is set", () =>
+    Effect.gen(function* () {
+      const w = yield* woke("review");
+      w.handles.jobbox.holds.intercept = yield* holdOf();
+      const hold = w.handles.jobbox.holds.intercept;
+      w.log.length = 0;
+      const waking = yield* Effect.forkChild(w.wake);
+      yield* Deferred.await(hold.asked);
+      const job = w.h.s.job as R.Job;
+      w.h.s.job = { ...job, phase: { _tag: "Running", run: w.start.run + 1 } } as unknown as R.Job;
+      yield* Deferred.succeed(hold.go, undefined);
+      expect(yield* Fiber.join(waking)).toEqual(JR.Did(false));
+      expect(w.log.some((l) => l.includes("timeout"))).toBe(false);
+      // The row untouched: only the record moved.
+      expect((yield* w.deps.row.get)?.runs?.jobbox).toMatchObject({
+        attempt: w.start.attempt,
+        run: w.start.run,
+      });
+    }),
+  );
+
+  it.live(
+    "a handle that keeps it waiting past its bound: unknown, and a start is not kept waiting",
+    () =>
+      Effect.gen(function* () {
+        const w = yield* woke("review");
+        w.handles.jobbox.holds.running = yield* holdOf();
+        const hold = w.handles.jobbox.holds.running;
+        const waking = yield* Effect.forkChild(w.wakeWithin(20));
+        yield* Deferred.await(hold.asked);
+        // Its run's container has ended; the record goes on to its next run, which starts.
+        w.boxes.jobbox.c = null;
+        const job = w.h.s.job as R.Job;
+        w.h.s.job = { ...job, phase: { _tag: "Running", run: 2 } } as unknown as R.Job;
+        const next = yield* Effect.timeoutOption(
+          w.port.start({
+            _tag: "StartContainer",
+            attempt: job.attempt,
+            run: 2,
+            container: "jobbox",
+            inactivityTimeoutMs: R.JOB_CEILING_MS,
+          }),
+          200,
+        );
+        expect(next._tag === "Some" ? next.value : "kept waiting").toEqual(JR.Did());
+        expect(yield* Fiber.join(waking)).toEqual(JR.Unknown);
+      }),
   );
 
   it.effect(

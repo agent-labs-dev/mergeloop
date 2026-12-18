@@ -8,7 +8,9 @@
 // It runs one at a time with the port's starts (`exclusive`), so no start's registrations and its
 // are ever interleaved. What it reads of the record and the row it reads again after it has waited
 // on the handle, before it registers, and before it sets the timer: a cancel or a destroy landing
-// meanwhile, or the record going on to its next run, leaves the box alone from then.
+// meanwhile, or the record going on to its next run, leaves the box alone from then. It is bounded
+// as the port's calls are (`PORT_MS`): a handle that keeps it waiting past that is given up on, and
+// the starts' turn let go, as unknown.
 //
 // It leaves the box alone otherwise: no live run (none, ending, stopping or past its deadline),
 // the row naming another run on that handle or none, the run destroyed, or no container running
@@ -71,26 +73,29 @@ const still = (was: Start, now: { readonly start: Start } | undefined) =>
 export const woken = (
   deps: CP.Deps,
   port: Pick<CP.Port, "exclusive">,
+  bound: number = JR.PORT_MS,
 ): Effect.Effect<JR.Answer<boolean>> =>
   port
     .exclusive(
-      Effect.gen(function* () {
-        const first = yield* refreshable(deps);
-        if (first === undefined) return JR.Did(false);
-        const { start } = first;
-        const handle = deps.handles[start.container];
-        if (!CP.runs(yield* handle.running, start)) return JR.Did(false);
-        const before = yield* refreshable(deps);
-        if (before === undefined || !still(start, before)) return JR.Did(false);
-        const { host: _, ...base } = C.propsOf(
-          before.job,
-          start,
-          yield* J.keyOf(before.job.request),
-        );
-        for (const r of Register.registrations(base)) yield* handle.intercept(r);
-        if (!still(start, yield* refreshable(deps))) return JR.Did(false);
-        yield* handle.setInactivityTimeout(start.inactivityTimeoutMs);
-        return JR.Did(true);
-      }),
+      Effect.timeoutOption(refreshed(deps), bound).pipe(
+        Effect.map((a) => (a._tag === "Some" ? a.value : (JR.Unknown as JR.Answer<boolean>))),
+      ),
     )
     .pipe(Effect.catchCause(() => Effect.succeed(JR.Unknown as JR.Answer<boolean>)));
+
+/** The run's intercepts and timer again, if it runs; read again before each step. */
+const refreshed = (deps: CP.Deps) =>
+  Effect.gen(function* () {
+    const first = yield* refreshable(deps);
+    if (first === undefined) return JR.Did(false);
+    const { start } = first;
+    const handle = deps.handles[start.container];
+    if (!CP.runs(yield* handle.running, start)) return JR.Did(false);
+    const before = yield* refreshable(deps);
+    if (before === undefined || !still(start, before)) return JR.Did(false);
+    const { host: _, ...base } = C.propsOf(before.job, start, yield* J.keyOf(before.job.request));
+    for (const r of Register.registrations(base)) yield* handle.intercept(r);
+    if (!still(start, yield* refreshable(deps))) return JR.Did(false);
+    yield* handle.setInactivityTimeout(start.inactivityTimeoutMs);
+    return JR.Did(true) as JR.Answer<boolean>;
+  });

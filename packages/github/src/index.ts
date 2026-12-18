@@ -1,6 +1,7 @@
 export {
   App,
   GONE_FOR,
+  type Granted,
   InstallationTokens,
   type MintedToken,
   memoryTokens,

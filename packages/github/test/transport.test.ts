@@ -439,6 +439,59 @@ describe("transport", () => {
     }),
   );
 
+  it.effect("a request sent once is not sent again on a network failure or a timeout", () =>
+    Effect.gen(function* () {
+      let sent = 0;
+      const refused = HttpClient.make((request) =>
+        Effect.suspend(() => {
+          sent++;
+          return Effect.fail(
+            new HttpClientError.HttpClientError({
+              reason: new HttpClientError.TransportError({ request, description: "refused" }),
+            }),
+          );
+        }),
+      );
+      const once = (client: HttpClient.HttpClient) =>
+        Effect.forkChild(
+          Effect.flip(
+            sendText(
+              client,
+              "make a thing",
+              Effect.succeed(githubRequest("POST", "/things", "fake-token", { a: 1 })),
+              { retries: false },
+            ),
+          ),
+        );
+      const lost = yield* once(refused);
+      yield* TestClock.adjust("5 minutes");
+      expect(yield* Fiber.join(lost)).toMatchObject({ _tag: "GitHubFailed" });
+      expect(sent).toBe(1);
+      let waited = 0;
+      const silent = HttpClient.make(() =>
+        Effect.suspend(() => {
+          waited++;
+          return Effect.never;
+        }),
+      );
+      const timedOut = yield* once(silent);
+      for (let i = 0; i < 10; i++) {
+        yield* Effect.promise(() => new Promise<void>((resolve) => setTimeout(resolve, 1)));
+        yield* TestClock.adjust("1 minute");
+      }
+      expect(yield* Fiber.join(timedOut)).toMatchObject({ _tag: "GitHubFailed" });
+      expect(waited).toBe(1);
+    }),
+  );
+
+  it.effect("a refused revoke's reason is its status, not its answer's body", () =>
+    Effect.gen(function* () {
+      const { http } = scripted([[403, "", '{"message":"PLANTED body"}']]);
+      const e = yield* Effect.flip(revokeToken(Redacted.make("t")).pipe(Effect.provide(http)));
+      expect(e).toMatchObject({ _tag: "GitHubFailed", reason: "revoke a token: 403" });
+    }),
+  );
+
   it.effect("aClientErrorIsNotSentAgain", () =>
     Effect.gen(function* () {
       const { effect, calls } = run([[404, "", '{"message":"Not Found"}']], (a) =>
@@ -505,6 +558,38 @@ describe("transport", () => {
       }
       expect((yield* Fiber.join(fiber))._tag).toBe("Success");
       expect(calls.length).toBe(2);
+    }),
+  );
+
+  it.effect("a revoke answered only by 5xx fails", () =>
+    Effect.gen(function* () {
+      const { http, calls } = answeredBy(() => [502, "", "{}"]);
+      const fiber = yield* Effect.forkChild(
+        Effect.exit(revokeToken(Redacted.make("t")).pipe(Effect.provide(http))),
+      );
+      for (let i = 0; i < 80; i++) {
+        yield* Effect.promise(() => new Promise<void>((resolve) => setTimeout(resolve, 1)));
+        yield* TestClock.adjust("1 second");
+      }
+      const exit = yield* Fiber.join(fiber);
+      expect(exit._tag).toBe("Failure");
+      expect(String(exit)).toContain("GitHubFailed");
+      expect(calls.length).toBeGreaterThan(1);
+    }),
+  );
+
+  it.effect("a revoke follows no redirect: only its own answer says the token is revoked", () =>
+    Effect.gen(function* () {
+      for (const status of [301, 302, 303, 307, 308]) {
+        const { http, calls } = answeredBy((call) =>
+          call.path === "/installation/token"
+            ? [status, "location: https://api.github.com/elsewhere\r\n", ""]
+            : [204, "", ""],
+        );
+        const e = yield* Effect.flip(revokeToken(Redacted.make("t")).pipe(Effect.provide(http)));
+        expect(e._tag, `${status}`).toBe("GitHubFailed");
+        expect(calls.map((c) => `${c.method} ${c.path}`)).toEqual(["DELETE /installation/token"]);
+      }
     }),
   );
 

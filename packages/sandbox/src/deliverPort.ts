@@ -10,9 +10,15 @@ import * as Effect from "effect/Effect";
 import * as JR from "./JobRunner.ts";
 import * as S from "./sender.ts";
 
-/** The queue's producer, as the runner sends on it: the message's text. */
+/**
+ * The queue's producer, as the runner sends on it: the message's text, as text, so the consumer
+ * reads the one encoding (`S.encode`) and not that text encoded again as JSON.
+ */
 export interface Queue {
-  readonly send: (body: string) => Effect.Effect<void, unknown>;
+  readonly send: (
+    body: string,
+    options: { readonly contentType: "text" },
+  ) => Effect.Effect<void, unknown>;
 }
 
 /** The runner's `deliver` port over `queue`. */
@@ -21,7 +27,7 @@ export const make =
   (message) =>
     Effect.catchCause(
       Effect.as(
-        Effect.suspend(() => queue.send(S.encode(message))),
+        Effect.suspend(() => queue.send(S.encode(message), { contentType: "text" })),
         JR.Did(),
       ),
       () => Effect.succeed(JR.Unknown),

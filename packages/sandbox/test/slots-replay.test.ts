@@ -31,10 +31,14 @@ describe("an acquire sent again for the same attempt", () => {
     });
   });
 
-  it("is stale past ACQUIRE_WITHIN_MS, as any acquire is", () => {
+  it("is held past ACQUIRE_WITHIN_MS: stale says no lease of the attempt is written", () => {
     const mine = Slots.leaseOf(request(3));
     const leases = new Map([["k", mine]]);
     expect(Slots.acquire(leases, new Map(), request(3), Slots.ACQUIRE_WITHIN_MS + 1)).toEqual({
+      _tag: "Held",
+      lease: mine,
+    });
+    expect(Slots.acquire(new Map(), new Map(), request(3), Slots.ACQUIRE_WITHIN_MS + 1)).toEqual({
       _tag: "Stale",
     });
   });

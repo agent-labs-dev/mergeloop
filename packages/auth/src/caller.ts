@@ -175,6 +175,12 @@ export interface CallerOps {
   readonly repoSeen: (
     repo: RepoName,
   ) => Effect.Effect<{ readonly repoId: number; readonly name: RepoName }, AuthError>;
+  /**
+   * After `repo`, the id of the repo GitHub names to the caller at `repo`: a signed-in user's from
+   * the installation's repos GitHub listed to them, which `repo` read, so no call more; a token's,
+   * or a repo listed without one, as `repoSeen`.
+   */
+  readonly repoIdIn: (installationId: number, repo: RepoName) => Effect.Effect<number, AuthError>;
   /** The GitHub token to act with, so GitHub checks what the caller may do. */
   readonly githubToken: Effect.Effect<Redacted.Redacted<string>, AuthError>;
   /** The caller's GitHub login. A token of no user, as an installation token, is refused. */
@@ -416,6 +422,16 @@ const makeCaller = (
       Effect.flatMap(known(repo), (name) => {
         const it = judged.get(name);
         return it === undefined ? seenAs(repo) : Effect.succeed(it);
+      }),
+    repoIdIn: (installationId, repo) =>
+      Effect.gen(function* () {
+        const it = judged.get(yield* known(repo));
+        if (it !== undefined) return it.repoId;
+        if (who._tag === "User") {
+          const listed = readableId(yield* who.signedIn.readable(installationId), repo.toString());
+          if (Option.isSome(listed)) return listed.value;
+        }
+        return (yield* seenAs(repo)).repoId;
       }),
     githubToken,
     login:

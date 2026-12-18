@@ -6,17 +6,18 @@
 // repo's events as `PullStatus.events` does: from its object when its queue runs, else from the
 // workspace database's projection.
 //
-// The Rust names a repo by its name in each row; the projections by GitHub's id, so a request's
-// repo and the repos the user can read are found by name among the installation's live repos
-// first, in one read, without regard to ASCII case (`History.reposCalled`), as GitHub's names
-// are, and a name that is no live repo's reads nothing. Unlike the Rust, which compares names
-// exactly, so `?repo=O/R` reads nothing there where `o/r` reads the repo's history.
+// The Rust names a repo by its name in each row; the projections by GitHub's id. A request's
+// repos are the ones GitHub names to the caller, by id: the repos it lists as readable, each with
+// its id (`Readable.ids`), and the one asked among them, whatever its ASCII case; for `lanes` of
+// one repo, its id as GitHub names it to the caller (`repoIdIn`). Our rows are read by those ids
+// alone, and each repo answers under the name asked or listed. Unlike the Rust, on purpose, which
+// reads by name: a repo we keep under a name GitHub now gives another repo shows nothing of it.
 import { OutOfRange } from "@mergeloop/api";
 import { type ApiError, BadRequest } from "@mergeloop/api/errors";
 import { notImplementedPort, QueueHandlers } from "@mergeloop/api/handlers";
 import type { ApiViews, Views } from "@mergeloop/api/routes";
-import { CurrentCaller, type Readable } from "@mergeloop/auth";
-import { type Lane, type PrNumber, RepoName, Steps, Str } from "@mergeloop/core";
+import { CurrentCaller, type Readable, readableId } from "@mergeloop/auth";
+import { type Lane, type PrNumber, RepoName, Steps } from "@mergeloop/core";
 import type { StoreError } from "@mergeloop/store/errors";
 import {
   type DeveloperStats,
@@ -120,13 +121,18 @@ type Reads = Context.Service.Shape<typeof History>;
 
 /** The repos a request's slice names, by id: those of the readable ones, and `repo`'s. */
 export interface Named {
-  /** The readable repos a live repo has the name of. */
+  /** The readable repos we keep live, by the ids GitHub listed them with. */
   readonly within: ReadonlyArray<number>;
-  /** `repo`'s id: `None` without a `repo`, `Some(None)` when no live repo has its name. */
+  /** `repo`'s id: `None` without a `repo`, `Some(None)` when it is no readable repo we keep. */
   readonly repo: Option.Option<Option.Option<number>>;
+  /** Each one's name as asked, or else as GitHub listed it: what the answer calls it. */
+  readonly names: ReadonlyMap<number, string>;
 }
 
-/** `Named`, from one read of the installation's live repos by name, whatever its case. */
+/**
+ * `Named`, from the ids GitHub listed the readable repos with, and one read of our live repos by
+ * those ids. `repo` is the readable repo of its name, whatever its ASCII case.
+ */
 export const named = (
   history: Reads,
   id: number,
@@ -134,16 +140,39 @@ export const named = (
   repo: Option.Option<RepoName>,
 ): Effect.Effect<Named, ApiError> =>
   Effect.gen(function* () {
-    const asked = Option.map(repo, (r) => r.toString());
+    const listed = readable.names.flatMap((n) =>
+      Option.toArray(Option.map(readableId(readable, n), (repoId) => [repoId, n] as const)),
+    );
     const found = yield* history
-      .reposCalled(id, [...readable.names, ...Option.toArray(asked)])
+      .repos(
+        id,
+        listed.map(([repoId]) => repoId),
+      )
       .pipe(Effect.mapError(storeFailed));
-    const ids = new Map(found.map((r) => [Str.asciiLowercase(r.name), r.repoId]));
-    const idOf = (n: string) => Option.fromNullishOr(ids.get(Str.asciiLowercase(n)));
-    return {
-      within: readable.names.flatMap((n) => Option.toArray(idOf(n))),
-      repo: Option.map(asked, idOf),
-    };
+    const live = new Set(found.map((r) => r.repoId));
+    const names = new Map(listed.filter(([repoId]) => live.has(repoId)));
+    const asked = Option.map(repo, (r) =>
+      Option.filter(readableId(readable, r.toString()), (repoId) => live.has(repoId)),
+    );
+    if (Option.isSome(repo) && Option.isSome(asked) && Option.isSome(asked.value))
+      names.set(asked.value.value, repo.value.toString());
+    return { within: [...names.keys()], repo: asked, names };
+  });
+
+/** `e`, under the name the request calls its repo. */
+const calledIn =
+  (n: Named) =>
+  (e: ExitRecord): ExitRecord => ({
+    ...e,
+    repo: n.names.get(e.repoId) ?? e.repo,
+  });
+
+/** `s`, its repo under the name the request calls it. */
+const labelledIn =
+  (n: Named) =>
+  (s: ExitStats): ExitStats => ({
+    ...s,
+    repo: Option.map(s.repo, (r) => ({ ...r, name: n.names.get(r.repoId) ?? r.name })),
   });
 
 /**
@@ -283,7 +312,8 @@ const history = (h: Reads, params: { readonly id: number | OutOfRange }, q: Hist
     const before = q.before instanceof OutOfRange ? undefined : q.before;
     if (q.before instanceof OutOfRange && q.before.digits.startsWith("-")) return empty;
     if (before !== undefined && before < 0) return empty;
-    const slice = sliceOf(yield* named(h, id, readable, repo), Option.fromNullishOr(q.author));
+    const n = yield* named(h, id, readable, repo);
+    const slice = sliceOf(n, Option.fromNullishOr(q.author));
     const exits = yield* h
       .exits(
         {
@@ -300,7 +330,7 @@ const history = (h: Reads, params: { readonly id: number | OutOfRange }, q: Hist
       .pipe(Effect.mapError(storeFailed));
     const last = exits.at(-1);
     return {
-      exits: exits.map(exitView),
+      exits: exits.map(calledIn(n)).map(exitView),
       next: exits.length === HISTORY_PAGE && last !== undefined ? last.id : null,
     } satisfies ApiViews.ExitsPage;
   });
@@ -376,8 +406,8 @@ const historyStats = (h: Reads, params: { readonly id: number | OutOfRange }, q:
       withAsked(slice, s.previous, (sl) => h.exitStats(id, sl, 2 * days, days, now)),
     ]).pipe(Effect.mapError(storeFailed));
     return {
-      current: inOrder(current).map(statsView),
-      previous: inOrder(previous).map(statsView),
+      current: inOrder(current.map(labelledIn(n))).map(statsView),
+      previous: inOrder(previous.map(labelledIn(n))).map(statsView),
       developers: [...s.developers.rows]
         .sort((a, b) => byName(a.author.login, b.author.login))
         .map(developerView),
@@ -428,7 +458,7 @@ const events = (
  * `lanes`: `repo` as `owner/name` else 400; then `caller.repo(id, repo)` for one repo, or
  * `caller.workspace_repos(id)` for the repos the user reads. The Rust reads the installation's
  * lanes from its store, ordered by repo and trunk, and keeps those of the repos asked; here each
- * such repo's object is asked for its own, found by name among the installation's live repos.
+ * such repo's object is asked for its own, found by the id GitHub names it with to the caller.
  */
 /** A repo whose object could not answer: shown as that repo, with no trunk, and said why. */
 const unreadable = (name: RepoName): Views.LaneView => ({
@@ -447,16 +477,43 @@ const lanes = (
 ) =>
   Effect.gen(function* () {
     const repo = yield* queryRepo(q);
-    const [id, names] = yield* Option.match(repo, {
-      onNone: () => Effect.map(workspaceRepos(params.id), ([id, r]) => [id, r.names] as const),
+    // The repos GitHub names to the caller, by id: the one asked, or those it lists as readable.
+    const [id, asked] = yield* Option.match(repo, {
+      onNone: () =>
+        Effect.map(
+          workspaceRepos(params.id),
+          ([id, r]) =>
+            [
+              id,
+              r.names.flatMap((n) =>
+                Option.toArray(Option.map(readableId(r, n), (repoId) => ({ repoId, name: n }))),
+              ),
+            ] as const,
+        ),
       onSome: (r) =>
         Effect.flatMap(CurrentCaller, (caller) =>
-          Effect.catch(caller.repo(typeof params.id === "number" ? params.id : -1, r), authError),
-        ).pipe(Effect.map((id) => [id, [r.toString()]] as const)),
+          Effect.catch(
+            Effect.flatMap(caller.repo(typeof params.id === "number" ? params.id : -1, r), (id) =>
+              Effect.map(
+                caller.repoIdIn(id, r),
+                (repoId) => [id, [{ repoId, name: r.toString() }]] as const,
+              ),
+            ),
+            authError,
+          ),
+        ),
     });
-    // GitHub's names ignore ASCII case, as authorization does: the caller's or GitHub's spelling
-    // finds the stored repo, which answers under its stored name, and is asked once, by its id.
-    const found = yield* h.reposCalled(id, names).pipe(Effect.mapError(storeFailed));
+    // Each answers under the name asked, or listed; our rows are read by id alone.
+    const nameOf = new Map(asked.map((a) => [a.repoId, a.name]));
+    const found = (yield* h
+      .repos(
+        id,
+        asked.map((a) => a.repoId),
+      )
+      .pipe(Effect.mapError(storeFailed))).map((r) => ({
+      ...r,
+      name: nameOf.get(r.repoId) ?? r.name,
+    }));
     // Only a repo whose queue runs has lanes: the rest are never asked, nor their objects made.
     const views = yield* Effect.forEach(
       found.filter((r) => r.on),

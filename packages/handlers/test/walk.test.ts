@@ -15,7 +15,10 @@ describe("the walk's seed", () => {
           ? [
               200,
               "",
-              JSON.stringify({ total_count: 1, repositories: [{ full_name: REPOS.other.name }] }),
+              JSON.stringify({
+                total_count: 1,
+                repositories: [{ id: REPOS.other.repoId, full_name: REPOS.other.name }],
+              }),
             ]
           : github(call),
     });

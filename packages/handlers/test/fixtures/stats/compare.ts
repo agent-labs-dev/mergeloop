@@ -171,7 +171,12 @@ export const compare = (ports: Ports = {}) =>
               "",
               JSON.stringify({
                 total_count: h.readable.length,
-                repositories: h.readable.map((full_name) => ({ full_name })),
+                repositories: h.readable.map((full_name) => ({
+                  id: h.repos.find(
+                    (r) => r.installation === 1 && r.name.toLowerCase() === full_name.toLowerCase(),
+                  )?.id,
+                  full_name,
+                })),
               }),
             ]
           : github(call);

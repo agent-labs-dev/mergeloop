@@ -2081,7 +2081,11 @@ const tickLane = (
     // No agent fixes a fork PR: its job is told it is one (`LayerSpec.isCrossRepository`), and
     // has no fixes. `agent` is whether this job, not the prep, works on the PR's checks.
     const fixAttempts = isFork(unit) ? 0 : RepoConfig.fixCiAllowed(read.settings.fix_ci);
-    const agent = !(yield* (yield* Prep).takesAgentWork(number, top(unit).headRefOid));
+    const agent = !(yield* (yield* Prep).takesAgentWork(
+      number,
+      top(unit).headRefOid,
+      isFork(unit),
+    ));
     const started = (yield* metaNumber(META.runs)) + 1;
     p.setMeta(META.runs, String(started));
     const atBound = isFork(unit) ? yield* spendForkStart(p, number, read.settings.label) : false;
@@ -2287,9 +2291,16 @@ const syncLane = (
         hold = Option.some(noQueue(unit.base, read.snap.defaultBranch, settings));
       } else if (Option.isSome(draft)) hold = draft;
       else {
-        hold = Lane.isActive(lane0, unit.number)
-          ? Option.none()
-          : yield* prep.hold(unit.number, t.headRefOid);
+        if (Lane.isActive(lane0, unit.number)) hold = Option.none();
+        else {
+          const prepared = yield* Effect.result(prep.hold({ repo, trunk, unit, settings, p }));
+          if (Result.isFailure(prepared)) {
+            if (prepared.failure._tag !== "NotPorted") return yield* prepared.failure;
+            yield* refuse(unit, prepared.failure);
+            continue;
+          }
+          hold = prepared.success;
+        }
         if (Option.isNone(hold)) {
           const heads = unit.layers.map((pr) =>
             pr.number === t.number
@@ -3600,6 +3611,12 @@ const afterSandbox = (
         where: "a sandbox result",
       });
     }
+    // Getting ready resolves it off the lane: GitHub may not show the conflict yet.
+    if (event.kind === "RebaseConflict")
+      yield* (yield* Prep).conflicted(
+        c.run.unit.number,
+        c.run.unit.layers[c.run.unit.layers.length - 1]?.head ?? "",
+      );
     c.run = { ...c.run, publishedAt: at };
     // What the rebase judged, before any publish: not the refs as they are now.
     if (event.kind === "RebaseFailed") c.run = { ...c.run, heads: event.heads };

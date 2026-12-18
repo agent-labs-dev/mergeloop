@@ -2,14 +2,15 @@
 // and the sandbox. The settings it inherits and the status it reports are real. The rest are the
 // smallest seam the loop calls, with a layer that does what the Rust does with the feature off.
 import { type Hold, type Lane, type PrNumber, RepoConfig, ReviewSettings } from "@mergeloop/core";
-import type { GitHub, GitHubRateLimited, PullRequest } from "@mergeloop/github";
-import type { StoreError } from "@mergeloop/store";
+import type { GitHub, GitHubError, GitHubRateLimited, PullRequest } from "@mergeloop/github";
+import type { QueueStore, StoreError } from "@mergeloop/store";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import type * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import type { PrepAsk } from "./Prep.ts";
 
 /**
  * A path of the Rust loop this slice has not ported: a step that reaches one fails with this,
@@ -300,20 +301,39 @@ export class ReviewGate extends Context.Service<
   );
 }
 
-/** Getting a PR ready off the lane: Rust's `ctx.prep` and `prep::hold`. */
+/** Getting a PR ready off the lane: Rust's `ctx.prep` and `prep::hold` (`Prep.ts`). */
 export class Prep extends Context.Service<
   Prep,
   {
-    /** Why the unit waits off the lane, starting what it needs. */
-    readonly hold: (number: PrNumber, head: string) => Effect.Effect<Option.Option<Hold.Hold>>;
-    /** Whether the unit's agent work is for prep to do, not for its job in the lane. */
-    readonly takesAgentWork: (number: PrNumber, head: string) => Effect.Effect<boolean>;
+    /** Why the unit waits off the lane, asking for what it needs. */
+    readonly hold: (
+      ask: PrepAsk,
+    ) => Effect.Effect<
+      Option.Option<Hold.Hold>,
+      GitHubError | StoreError | NotPorted,
+      GitHub | QueueStore
+    >;
+    /**
+     * Whether the unit's agent work is for getting ready to do, not for its job in the lane: never
+     * a fork's, nor one getting ready left to the lane at that head.
+     */
+    readonly takesAgentWork: (
+      number: PrNumber,
+      head: string,
+      fork: boolean,
+    ) => Effect.Effect<boolean>;
+    /** The lane's job found a conflict on the unit's `head`, which GitHub may not show yet. */
+    readonly conflicted: (number: PrNumber, head: string) => Effect.Effect<void>;
   }
 >()("@mergeloop/queue/Prep") {
   /** `config.prep = false`: nothing waits off the lane, and the lane's job runs the agent. */
   static readonly off = Layer.succeed(
     Prep,
-    Prep.of({ hold: () => Effect.succeedNone, takesAgentWork: () => Effect.succeed(false) }),
+    Prep.of({
+      hold: () => Effect.succeedNone,
+      takesAgentWork: () => Effect.succeed(false),
+      conflicted: () => Effect.void,
+    }),
   );
 }
 

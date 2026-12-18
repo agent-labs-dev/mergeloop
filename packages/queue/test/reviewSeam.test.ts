@@ -237,7 +237,11 @@ describe("what the gate writes", () => {
   // Nothing is told the gate after a rebase, whoever ran it: it compares the new head itself.
   it.effect("tellsTheGateNothingAfterARebaseButAsksOfThePublishedHead", () => {
     const run = Run.new(new Fake(behind));
-    run.prep = { hold: () => Effect.succeedNone, takesAgentWork: () => Effect.succeed(true) };
+    run.prep = {
+      hold: () => Effect.succeedNone,
+      takesAgentWork: () => Effect.succeed(true),
+      conflicted: () => Effect.void,
+    };
     const g = gate(run);
     return against(
       run,

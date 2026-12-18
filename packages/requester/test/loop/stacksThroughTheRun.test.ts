@@ -93,7 +93,8 @@ describe("a stack through the queue's loop, the adapter and the stack's run", ()
   });
 
   it.effect("a conflict the agent could not resolve ejects the stack, nothing moved", () => {
-    const run = Run.new(new Fake(stack));
+    // The lane's own agent at work: no getting ready takes the conflict off the lane.
+    const run = Run.onTheLane(new Fake(stack));
     run.rebase.conflictsOn = [10];
     return Effect.provide(
       Effect.gen(function* () {
@@ -209,7 +210,8 @@ describe("a stack's failed check fixed in the lane, through the adapter and the 
   it.effect(
     "the fix and the layer above move together, the fix unforced, and the stack merges",
     () => {
-      const run = Run.new(new Fake(failingBottom));
+      // The lane's own fix: no getting ready takes the failure off the lane.
+      const run = Run.onTheLane(new Fake(failingBottom));
       return Effect.provide(
         Effect.gen(function* () {
           yield* wake;
@@ -233,7 +235,8 @@ describe("a stack's failed check fixed in the lane, through the adapter and the 
   it.effect(
     "a restack that fails after the fix drops the fix and ejects, differing from the Rust on purpose",
     () => {
-      const run = Run.new(new Fake(failingBottom));
+      // The lane's own fix: no getting ready takes the failure off the lane.
+      const run = Run.onTheLane(new Fake(failingBottom));
       runnerOf(run).restackFails = "the agent broke";
       return Effect.provide(
         Effect.gen(function* () {
@@ -265,7 +268,8 @@ describe("a stack's failed check fixed in the lane, through the adapter and the 
   it.effect(
     "a layer the agent gave up on is re-checked, the layer above restacked onto it, and merges",
     () => {
-      const run = Run.new(new Fake(failingBottom));
+      // The lane's own fix: no getting ready takes the failure off the lane.
+      const run = Run.onTheLane(new Fake(failingBottom));
       run.rebase.fixGivesUp = "the agent gave up: a flaky test";
       run.rebase.recheckPasses = true;
       return Effect.provide(

@@ -11,7 +11,7 @@ import { Run, seed } from "./support/Run.ts";
 // later tick: its entry leaves its lane with its count of failures, as the sync's own commit
 // takes them out together. (The queue reviewer's lagging-lane case, with a failure on record.)
 it.effect("aReplayedEndingClearsItsEntrysCountOfFailures", () => {
-  const run = Run.new(
+  const run = Run.onTheLane(
     new Fake((s) => {
       s.required = ["ci"];
       s.addPr(1);

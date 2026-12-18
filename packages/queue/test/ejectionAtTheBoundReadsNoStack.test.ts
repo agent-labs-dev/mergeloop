@@ -15,7 +15,7 @@ const MIN = 60_000;
 
 describe("a stack ejected at the error bound, its stack read failing", () => {
   it.effect("completesItsEjectionWithoutDeadlockingTheLane", () => {
-    const run = Run.new(
+    const run = Run.onTheLane(
       new Fake((s) => {
         s.addStack(pr(10), [pr(1), pr(2)], [pr(1), pr(2)]);
         s.addPr(pr(3));

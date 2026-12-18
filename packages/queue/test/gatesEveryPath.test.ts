@@ -435,7 +435,7 @@ describe("a waiting unit refused while a job waits on its checks", () => {
   const MIN = 60_000;
   for (const labelRefused of [false, true]) {
     it.effect(`isEjectedOnceByTheTick${labelRefused ? "AfterItsLabelWasRefusedOnce" : ""}`, () => {
-      const run = Run.new(
+      const run = Run.onTheLane(
         new Fake((s) => {
           s.required = ["ci"];
           s.addPr(1);

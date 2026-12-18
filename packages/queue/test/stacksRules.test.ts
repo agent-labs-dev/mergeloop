@@ -318,6 +318,7 @@ describe("a stack's rules", () => {
     run.prep = {
       hold: () => Effect.succeedSome({ kind: "prep_rebasing" }),
       takesAgentWork: () => Effect.succeed(false),
+      conflicted: () => Effect.void,
     };
     return against(
       run,

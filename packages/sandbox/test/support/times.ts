@@ -3,7 +3,6 @@
 // full sweep of each crosses every one, which each checks; `test/time-constants.test.ts` checks this
 // list against the constants the modules declare.
 import * as C from "../../src/custody.ts";
-import * as GP from "../../src/githubPorts.ts";
 import * as JR from "../../src/JobRunner.ts";
 import * as JobSlots from "../../src/JobSlots.ts";
 import * as O from "../../src/RunnerObject.ts";
@@ -35,7 +34,7 @@ export const TIMES: ReadonlyArray<readonly [string, number]> = [
   ["JobSlots RETRY_MS", JobSlots.RETRY_MS],
   ["SlotsObject RETRY_MS", SlotsObject.RETRY_MS],
   ["JobRunner PORT_MS", JR.PORT_MS],
-  ["githubPorts TOKEN_LIFE_MS", GP.TOKEN_LIFE_MS],
+  ["custody TOKEN_LIFE_MS", C.TOKEN_LIFE_MS],
   ["custody RENEW_MS", C.RENEW_MS],
   ...[0, 1, 2, 3, 4, 5, 6, 7].map(
     (k) => [`RunnerObject retryAfter(${k})`, O.retryAfter(k)] as const,

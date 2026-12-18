@@ -1,13 +1,14 @@
 // No port holds the drain: a call that never answers is `Unknown` once it has taken `PORT_MS`,
 // and not a moment before, whichever port it is; the command stays owed, and the drain goes on.
 import { describe, expect, it } from "@effect/vitest";
+import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as TestClock from "effect/testing/TestClock";
 import * as C from "../src/custody.ts";
 import * as JR from "../src/JobRunner.ts";
 import type * as O from "../src/RunnerObject.ts";
-import type * as R from "../src/runner.ts";
+import * as R from "../src/runner.ts";
 import { requestOf } from "../src/testing.ts";
 import { commitOf } from "./support/custody.ts";
 import { memoryWorld } from "./support/doneOnce.ts";
@@ -31,7 +32,7 @@ const COMMANDS: ReadonlyArray<[O.Action, (p: JR.Ports) => JR.Ports]> = [
     (p) => ({ ...p, github: { ...p.github, updateBranch: never } }),
   ],
   [
-    { _tag: "ReadBranch", attempt: 1, ref: "feat", read: 1 },
+    { _tag: "ReadBranch", attempt: 1, ref: "refs/heads/feat", read: 1 },
     (p) => ({ ...p, github: { ...p.github, branchSha: never } }),
   ],
   [
@@ -68,6 +69,29 @@ describe("a port that never answers", () => {
       });
       const wrong: Array<string> = [];
       for (const [c, silence] of COMMANDS) {
+        // A GitHub call runs only while the record owes it, in its phase: the record put there.
+        const now = yield* Clock.currentTimeMillis;
+        const moving = (awaiting: "updating" | "reading") =>
+          ({
+            ...job,
+            phase: {
+              _tag: "Moving",
+              intent,
+              deadline: now + R.MOVE_MS,
+              awaiting,
+              reads: 1,
+              updates: 1,
+              unanswered: [],
+            },
+          }) as R.Job;
+        w.s.job =
+          c._tag === "ReadPr"
+            ? ({ ...job, acceptedAt: now, phase: { _tag: "Accepting", leased: true } } as R.Job)
+            : c._tag === "UpdateBranch"
+              ? moving("updating")
+              : c._tag === "ReadBranch"
+                ? moving("reading")
+                : job;
         const world = JR.world(silence(w.ports), w.storage);
         const call = yield* Effect.forkChild(Effect.exit(world.run(c, job, commitOf(w.storage))));
         yield* TestClock.adjust(JR.PORT_MS - 1);

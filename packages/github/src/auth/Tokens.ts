@@ -208,7 +208,8 @@ export class App extends Context.Service<
 /**
  * A token of `installationId` for the repository `repoId` alone, with `permissions` alone:
  * `scoped_token`, which the Rust's read, push and PR-read tokens call. GitHub ends its life after
- * an hour.
+ * an hour. Check `expiresAtMs` before using it: none is a token not to be used, whose revoke its
+ * holder owes.
  */
 export const scopedToken = (
   installationId: number,

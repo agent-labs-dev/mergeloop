@@ -251,7 +251,9 @@ describe("custody's stretch tokens in the rows", () => {
         expect(C.heldOf(read, 1, "move")).toBeUndefined();
         expect(C.owes(read, C.liveOf(undefined, 0), 0)).toBe(false);
         const token = { token: "fake-move-1", expiresAt: 3_600_000 };
-        yield* first.storage.transaction(first.storage.putCustody(C.hold(read, 1, "move", token)));
+        yield* first.storage.transaction(
+          first.storage.putCustody(C.hold(read, 1, "move", token, 0)),
+        );
         // The object woken again over the same storage holds it; with the record gone, owes it.
         const again = yield* Rows.make;
         const held = (yield* again.storage.custody) as C.Ledger;

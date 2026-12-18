@@ -125,9 +125,6 @@ const asAsked = (granted: Granted, repoId: number, permissions: C.Permissions): 
   );
 };
 
-/** How long GitHub takes a token it minted: what is owed of one with no expiry of its own. */
-export const TOKEN_LIFE_MS = 3_600_000;
-
 /** The job's GitHub and credentials ports. */
 export const make = (deps: Deps): { github: JR.GitHub; credentials: JR.Credentials } => {
   const about: Effect.Effect<About | undefined> = Effect.map(deps.job, (job) =>
@@ -161,7 +158,8 @@ export const make = (deps: Deps): { github: JR.GitHub; credentials: JR.Credentia
           const now = yield* Clock.currentTimeMillis;
           const refused: JR.Minted = {
             token,
-            expiresAt: m.expiresAtMs ?? now + TOKEN_LIFE_MS,
+            // Owed whatever expiry GitHub gave: no earlier than the hour it takes a token for.
+            expiresAt: Math.max(m.expiresAtMs ?? 0, now + C.TOKEN_LIFE_MS),
             refused: true,
           };
           return JR.Did(refused);

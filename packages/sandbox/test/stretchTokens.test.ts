@@ -5,6 +5,7 @@
 // container of the job could be given one.
 import { describe, expect, it } from "@effect/vitest";
 import * as Clock from "effect/Clock";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import { TestClock } from "effect/testing";
@@ -12,6 +13,7 @@ import * as C from "../src/custody.ts";
 import * as JR from "../src/JobRunner.ts";
 import * as R from "../src/runner.ts";
 import { harness, PR, requestOf, settle } from "../src/testing.ts";
+import { commitOf } from "./support/custody.ts";
 
 const CREATED = "c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1";
 
@@ -36,11 +38,12 @@ const moving = (o: { unknowns?: number; answers?: Parameters<typeof harness>[0] 
     const seen = (call: Call["call"], token: string, stretch: C.Stretch) =>
       Effect.gen(function* () {
         const l = (yield* h.storage.custody) ?? C.EMPTY;
+        const now = yield* Clock.currentTimeMillis;
         calls.push({
           call,
           token,
           held: C.heldOf(l, 1, stretch)?.token,
-          live: C.live(h.s.job, 0) !== undefined,
+          live: C.live(h.s.job, now) !== undefined,
         });
       });
     const runner = yield* JR.make(h.storage, h.alarm, {
@@ -166,15 +169,71 @@ describe("a stretch's token", () => {
 });
 
 describe("no path leaves a stretch's token unrevoked", () => {
-  it.effect("the job cancelled while it moves", () =>
+  it.effect("the move left unknown at its deadline", () =>
     Effect.gen(function* () {
       const m = yield* moving({ unknowns: 100 });
       expect(of(m.h.stretchMinted, "move")).toHaveLength(1);
-      yield* m.runner.cancel(m.h.s.job?.digest ?? "");
-      yield* m.runner.settled;
+      yield* m.rounds(ended(m.h));
+      expect(result(m.h.s.job)).toMatchObject({ _tag: "Failure", failure: "MoveUnknown" });
       yield* m.rounds(m.cleared);
       expect([...m.h.stretchRevoked].sort()).toEqual([...m.h.stretchMinted].sort());
     }),
+  );
+
+  it.effect(
+    "the job cancelled while its PR is read: with the token held, or while it is minted, and then never used",
+    () =>
+      Effect.gen(function* () {
+        for (const at of ["held", "minting"] as const) {
+          const gate = yield* Deferred.make<void>();
+          const h = harness({
+            mintStretch: (stretch, n) =>
+              at === "minting" && stretch === "pr"
+                ? Effect.andThen(
+                    Deferred.await(gate),
+                    Effect.map(Clock.currentTimeMillis, (now) =>
+                      JR.Did<JR.Minted>({ token: `fake-pr-${n}`, expiresAt: now + 3_600_000 }),
+                    ),
+                  )
+                : undefined,
+          });
+          const reads: Array<string> = [];
+          const runner = yield* JR.make(h.storage, h.alarm, {
+            ...h.ports,
+            github: {
+              ...h.ports.github,
+              readPr: (_request, token) =>
+                Effect.andThen(
+                  Effect.sync(() => reads.push(token)),
+                  at === "held"
+                    ? Effect.as(Deferred.await(gate), JR.Did(PR))
+                    : Effect.succeed(JR.Did(PR)),
+                ),
+            },
+          });
+          const start = yield* Effect.forkChild(runner.start(requestOf("rebase")));
+          // Under way: the read waiting with its token held, or its mint waiting.
+          for (let i = 0; i < 50 && (at === "held" ? reads.length === 0 : i < 5); i++)
+            yield* settle;
+          expect(h.s.job?.phase._tag, at).toBe("Accepting");
+          if (at === "held") expect((yield* h.storage.custody)?.held?.length, at).toBe(1);
+          yield* Effect.forkChild(runner.cancel(h.s.job?.digest ?? ""));
+          yield* settle;
+          yield* Deferred.succeed(gate, undefined);
+          yield* settle;
+          yield* runner.settled;
+          yield* Fiber.join(start);
+          expect(result(h.s.job), at).toMatchObject({ _tag: "Failure", failure: "Cancelled" });
+          // Minted meanwhile, it is not used: the record no longer owes the read.
+          expect(reads, at).toEqual(at === "held" ? ["fake-pr-1"] : []);
+          for (let i = 0; i < 20 && !h.stretchRevoked.includes("fake-pr-1"); i++) {
+            yield* TestClock.adjust(R.TICK_MS);
+            yield* runner.alarm;
+            yield* runner.settled;
+          }
+          expect(h.stretchRevoked, at).toContain("fake-pr-1");
+        }
+      }),
   );
 
   it.effect("the object evicted while it moves: the alarm of the one made again revokes it", () =>
@@ -291,5 +350,141 @@ describe("a run's token minted refused", () => {
       }
       expect(h.revoked).toContain("fake-read-1");
     }),
+  );
+});
+
+describe("a stretch's token minted", () => {
+  it.effect("already past or near its expiry is owed at once and not used", () =>
+    Effect.gen(function* () {
+      for (const from of [-1, 0, 60_000, C.RENEW_MS]) {
+        const h = harness({
+          mintStretch: (stretch, n) =>
+            stretch === "pr"
+              ? Effect.map(Clock.currentTimeMillis, (now) =>
+                  JR.Did<JR.Minted>({ token: `fake-pr-${n}`, expiresAt: now + from }),
+                )
+              : undefined,
+        });
+        let reads = 0;
+        const runner = yield* JR.make(h.storage, h.alarm, {
+          ...h.ports,
+          github: {
+            ...h.ports.github,
+            readPr: () =>
+              Effect.sync(() => {
+                reads++;
+                return JR.Did(PR);
+              }),
+          },
+        });
+        yield* runner.start(requestOf("rebase"));
+        yield* runner.settled;
+        expect(reads, `${from}`).toBe(0);
+        // Owed though this clock says it is past: GitHub is asked.
+        for (let i = 0; i < 10 && !h.stretchRevoked.includes("fake-pr-1"); i++) {
+          yield* TestClock.adjust(R.TICK_MS);
+          yield* runner.alarm;
+          yield* runner.settled;
+        }
+        expect(h.stretchRevoked, `${from}`).toContain("fake-pr-1");
+      }
+    }),
+  );
+
+  it.effect("to replace one near its expiry: the old one owed even when the new mint fails", () =>
+    Effect.gen(function* () {
+      let mints = 0;
+      const m = yield* moving({
+        unknowns: 100,
+        answers: {
+          mintStretch: (stretch, n) =>
+            stretch !== "move"
+              ? undefined
+              : mints++ === 0
+                ? Effect.map(Clock.currentTimeMillis, (now) =>
+                    JR.Did<JR.Minted>({ token: `fake-move-${n}`, expiresAt: now + 360_000 }),
+                  )
+                : Effect.succeed(JR.DidNot()),
+        },
+      });
+      const first = of(m.h.stretchMinted, "move")[0] ?? "";
+      expect(first).not.toBe("");
+      yield* m.rounds(
+        Effect.sync(() => m.h.stretchRevoked.includes(first) || m.h.s.job?.phase._tag !== "Moving"),
+      );
+      // Revoked while the record still moves: let go of, not kept to the stretch's end.
+      expect(m.h.s.job?.phase._tag).toBe("Moving");
+      expect(m.h.stretchRevoked).toContain(first);
+    }),
+  );
+});
+
+describe("an earlier attempt's stretch token", () => {
+  it("is neither used by the next attempt nor kept for it", () => {
+    const token = { token: "fake-move-1", expiresAt: 3_600_000 };
+    const l = C.hold(C.EMPTY, 1, "move", token, 0);
+    const second = { attempt: 2, phase: { _tag: "Moving" } } as unknown as R.Job;
+    expect(C.heldOf(l, 2, "move")).toBeUndefined();
+    expect(C.owed(C.ended(l, C.liveOf(second, 0), 0), 0)).toEqual(["fake-move-1"]);
+    // Its own attempt in the stretch keeps it.
+    const first = { attempt: 1, phase: { _tag: "Moving" } } as unknown as R.Job;
+    expect(C.owed(C.ended(l, C.liveOf(first, 0), 0), 0)).toEqual([]);
+  });
+});
+
+describe("a call the record no longer owes", () => {
+  it.effect(
+    "is not made, though its stretch's token is held: a later update numbered, or its deadline past",
+    () =>
+      Effect.gen(function* () {
+        const now = yield* Clock.currentTimeMillis;
+        const intent = { ref: "refs/heads/feat", expectedOld: PR.headSha, newSha: CREATED };
+        for (const [what, deadline, updates] of [
+          ["owed", now + R.MOVE_MS, 1],
+          ["a later update numbered", now + R.MOVE_MS, 2],
+          ["its deadline past", now - 1, 1],
+        ] as const) {
+          const h = harness();
+          const moves: Array<string> = [];
+          const ports: JR.Ports = {
+            ...h.ports,
+            github: {
+              ...h.ports.github,
+              updateBranch: (_i, token) =>
+                Effect.sync(() => {
+                  moves.push(token);
+                  return JR.Did();
+                }),
+            },
+          };
+          const job = {
+            request: requestOf("rebase"),
+            digest: "d",
+            attempt: 1,
+            acceptedAt: now,
+            phase: {
+              _tag: "Moving",
+              intent,
+              deadline,
+              awaiting: "updating",
+              reads: 0,
+              updates,
+              unanswered: [],
+            },
+          } as unknown as R.Job;
+          h.s.job = job;
+          const held = { token: "fake-move-held", expiresAt: now + 3_600_000 };
+          yield* h.storage.putCustody(C.hold(C.EMPTY, 1, "move", held, now));
+          yield* Effect.exit(
+            JR.world(ports, h.storage).run(
+              { _tag: "UpdateBranch", attempt: 1, intent, update: 1 },
+              job,
+              commitOf(h.storage),
+            ),
+          );
+          expect(moves, what).toEqual(what === "owed" ? ["fake-move-held"] : []);
+          expect(h.stretchMinted, what).toEqual([]);
+        }
+      }),
   );
 });

@@ -58,6 +58,19 @@ export interface Held {
 /** How long before its expiry a stretch's token is let go of and another minted. */
 export const RENEW_MS = 300_000;
 
+/**
+ * How long GitHub takes a token it minted. A token owed a revoke is owed for at least this long
+ * from when it is owed, whatever expiry it carries: this clock is no proof GitHub no longer takes
+ * it, and a revoke of one it no longer takes is answered at once.
+ */
+export const TOKEN_LIFE_MS = 3_600_000;
+
+/** `t` owed from `now`: its expiry no earlier than `TOKEN_LIFE_MS` on. */
+const owedFrom = (t: Custody.Token, now: number): Custody.Token => ({
+  ...t,
+  expiresAt: Math.max(t.expiresAt, now + TOKEN_LIFE_MS),
+});
+
 /** The stretches the record is in, of its attempt. */
 export const stretchesOf = (job: R.Job | undefined): ReadonlyArray<Stretch> => {
   const p = job?.phase;
@@ -215,26 +228,32 @@ export const heldOf = (l: Ledger, attempt: number, stretch: Stretch): Custody.To
 /** Whether a stretch's token is good to use at `now`: not within `RENEW_MS` of its expiry. */
 export const good = (t: Custody.Token, now: number) => t.expiresAt > now + RENEW_MS;
 
-/** The ledger with the stretch's token let go of, if one is held: owed a revoke. */
-export const letGo = (l: Ledger, attempt: number, stretch: Stretch): Ledger => {
+/** The ledger at `now` with the stretch's token let go of, if one is held: owed a revoke. */
+export const letGo = (l: Ledger, attempt: number, stretch: Stretch, now: number): Ledger => {
   const gone = heldIn(l).filter((h) => isOf(h, attempt, stretch));
   return {
     ...l,
     held: heldIn(l).filter((h) => !isOf(h, attempt, stretch)),
-    loose: [...l.loose, ...gone.map((h) => h.token)],
+    loose: [...l.loose, ...gone.map((h) => owedFrom(h.token, now))],
   };
 };
 
-/** The ledger holding `token` for the stretch, any it held before owed a revoke. */
-export const hold = (l: Ledger, attempt: number, stretch: Stretch, token: Custody.Token) => {
-  const let_ = letGo(l, attempt, stretch);
+/** The ledger at `now` holding `token` for the stretch, any it held before owed a revoke. */
+export const hold = (
+  l: Ledger,
+  attempt: number,
+  stretch: Stretch,
+  token: Custody.Token,
+  now: number,
+): Ledger => {
+  const let_ = letGo(l, attempt, stretch, now);
   return { ...let_, held: [...heldIn(let_), { attempt, stretch, token }] };
 };
 
-/** The ledger with `token`, which no run or stretch will use, owed a revoke. */
-export const owe = (l: Ledger, token: Custody.Token): Ledger => ({
+/** The ledger at `now` with `token`, which no run or stretch will use, owed a revoke. */
+export const owe = (l: Ledger, token: Custody.Token, now: number): Ledger => ({
   ...l,
-  loose: [...l.loose, token],
+  loose: [...l.loose, owedFrom(token, now)],
 });
 
 /**
@@ -279,7 +298,7 @@ export const ended = (l: Ledger, open: Live, now: number): Ledger => {
       ...gone.flatMap((p) => tokensOf(p.tokens)),
       ...heldIn(l)
         .filter((h) => !kept(h))
-        .map((h) => h.token),
+        .map((h) => owedFrom(h.token, now)),
     ].filter((t) => t.expiresAt > now),
     runs: l.runs
       .map((k) => {

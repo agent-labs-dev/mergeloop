@@ -406,6 +406,8 @@ describe("the runner's credentials", () => {
           { granted: { permissions: { metadata: "read" } } },
           { granted: { permissions: undefined } },
           { expiresAtMs: null },
+          // An expiry GitHub gave that is already past, on a grant not as asked: owed all the same.
+          { expiresAtMs: 0, granted: { repositorySelection: "all" } },
         ] as ReadonlyArray<{ expiresAtMs?: number | null; granted?: Partial<Granted> }>) {
           const p = portsOf(
             () => undefined,
@@ -420,7 +422,7 @@ describe("the runner's credentials", () => {
           // One with no expiry is owed for the hour GitHub takes a token.
           if (minted._tag === "Did")
             expect(minted.value.expiresAt).toBe(
-              answer.expiresAtMs === null ? GP.TOKEN_LIFE_MS : Date.parse(EXPIRES),
+              answer.expiresAtMs === undefined ? Date.parse(EXPIRES) : C.TOKEN_LIFE_MS,
             );
           expect(p.gh.calls).toEqual([]);
         }
@@ -584,14 +586,14 @@ describe("the ports' tokens", () => {
                 : path === "/graphql"
                   ? [200, moved]
                   : undefined,
-        // Every answer a refusal that echoes the token it came with.
-        () => (method) =>
-          method === "DELETE" ? undefined : [422, { message: [...secrets].join(" ") }],
+        // Every answer a refusal that echoes the token it came with, the revoke's too.
+        () => () => [422, { message: [...secrets].join(" ") }],
         // A 5xx first, and the request sent again.
         () => {
           let first = true;
           return (method) => {
-            if (method === "DELETE") return undefined;
+            // The revoke answered a 5xx that echoes the token: sent once, and dropped.
+            if (method === "DELETE") return [502, { message: [...secrets].join(" ") }];
             if (first) {
               first = false;
               return [502, {}];

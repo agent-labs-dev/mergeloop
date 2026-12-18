@@ -290,9 +290,9 @@ const inCustody = <B extends Mailbox.Body>(
         yield* Effect.forkDetach(
           Effect.flatMap(Fiber.join(minting), (a) =>
             a._tag === "Did"
-              ? commit(() =>
+              ? commit((now) =>
                   Effect.flatMap(ledgerOf(storage), (l) =>
-                    storage.putCustody(C.orphaned(l, { [credential]: a.value })),
+                    storage.putCustody(C.owe(l, tokenOf(a.value), now)),
                   ),
                 )
               : Effect.void,
@@ -307,8 +307,10 @@ const inCustody = <B extends Mailbox.Body>(
       }
       const token = answer.value.value;
       if (token.refused === true) {
-        yield* commit(() =>
-          Effect.flatMap(ledgerOf(storage), (l) => storage.putCustody(C.owe(l, tokenOf(token)))),
+        yield* commit((now) =>
+          Effect.flatMap(ledgerOf(storage), (l) =>
+            storage.putCustody(C.owe(l, tokenOf(token), now)),
+          ),
         );
         yield* giveUp;
         return false;
@@ -350,12 +352,12 @@ const inCustody = <B extends Mailbox.Body>(
 const tokenOf = (m: Minted): Custody.Token => ({ token: m.token, expiresAt: m.expiresAt });
 
 /**
- * The token of the record's `stretch` for command `c`: the one custody holds while good, else one
- * minted and written to custody before it is used, held while the record is in the stretch, else
- * owed a revoke at once and used for this call alone. One held that is no longer good is let go of,
- * owed a revoke, in the same write.
- * A mint not answered in `PORT_MS` is let go of: when it answers, its token is owed a revoke. Any
- * mint but one taken answers `Unknown`: the call is not made.
+ * The token of the record's `stretch` for command `c`, while the record still owes `c` in that
+ * stretch: the one custody holds while good, else one minted and written to custody before it is
+ * used. One held that is no longer good is let go of, owed a revoke, in the same write. No token,
+ * and no call, once the record no longer owes `c` in the stretch, before the mint or after it. A
+ * token minted and not used (answered past `PORT_MS`, refused, not good, or no longer owed) is owed
+ * a revoke at once; the call answers `Unknown` and is not made.
  */
 const stretchToken = <B extends Mailbox.Body>(
   ports: Ports<B>,
@@ -366,19 +368,27 @@ const stretchToken = <B extends Mailbox.Body>(
 ): Effect.Effect<Answer<string, undefined>> =>
   Effect.gen(function* () {
     const attempt = c.attempt;
+    /** Whether the record still owes `c` at `now`, in the stretch. */
+    const owes = (job: R.Job | undefined, now: number) =>
+      job !== undefined &&
+      job.attempt === attempt &&
+      R.current(job, c, now) &&
+      C.stretchesOf(job).includes(stretch);
     const held = yield* commit((now) =>
       Effect.gen(function* () {
+        if (!owes(yield* storage.job, now)) return null;
         const l = yield* ledgerOf(storage);
         const t = C.heldOf(l, attempt, stretch);
         if (t !== undefined && C.good(t, now)) return t.token;
-        if (t !== undefined) yield* storage.putCustody(C.letGo(l, attempt, stretch));
+        if (t !== undefined) yield* storage.putCustody(C.letGo(l, attempt, stretch, now));
         return undefined;
       }),
     );
+    if (held === null) return Unknown;
     if (held !== undefined) return Did(held);
     const owed = (m: Minted) =>
-      commit(() =>
-        Effect.flatMap(ledgerOf(storage), (l) => storage.putCustody(C.owe(l, tokenOf(m)))),
+      commit((now) =>
+        Effect.flatMap(ledgerOf(storage), (l) => storage.putCustody(C.owe(l, tokenOf(m), now))),
       );
     const minting = yield* Effect.forkDetach(ports.credentials.mint(stretch));
     const answer = yield* Effect.timeoutOption(Fiber.join(minting), PORT_MS);
@@ -398,18 +408,20 @@ const stretchToken = <B extends Mailbox.Body>(
     }
     return yield* commit((now) =>
       Effect.gen(function* () {
-        const job = yield* storage.job;
         const l = yield* ledgerOf(storage);
-        // Held only while the record is in the stretch, and none good is held already: else owed
-        // at once, and used for this call alone, or the one held used instead.
-        const inStretch = job?.attempt === attempt && C.stretchesOf(job).includes(stretch);
-        const other = C.heldOf(l, attempt, stretch);
-        if (inStretch && (other === undefined || !C.good(other, now))) {
-          yield* storage.putCustody(C.hold(l, attempt, stretch, tokenOf(minted)));
-          return Did(minted.token);
+        const token = tokenOf(minted);
+        if (!owes(yield* storage.job, now) || !C.good(token, now)) {
+          yield* storage.putCustody(C.owe(l, token, now));
+          return Unknown;
         }
-        yield* storage.putCustody(C.owe(l, tokenOf(minted)));
-        return Did(inStretch && other !== undefined ? other.token : minted.token);
+        // Another call held one meanwhile: that one is used, this one owed.
+        const other = C.heldOf(l, attempt, stretch);
+        if (other !== undefined && C.good(other, now)) {
+          yield* storage.putCustody(C.owe(l, token, now));
+          return Did(other.token);
+        }
+        yield* storage.putCustody(C.hold(l, attempt, stretch, token, now));
+        return Did(minted.token);
       }),
     );
   });

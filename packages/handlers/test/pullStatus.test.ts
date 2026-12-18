@@ -492,6 +492,8 @@ const statusWith = (o: {
           ofRepo: () => Effect.succeed([]),
           read: () => Effect.succeed({ lanes: [], exits: [] }),
           events: () => Effect.succeed([]),
+          review: () => Effect.succeed(Option.none()),
+          retryForAuthor: () => Effect.succeed(false),
         }),
         Layer.effect(
           Vault,
@@ -609,6 +611,8 @@ describe("the read's parts", () => {
             ofRepo: () => Effect.succeed([]),
             read: () => Effect.succeed({ lanes: [], exits: [] }),
             events: () => Effect.succeed([]),
+            review: () => Effect.succeed(Option.none()),
+            retryForAuthor: () => Effect.succeed(false),
           }),
         ),
       ),

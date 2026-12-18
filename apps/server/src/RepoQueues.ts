@@ -7,6 +7,7 @@ import {
   QueueLanesFailed,
   type QueueRead,
   QueueWake,
+  type ReviewRead,
 } from "@mergeloop/handlers";
 import type { ProbeReport } from "@mergeloop/store/probe";
 import { DoorMessage, type DoorMessageEncoded } from "@mergeloop/webhooks";
@@ -126,6 +127,20 @@ export class RepoQueues extends Context.Service<
       pr: Option.Option<number>,
       limit: number,
     ) => Effect.Effect<ReadonlyArray<QueueEvent>, QueueUnavailable>;
+    /** PR `pr`'s review of `head`, or its newest without one (`objectReview`). */
+    readonly review: (
+      repoId: number,
+      repo: RepoName,
+      pr: number,
+      head: Option.Option<string>,
+    ) => Effect.Effect<Option.Option<ReviewRead>, QueueUnavailable>;
+    /** Its author's retry of PR `pr`'s failed review of `head` (`objectRetryForAuthor`). */
+    readonly retryForAuthor: (
+      repoId: number,
+      pr: number,
+      head: string,
+      max: number,
+    ) => Effect.Effect<boolean, QueueUnavailable>;
     /**
      * Starts the repository's queue, the switch on, if it has no alarm yet, its first alarm
      * `delayMs` on (`RepoQueue.start`).
@@ -157,6 +172,15 @@ export class RepoQueues extends Context.Service<
           onRepo(repoId)((name) =>
             queues.getByName(name).events(repoId, Option.getOrNull(pr), limit),
           ),
+        review: (repoId, repo, pr, head) =>
+          Effect.map(
+            onRepo(repoId)((name) =>
+              queues.getByName(name).review(repoId, repo.toString(), pr, Option.getOrNull(head)),
+            ),
+            (r) => Option.fromNullishOr(r as ReviewRead | null),
+          ),
+        retryForAuthor: (repoId, pr, head, max) =>
+          onRepo(repoId)((name) => queues.getByName(name).retryForAuthor(repoId, pr, head, max)),
         dev: (repoId) => {
           const on = onRepo(repoId);
           return {
@@ -219,6 +243,8 @@ export class RepoQueues extends Context.Service<
       lanes: () => Effect.succeed([]),
       read: () => Effect.succeed({ lanes: [], exits: [] }),
       events: () => Effect.succeed([]),
+      review: () => Effect.succeed(Option.none()),
+      retryForAuthor: () => Effect.succeed(false),
       dev: noDev,
       start: (repoId) =>
         Effect.fail(new QueueUnavailable({ key: nameOf(repoId), cause: "no SQLite in memory" })),
@@ -243,6 +269,9 @@ export class RepoQueues extends Context.Service<
       lanes: (repoId) => Effect.fail(new QueueUnavailable({ key: nameOf(repoId), cause: "down" })),
       read: (repoId) => Effect.fail(new QueueUnavailable({ key: nameOf(repoId), cause: "down" })),
       events: (repoId) => Effect.fail(new QueueUnavailable({ key: nameOf(repoId), cause: "down" })),
+      review: (repoId) => Effect.fail(new QueueUnavailable({ key: nameOf(repoId), cause: "down" })),
+      retryForAuthor: (repoId) =>
+        Effect.fail(new QueueUnavailable({ key: nameOf(repoId), cause: "down" })),
       dev: noDev,
       start: (repoId) => Effect.fail(new QueueUnavailable({ key: nameOf(repoId), cause: "down" })),
       startCursor: Effect.fail(new QueueUnavailable({ key: START_OBJECT, cause: "down" })),
@@ -268,6 +297,16 @@ export class RepoQueues extends Context.Service<
         events: (repoId, pr, limit) =>
           Effect.mapError(
             queues.events(repoId, pr, limit),
+            (cause) => new QueueLanesFailed({ repoId, cause }),
+          ),
+        review: (repoId, repo, pr, head) =>
+          Effect.mapError(
+            queues.review(repoId, repo, pr, head),
+            (cause) => new QueueLanesFailed({ repoId, cause }),
+          ),
+        retryForAuthor: (repoId, pr, head, max) =>
+          Effect.mapError(
+            queues.retryForAuthor(repoId, pr, head, max),
             (cause) => new QueueLanesFailed({ repoId, cause }),
           ),
       }),

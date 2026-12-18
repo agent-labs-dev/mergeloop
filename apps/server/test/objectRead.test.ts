@@ -10,7 +10,13 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { REPO_ID } from "../src/Delivery.ts";
 import { FAILING_AFTER, FAILURES } from "../src/Hosted.ts";
-import { FAILING, objectEvents, objectRead } from "../src/RepoQueue.ts";
+import {
+  FAILING,
+  objectEvents,
+  objectRead,
+  objectRetryForAuthor,
+  objectReview,
+} from "../src/RepoQueue.ts";
 
 const stores = Store.layer.pipe(Layer.provideMerge(SqliteClient.layer({ filename: ":memory:" })));
 
@@ -94,6 +100,98 @@ describe("a repository object's events, as a status reads them", () => {
       yield* store.setMeta(REPO_ID, "42");
       const refused = yield* Effect.flip(store.transaction(objectEvents(43, Option.none(), 10)));
       expect(refused.message).toBe("the object holds repository 42, not 43");
+    }).pipe(Effect.provide(stores)),
+  );
+});
+
+describe("a repository object's review of a PR, as the review's routes read it", () => {
+  /** PR 7's review of `head`, failed by the agent. */
+  const failed = (head: string, now: number) =>
+    Effect.gen(function* () {
+      const reviews = yield* Store.ReviewStore;
+      const r = yield* reviews.startReview(7 as PrNumber, head, Option.none(), Option.none(), now);
+      const claimed = yield* reviews.claimReview(60_000, now);
+      const claim = Option.getOrThrow(claimed).claim;
+      yield* reviews.finishReview(
+        r.id,
+        claim,
+        {
+          status: "failed",
+          error: Option.some("the agent crashed"),
+          refused: false,
+          ranOut: Option.none(),
+          summary: "",
+          findings: [],
+          asked: [],
+        },
+        now,
+      );
+    });
+
+  it.effect("is the newest, or the one of the head asked, and is run again within the bound", () =>
+    Effect.gen(function* () {
+      const store = yield* Store.RepoStore;
+      yield* store.setMeta(REPO_ID, "42");
+      expect(yield* store.transaction(objectReview(42, "o/r", 7, null))).toBeNull();
+      yield* failed("a", 1);
+      yield* failed("b", 2);
+      const head = (r: { readonly view: { readonly head_sha: string } } | null) =>
+        r?.view.head_sha ?? null;
+      expect(head(yield* store.transaction(objectReview(42, "o/r", 7, null)))).toBe("b");
+      expect(head(yield* store.transaction(objectReview(42, "o/r", 7, "a")))).toBe("a");
+      expect(yield* store.transaction(objectReview(42, "o/r", 7, "c"))).toBeNull();
+      expect(yield* store.transaction(objectRetryForAuthor(42, 7, "c", 3))).toBe(false);
+      expect(yield* store.transaction(objectRetryForAuthor(42, 7, "a", 3))).toBe(true);
+      const again = yield* store.transaction(objectReview(42, "o/r", 7, "a"));
+      expect(again?.view.status).toBe("pending");
+    }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect("refuses a repository id that is not the object's own", () =>
+    Effect.gen(function* () {
+      const store = yield* Store.RepoStore;
+      yield* store.setMeta(REPO_ID, "42");
+      const messages = [
+        (yield* Effect.flip(store.transaction(objectReview(43, "o/r", 7, null)))).message,
+        (yield* Effect.flip(store.transaction(objectRetryForAuthor(43, 7, "a", 3)))).message,
+      ];
+      expect(messages).toEqual(Array(2).fill("the object holds repository 42, not 43"));
+    }).pipe(Effect.provide(stores)),
+  );
+});
+
+describe("a review's retries at the object", () => {
+  it.effect("are three of one head: a fourth is refused", () =>
+    Effect.gen(function* () {
+      const store = yield* Store.RepoStore;
+      const reviews = yield* Store.ReviewStore;
+      yield* store.setMeta(REPO_ID, "42");
+      const r = yield* reviews.startReview(7 as PrNumber, "a", Option.none(), Option.none(), 1);
+      /** The agent's run of it fails: claimed, and finished failed. */
+      const fail = (now: number) =>
+        Effect.gen(function* () {
+          const claim = Option.getOrThrow(yield* reviews.claimReview(60_000, now)).claim;
+          yield* reviews.finishReview(
+            r.id,
+            claim,
+            {
+              status: "failed",
+              error: Option.some("the agent crashed"),
+              refused: false,
+              ranOut: Option.none(),
+              summary: "",
+              findings: [],
+              asked: [],
+            },
+            now,
+          );
+        });
+      const ran: Array<boolean> = [];
+      for (let k = 0; k < 4; k++) {
+        yield* fail(10 + k);
+        ran.push(yield* store.transaction(objectRetryForAuthor(42, 7, "a", 3)));
+      }
+      expect(ran).toEqual([true, true, true, false]);
     }).pipe(Effect.provide(stores)),
   );
 });

@@ -162,6 +162,7 @@
 //   the push check is 401 `Sign in again first.`.
 // - Each request mints the installation's token: the Rust's App keeps it across requests.
 import * as Layer from "effect/Layer";
+import { AgentReviewLive } from "./agentReview.ts";
 import { AuthLive } from "./auth.ts";
 import { BillingLive } from "./billing.ts";
 import { ChangelogLive } from "./changelogRoute.ts";
@@ -175,6 +176,13 @@ import { SettingsLive } from "./settings.ts";
 import { V1Live } from "./v1Routes.ts";
 import { WebhooksLive } from "./webhooks.ts";
 
+export {
+  AgentReviewLive,
+  AUTHOR_REVIEW_RETRIES,
+  type ReviewRead,
+  reviewRead,
+  reviewView,
+} from "./agentReview.ts";
 export { AuthLive } from "./auth.ts";
 export {
   BillingLive,
@@ -329,6 +337,7 @@ export const GROUPS = [
   "changelog",
   "v1",
   "pulls",
+  "agentReview",
 ] as const;
 
 /** Every port of `GROUPS`, real. */
@@ -345,4 +354,5 @@ export const HandlersLive = Layer.mergeAll(
   ChangelogLive,
   V1Live,
   PullsLive,
+  AgentReviewLive,
 );

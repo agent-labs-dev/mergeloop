@@ -7,6 +7,7 @@ import { RoutesApi, type V1Budget } from "@mergeloop/api/routes";
 import { type AuthConfig, type Caller, CurrentCaller } from "@mergeloop/auth";
 import { RepoName } from "@mergeloop/core";
 import { InstallationTokens } from "@mergeloop/github";
+import type { ReviewRecord } from "@mergeloop/store";
 import type { Vault } from "@mergeloop/vault";
 import { Billing, Pushes, Settings, StripeLedger, Workspaces } from "@mergeloop/workspace";
 import * as Context from "effect/Context";
@@ -22,6 +23,7 @@ import * as Path from "effect/Path";
 import * as Redacted from "effect/Redacted";
 import { type Call, type Options, type Scripted, world } from "../../auth/test/support.ts";
 import {
+  AgentReviewLive,
   AuthLive,
   BillingLive,
   ChangelogLive,
@@ -51,6 +53,7 @@ import {
   ReposLive,
   ReviewSettingsLive,
   ReviewStatsLive,
+  reviewRead,
   SettingsLive,
   type Stripe,
   V1Live,
@@ -286,6 +289,7 @@ const LIVE = {
   changelog: ChangelogLive,
   v1: V1Live,
   pulls: PullsLive,
+  agentReview: AgentReviewLive,
 } as const;
 
 export interface AppOptions extends Options {
@@ -339,6 +343,13 @@ export interface AppOptions extends Options {
   readonly eventsDown?: ReadonlyArray<number>;
   /** What each repo's object answers of some PRs (`QueueLanes.read`): by default nothing. */
   readonly queueRead?: (repoId: number, prs: ReadonlyArray<number>) => QueueRead;
+  /**
+   * The reviews each repo's object keeps (`QueueLanes.review`), newest last: by default none. A
+   * retry the object takes sets the review's status to `pending` and counts it in `attempts`.
+   */
+  readonly reviews?: Array<ReviewRecord>;
+  /** The repo, by GitHub's id, whose object keeps `reviews`: 501 by default. */
+  readonly reviewsOf?: number;
   /** What each repo's object answers of its events (`QueueLanes.events`): by default none. */
   readonly queueEvents?: (
     repoId: number,
@@ -421,6 +432,8 @@ export const app = (options: AppOptions = {}) => {
   const store: Array<string> = [];
   /** The repos whose objects were asked for their lanes, by id. */
   const lanes: Array<number> = [];
+  /** The reviews the routes asked the objects to run again, as `repoId #pr head`. */
+  const retried: Array<string> = [];
   const own = GROUPS.map(
     (g) => options.ports?.[g] ?? (LIVE[g] as unknown as Layer.Layer<never, never, never>),
   ).reduce((a: Layer.Layer<never>, b) => Layer.merge(a, b), Layer.empty);
@@ -476,6 +489,28 @@ export const app = (options: AppOptions = {}) => {
             return Effect.fail(new QueueLanesFailed({ repoId, cause: "events down" }));
           }
           return Effect.succeed(options.queueEvents?.(repoId, pr, limit) ?? []);
+        }),
+      review: (repoId, name, pr, head) =>
+        Effect.sync(() => {
+          lanes.push(repoId);
+          const found = (repoId === (options.reviewsOf ?? 501) ? (options.reviews ?? []) : [])
+            .filter(
+              (r) =>
+                r.number === pr &&
+                Option.match(head, { onNone: () => true, onSome: (h) => r.headSha === h }),
+            )
+            .at(-1);
+          return Option.map(Option.fromNullishOr(found), (r) => reviewRead(r, name));
+        }),
+      retryForAuthor: (repoId, pr, head, max) =>
+        Effect.sync(() => {
+          retried.push(`${repoId} #${pr} ${head}`);
+          const all = repoId === (options.reviewsOf ?? 501) ? (options.reviews ?? []) : [];
+          const k = all.findLastIndex((r) => r.number === pr && r.headSha === head);
+          const r = all[k];
+          if (r === undefined || r.status !== "failed" || r.attempts >= max) return false;
+          all[k] = { ...r, status: "pending", attempts: r.attempts + 1 };
+          return true;
         }),
     }),
   );
@@ -574,6 +609,7 @@ export const app = (options: AppOptions = {}) => {
     stripe: stripeApi,
     woken,
     store,
+    retried,
     providers,
     vaultCalls,
     cut,

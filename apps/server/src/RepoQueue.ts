@@ -1,6 +1,6 @@
 import * as Cloudflare from "@alchemy.run/cloudflare";
 import * as SQL from "@alchemy.run/cloudflare/D1/SQL";
-import { RepoName } from "@mergeloop/core";
+import { type PrNumber, RepoName } from "@mergeloop/core";
 import { type GitHub, RequestCount } from "@mergeloop/github";
 import {
   appKeyOf,
@@ -9,8 +9,10 @@ import {
   queueEvents,
   queueRead,
   repoLanes,
+  reviewRead,
 } from "@mergeloop/handlers";
 import { type JobResult, Queue, type QueueEnv } from "@mergeloop/queue";
+import { retryForAuthor } from "@mergeloop/review";
 import * as Store from "@mergeloop/store";
 import { type ProbeReport, probe } from "@mergeloop/store/probe";
 import { Vault } from "@mergeloop/vault";
@@ -149,6 +151,30 @@ export const objectRead = (repoId: number, repo: string, prs: ReadonlyArray<numb
  */
 export const objectEvents = (repoId: number, pr: Option.Option<number>, limit: number) =>
   Effect.andThen(ownRepo(repoId), queueEvents(pr, limit));
+
+/**
+ * PR `pr`'s review of `head`, or its newest of any head with none, as the caller named the repo
+ * (`reviewRead`): `null` before its first. Refused for a repository id not the object's own.
+ */
+export const objectReview = (repoId: number, repo: string, pr: number, head: string | null) =>
+  Effect.gen(function* () {
+    yield* ownRepo(repoId);
+    const name = RepoName.parse(repo);
+    if (Option.isNone(name)) return null;
+    const reviews = yield* Store.ReviewStore;
+    const found =
+      head === null
+        ? yield* reviews.latestReview(pr as PrNumber)
+        : yield* reviews.reviewAtHead(pr as PrNumber, head);
+    return Option.getOrNull(Option.map(found, (r) => reviewRead(r, name.value)));
+  });
+
+/**
+ * Runs PR `pr`'s review of exactly `head` again for its author, unless it ran `max` times
+ * (`retryAuthorReview`): whether it will. Refused for a repository id not the object's own.
+ */
+export const objectRetryForAuthor = (repoId: number, pr: number, head: string, max: number) =>
+  Effect.andThen(ownRepo(repoId), retryForAuthor(pr as PrNumber, head, max));
 
 /**
  * One repo's queue actor: the single writer of that repo's queue, kept in the object's own SQLite
@@ -520,6 +546,12 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
         /** Its queue events, newest first, of `pr` or of all, at most `limit` (`queueEvents`). */
         events: (repoId: number, pr: number | null, limit: number) =>
           provideStore(store.transaction(objectEvents(repoId, Option.fromNullishOr(pr), limit))),
+        /** PR `pr`'s review of `head`, or its newest (`objectReview`). */
+        review: (repoId: number, repo: string, pr: number, head: string | null) =>
+          provideStore(store.transaction(objectReview(repoId, repo, pr, head))),
+        /** Its author's retry of PR `pr`'s failed review of `head` (`objectRetryForAuthor`). */
+        retryForAuthor: (repoId: number, pr: number, head: string, max: number) =>
+          provideStore(store.transaction(objectRetryForAuthor(repoId, pr, head, max))),
         alarm: () => Effect.asVoid(alarm),
         // A dev stack's test drives the object by hand: each refused elsewhere.
         /** Turns this object's queue off, or its sandbox, for a test. */

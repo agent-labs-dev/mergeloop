@@ -3,9 +3,14 @@
 // Pure: what each layer's request is, from the queue's job and how far the rebase got.
 //
 // Layer `i` goes onto the trunk's head, or onto layer `i - 1` as the rebase left it: rebased, or as
-// it was where it was already up to date. Its own commits start at the layer below as it was on
-// GitHub (`upstream`), on the layer below's own branch (`base`), which stays where it was until
-// every layer moves together. What it goes onto sits at `ontoRef`, the ref the requester makes at
+// it was where it was already up to date. Its own commits start at the commit it sits on
+// (`upstream`): the layer below's head as it was on GitHub when the run began, which is that commit
+// only while the stack was consistent then. Above a fix or a recheck (`restackAbove`) it is the
+// fixed layer's head before the change, never after: the layer above sits on the old head. A stack
+// whose author pushed to a lower layer without restacking is not repaired here; the runner refuses
+// it, naming the layer. Unlike the Rust, on purpose: it read the fixed layer's branch again and
+// started the layer above at the fix, right only where the fix just added commits.
+// What it goes onto sits at `ontoRef`, the ref the requester makes at
 // the layer below as the rebase left it (`restackRef`): the commit its job created, or its own head
 // where it was already up to date. The runner fetches each ref once and pins it, so every layer
 // above the bottom has one. That ref is outside `refs/heads`, so no branch of the
@@ -47,12 +52,19 @@ export interface StackProgress {
   readonly merged: ReadonlyArray<number>;
 }
 
-/** A rebase from layer `from` (a restack above a fix): the layers below it as they are. */
-export const startAt = (heads: ReadonlyArray<string>, from: number): StackProgress => ({
-  rebased: heads.slice(0, from),
-  moved: [],
-  merged: [],
-});
+/** A rebase of the whole stack, from the bottom. */
+export const fromBottom: StackProgress = { rebased: [], moved: [], merged: [] };
+
+/**
+ * A restack above layer `index`, which a fix or a recheck moved to `fixed`: the layers below it as
+ * they are, `heads` as the run found them, before the change. The layer above goes onto `fixed`
+ * and starts at `heads[index]`, the commit it sits on.
+ */
+export const restackAbove = (
+  heads: ReadonlyArray<string>,
+  index: number,
+  fixed: string,
+): StackProgress => ({ rebased: [...heads.slice(0, index), fixed], moved: [], merged: [] });
 
 /** How the next layer came up to date: already on its base, replayed, or by a merge of its base. */
 export type Came = "kept" | "replayed" | "merged";
@@ -77,15 +89,23 @@ export interface LayerAt {
   readonly pr: LayerSpec;
   readonly head: string;
   readonly onto: string;
-  /** The layer below's: its own branch, and its head as it was there. None at the bottom. */
-  readonly below: { readonly branch: string; readonly upstream: string } | null;
+  /**
+   * The layer below's: its own branch; the commit this layer sits on (`upstream`), its head as the
+   * run found it; and the commit its branch holds now (`at`), which a fix or a recheck below moved.
+   * None at the bottom.
+   */
+  readonly below: {
+    readonly branch: string;
+    readonly upstream: string;
+    readonly at: string;
+  } | null;
   /** The full ref that holds `onto`: none at the bottom, which goes onto the trunk. */
   readonly ontoRef: string | null;
 }
 
 /**
- * The layer a stack's rebase goes on with, `heads` its layers' heads as the job found them and
- * `trunkSha` the trunk's: none once every layer is up to date.
+ * The layer a stack's rebase goes on with, `heads` its layers' heads as the run found them (never
+ * after a fix: `restackAbove`) and `trunkSha` the trunk's: none once every layer is up to date.
  */
 export const nextLayer = (
   job: SandboxJob,
@@ -106,7 +126,12 @@ export const nextLayer = (
     pr,
     head,
     onto: p.rebased[index - 1] as string,
-    below: { branch: lower.headRefName, upstream: heads[index - 1] as string },
+    below: {
+      branch: lower.headRefName,
+      upstream: heads[index - 1] as string,
+      // A layer a job moved waits at its restack ref; one kept, or fixed, is on its branch.
+      at: (p.moved.includes(index - 1) ? heads : p.rebased)[index - 1] as string,
+    },
     ontoRef: restackRef(job.id, lower.number),
   };
 };
@@ -126,7 +151,7 @@ export const layerRebaseRequest = (
 ): Front.Asked => {
   if (job.layers.some((l) => l.isCrossRepository)) throw new Error("a stack with a fork's PR");
   const resolve = variant.beforeFix || job.task !== "rebase" || job.conflicts === "resolve";
-  return withOntoRef(at.ontoRef, {
+  const request = withOntoRef(at.ontoRef, {
     ...asked(place, job, requesterIdOf(job.id, variant, at.pr.number), at.pr.number),
     publishMode: "createOnly",
     task: "rebase",
@@ -139,8 +164,23 @@ export const layerRebaseRequest = (
     update: variant.merge ? "merge" : mayMerge ? "either" : "rebase",
     settings: settingsOf(place, job, "rebase", false, onPlan),
   });
+  return withBelowAt(at.below?.at ?? null, request);
 };
 
 /** Where a layer's `ontoRef` joins its request: the one place. None at the bottom. */
 export const withOntoRef = (ontoRef: string | null, request: Front.Asked): Front.Asked =>
   request.task === "rebase" ? { ...request, ontoRef } : request;
+
+/**
+ * Where the commit the layer below's branch holds now joins a layer's request: the one place. The
+ * runner's request has no field for it yet and pins `base` at `upstream`, so a restack above a fix,
+ * whose two differ, is refused until it has; a test fails once its request gains a field.
+ */
+export const withBelowAt = (_at: string | null, request: Front.Asked): Front.Asked => request;
+
+/**
+ * A stack's failure at layer `pr`, named as the Rust's `#<pr>: <why>`; a reason that names its
+ * layer first, as the runner's refusal of a layer not on the one below does, is told as it is.
+ */
+export const layerFailure = (pr: number, reason: string): string =>
+  reason.startsWith(`#${pr} `) || reason.startsWith(`#${pr}:`) ? reason : `#${pr}: ${reason}`;

@@ -11,8 +11,12 @@
 //   job was started for. The machine refuses a fork's push for now; the spec is written all the
 //   same.
 //
-// A stack layer's rebase is refused: what it goes onto is the layer below rebased, which no ref
-// the request names is known to be at, and the spec fetches each commit it names by a ref at it.
+// A rebase fetches each commit it names by a ref at it (`ontoOf`): a PR's or a stack's bottom's
+// `trunkSha` from the trunk's branch; a stack layer's `trunkSha`, the layer below as rebased, from
+// the request's restack ref, and its `upstream`, the layer below as it was, from that layer's
+// branch, which stays there until the stack moves together. Where the layer below did not move,
+// the two are one commit under two refs: the requester makes a restack ref at it all the same, so
+// no ref is fetched for two names.
 import { BUNDLE_FILE, Publisher } from "@mergeloop/protocol";
 import type * as Mailbox from "./mailbox.ts";
 import type * as R from "./runner.ts";
@@ -28,6 +32,24 @@ const derivedOf = (job: R.Job) => {
 };
 
 /** The bundle's parts of the JobBox's run, in the order it uploaded them: as the spec lists them. */
+/** What a rebase goes onto, and the layer below, each with the ref the spec fetches it by. */
+const ontoOf = (r: Extract<R.Job["request"], { readonly task: "rebase" }>) => {
+  if (r.base === null)
+    return {
+      onto: r.trunkSha,
+      upstream: null,
+      refs: { onto: `refs/heads/${r.trunk}`, upstream: null },
+    };
+  // A record stored before requests named it has none: no ref is known at its onto.
+  if (typeof r.ontoRef !== "string") return undefined;
+  return {
+    onto: r.trunkSha,
+    upstream: r.upstream,
+    refs: { onto: r.ontoRef, upstream: `refs/heads/${r.base}` },
+  };
+};
+const NO_ONTO = "a stack layer's rebase: no ref is known at its onto";
+
 export const bundleOf = (parts: ReadonlyArray<Mailbox.Part>): ReadonlyArray<Mailbox.Part> =>
   parts.filter((p) => p.name === BUNDLE_FILE).toSorted((a, b) => a.seq - b.seq);
 
@@ -55,16 +77,16 @@ export const publishingSpecOf = (job: R.Job, parts: ReadonlyArray<Mailbox.Part>)
       parts: bundle,
     };
   else {
-    if (r.base !== null)
-      return { _tag: "Refused", reason: "a stack layer's rebase: no ref is known at its onto" };
+    const o = ontoOf(r);
+    if (o === undefined) return { _tag: "Refused", reason: NO_ONTO };
     spec = {
       ...common,
       phase: "publishing",
       task: "rebase",
-      onto: r.trunkSha,
-      upstream: null,
+      onto: o.onto,
+      upstream: o.upstream,
       update: r.update,
-      refs: { head: d.headRef, onto: `refs/heads/${r.trunk}`, upstream: null },
+      refs: { head: d.headRef, ...o.refs },
       parts: bundle,
     };
   }
@@ -76,17 +98,17 @@ export const preparingSpecOf = (job: R.Job): Written => {
   const d = derivedOf(job);
   const r = job.request;
   if (r.task !== "rebase") return { _tag: "Refused", reason: `a ${r.task} is not prepared` };
-  if (r.base !== null)
-    return { _tag: "Refused", reason: "a stack layer's rebase: no ref is known at its onto" };
+  const o = ontoOf(r);
+  if (o === undefined) return { _tag: "Refused", reason: NO_ONTO };
   return checked({
     phase: "preparing",
     repo: d.repo,
     pr: r.prNumber,
     head: r.expectedHead,
-    onto: r.trunkSha,
-    upstream: null,
+    onto: o.onto,
+    upstream: o.upstream,
     update: r.update,
-    refs: { head: d.headRef, onto: `refs/heads/${r.trunk}`, upstream: null },
+    refs: { head: d.headRef, ...o.refs },
   });
 };
 

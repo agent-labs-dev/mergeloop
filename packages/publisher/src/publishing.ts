@@ -1,7 +1,8 @@
 // The publishing phase, driven by the mailbox's spec (`Publisher.PublishingSpec`), in the
 // design's order:
 // 1. fetch the refs the spec names through the read row (`refs`), each of which must then be at
-//    the commit of the spec's it is named for, and say `fetched`, which closes the read window;
+//    the commit of the spec's it is named for, exactly (`fetchPinned`, which the preparing phase
+//    shares), and say `fetched`, which closes the read window;
 // 2. read the job's bundle, part by part, each part's hash the one the job committed;
 // 3. import it and check every commit of it (`Bundle`, `Checks`);
 // 4. create it on GitHub (`Create`): a fix's commit on the PR's head, a rebase's commits on its
@@ -49,6 +50,57 @@ export const fetchArgs = (url: string, refs: ReadonlyArray<string>): ReadonlyArr
 /** The job's repository, as git fetches it. */
 export const cloneUrl = (repo: string) => `https://github.com/${repo}.git`;
 
+/** A ref fetched at another commit than the spec's. */
+export class Moved extends Error {
+  readonly ref: string;
+  readonly at: string;
+  readonly wanted: string;
+  constructor(ref: string, at: string, wanted: string) {
+    super(`${ref} was fetched at ${at}, not ${wanted}`);
+    this.ref = ref;
+    this.at = at;
+    this.wanted = wanted;
+  }
+}
+
+/** What a spec fetches: its commits, each with the ref it names for it. */
+interface Fetched {
+  readonly repo: string;
+  readonly head: string;
+  readonly onto: string | null;
+  readonly upstream: string | null;
+  readonly refs: Publisher.Refs;
+}
+
+/**
+ * Fetches every ref `spec` names into `repo`, then pins each to the commit the spec names for it,
+ * exactly: the ref itself, not a tag of it peeled. One at another commit is `Moved`, thrown before
+ * the caller says `fetched`. The list is the spec's refs, so none it names is left out.
+ */
+export const fetchPinned = async (
+  repo: Git.Repo,
+  fetch: Fetch | undefined,
+  spec: Fetched,
+): Promise<void> => {
+  const wanted: Array<readonly [string, string]> = [];
+  for (const name of ["head", "onto", "upstream"] as const) {
+    const ref = spec.refs[name];
+    const sha = spec[name];
+    if ((ref === null) !== (sha === null))
+      throw new Error(`the spec's ${name} has no ref, or no commit`);
+    if (ref !== null && sha !== null) wanted.push([ref, sha]);
+  }
+  await (fetch ?? fetchRefs)(
+    repo,
+    cloneUrl(spec.repo),
+    wanted.map(([ref]) => ref),
+  );
+  for (const [ref, sha] of wanted) {
+    const at = await Git.text(repo, ["rev-parse", "--verify", "--end-of-options", ref]);
+    if (at !== sha) throw new Moved(ref, at, sha);
+  }
+};
+
 export interface World {
   readonly mailbox: Mailbox;
   readonly remote: Remote;
@@ -63,20 +115,7 @@ export const publish = async (
   spec: Publisher.PublishingSpec,
 ): Promise<Publisher.PublishReport> => {
   const repo = await Git.init(join(world.work, "repo.git"));
-  // Each ref, then, at the commit of the spec's it is named for.
-  const wanted: Array<readonly [string, string]> = [[spec.refs.head, spec.head]];
-  if (spec.refs.onto !== null && spec.onto !== null) wanted.push([spec.refs.onto, spec.onto]);
-  if (spec.refs.upstream !== null && spec.upstream !== null)
-    wanted.push([spec.refs.upstream, spec.upstream]);
-  await (world.fetch ?? fetchRefs)(
-    repo,
-    cloneUrl(spec.repo),
-    wanted.map(([ref]) => ref),
-  );
-  for (const [ref, sha] of wanted) {
-    const at = await Git.text(repo, ["rev-parse", "--verify", `${ref}^{commit}`]);
-    if (at !== sha) throw new Error(`${ref} was fetched at ${at}, not ${sha}`);
-  }
+  await fetchPinned(repo, world.fetch, spec);
   await world.mailbox.fetched();
   const path = join(world.work, "result.bundle");
   await world.mailbox.bundle(spec.parts, path);

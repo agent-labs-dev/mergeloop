@@ -222,6 +222,43 @@ describe("a publishing phase", () => {
     expect(box.said).toEqual([]);
   });
 
+  it("ends before saying fetched when a stack layer's upstream moved, every ref pinned exactly", async () => {
+    const h = github();
+    const { parts } = bundled((g) => g.tree(`100644 blob ${h.A2}\ta`), h.onto, [h.onto]);
+    // The layer below's branch, since moved on from the head the request named for it.
+    at(gh.gitDir)(["update-ref", "refs/heads/lower", h.onto]);
+    const spec: Publisher.PublishingSpec = {
+      ...rebaseSpec(h, parts),
+      upstream: h.head,
+      refs: { head: "refs/heads/pr", onto: "refs/heads/main", upstream: "refs/heads/lower" },
+    };
+    const box = mailboxFor(spec, parts);
+    const failed = Publishing.publish(world(box), spec);
+    await expect(failed).rejects.toBeInstanceOf(Publishing.Moved);
+    await expect(failed).rejects.toThrow(
+      `refs/heads/lower was fetched at ${h.onto}, not ${h.head}`,
+    );
+    expect(box.said).toEqual([]);
+    // A ref at an annotated tag of the commit is not at the commit.
+    const tag = at(gh.gitDir)(
+      ["mktag"],
+      `object ${h.head}\ntype commit\ntag t\ntagger T <t@example.com> 1700000000 +0000\n\nt\n`,
+    );
+    at(gh.gitDir)(["update-ref", "refs/tags/t", tag]);
+    const tagged = { ...spec, refs: { ...spec.refs, upstream: "refs/tags/t" } };
+    const again = mailboxFor(tagged, parts);
+    const work = join(s.dir, "work-tag");
+    mkdirSync(work);
+    const tagWorld = {
+      mailbox: again.mailbox,
+      remote: Remote.remote("o/r", gh.send),
+      work,
+      fetch: fetchHere,
+    };
+    await expect(Publishing.publish(tagWorld, tagged)).rejects.toBeInstanceOf(Publishing.Moved);
+    expect(again.said).toEqual([]);
+  });
+
   it("creates a merge where the job merged and may, on the head and the base", async () => {
     const h = github();
     const { parts } = bundled(

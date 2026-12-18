@@ -107,7 +107,9 @@ describe("crates/mergepatrol/src/queue.rs rebase_layers: a stack's request of ea
       upstream: H1,
     });
     expect(atOf(["replayed"]).ontoBranch).toBe("mergeloop/restack-1");
-    expect(takenTag(r)).toBe("Request");
+    // The runner takes a layer only with its restack ref (`ontoRef`), which the join does not
+    // pass on yet.
+    expect(takenTag(r)).toBe("Invalid");
   });
 
   it("a layer over one already up to date goes onto it as it is, on its own branch", () => {
@@ -171,7 +173,7 @@ describe("crates/mergepatrol/src/queue.rs rebase_layers: a stack's request of ea
 
   it.effect("goes without a tag, and the queue's front binds its own", () =>
     Effect.gen(function* () {
-      const r = asked(["replayed"]);
+      const r = { ...asked(["replayed"]), ontoRef: "refs/mergeloop/restack/0123abcd/1" };
       expect(r).not.toHaveProperty("requesterTag");
       const fake = new FakeRunner();
       expect(yield* fake.port.start(r)).toMatchObject({ _tag: "Accepted" });
@@ -186,8 +188,8 @@ describe("crates/mergepatrol/src/queue.rs rebase_layers: a stack's request of ea
 
   it("names the branch it goes onto in one place, which the runner's request does not take yet", () => {
     expect(ONTO_JOINED).toBe("not yet");
-    // Once the runner decodes the field, a request without it is refused here.
-    expect(takenTag(asked(["replayed"]))).toBe("Request");
+    // The runner decodes its own field, `ontoRef`, a restack ref: a layer without one is refused.
+    expect(takenTag(asked(["replayed"]))).toBe("Invalid");
     expect(withOntoBranch(restackBranch(1), asked(["replayed"]))).toEqual(asked(["replayed"]));
   });
 

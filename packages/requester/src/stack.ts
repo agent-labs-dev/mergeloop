@@ -120,6 +120,8 @@ export const layerRebaseRequest = (
     trunkSha: at.onto,
     base: at.below?.branch ?? null,
     upstream: at.below?.upstream ?? null,
+    // The join gives a layer above the bottom its restack ref; until it does, that one is refused.
+    ontoRef: null,
     update: variant.merge ? "merge" : mayMerge ? "either" : "rebase",
     settings: settingsOf(place, job, "rebase", false, onPlan),
   });

@@ -75,7 +75,7 @@ const requestOf = (task: J.Task, rand: () => number): J.Request =>
                 sent_back: rand() < 0.5,
               },
             }
-          : {}),
+          : { ontoRef: null }),
   }) as J.Request;
 
 /** Every leaf of `value`, by its path, each changed alone. */

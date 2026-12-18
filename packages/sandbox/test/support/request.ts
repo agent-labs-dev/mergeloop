@@ -11,6 +11,9 @@ export const SETTINGS: J.Settings = {
   onPlan: false,
 };
 
+/** A restack ref, as the requester makes one for a stack layer's onto. */
+export const RESTACK = "refs/mergeloop/restack/0123abcd/4";
+
 /** The commit a test's job goes onto. */
 export const TRUNK_SHA = "7".repeat(40);
 
@@ -33,7 +36,7 @@ export const PARAMS = {
 
 /** A request for `task`, with what `more` gives over the defaults. */
 export const requestOf = (task: J.Task = "review", more: Partial<J.Request> = {}): J.Request => {
-  const params = task === "rebase" ? {} : { params: PARAMS[task] };
+  const params = task === "rebase" ? { ontoRef: null } : { params: PARAMS[task] };
   return {
     requesterTag: "queue",
     installationId: 7,

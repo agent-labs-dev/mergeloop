@@ -215,7 +215,12 @@ describe("who may speak", () => {
     // A rebase's first container is the publisher's, which has a mailbox of its own.
     const rebase = R.step(
       undefined,
-      { _tag: "Start", request: { ...request, task: "rebase" }, digest: "d", attempt: 1 },
+      {
+        _tag: "Start",
+        request: { ...request, task: "rebase", ontoRef: null },
+        digest: "d",
+        attempt: 1,
+      },
       0,
     ).job as R.Job;
     const preparing = R.step(R.step(rebase, lease(rebase), 0).job as R.Job, read(rebase), 0)

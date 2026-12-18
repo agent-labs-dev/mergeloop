@@ -14,7 +14,7 @@ import * as SchemaGetter from "effect/SchemaGetter";
 import * as Hold from "./hold.ts";
 import { PrNumber } from "./pr.ts";
 import type { ReviewStatus } from "./reviewStatus.ts";
-import { defaultArray, defaultFalse, defaultZero, nullishOr, U64 } from "./serde.ts";
+import { defaultArray, defaultFalse, defaultZero, nullishOr, skipNone, U64 } from "./serde.ts";
 
 export const Person = Schema.Struct({
   login: Schema.String,
@@ -285,6 +285,19 @@ export const Entry = Schema.Struct({
    */
   recheck: nullishOr(Schema.Tuple([Schema.String, Schema.Array(Schema.String)])),
   /**
+   * The agent gave up on a fix of layer `layer`, its layers' heads then `heads`, for checks
+   * `failed`: the re-check it earned holds across a run that failed before the re-check was
+   * recorded, so no second fix is asked on those heads. Cleared by the re-check's record; a head
+   * that moved, or a PR that left the queue, leaves it answering for nothing.
+   */
+  gaveUp: skipNone(
+    Schema.Struct({
+      heads: Schema.Array(Schema.String),
+      layer: Schema.Number,
+      failed: Schema.Array(Schema.String),
+    }),
+  ),
+  /**
    * A stack's PRs that had the trigger label when the entry was saved: one without it now had it
    * taken off. Empty for a PR, and in a lane saved before the queue kept it.
    */
@@ -498,6 +511,7 @@ export const sync = (
         layers: c.layers,
         heads: Option.toArray(c.pin),
         recheck: Option.none(),
+        gaveUp: Option.none(),
         labeled: c.labeled,
       });
       changes.push({ kind: "enqueued", number: c.number });
@@ -586,7 +600,37 @@ export const setRecheck = (
   number: PrNumber,
   head: string,
   checks: ReadonlyArray<string>,
-): Lane => updateFirst(lane, number, (e) => ({ ...e, recheck: Option.some([head, checks]) }));
+): Lane =>
+  updateFirst(lane, number, (e) => ({
+    ...e,
+    recheck: Option.some([head, checks]),
+    // The re-check is recorded: the give-up it was earned by is spent.
+    gaveUp: Option.none(),
+  }));
+
+/** The agent's give-up on the PR's heads, if it still stands. */
+export const gaveUp = (
+  lane: Lane,
+  number: PrNumber,
+): Option.Option<{
+  readonly heads: ReadonlyArray<string>;
+  readonly layer: number;
+  readonly failed: ReadonlyArray<string>;
+}> =>
+  Option.flatMap(
+    Option.fromNullishOr(lane.entries.find((e) => e.number === number)),
+    (e) => e.gaveUp,
+  );
+
+/** The agent gave up on a fix of layer `layer` of the PR, at `heads`, for checks `failed`. */
+export const setGaveUp = (
+  lane: Lane,
+  number: PrNumber,
+  heads: ReadonlyArray<string>,
+  layer: number,
+  failed: ReadonlyArray<string>,
+): Lane =>
+  updateFirst(lane, number, (e) => ({ ...e, gaveUp: Option.some({ heads, layer, failed }) }));
 
 /** The queue published `head` to a fork PR: it may merge it too. */
 export const accept = (lane: Lane, number: PrNumber, head: string): Lane =>

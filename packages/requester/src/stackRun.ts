@@ -36,7 +36,7 @@ import { Front } from "@mergeloop/sandbox";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-import { ask, mayMergeOf, RequestRefused } from "./ask.ts";
+import { ask, type Counted, mayMergeOf, RequestRefused } from "./ask.ts";
 import { dropped } from "./consumer.ts";
 import { type Delivered, ownedBy, type RunnerPort, type Taken, type Who } from "./contract.ts";
 import type { JobLock } from "./jobLock.ts";
@@ -215,7 +215,15 @@ export const make = (deps: StackDeps) => {
     });
 
   /** Makes what the record of queue job `id` owes true, in order; `job` to ask a layer. */
-  const settle = (id: string, job: SandboxJob | undefined): Effect.Effect<void, unknown> =>
+  /**
+   * `counted`: the job's count, as its start hands it; run right before the runner is asked for
+   * a run, and only then. A step of a delivery has none: the job counted as it began.
+   */
+  const settle = (
+    id: string,
+    job: SandboxJob | undefined,
+    counted?: Counted,
+  ): Effect.Effect<void, unknown> =>
     Effect.gen(function* () {
       /** The refs GitHub would not delete in this step: not asked again until the next. */
       const refused = new Set<string>();
@@ -269,6 +277,7 @@ export const make = (deps: StackDeps) => {
             const request = fixing(r)
               ? fixRequest(place, job as FixJob, f.onPlan)
               : layerRebaseRequest(place, job, at, f.variant, mayMerge, f.onPlan);
+            if (counted !== undefined) yield* counted;
             // Refused for now, or not yet taken: the step fails, and the next asks again.
             const refused = yield* ask(runner, request).pipe(
               Effect.as(null),
@@ -429,7 +438,7 @@ export const make = (deps: StackDeps) => {
     });
 
   /** Begins the run of stack job `job` while the queue has the job open, else cancels it. */
-  const begin = (job: SandboxJob): Effect.Effect<void, unknown> =>
+  const begin = (job: SandboxJob, counted: Counted): Effect.Effect<void, unknown> =>
     deps.lock.exclusively(
       job.id,
       Effect.gen(function* () {
@@ -457,7 +466,9 @@ export const make = (deps: StackDeps) => {
                 );
           yield* write(job.id, { ...fresh, version: 0 }, fresh);
         }
-        yield* settle(job.id, job);
+        // Counted where the run first asks the runner for a run: never for a result decided at
+        // once, a layer already up to date, nor what fails before the runner is asked.
+        yield* settle(job.id, job, counted);
       }),
     );
 

@@ -226,6 +226,7 @@ import {
   type BillingUnavailable,
   Builders,
   Flakes,
+  isBillingUnavailable,
   NotPorted,
   Prep,
   QueueConfig,
@@ -3137,11 +3138,15 @@ export const laneStep = (
         // again first: a PR that left meanwhile gets no job.
         const screened = yield* screen(c);
         if (Result.isFailure(screened)) return screened.failure;
-        // Counted as the sandbox is asked to take it, as the Rust's `counted` counts a job just
-        // before its executor runs it: a job the queue ends before this is never counted. A step
-        // that repeats tells it again by the same id.
-        yield* counting((yield* Billing).jobStarted(isPrivate, w.id));
-        const answered = yield* (yield* Sandbox).start(record.spec as SandboxJob);
+        // Counted by the sandbox just before it asks the runner for a run, as the Rust's
+        // `counted` counts a job just before its executor runs it: a job answered without a run
+        // is never counted. A step that repeats tells it again by the same id.
+        const answered = yield* counting(
+          (yield* Sandbox).start(
+            record.spec as SandboxJob,
+            (yield* Billing).jobStarted(isPrivate, w.id),
+          ),
+        );
         p.jobStarted(w.id);
         // Answered at its start: its result, read by the next step, as any job's.
         if (answered !== undefined) {
@@ -3322,8 +3327,10 @@ const iterate = (c: Ctx): Effect.Effect<StepResult, LoopError, LoopEnv> =>
       case "Merging":
         return yield* merging(c, now, phase.head);
       case "Fixing":
-      case "Rerunning":
+        return yield* fixing(c, now, phase);
       case "Rechecking":
+        return yield* rechecking(c, now, phase);
+      case "Rerunning":
         return yield* new NotPorted({ feature: phaseFeature(phase.kind), where: "run_job" });
     }
   });
@@ -3415,14 +3422,112 @@ const rebasing = (c: Ctx, now: Unit): Effect.Effect<StepResult, LoopError, LoopE
   });
 
 /**
+ * Rust's `run_job` for `Phase::Fixing`: the failing layer's fix, its checks' failures read from
+ * GitHub, on the head the checks ran on, onto the trunk's head for the bottom layer or the layer
+ * below's head above it.
+ */
+const fixing = (
+  c: Ctx,
+  now: Unit,
+  phase: Extract<Job.Phase, { readonly kind: "Fixing" }>,
+): Effect.Effect<StepResult, LoopError, LoopEnv> =>
+  Effect.gen(function* () {
+    const gh = yield* GitHub;
+    const prs = unitPrs(now);
+    const failing = c.run.failing;
+    const attempt = `attempt ${c.job.fixes} of ${c.job.fixAttempts}`;
+    const on = now.stacked ? ` on #${now.layers[failing]?.number ?? top(now).number}` : "";
+    const failed = phase.failed.join(", ");
+    recordAll(c.p, prs, "fixing", `${failed}${on}, ${attempt}`);
+    for (const n of prs)
+      comment(c.p, n, `Required checks failed${on}: ${failed}. Fixing them, ${attempt}.`);
+    const head = c.run.heads[failing] ?? phase.head;
+    const below = failing === 0 ? phase.base : (c.run.heads[failing - 1] ?? phase.base);
+    const failures = yield* gh.checkFailures(c.repo, head, phase.failed);
+    return yield* addJob(c, now, { task: "fix", layer: failing, head, base: below, failures });
+  });
+
+/**
+ * Rust's `run_job` for `Phase::Rechecking`: the agent found nothing to fix, so the failing layer's
+ * checks run again on a new commit of its head's files.
+ */
+const rechecking = (
+  c: Ctx,
+  now: Unit,
+  phase: Extract<Job.Phase, { readonly kind: "Rechecking" }>,
+): Effect.Effect<StepResult, LoopError, LoopEnv> =>
+  Effect.gen(function* () {
+    const prs = unitPrs(now);
+    const failed = phase.failed.join(", ");
+    recordAll(c.p, prs, "rechecking", failed);
+    for (const n of prs)
+      comment(
+        c.p,
+        n,
+        `The agent found nothing to fix in the code for ${failed}. Running the checks again.`,
+      );
+    const failing = c.run.failing;
+    return yield* addJob(c, now, {
+      task: "recheck",
+      layer: failing,
+      head: c.run.heads[failing] ?? phase.head,
+    });
+  });
+
+/**
+ * What the Rust's `run_job` does with a fix's or a re-check's event: the heads the restack judged,
+ * or the branches as they are once published, said on every PR; a re-check's head kept, for its
+ * checks to count only if what failed ran again.
+ */
+const afterFix = (
+  c: Ctx,
+  phase: Extract<Job.Phase, { readonly kind: "Fixing" | "Rechecking" }>,
+  event: Job.Event,
+  at: number,
+): Effect.Effect<StepResult, LoopError, LoopEnv> =>
+  Effect.gen(function* () {
+    c.run = { ...c.run, publishedAt: at };
+    if (event.kind === "RestackFailed") c.run = { ...c.run, heads: event.heads };
+    const layers = c.run.unit.layers;
+    const prs = layers.map((l) => l.number);
+    const said =
+      event.kind === "Fixed"
+        ? phase.kind === "Fixing"
+          ? `Pushed a fix as ${event.head}. Waiting for checks.`
+          : `Pushed ${event.head}. Waiting for checks.`
+        : event.kind === "Rebased" && phase.kind === "Fixing"
+          ? `Rebased to ${event.head}, as the fix needs what \`${c.trunk}\` has. Waiting for checks.`
+          : undefined;
+    if (said !== undefined && (event.kind === "Fixed" || event.kind === "Rebased")) {
+      const heads = yield* branchHeads(c.repo, layers);
+      c.run = { ...c.run, heads };
+      if (phase.kind === "Rechecking") {
+        const rechecked = heads[c.run.failing] ?? event.head;
+        c.lane = Lane.setRecheck(c.lane, c.run.unit.number, rechecked, phase.failed);
+        c.p.saveLane(c.trunk, c.lane);
+      }
+      recordAll(c.p, prs, "published", event.head);
+      for (const n of prs) comment(c.p, n, said);
+    }
+    // Unlike the Rust, whose give-up lived only in its job: kept with the lane, in the step that
+    // decides the re-check, so a run that fails before the re-check is recorded cannot earn a
+    // second fix on the same heads.
+    if ((event.kind === "FixGaveUp" || event.kind === "Retitled") && phase.kind === "Fixing") {
+      c.lane = Lane.setGaveUp(c.lane, c.run.unit.number, c.run.heads, c.run.failing, phase.failed);
+      c.p.saveLane(c.trunk, c.lane);
+    }
+    return yield* step(c, Option.none(), event);
+  });
+
+/**
  * A job's count told to billing: the plan unread fails the job, as the Rust's `counted` fails it,
  * on the PR's clock of failures (`JOB_ERRORS_FOR`).
  */
-const counting = (told: Effect.Effect<void, BillingUnavailable>) =>
-  Effect.mapError(
-    told,
-    (e) =>
-      new JobFailed({ reason: `the plan could not be read: ${e.reason}`, agentUnavailable: null }),
+const counting = <A, E, R>(told: Effect.Effect<A, E | BillingUnavailable, R>) =>
+  Effect.mapError(told, (e) =>
+    isBillingUnavailable(e)
+      ? new JobFailed({ reason: `the plan could not be read: ${e.reason}`, agentUnavailable: null })
+      : (e as Exclude<E, BillingUnavailable>),
   );
 
 /** Records a sandbox job under an id fixed now, committed with the step; the next step starts it. */
@@ -3496,10 +3601,12 @@ const afterSandbox = (
     }
     const event = result.event;
     const phase = c.job.phase;
+    if (phase.kind === "Fixing" || phase.kind === "Rechecking")
+      return yield* afterFix(c, phase, event, at);
     if (phase.kind !== "Rebasing") {
       return yield* new NotPorted({
         feature:
-          phase.kind === "Fixing" || phase.kind === "Rerunning" || phase.kind === "Rechecking"
+          phase.kind === "Rerunning"
             ? phaseFeature(phase.kind)
             : "a sandbox result outside a rebase",
         where: "a sandbox result",
@@ -3684,6 +3791,21 @@ const awaitingChecks = (
     // Getting ready reads a skipped check as a pass, which a recheck's is not.
     const rechecking = Option.exists(recheck, ([head]) => heads.includes(head));
     if (rechecking) reruns = [];
+    // The agent gave up on these very heads in a run that ended before its re-check was recorded:
+    // the re-check is owed, not another fix. A moved head answers for nothing.
+    const gave = Option.filter(
+      Lane.gaveUp(c.lane, now.number),
+      (g) => g.layer === failing && g.heads.join("\n") === heads.join("\n"),
+    );
+    if (state === "Failed" && Option.isSome(gave) && !c.job.rechecked) {
+      const head = heads[failing] ?? "";
+      c.job = {
+        ...c.job,
+        phase: { kind: "Rechecking", head, base, failed: gave.value.failed },
+        rechecked: true,
+      };
+      return save(c, { waiting: { kind: "none" } }, c.p.now);
+    }
     switch (state) {
       case "Passed":
         // Flakes off: no rerun to report as passed.
@@ -4132,7 +4254,7 @@ const step = (
     switch (t.kind) {
       case "Continue": {
         const phase = t.job.phase.kind;
-        if (phase === "Fixing" || phase === "Rerunning" || phase === "Rechecking") {
+        if (phase === "Rerunning") {
           return yield* new NotPorted({
             feature: phaseFeature(phase),
             where: `run_job, after ${event.kind}`,

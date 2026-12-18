@@ -33,6 +33,7 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import { type Jobs, REPO, type Run } from "../../../queue/test/support/Run.ts";
 import { digestOf, make, type QueueJob } from "../../src/adapter.ts";
+import type { Counted } from "../../src/ask.ts";
 import { consumer, dispatch } from "../../src/consumer.ts";
 import type { Delivered, RunnerPort, RunnerUnavailable, Status } from "../../src/contract.ts";
 import { memoryJobLock } from "../../src/jobLock.ts";
@@ -484,6 +485,11 @@ const through = (run: Run) => {
           // GitHub moves the branch only from the head the move expects.
           if (s.trunkOf(branch) !== before)
             return Effect.fail(new GitHubFailed({ reason: "422 Update is not a fast forward" }));
+          // The script's re-check push that fails: GitHub's answer an error outside the PR.
+          if (run.rebase.recheckPushFails > 0) {
+            run.rebase.recheckPushFails -= 1;
+            return Effect.fail(new GitHubFailed({ reason: "502" }));
+          }
           s.push(pr.number, after);
           if (recheckOf.get(after) === before)
             s.commitMessages.set(pr.number, [
@@ -597,15 +603,15 @@ const through = (run: Run) => {
       queue = q;
     },
     sandbox: {
-      start: (job: SandboxJob) => {
+      start: (job: SandboxJob, counted: Counted) => {
         if (scripted(job)) {
           bypassed.add(job.id);
-          return run.rebase.start(job);
+          return run.rebase.start(job, counted);
         }
         if (!jobs.has(job.id)) jobs.set(job.id, { spec: job, open: true });
         if (job.stacked) for (const l of job.layers) stackHeads.add(l.headRefOid);
         // The script logs each start; a job the adapter answers itself is one too.
-        return Effect.map(adapter.sandbox.start(job), (answered) => {
+        return Effect.map(adapter.sandbox.start(job, counted), (answered) => {
           if (answered !== undefined) {
             run.gh.log.push(["sandbox.start", job.number, job.id]);
             const j = jobs.get(job.id);

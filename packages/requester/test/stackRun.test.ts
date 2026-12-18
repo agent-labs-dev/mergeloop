@@ -2,7 +2,9 @@
 // writing its transition, then making what the record owes true in order. Over the queue's front
 // and the requester's fake runner; each delivery through the consumer.
 import { describe, expect, it } from "@effect/vitest";
+import { BillingUnavailable } from "@mergeloop/queue";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import { FIRST, layerRowAttempt } from "../src/request.ts";
 import { restackRef } from "../src/stack.ts";
 import { C1, C2, C3, H1, H2, H3, ID, out, rid, stack, world } from "./stackWorld.ts";
@@ -16,7 +18,7 @@ describe("crates/mergepatrol/src/queue.rs rebase_layers: a stack's layers, one j
     () =>
       Effect.gen(function* () {
         const w = world();
-        yield* w.run.begin(stack());
+        yield* w.run.begin(stack(), Effect.void);
         expect(w.starts()).toEqual([`start ${rid(1)}`]);
         expect(yield* w.deliver(1, out(C1))).toBe("acked");
         expect([w.restacks(), w.refs.get(ref(1))]).toEqual([[ref(1)], C1]);
@@ -76,7 +78,7 @@ describe("crates/mergepatrol/src/queue.rs rebase_layers: a stack's layers, one j
     () =>
       Effect.gen(function* () {
         const w = world({ upToDate: [`${TRUNK_SHA}..${H1}`] });
-        yield* w.run.begin(stack());
+        yield* w.run.begin(stack(), Effect.void);
         expect(w.starts()).toEqual([`start ${rid(2)}`]);
         expect([w.refs.get(ref(1)), w.runner.request(rid(2))]).toMatchObject([
           H1,
@@ -84,7 +86,7 @@ describe("crates/mergepatrol/src/queue.rs rebase_layers: a stack's layers, one j
         ]);
         // Unrelated histories: GitHub's compare finds no base: not on it, as the Rust's ancestry.
         const u = world({ unrelated: [`${TRUNK_SHA}..${H1}`] });
-        yield* u.run.begin(stack());
+        yield* u.run.begin(stack(), Effect.void);
         expect(u.starts()).toEqual([`start ${rid(1)}`]);
       }),
   );
@@ -92,7 +94,7 @@ describe("crates/mergepatrol/src/queue.rs rebase_layers: a stack's layers, one j
   it.effect("a top layer already on its base gets no job, and no ref", () =>
     Effect.gen(function* () {
       const w = world({ upToDate: [`${C2}..${H3}`] });
-      yield* w.run.begin(stack());
+      yield* w.run.begin(stack(), Effect.void);
       yield* w.deliver(1, out(C1));
       yield* w.deliver(2, out(C2));
       expect(w.log.filter((l) => l.startsWith("create"))).toEqual([
@@ -107,7 +109,7 @@ describe("crates/mergepatrol/src/queue.rs rebase_layers: a stack's layers, one j
   it.effect("a_layer_over_a_rebased_one_is_rebased_too", () =>
     Effect.gen(function* () {
       const w = world();
-      yield* w.run.begin(stack());
+      yield* w.run.begin(stack(), Effect.void);
       expect(w.runner.request(rid(1)).update).toBe("either");
       yield* w.deliver(1, out(C1));
       expect(w.runner.request(rid(2)).update).toBe("rebase");
@@ -117,7 +119,7 @@ describe("crates/mergepatrol/src/queue.rs rebase_layers: a stack's layers, one j
   it.effect("a_layer_over_a_merged_one_may_merge_too", () =>
     Effect.gen(function* () {
       const w = world({ merges: [C1] });
-      yield* w.run.begin(stack());
+      yield* w.run.begin(stack(), Effect.void);
       yield* w.deliver(1, out(C1));
       expect(w.runner.request(rid(2)).update).toBe("either");
     }),
@@ -126,7 +128,7 @@ describe("crates/mergepatrol/src/queue.rs rebase_layers: a stack's layers, one j
   it.effect("a layer whose agent resolved a conflict is told so, for its approval", () =>
     Effect.gen(function* () {
       const w = world();
-      yield* w.run.begin(stack());
+      yield* w.run.begin(stack(), Effect.void);
       const resolved = {
         outcome: { type: "done" as const },
         events: [{ kind: "resolved", message: "" }],
@@ -141,7 +143,7 @@ describe("crates/mergepatrol/src/queue.rs rebase_layers: a stack's layers, one j
   it.effect("each layer's spend under its own key, the stack's job's", () =>
     Effect.gen(function* () {
       const w = world();
-      yield* w.run.begin(stack());
+      yield* w.run.begin(stack(), Effect.void);
       for (const [pr, c] of [
         [1, C1],
         [2, C2],
@@ -153,4 +155,49 @@ describe("crates/mergepatrol/src/queue.rs rebase_layers: a stack's layers, one j
       );
     }),
   );
+});
+
+describe("a stack's run and the job's fair-use count", () => {
+  it.effect("is counted once, as the run begins and before its first layer is asked", () =>
+    Effect.gen(function* () {
+      const w = world();
+      const counted: Array<number> = [];
+      const count = Effect.sync(() => void counted.push(w.starts().length));
+      yield* w.run.begin(stack(), count);
+      yield* w.run.begin(stack(), count);
+      expect([counted, w.starts()]).toEqual([[0], [`start ${rid(1)}`]]);
+    }),
+  );
+
+  it.effect("that fails asks no layer, and the next start counts it, then asks", () =>
+    Effect.gen(function* () {
+      const w = world();
+      const down = Effect.fail(new BillingUnavailable({ reason: "the plan's store is down" }));
+      const exit = yield* Effect.exit(w.run.begin(stack(), down));
+      expect(Exit.isFailure(exit)).toBe(true);
+      expect(w.starts()).toEqual([]);
+      const counted: Array<number> = [];
+      yield* w.run.begin(
+        stack(),
+        Effect.sync(() => void counted.push(w.starts().length)),
+      );
+      expect([counted, w.starts()]).toEqual([[0], [`start ${rid(1)}`]]);
+    }),
+  );
+
+  it.effect("is never counted for a stack whose every layer is up to date: no run is asked", () =>
+    Effect.gen(function* () {
+      const w = world({ upToDate: [`${TRUNK_SHA}..${H1}`, `${H1}..${H2}`, `${H2}..${H3}`] });
+      const counted: Array<number> = [];
+      yield* w.run.begin(
+        stack(),
+        Effect.sync(() => void counted.push(w.starts().length)),
+      );
+      expect([counted, w.starts()]).toEqual([[], []]);
+    }),
+  );
+
+  // Not yet: the count runs only in the start's own step, so a run the sweep settles first goes
+  // on without it.
+  it.todo("a run the sweep picks up before its start counted asks its first layer uncounted");
 });

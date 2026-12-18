@@ -218,7 +218,7 @@ describe("the queue's world in a repository's object", () => {
   it.effect("refusesEveryJobAsNotPorted", () =>
     Effect.gen(function* () {
       const sandbox = yield* Sandbox;
-      const refused = yield* Effect.flip(sandbox.start({} as never));
+      const refused = yield* Effect.flip(sandbox.start({} as never, Effect.void));
       expect(refused._tag).toBe("NotPorted");
       expect(refused._tag === "NotPorted" && refused.feature).toBe("sandbox");
     }).pipe(Effect.provide(env())),
@@ -235,7 +235,7 @@ describe("the queue's world in a repository's object", () => {
       cancel: () => Effect.void,
     });
     return Effect.gen(function* () {
-      yield* (yield* Sandbox).start({ id: "j1" } as never);
+      yield* (yield* Sandbox).start({ id: "j1" } as never, Effect.void);
       expect(started).toEqual(["j1"]);
     }).pipe(
       Effect.provide(

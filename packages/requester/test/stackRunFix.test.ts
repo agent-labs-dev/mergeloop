@@ -13,6 +13,7 @@ import { describe, expect, it } from "@effect/vitest";
 import { Trailers } from "@mergeloop/core";
 import type { SandboxJob } from "@mergeloop/queue";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import { requesterIdOf } from "../src/request.ts";
 import { GAVE_UP, RETITLED } from "../src/result.ts";
 import { restackRef } from "../src/stack.ts";
@@ -44,7 +45,7 @@ const recheckOf = (index: number): SandboxJob => ({
 /** The run of `job` begun, the queue's job open. */
 const begin = (w: World, job: SandboxJob) => {
   w.jobs.set(ID, { spec: job, open: true });
-  return w.run.begin(job);
+  return w.run.begin(job, Effect.void);
 };
 const told = (w: World) => w.finished.map(([, r]) => (r.kind === "event" ? r.event : r));
 const branches = (w: World) => [1, 2, 3].map((n) => w.refs.get(`refs/heads/pr-${n}`));
@@ -471,12 +472,73 @@ describe("crates/mergepatrol/src/queue.rs recheck and restack: a re-check of a s
       const w = world();
       w.jobs.set(ID, { spec: recheckOf(2), open: true });
       w.killWhen((what) => what === "create commit");
-      yield* Effect.exit(w.run.begin(recheckOf(2)));
+      yield* Effect.exit(w.run.begin(recheckOf(2), Effect.void));
       expect(w.restacks()).toEqual([]);
       yield* w.run.sweep(ID);
       expect(w.log.filter((l) => l === "create commit")).toHaveLength(2);
       expect(told(w)).toEqual([{ kind: "Fixed", head: recheckOn(H3) }]);
       expect(branches(w)).toEqual([H1, H2, recheckOn(H3)]);
+    }),
+  );
+});
+
+describe("a stack's fix and re-check and the job's fair-use count", () => {
+  /** The run of `job` begun, each count taken told with how many layers were asked before it. */
+  const counting = (w: World, job: SandboxJob) => {
+    const counted: Array<number> = [];
+    w.jobs.set(ID, { spec: job, open: true });
+    return Effect.as(
+      w.run.begin(
+        job,
+        Effect.sync(() => void counted.push(w.starts().length)),
+      ),
+      counted,
+    );
+  };
+
+  it.effect(
+    "a fix, a rebase before it and a lower layer's re-check are counted once, before any layer is asked",
+    () =>
+      Effect.gen(function* () {
+        for (const [w, job] of [
+          [world(ON_TRUNK), fixOf(1)],
+          [world(), fixOf(0)],
+          [world(), recheckOf(1)],
+        ] as const) {
+          expect(yield* counting(w, job)).toEqual([0]);
+          expect(w.starts()).not.toEqual([]);
+        }
+      }),
+  );
+
+  it.effect("a lower layer's re-check whose head's tree cannot be read is never counted", () =>
+    Effect.gen(function* () {
+      const w = world({ treeless: true });
+      const counted: Array<number> = [];
+      w.jobs.set(ID, { spec: recheckOf(1), open: true });
+      const exit = yield* Effect.exit(
+        w.run.begin(
+          recheckOf(1),
+          Effect.sync(() => void counted.push(w.starts().length)),
+        ),
+      );
+      expect(Exit.isFailure(exit)).toBe(true);
+      expect([counted, w.starts()]).toEqual([[], []]);
+    }),
+  );
+
+  it.effect("a top layer's re-check, a fix with no key and a head moved are never counted", () =>
+    Effect.gen(function* () {
+      const top = world();
+      expect(yield* counting(top, recheckOf(2))).toEqual([]);
+      expect(told(top).map((e) => e.kind)).toEqual(["Fixed"]);
+      const noKey = world();
+      noKey.noKey();
+      expect(yield* counting(noKey, fixOf(1))).toEqual([]);
+      const moved = world();
+      moved.refs.set("refs/heads/pr-2", sha("7"));
+      expect(yield* counting(moved, fixOf(1))).toEqual([]);
+      for (const w of [top, noKey, moved]) expect(w.starts()).toEqual([]);
     }),
   );
 });

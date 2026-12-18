@@ -71,20 +71,6 @@ describe("loop_tests", () => {
   todo("aFailedJobRunsAgainOffTheLaneBeforeAFix", "prep");
   todo("withNoFixesLeftAFailedJobStillRunsAgainOffTheLane", "prep");
   todo("aRerunGithubRefusedOffTheLaneIsNotAskedAgainOnThatHead", "prep");
-  todo("aFailedRequiredCheckIsFixedThenMerged", "fixes");
-  todo("eachStepOfAJobHasAnEventThatBeginsIt", "fixes");
-  todo("fixesThatDoNotMendTheChecksEjectAfterTheAttempts", "fixes");
-  todo("fixesAPrUsedBeforeThisJobCountAgainstItsBudget", "fixes");
-  todo("theConfigFileSetsTheFixAttempts", "fixes");
-  todo("aFixThatFailsEjectsWithItsReason", "fixes");
-  todo("aCheckTheAgentGivesUpOnRunsAgainAndAFlakyOneMerges", "fixes");
-  todo("aTitleTheAgentChangesRunsTheChecksAgainAndMerges", "fixes");
-  todo("aTitleThatStillFailsEjectsWithNoSecondFix", "fixes");
-  todo("aRecheckCiSkipsDoesNotPass", "fixes");
-  todo("aRecheckWaitsOutTheGraceWithNoRequiredChecks", "fixes");
-  todo("aRecheckWhoseCheckIsSkippedDoesNotPass", "fixes");
-  todo("aRecheckHoldsAcrossARestart", "fixes");
-  todo("aCheckThatFailsAgainAfterTheAgentGaveUpEjectsWithNoSecondFix", "fixes");
   todo("aMergedPrLeavesNoRefsInTheCache", "git cache");
   todo("aPrSaysItJoinedTheQueueWhileItsReviewRuns", "reviews");
   todo("gettingReadySaysSoOnceHoweverManyStepsItTakes", "prep");
@@ -106,7 +92,6 @@ describe("loop_tests", () => {
   todo("aBatchWhoseTrunkMovedDuringARestartIsBuiltAgain", "batches");
   todo("aGreenStackIsTestedInABatchAndMergedAtOnce", "batches");
   todo("aStackThatBreaksABatchIsOneSuspectAndIsEjectedWhole", "batches");
-  todo("aFailedCheckOnALayerIsFixedThereAndTheLayersAboveGoOntoTheFix", "fixes");
   todo("aBatchWithAStackPicksUpWhereItWasAfterARestart", "batches");
   todo("aForkPrIsNeverTestedInABatch", "batches");
   todo("prsIntoAnotherBranchAreTestedTogether", "batches");

@@ -3,6 +3,8 @@
 // branch changes land as it starts; its result comes back `delay` later, through the driver.
 import type { Job } from "@mergeloop/core";
 import {
+  type BillingUnavailable,
+  commitOnly,
   type JobResult,
   NotPorted,
   SandboxError,
@@ -43,6 +45,10 @@ export class Scripted {
   recheckPasses = false;
   /** CI skips the recheck's commit, which changes nothing. */
   recheckSkipped = false;
+  /** How many of the next re-checks fail to push their commit: a failure outside the PR. */
+  recheckPushFails = 0;
+  /** CI reports the recheck's commit's `ci` as skipped: passed, though it never ran. */
+  recheckReportsSkipped = false;
   /** These PRs conflict with the trunk, which GitHub has yet to say. */
   conflictsOn: Array<number> = [];
   /** A PR rebased once sits on the trunk: a later rebase leaves it as it is. */
@@ -82,19 +88,27 @@ export class Scripted {
 
   start(
     job: SandboxJob,
-  ): Effect.Effect<JobResult | undefined, SandboxError | SandboxNotYet | NotPorted> {
+    counted: Effect.Effect<void, BillingUnavailable> = Effect.void,
+  ): Effect.Effect<
+    JobResult | undefined,
+    SandboxError | SandboxNotYet | NotPorted | BillingUnavailable
+  > {
     const self = this;
     return Effect.gen(function* () {
       if (self.refuse === "notPorted") {
         self.gh.log.push(["sandbox.start", job.number, job.id]);
         return yield* new NotPorted({ feature: "sandbox", where: "a job's start" });
       }
+      const asked = (self.asked.get(job.id) ?? 0) + 1;
+      // As the adapter: counted as a run is first asked of the runner, never for a re-check
+      // that is only its commit (one PR's, or a stack's top layer's); a start asked again
+      // attaches to the run asked, and counts nothing more.
+      if (!commitOnly(job) && asked === 1) yield* counted;
       if (self.refuse === "transient") {
         self.gh.log.push(["sandbox.start", job.number, job.id]);
         return yield* new SandboxError({ reason: "the sandbox is at capacity" });
       }
       self.gh.log.push(["sandbox.start", job.number, job.id]);
-      const asked = (self.asked.get(job.id) ?? 0) + 1;
       self.asked.set(job.id, asked);
       if (asked <= self.notYet) {
         return yield* new SandboxNotYet({ reason: "the sandbox is still taking the job" });
@@ -190,16 +204,44 @@ export class Scripted {
 
   recheck(job: SandboxJob, layer: number, head: string): JobResult {
     const s = this.gh.state;
-    const top = `${head}-c`;
+    const commit = `${head}-c`;
     const pr = job.layers[layer];
     if (pr === undefined) throw new Error(`no layer ${layer}`);
-    s.push(pr.number, top);
-    if (this.recheckPasses) s.checksOn.set(top, new Map([["ci", "Passed"]]));
-    else if (this.recheckSkipped) s.checksOn.set(top, new Map());
+    // As the adapter: a branch pushed to since the queue read it gets no commit.
+    if (s.head(pr.number) !== head) return event({ kind: "HeadMoved" });
+    if (this.recheckPushFails > 0) {
+      this.recheckPushFails -= 1;
+      return {
+        kind: "error",
+        reason: "the re-check's commit was not pushed",
+        agentUnavailable: null,
+      };
+    }
+    s.push(pr.number, commit);
+    if (this.recheckPasses) s.checksOn.set(commit, new Map([["ci", "Passed"]]));
+    else if (this.recheckSkipped) s.checksOn.set(commit, new Map());
+    else if (this.recheckReportsSkipped) {
+      s.checksOn.set(commit, new Map([["ci", "Passed"]]));
+      s.skippedOn.set(commit, ["ci"]);
+    }
+    // The layers above go onto the re-check's commit, as onto a fix.
+    let top = commit;
+    for (const above of job.layers.slice(layer + 1)) {
+      top = `${s.head(above.number)}-s`;
+      s.push(above.number, top);
+    }
     return event({ kind: "Fixed", head: top });
   }
 
   fix(job: SandboxJob, layer: number, head: string): JobResult {
+    // As the adapter, and a stack's run: a bottom layer behind the trunk is brought up to it first,
+    // with any layer above, its checks run again; a rebase that fails is the fix's restack's.
+    if (layer === 0 && this.gh.state.behind.includes(head)) {
+      const rebased = this.rebase(job, "resolve");
+      return rebased.kind === "event" && rebased.event.kind === "RebaseFailed"
+        ? event({ kind: "RestackFailed", reason: rebased.event.reason, heads: rebased.event.heads })
+        : rebased;
+    }
     const failures = job.task === "fix" ? job.failures : [];
     this.fixes.push(failures.map((f) => f.name));
     const n = this.fixes.length;

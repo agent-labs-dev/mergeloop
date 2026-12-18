@@ -124,7 +124,8 @@ it("selects both forwarded services for an alarm on a configured dev stack", asy
       const sha = yield* given.github.branchSha(Option.getOrThrow(RepoName.parse("o/r")), "main");
       expect.soft(sha).toBe("fake-sha");
       expect.soft(given.sandbox).toBeDefined();
-      if (given.sandbox !== undefined) yield* given.sandbox.start({ id: "j1" } as never);
+      if (given.sandbox !== undefined)
+        yield* given.sandbox.start({ id: "j1" } as never, Effect.void);
       expect(requests.map((r) => r.url)).toEqual(["http://fakes.test/", "http://fakes.test/"]);
       expect(requests.map((r) => r.body)).toMatchObject([
         { seam: "github", method: "branchSha" },

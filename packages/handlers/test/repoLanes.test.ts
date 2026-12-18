@@ -27,6 +27,7 @@ const entry = (number: number, layers: ReadonlyArray<number>, state: Lane.EntryS
   layers: layers.map(pr),
   heads: [],
   recheck: Option.none(),
+  gaveUp: Option.none(),
   labeled: [],
 });
 

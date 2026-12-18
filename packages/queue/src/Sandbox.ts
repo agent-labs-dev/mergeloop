@@ -6,7 +6,7 @@ import type { CheckFailure, Job, PrNumber } from "@mergeloop/core";
 import * as Context from "effect/Context";
 import type * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
-import type { NotPorted } from "./Seams.ts";
+import type { BillingUnavailable, NotPorted } from "./Seams.ts";
 
 /** A layer of the unit as the job reads it: its PR, branch and head. */
 export interface LayerSpec {
@@ -68,6 +68,13 @@ export type Task =
 
 export type SandboxJob = JobContext & Task & { readonly id: string };
 
+/**
+ * Whether `job` is a re-check that is only its commit: one PR's, or a stack's top layer's, with no
+ * layer above to go onto it. It asks the runner for no run, so it is never counted.
+ */
+export const commitOnly = (job: SandboxJob): boolean =>
+  job.task === "recheck" && job.layer === job.layers.length - 1;
+
 /** What a job reported: the `Event` the Rust method returned, or the error it failed with. */
 export type JobResult =
   | { readonly kind: "event"; readonly event: Job.Event }
@@ -108,10 +115,19 @@ export class Sandbox extends Context.Service<
      * deployment has no sandbox at all: the PR leaves once, told why, and nothing runs again.
      * Fails with `SandboxNotYet` while the sandbox has yet to say whether it takes the job: the
      * same job is started again at the next poll, until its deadline.
+     *
+     * `counted` counts the job toward the workspace's fair use. It is run just before a run of
+     * the job is first asked of the runner, and never otherwise: a job answered at once, or
+     * refused before it is asked, is not counted. Its `BillingUnavailable` asks nothing and
+     * fails the start with it.
      */
     readonly start: (
       job: SandboxJob,
-    ) => Effect.Effect<JobResult | undefined, SandboxError | SandboxNotYet | NotPorted>;
+      counted: Effect.Effect<void, BillingUnavailable>,
+    ) => Effect.Effect<
+      JobResult | undefined,
+      SandboxError | SandboxNotYet | NotPorted | BillingUnavailable
+    >;
     /**
      * Asks that job `id`, which its run no longer waits for, stop: its run ended (its enqueue
      * ended, it was ejected, it left) with the job outstanding. Once its step has committed, so a

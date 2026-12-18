@@ -25,7 +25,7 @@ describe("crates/mergepatrol/src/queue.rs rebase_and_publish: a stack's branches
   it.effect("a stack already up to date writes nothing, and is Rebased at its top's head", () =>
     Effect.gen(function* () {
       const w = world({ upToDate: [`${TRUNK_SHA}..${H1}`, `${H1}..${H2}`, `${H2}..${H3}`] });
-      yield* w.run.begin(stack());
+      yield* w.run.begin(stack(), Effect.void);
       expect([w.updates, w.finished]).toEqual([[], [[ID, rebased(H3)]]]);
       expect(w.log.filter((l) => l.startsWith("create") || l.startsWith("delete"))).toEqual([]);
     }),
@@ -34,7 +34,7 @@ describe("crates/mergepatrol/src/queue.rs rebase_and_publish: a stack's branches
   it.effect("an update refused over a layer kept as it was is not read as done", () =>
     Effect.gen(function* () {
       const w = world({ upToDate: [`${TRUNK_SHA}..${H1}`] });
-      yield* w.run.begin(stack());
+      yield* w.run.begin(stack(), Effect.void);
       yield* w.deliver(2, out(C2));
       w.faults.push("refused");
       yield* w.deliver(3, out(C3));
@@ -50,7 +50,7 @@ describe("crates/mergepatrol/src/queue.rs rebase_and_publish: a stack's branches
       // The author pushed to #2 after the queue read it, before the run began: the run reads it.
       const pushed = "7".repeat(40);
       w.refs.set("refs/heads/pr-2", pushed);
-      yield* w.run.begin(stack());
+      yield* w.run.begin(stack(), Effect.void);
       yield* w.deliver(1, out(C1));
       yield* w.deliver(2, out(C2));
       yield* w.deliver(3, out(C3));
@@ -62,7 +62,7 @@ describe("crates/mergepatrol/src/queue.rs rebase_and_publish: a stack's branches
   it.effect("a layer's branch gone before the move: the queue is told the update failed", () =>
     Effect.gen(function* () {
       const w = world();
-      yield* w.run.begin(stack());
+      yield* w.run.begin(stack(), Effect.void);
       yield* w.deliver(1, out(C1));
       yield* w.deliver(2, out(C2));
       w.refs.delete("refs/heads/pr-2");
@@ -77,7 +77,7 @@ describe("crates/mergepatrol/src/queue.rs rebase_and_publish: a stack's branches
   it.effect("a_layer_over_a_merged_one_may_merge_too", () =>
     Effect.gen(function* () {
       const w = world({ upToDate: [`${TRUNK_SHA}..${H1}`], merges: [C2] });
-      yield* w.run.begin(stack());
+      yield* w.run.begin(stack(), Effect.void);
       yield* w.deliver(2, out(C2));
       yield* w.deliver(3, out(C3));
       expect(w.updates).toEqual([
@@ -95,7 +95,7 @@ describe("crates/mergepatrol/src/queue.rs rebase_and_publish: a stack's branches
   it.effect("the restack refs are deleted only once the move is known done", () =>
     Effect.gen(function* () {
       const w = world();
-      yield* w.run.begin(stack());
+      yield* w.run.begin(stack(), Effect.void);
       yield* w.deliver(1, out(C1));
       yield* w.deliver(2, out(C2));
       w.faults.push("limited");
@@ -117,7 +117,7 @@ describe("crates/mergepatrol/src/queue.rs rebase_and_publish: a stack's branches
   it.effect("an update that spends the call's budget is told nothing, every ref kept", () =>
     Effect.gen(function* () {
       const w = world();
-      yield* w.run.begin(stack());
+      yield* w.run.begin(stack(), Effect.void);
       yield* w.deliver(1, out(C1));
       yield* w.deliver(2, out(C2));
       w.faults.push("budget");
@@ -133,7 +133,7 @@ describe("crates/mergepatrol/src/queue.rs rebase_and_publish: a stack's branches
   it.effect("an update whose answer was lost reads the branches at the run's commits: done", () =>
     Effect.gen(function* () {
       const w = world();
-      yield* w.run.begin(stack());
+      yield* w.run.begin(stack(), Effect.void);
       yield* w.deliver(1, out(C1));
       yield* w.deliver(2, out(C2));
       w.faults.push("lost");
@@ -145,7 +145,7 @@ describe("crates/mergepatrol/src/queue.rs rebase_and_publish: a stack's branches
   it.effect("an update refused, the branches as they were, is an error the queue runs again", () =>
     Effect.gen(function* () {
       const w = world();
-      yield* w.run.begin(stack());
+      yield* w.run.begin(stack(), Effect.void);
       yield* w.deliver(1, out(C1));
       yield* w.deliver(2, out(C2));
       w.faults.push("refused");
@@ -172,7 +172,7 @@ describe("crates/mergepatrol/src/queue.rs rebase_and_publish: a stack's branches
     it.effect(`${what} pushed to while the stack was rebased: nothing moves, HeadMoved`, () =>
       Effect.gen(function* () {
         const w = world({ upToDate: kept });
-        yield* w.run.begin(stack());
+        yield* w.run.begin(stack(), Effect.void);
         if (kept.length === 0) yield* w.deliver(1, out(C1));
         yield* w.deliver(2, out(C2));
         w.refs.set(`refs/heads/pr-${pushed}`, "9".repeat(40));
@@ -190,7 +190,7 @@ describe("crates/mergepatrol/src/queue.rs rebase_and_publish: a stack's branches
   it.effect("a job the queue closes during the step's last layer: no branch moves", () =>
     Effect.gen(function* () {
       const w = world();
-      yield* w.run.begin(stack());
+      yield* w.run.begin(stack(), Effect.void);
       yield* w.deliver(1, out(C1));
       yield* w.deliver(2, out(C2));
       // Closed outside the lock, after the step read it open, before the move.
@@ -204,7 +204,7 @@ describe("crates/mergepatrol/src/queue.rs rebase_and_publish: a stack's branches
   it.effect("a job closed after the branches moved, before the telling, is told nothing", () =>
     Effect.gen(function* () {
       const w = world();
-      yield* w.run.begin(stack());
+      yield* w.run.begin(stack(), Effect.void);
       yield* w.deliver(1, out(C1));
       yield* w.deliver(2, out(C2));
       w.failTells(1);

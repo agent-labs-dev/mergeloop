@@ -65,6 +65,8 @@ const ON_TRUNK = `${TRUNK_SHA}..${HEAD}`;
 /** The queue job every test's job is, and its requests' ids at the runner. */
 const ID = "R/main/1/1/0";
 const RID = requesterIdOf(ID, FIRST);
+/** When the queue recorded each test's job, as no clock of a test's starts. */
+const STARTED_AT = 1_800_000_000_000;
 /** A branch deleted on GitHub: reading it is not found. */
 const GONE = "gone";
 const BEFORE_FIX = requesterIdOf(ID, { beforeFix: true, merge: false });
@@ -117,6 +119,8 @@ const world = (
     trunkNow?: string;
     /** The queue fails to extend a job this many times, as a step that dies before it does. */
     extendFails?: number;
+    /** The job's deadline as the queue's record has it, if not its wait from its start. */
+    deadline?: number;
   } = {},
 ) => {
   const log: Array<string> = [];
@@ -130,7 +134,10 @@ const world = (
   const takenBack: Array<[string, string]> = [];
   /** Whether each count and take-back was told of a private repo. */
   const privately: Array<[string, boolean]> = [];
-  const jobs = new Map<string, { spec: SandboxJob; open: boolean; startedAt: number }>();
+  const jobs = new Map<
+    string,
+    { spec: SandboxJob; open: boolean; startedAt: number; deadline: number }
+  >();
   const finished: Array<[string, JobResult]> = [];
   const recorded: Array<[number, ReadonlyArray<JobEvent>, string]> = [];
   const spent: Array<Spent> = [];
@@ -318,7 +325,14 @@ const world = (
     open: (job: SandboxJob) =>
       Effect.runPromise(
         Effect.andThen(
-          Effect.sync(() => jobs.set(job.id, { spec: job, open: true, startedAt: 0 })),
+          Effect.sync(() =>
+            jobs.set(job.id, {
+              spec: job,
+              open: true,
+              startedAt: STARTED_AT,
+              deadline: o.deadline ?? STARTED_AT + JOB_WAIT_MS,
+            }),
+          ),
           adapter.sandbox.start(job),
         ),
       ),
@@ -935,7 +949,7 @@ describe("a delivered attempt", () => {
     ]);
     expect(w.runner.request(MERGE)).toMatchObject({ update: "merge", trunkSha: TRUNK_SHA });
     // A second runner job: the queue job gets as long again, once the merge is asked.
-    const extended = w.log.indexOf(`extended ${ID} ${2 * JOB_WAIT_MS}`);
+    const extended = w.log.indexOf(`extended ${ID} ${STARTED_AT + 2 * JOB_WAIT_MS}`);
     expect(extended).toBeGreaterThan(w.log.indexOf(`start ${MERGE}`));
     // The merge's own attempt is the job's result; each attempt's spend, under its run's key.
     await run(take(w, w.runner.delivery(MERGE, output(), null, metered)));
@@ -1318,7 +1332,7 @@ describe("a delivery whose meaning waits on a merge the runner is still taking",
 // rebase's delivery comes again. An ask the runner never took moves no deadline.
 describe("a merge asked again that the runner took", () => {
   const extensions = (w: ReturnType<typeof world>) => w.log.filter((l) => l.startsWith("extended"));
-  const UNTIL = `extended ${ID} ${2 * JOB_WAIT_MS}`;
+  const UNTIL = `extended ${ID} ${STARTED_AT + 2 * JOB_WAIT_MS}`;
 
   it("gives its job its deadline, however the step that asked it ended", async () => {
     for (const how of ["accepting, then through", "its answer lost", "the step died"] as const) {
@@ -1414,5 +1428,38 @@ describe("a stop the queue asks of a job", () => {
     expect(await stop()).toBe(false);
     w.runner.rollsBack(RID);
     expect(await stop()).toBe(true);
+  });
+});
+
+describe("a rebase that ran out of time past its job's deadline", () => {
+  // Its delivery came late, and the lane has yet to take the job for lost: a merge asked now would
+  // have less than a merge is allowed. It is answered as the timeout it is.
+  it("asks no merge, and tells the queue the job timed out", async () => {
+    const w = world({ deadline: 0 });
+    await w.open(rebaseJob());
+    const d = w.runner.delivery(RID, failure("DeadlineExceeded", "past 90 min"));
+    expect(await run(take(w, d))).toBe("acked");
+    expect(w.runner.calls.filter((c) => c.startsWith("start"))).toEqual([`start ${RID}`]);
+    expect(w.log.filter((l) => l.startsWith("extended"))).toEqual([]);
+    expect(w.finished).toEqual([
+      [ID, { kind: "error", reason: "the job timed out", agentUnavailable: null }],
+    ]);
+  });
+});
+
+describe("a delivery that finds its merge taken", () => {
+  it("is left unacked while its job cannot be given its deadline, and extends it when it comes again", async () => {
+    const w = world({ extendFails: 1 });
+    await w.open(rebaseJob());
+    w.runner.startsIn = "Accepting";
+    const d = w.runner.delivery(RID, failure("DeadlineExceeded", "past 90 min"));
+    expect(await run(take(w, d))).toBe("left");
+    w.runner.goesThrough(MERGE);
+    expect(Exit.isFailure(await exitOf(take(w, d)))).toBe(true);
+    expect(w.runner.calls.some((c) => c.startsWith(`ack ${RID}`))).toBe(false);
+    expect(await run(take(w, d))).toBe("acked");
+    expect(w.log.filter((l) => l.startsWith("extended"))).toEqual([
+      `extended ${ID} ${STARTED_AT + 2 * JOB_WAIT_MS}`,
+    ]);
   });
 });

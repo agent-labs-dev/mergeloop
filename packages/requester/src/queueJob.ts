@@ -67,6 +67,8 @@ export interface QueueJob {
   readonly open: boolean;
   /** When the queue recorded it, in unix milliseconds. */
   readonly startedAt: number;
+  /** When the queue takes it for lost, in unix milliseconds, as its record has it now. */
+  readonly deadline: number;
 }
 
 /**

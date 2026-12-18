@@ -15,6 +15,7 @@ import {
   type JobEvent,
   type JobOutcome,
   type JobSpec,
+  Pins,
   RESULT_FILE,
 } from "@mergeloop/protocol";
 import * as Option from "effect/Option";
@@ -483,6 +484,38 @@ const cloneUrl = (url: string) =>
  * `dir`, `out` and a local `clone_url`, is taken from where the caller is, here, before git or a
  * command reads it from another directory.
  */
+/**
+ * A stack layer over its restack ref, before any work: each ref fetched at the commit its spec
+ * names, exactly, and its `upstream` an ancestor of the layer below's branch as pinned, by the
+ * Publisher's rule (`Pins`). Else the job ends saying which.
+ */
+const pinned = async (dir: string, spec: JobSpec, onto: string) => {
+  const base = Option.getOrNull(spec.base_ref);
+  const local = {
+    head: "refs/mergepatrol/head",
+    onto: "refs/mergepatrol/onto",
+    base: "refs/mergepatrol/base",
+  };
+  const named: Record<string, string> = {
+    [local.head]: spec.head_ref,
+    [local.onto]: onto,
+    [local.base]: `refs/heads/${base}`,
+  };
+  const pins = Pins.pinsOf({
+    head: spec.head_sha,
+    onto: spec.trunk_sha,
+    upstream: Option.getOrNull(spec.upstream),
+    baseSha: Option.getOrNull(spec.base_sha),
+    refs: { head: local.head, onto: local.onto, upstream: base === null ? null : local.base },
+  });
+  for (const [ref, sha] of pins.at) {
+    const at = await Git.revParse(dir, ref);
+    if (at !== sha) throw new Error(Pins.moved(named[ref] ?? ref, at, sha));
+  }
+  if (pins.below !== null && !(await Git.isAncestor(dir, pins.below.upstream, pins.below.baseSha)))
+    throw new Error(Pins.notBelow(pins.below.upstream, pins.below.baseSha));
+};
+
 export const run = async (spec: JobSpec, dir: string, out: string, events: Array<JobEvent>) => {
   dir = absolute(dir);
   out = absolute(out);
@@ -497,8 +530,18 @@ export const run = async (spec: JobSpec, dir: string, out: string, events: Array
       onNone: () => [],
       onSome: (b) => [Git.refspec(`refs/heads/${b}`, "refs/mergepatrol/base")],
     }),
+    ...Option.match(spec.onto_ref, {
+      onNone: () => [],
+      onSome: (o) => [Git.refspec(o, "refs/mergepatrol/onto")],
+    }),
   ];
-  for (const v of [spec.clone_url, spec.head_sha, spec.trunk_sha, ...Option.toArray(spec.upstream)])
+  for (const v of [
+    spec.clone_url,
+    spec.head_sha,
+    spec.trunk_sha,
+    ...Option.toArray(spec.upstream),
+    ...Option.toArray(spec.base_sha),
+  ])
     Arg.operand(v);
   await Git.init(dir, cloneUrl(spec.clone_url));
   await Git.fetch(dir, refspecs);
@@ -509,6 +552,7 @@ export const run = async (spec: JobSpec, dir: string, out: string, events: Array
       throw new Error(`${sha} is gone from GitHub: the branch moved`);
     }
   }
+  if (Option.isSome(spec.onto_ref)) await pinned(dir, spec, spec.onto_ref.value);
   await Git.checkoutDetached(dir, spec.head_sha);
   const task = spec.task;
   if (task.type === "review") {

@@ -61,6 +61,9 @@ export const jobSpecOf = (job: R.Job, token: string | null): string => {
     trunk_sha: r.trunkSha,
     base_ref: r.base,
     upstream: r.upstream,
+    // A rebased layer's onto is at its restack ref, and the layer below's branch pinned at baseSha.
+    onto_ref: r.task === "rebase" ? r.ontoRef : null,
+    base_sha: r.task === "rebase" ? r.baseSha : null,
     pr_title: d.title,
     pr_body: d.body,
     verify: s.verify,

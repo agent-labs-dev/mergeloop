@@ -11,6 +11,8 @@
 //   (`waitUntil`); the internet is a fake within the Worker that streams `UPSTREAM_BYTES` in
 //   pieces, so each answer leases its bytes from the runner as it streams.
 // - `GET /waited`: what the proxy recorded past its responses.
+// - A request with props, as a runner object mints one through `ctx.exports.default({ props })`:
+//   the Sandbox Worker's own fetch (`Worker.ts`), over the same gate.
 // Each other route answers what the call returned, as JSON.
 import * as Cloudflare from "@alchemy.run/cloudflare";
 import type { RuntimeContext } from "alchemy/RuntimeContext";
@@ -18,6 +20,7 @@ import * as Effect from "effect/Effect";
 import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import * as GateFetch from "../../src/gateFetch.ts";
+import * as SandboxWorker from "../../src/Worker.ts";
 import RuntimeProbe, { type ProbeShape } from "./Probe.ts";
 import TestRunner, { type RunnerShape } from "./Runner.ts";
 
@@ -88,6 +91,9 @@ export default class ProbeWorker extends Cloudflare.Worker<ProbeWorker>()(
     });
     return {
       fetch: Effect.gen(function* () {
+        // A request minted with props, as an intercept's: the Sandbox Worker's own fetch.
+        const props = yield* (yield* Cloudflare.WorkerExecutionContext).props;
+        if (Object.keys(props).length > 0) return yield* SandboxWorker.fetchOf(gate);
         const req = yield* HttpServerRequest.HttpServerRequest;
         const path = new URL(req.url, "http://probe").pathname.split("/").slice(1);
         const answer = (out: unknown) => HttpServerResponse.json(out ?? null);

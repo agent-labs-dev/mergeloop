@@ -7,7 +7,7 @@ import type * as cf from "@cloudflare/workers-types";
 import * as SqliteClient from "@effect/sql-sqlite-do/SqliteClient";
 import type { Custody, Gate } from "@mergeloop/gate";
 import { type Access, emptyKept } from "@mergeloop/proxy";
-import type { RuntimeContext } from "alchemy/RuntimeContext";
+import { RuntimeContext } from "alchemy/RuntimeContext";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
@@ -116,6 +116,15 @@ export interface RunnerShape {
   readonly confirm: (lease: Lease) => Effect.Effect<"stopped" | "running">;
   /** A stored part's length and SHA-256, or nothing. */
   readonly part: (key: M.PartKey) => Effect.Effect<{ length: number; sha256: string } | null>;
+  /**
+   * A container's request as the platform would send it through an intercept: to the Worker's own
+   * default fetch, minted by this object with `props` (`ctx.exports.default({ props })`).
+   */
+  readonly viaGate: (
+    props: Record<string, unknown>,
+    method: string,
+    url: string,
+  ) => Effect.Effect<{ status: number; body: string }>;
   readonly world: () => Effect.Effect<World>;
   readonly setWorld: (patch: Partial<World>) => Effect.Effect<World>;
   /**
@@ -173,6 +182,7 @@ export default class TestRunner extends Cloudflare.DurableObject<TestRunner>()(
     const state = yield* Cloudflare.DurableObjectState;
     return Effect.gen(function* () {
       const native = state.raw as unknown as cf.DurableObjectState;
+      const runtime = yield* RuntimeContext;
       const context = yield* Layer.buildWithScope(
         SqliteClient.layer({ storage: native.storage }),
         Scope.makeUnsafe(),
@@ -604,6 +614,16 @@ export default class TestRunner extends Cloudflare.DurableObject<TestRunner>()(
               : [],
           ),
 
+        viaGate: (props, method, url) =>
+          Effect.gen(function* () {
+            const gate = yield* (
+              state.exports.default as NonNullable<typeof state.exports.default>
+            )({ props });
+            return yield* Effect.promise(async () => {
+              const res = await gate.raw.fetch(url, { method });
+              return { status: res.status, body: await res.text() };
+            });
+          }).pipe(Effect.provideService(RuntimeContext, runtime), Effect.orDie),
         alarm: () => timed(runner.alarm),
       } satisfies RunnerShape;
     }).pipe(Effect.orDie);

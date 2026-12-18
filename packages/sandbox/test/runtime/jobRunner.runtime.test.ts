@@ -542,3 +542,35 @@ test(
   }),
   { timeout: 120_000 },
 );
+
+test(
+  "a container's request, minted by its runner with props, reaches the gate through the Worker's own fetch",
+  Effect.gen(function* () {
+    const r = yield* runner("via-gate");
+    yield* r.call("start", request());
+    const props = {
+      role: "job",
+      key: "via-gate",
+      nonce: "1/1",
+      host: "job.mergeloop.internal",
+      repo: "o/r",
+      agent: true,
+    };
+    const spec = yield* r.call<{ status: number; body: string }>(
+      "viaGate",
+      props,
+      "GET",
+      "http://job.mergeloop.internal/jobs/self/spec",
+    );
+    expect([spec.status, spec.body.startsWith("spec of 1")], spec.body).toEqual([200, true]);
+    // Props that name no run: the gate's bare 404.
+    const none = yield* r.call<{ status: number; body: string }>(
+      "viaGate",
+      { ...props, nonce: "none" },
+      "GET",
+      "http://job.mergeloop.internal/jobs/self/spec",
+    );
+    expect(none).toEqual({ status: 404, body: "" });
+  }),
+  { timeout: 120_000 },
+);

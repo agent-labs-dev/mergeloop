@@ -62,7 +62,9 @@ export const gateOf = (runners: RunnerNamespace, fetch: Internet = internet) =>
   });
 
 /** The Worker's default fetch: the request through the gate, with the props it came with. */
-export const fetchOf = (gate: ReturnType<typeof gateOf>) =>
+export const fetchOf = <R>(
+  gate: (props: unknown, request: Request) => Effect.Effect<Response, never, R>,
+) =>
   Effect.gen(function* () {
     const request = yield* HttpServerRequest.HttpServerRequest;
     const props = yield* (yield* Cloudflare.WorkerExecutionContext).props;
@@ -70,5 +72,5 @@ export const fetchOf = (gate: ReturnType<typeof gateOf>) =>
   }) satisfies Effect.Effect<
     HttpServerResponse.HttpServerResponse,
     unknown,
-    HttpServerRequest.HttpServerRequest | RuntimeContext
+    HttpServerRequest.HttpServerRequest | RuntimeContext | R
   >;

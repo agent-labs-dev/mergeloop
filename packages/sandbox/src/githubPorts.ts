@@ -7,9 +7,11 @@
 // Every token is minted in one request (`scoped`), and taken only if GitHub says it granted what
 // was asked: that repository alone, the permission as asked, and nothing else but `metadata: read`,
 // with an expiry of GitHub's form. Any other grant is revoked, best effort, and nothing is known.
-// The mint, that check, a refusal's revoke and arming the call's own revoke are one stretch no
-// interrupt splits, so a token that reached the ports is revoked whatever ends the call. A revoke's
-// failure, of any kind, changes no answer: the token expires within the hour.
+// The mint and that check are one stretch no interrupt splits, so a token that reached the ports is
+// either taken or handed to its revoke, whatever ends the call. A revoke, of a refused grant or at
+// a call's end, is handed off as it is owed: started on a fiber of its own that outlives the call,
+// one request with a bound of its own, and never waited on. A revoke's failure, defect or slowness
+// changes no answer and holds no command: the token expires within the hour.
 //
 // What each answers, and why:
 // - `readPr`: GitHub's REST record of the PR (`GET /repositories/{id}/pulls/{n}`), with a
@@ -24,8 +26,8 @@
 //   `updateRefs`, as `GitData.forceUpdateBranch` makes it), with a `contents: write` token. Any
 //   failure is `Unknown`, never `DidNot`: the client's error does not tell GitHub's refusal from an
 //   answer lost after the move landed, and the runner reads the branch after either.
-// - Each of the three mints its token for its call alone and revokes it when the call ends, best
-//   effort: the ports are told of no step's or job's end to hold one longer.
+// - Each of the three mints its token for its call alone and hands it to its revoke when the call
+//   ends: the ports are told of no step's or job's end to hold one longer.
 // - `mint`: a token with `contents` read or write, as the Rust's read token. `DidNot` only where
 //   nothing was minted: no job, or GitHub's refusal of the one request, as the installation not
 //   found or a rate limit; any other failure is `Unknown`, as a mint may have landed.
@@ -113,6 +115,9 @@ export const branchOf = (ref: string): string | undefined => {
   return J.isBranch(branch) ? branch : undefined;
 };
 
+/** How long a handed-off revoke waits on its one request. */
+export const REVOKE_WITHIN_MS = 10_000;
+
 /** What every call is about. */
 interface About {
   readonly installationId: number;
@@ -151,13 +156,28 @@ export const make = (deps: Deps): { github: JR.GitHub; credentials: JR.Credentia
   const http = Layer.succeed(HttpClient.HttpClient, deps.http);
   const revoke = (token: Token) => Effect.provide(revokeToken(token), http);
 
-  /** A revoke, best effort: no failure of it, nor a defect, reaches the call. */
-  const revokeQuietly = (token: Token) => Effect.catchCause(revoke(token), () => Effect.void);
+  /**
+   * `token`'s revoke, handed off: started detached, so neither the call's end, its interrupt nor
+   * its timeout waits for it or stops it; one request, no retries, within `REVOKE_WITHIN_MS`.
+   * Best effort: a revoke lost here leaves the token to its expiry.
+   */
+  const handOff = (token: Token) =>
+    Effect.asVoid(
+      Effect.forkDetach(
+        Effect.catchCause(
+          Effect.timeout(
+            Effect.provide(revokeToken(token, { retries: false }), http),
+            REVOKE_WITHIN_MS,
+          ),
+          () => Effect.void,
+        ),
+      ),
+    );
 
   /**
    * A token of `a`'s repository alone with `permissions` alone, in one request. `DidNot` where
    * GitHub refused it before minting; `Unknown` where one may have been minted and is not taken.
-   * Uninterruptible: a token minted is taken or revoked before it ends.
+   * Uninterruptible: a token minted is taken, or handed to its revoke, before it ends.
    */
   const scoped = (a: About, permissions: Permissions) =>
     Effect.uninterruptible(
@@ -174,7 +194,7 @@ export const make = (deps: Deps): { github: JR.GitHub; credentials: JR.Credentia
         const m = minted.success;
         const expiresAt = m.expiresAtMs;
         if (!asAsked(m.granted, a.repoId, permissions) || expiresAt === undefined) {
-          yield* revokeQuietly(m.token);
+          yield* handOff(m.token);
           return JR.Unknown;
         }
         const taken: Taken = { token: m.token, expiresAt };
@@ -183,9 +203,9 @@ export const make = (deps: Deps): { github: JR.GitHub; credentials: JR.Credentia
     );
 
   /**
-   * `use` made with a token of `permissions` minted for this call alone, revoked as the call ends
-   * however it ends: answered, failed, a defect, or interrupted. The mint is the acquire, so no
-   * interrupt lands between it and the revoke being armed.
+   * `use` made with a token of `permissions` minted for this call alone, handed to its revoke as
+   * the call ends however it ends: answered, failed, a defect, or interrupted. The mint is the
+   * acquire, so no interrupt lands between it and the hand-off being armed.
    */
   const withToken = <A>(
     a: About,
@@ -205,7 +225,7 @@ export const make = (deps: Deps): { github: JR.GitHub; credentials: JR.Credentia
                   Layer.provide(http),
                 ),
               ),
-        (got) => (got._tag === "Did" ? revokeQuietly(got.value.token) : Effect.void),
+        (got) => (got._tag === "Did" ? handOff(got.value.token) : Effect.void),
       ),
       () => Effect.succeed(JR.Unknown),
     );

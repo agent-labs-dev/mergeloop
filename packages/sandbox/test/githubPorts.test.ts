@@ -146,9 +146,18 @@ const portsOf = (
     ...GP.make({ app: a.app, http: gh.http, job: Effect.succeed(job ?? undefined) }),
     gh,
     mints: a.mints,
-    lines: () => gh.calls.map((c) => `${c.method} ${c.path} ${c.token}`),
+    /** The requests sent, once every revoke handed off has run. */
+    lines: Effect.andThen(
+      handedOff,
+      Effect.sync(() => gh.calls.map((c) => `${c.method} ${c.path} ${c.token}`)),
+    ),
   };
 };
+
+/** Lets every fiber a call handed off run to its end, as a revoke does once it is answered. */
+const handedOff = Effect.gen(function* () {
+  for (let i = 0; i < 200; i++) yield* Effect.yieldNow;
+});
 
 const scope = (permissions: Scope["permissions"]) =>
   [INSTALLATION, { repository_ids: [REPO], permissions }] as const;
@@ -174,7 +183,7 @@ describe("the runner's GitHub", () => {
           }),
         );
         expect(p.mints).toEqual([scope({ pull_requests: "read" })]);
-        expect(p.lines()).toEqual([
+        expect(yield* p.lines).toEqual([
           `GET /repositories/${REPO}/pulls/5 fake-scoped-token-1`,
           "DELETE /installation/token fake-scoped-token-1",
         ]);
@@ -215,7 +224,7 @@ describe("the runner's GitHub", () => {
           expect(yield* p.github.readPr(requestOf("rebase")), JSON.stringify(answer)).toEqual(
             JR.Unknown,
           );
-          expect(p.lines().at(-1)).toBe("DELETE /installation/token fake-scoped-token-1");
+          expect((yield* p.lines).at(-1)).toBe("DELETE /installation/token fake-scoped-token-1");
         }
       }),
   );
@@ -236,7 +245,7 @@ describe("the runner's GitHub", () => {
           );
           expect(yield* p.github.branchSha(ref), branch).toEqual(JR.Did(NEW));
           expect(p.mints).toEqual([scope({ contents: "read" })]);
-          expect(p.lines()).toEqual([
+          expect(yield* p.lines).toEqual([
             `GET /repositories/${REPO}/git/ref/${path} fake-scoped-token-1`,
             "DELETE /installation/token fake-scoped-token-1",
           ]);
@@ -299,7 +308,7 @@ describe("the runner's GitHub", () => {
         const p = portsOf(moving({ id: REPO, node_id: "R_fake" }, MOVED));
         expect(yield* p.github.updateBranch(intent)).toEqual(JR.Did());
         expect(p.mints).toEqual([scope({ contents: "write" })]);
-        expect(p.lines()).toEqual([
+        expect(yield* p.lines).toEqual([
           `GET /repositories/${REPO} fake-scoped-token-1`,
           "POST /graphql fake-scoped-token-1",
           "DELETE /installation/token fake-scoped-token-1",
@@ -325,7 +334,7 @@ describe("the runner's GitHub", () => {
         ] as const) {
           const p = portsOf(answer);
           expect(yield* p.github.updateBranch(intent), what).toEqual(JR.Unknown);
-          expect(p.lines().at(-1)).toBe("DELETE /installation/token fake-scoped-token-1");
+          expect((yield* p.lines).at(-1)).toBe("DELETE /installation/token fake-scoped-token-1");
         }
         for (const read of [
           { id: REPO + 1, node_id: "R_fake" },
@@ -363,7 +372,7 @@ describe("the runner's GitHub", () => {
         expect(yield* p.github.readPr(requestOf("rebase")), JSON.stringify(granted)).toEqual(
           JR.Unknown,
         );
-        expect(p.lines()).toEqual(["DELETE /installation/token fake-scoped-token-1"]);
+        expect(yield* p.lines).toEqual(["DELETE /installation/token fake-scoped-token-1"]);
       }
       const noMetadata = portsOf(
         () => [200, REST_PR],
@@ -420,7 +429,7 @@ describe("the runner's credentials", () => {
           () => Effect.succeed(answer),
         );
         expect(yield* p.credentials.mint("write"), JSON.stringify(answer)).toEqual(JR.Unknown);
-        expect(p.lines()).toEqual(["DELETE /installation/token fake-scoped-token-1"]);
+        expect(yield* p.lines).toEqual(["DELETE /installation/token fake-scoped-token-1"]);
       }
     }),
   );
@@ -450,7 +459,7 @@ describe("the runner's credentials", () => {
     Effect.gen(function* () {
       const ok = portsOf(() => undefined);
       expect(yield* ok.credentials.revoke("fake-scoped-token")).toEqual(JR.Did());
-      expect(ok.lines()).toEqual(["DELETE /installation/token fake-scoped-token"]);
+      expect(yield* ok.lines).toEqual(["DELETE /installation/token fake-scoped-token"]);
       const gone = portsOf(() => [401, { message: "Bad credentials" }]);
       expect(yield* gone.credentials.revoke("fake-scoped-token")).toEqual(JR.Did());
       const refused = portsOf(() => [422, { message: "Unprocessable" }]);
@@ -540,7 +549,7 @@ describe("a token the ports took", () => {
           () => Effect.andThen(Deferred.await(minting), Effect.succeed({})),
         );
         yield* interrupted(inMint.github.readPr(requestOf("rebase")), minting);
-        expect(inMint.lines()).toEqual([REVOKED]);
+        expect(yield* inMint.lines).toEqual([REVOKED]);
         // A refused grant's revoke under way.
         const revoking = yield* Deferred.make<void>();
         const inRevoke = portsOf(
@@ -550,7 +559,7 @@ describe("a token the ports took", () => {
           (method) => (method === "DELETE" ? Deferred.await(revoking) : undefined),
         );
         yield* interrupted(inRevoke.github.readPr(requestOf("rebase")), revoking);
-        expect(inRevoke.lines()).toEqual([REVOKED]);
+        expect(yield* inRevoke.lines).toEqual([REVOKED]);
         // The same, for a credential's mint.
         const revokingMint = yield* Deferred.make<void>();
         const inMintRevoke = portsOf(
@@ -560,7 +569,7 @@ describe("a token the ports took", () => {
           (method) => (method === "DELETE" ? Deferred.await(revokingMint) : undefined),
         );
         yield* interrupted(inMintRevoke.credentials.mint("write"), revokingMint);
-        expect(inMintRevoke.lines()).toEqual([REVOKED]);
+        expect(yield* inMintRevoke.lines).toEqual([REVOKED]);
         // The call under way.
         const reading = yield* Deferred.make<void>();
         const inCall = portsOf(
@@ -570,7 +579,7 @@ describe("a token the ports took", () => {
           (method) => (method === "GET" ? Deferred.await(reading) : undefined),
         );
         yield* interrupted(inCall.github.readPr(requestOf("rebase")), reading);
-        expect(inCall.lines()).toEqual([REVOKED]);
+        expect(yield* inCall.lines).toEqual([REVOKED]);
       }),
   );
 
@@ -586,7 +595,7 @@ describe("a token the ports took", () => {
         );
         const exit = yield* Effect.exit(dying.github.readPr(requestOf("rebase")));
         expect(exit._tag).toBe("Failure");
-        expect(dying.lines()).toEqual([REVOKED]);
+        expect(yield* dying.lines).toEqual([REVOKED]);
         for (const [what, answer, gate] of [
           ["refused", [422, { message: "no" }], undefined],
           ["dies", undefined, (m: string) => (m === "DELETE" ? Effect.die("broke") : undefined)],
@@ -615,11 +624,12 @@ describe("a token the ports took", () => {
       const p = portsOf(() => [200, REST_PR]);
       yield* p.github.readPr(requestOf("rebase"));
       yield* p.github.readPr(requestOf("rebase"));
-      expect(p.lines()).toEqual([
-        `GET /repositories/${REPO}/pulls/5 fake-scoped-token-1`,
+      // Each revoke runs on its own fiber: the four in any order, each token used and revoked once.
+      expect([...(yield* p.lines)].sort()).toEqual([
         "DELETE /installation/token fake-scoped-token-1",
-        `GET /repositories/${REPO}/pulls/5 fake-scoped-token-2`,
         "DELETE /installation/token fake-scoped-token-2",
+        `GET /repositories/${REPO}/pulls/5 fake-scoped-token-1`,
+        `GET /repositories/${REPO}/pulls/5 fake-scoped-token-2`,
       ]);
     }),
   );
@@ -736,4 +746,81 @@ describe("the ports' tokens", () => {
     },
     60_000,
   );
+});
+
+describe("the runner's bound on a call", () => {
+  for (const accepted of [true, false]) {
+    it.effect(
+      `holds for a call whatever ${accepted ? "its token's revoke" : "a refused grant's revoke"} takes: the revoke is one request, never waited on`,
+      () =>
+        Effect.gen(function* () {
+          const app = {
+            mint: (_installation: number, scope: Scope) =>
+              Effect.succeed({
+                token: Redacted.make("fake-scoped-token-1"),
+                expiresAt: EXPIRES,
+                expiresAtMs: Date.parse(EXPIRES),
+                granted: {
+                  repositorySelection: accepted ? "selected" : "all",
+                  repositoryIds: scope.repository_ids,
+                  permissions: scope.permissions,
+                },
+              }),
+          } as unknown as App["Service"];
+          let revokes = 0;
+          // Each revoke answered after 20 seconds, with a 5xx.
+          const http = HttpClient.make((request) => {
+            if (request.method === "DELETE") {
+              revokes++;
+              return Effect.as(
+                Effect.sleep("20 seconds"),
+                HttpClientResponse.fromWeb(request, new Response("{}", { status: 502 })),
+              );
+            }
+            return Effect.succeed(
+              HttpClientResponse.fromWeb(
+                request,
+                Response.json({
+                  number: PR.number,
+                  title: PR.title,
+                  body: PR.body,
+                  maintainer_can_modify: PR.maintainerCanModify,
+                  base: { repo: { id: PR.baseRepoId, full_name: PR.baseFullName } },
+                  head: {
+                    sha: PR.headSha,
+                    ref: PR.headRef,
+                    repo: { id: PR.headRepoId, full_name: PR.headFullName },
+                  },
+                }),
+              ),
+            );
+          });
+          const ports = GP.make({ app, http, job: Effect.succeed(undefined) });
+          const h = harness();
+          const world = JR.world({ ...h.ports, github: ports.github }, h.storage);
+          const record = { request: requestOf("rebase"), attempt: 1 } as R.Job;
+          const fiber = yield* Effect.forkChild(
+            world.run({ _tag: "ReadPr", attempt: 1 }, record, () =>
+              Effect.die("ReadPr needs no commit"),
+            ),
+          );
+          yield* settle;
+          yield* handedOff;
+          expect(revokes).toBe(1);
+          // Answered with the clock not moved at all: the revoke is not waited on.
+          expect(fiber.pollUnsafe()).toBeDefined();
+          expect(yield* Fiber.join(fiber)).toEqual(
+            accepted
+              ? { _tag: "PrRead", attempt: 1, pr: PR }
+              : { _tag: "GitHubUnavailable", attempt: 1 },
+          );
+          // Long past the revoke's own bound: it was sent once, and not again.
+          for (let i = 0; i < 2 * (JR.PORT_MS / 1000); i++) {
+            yield* TestClock.adjust("1 second");
+            yield* handedOff;
+          }
+          expect(revokes).toBe(1);
+        }),
+    );
+  }
 });

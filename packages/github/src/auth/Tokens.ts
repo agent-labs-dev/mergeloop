@@ -234,13 +234,15 @@ export const scopedToken = (
   App.use((app) => app.mint(installationId, { repository_ids: [repoId], permissions }));
 
 /**
- * Revokes an installation token: the token itself is the credential. Retried: a repeat is a no-op.
- * A redirect is not followed: only the answer to this request says the token is revoked.
+ * Revokes an installation token: the token itself is the credential. Retried unless `retries` is
+ * false: a repeat is a no-op. A redirect is not followed: only the answer to this request says the
+ * token is revoked.
  * A 401 succeeds: GitHub no longer takes the token, revoked before or expired, which is what
  * revoking it is for. Differs from the Rust on purpose, which fails it.
  */
 export const revokeToken = (
   revoked: Token,
+  options: { readonly retries?: boolean } = {},
 ): Effect.Effect<void, GitHubError, HttpClient.HttpClient> =>
   Effect.gen(function* () {
     const client = yield* HttpClient.HttpClient;
@@ -248,7 +250,7 @@ export const revokeToken = (
       client,
       "revoke a token",
       Effect.succeed(githubRequest("DELETE", "/installation/token", revoked)),
-      { retries: true, redirects: false },
+      { retries: options.retries ?? true, redirects: false },
     );
     if (!isSuccess(sent.status) && sent.status !== 401) {
       // The status alone: the answer's body is not carried into the reason.

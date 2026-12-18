@@ -109,16 +109,45 @@ const holdsTo = (
   const wrong = (what: string) => {
     throw new Error(`the adapter asked ${request.requesterId} with the wrong ${what}`);
   };
+  /** A fix, one PR's or a stack layer's: its head, the commit it goes onto, its failures. */
+  const holdsFix = (fix: Extract<SandboxJob, { task: "fix" }>) => {
+    if (request.task !== "fix") return wrong("task");
+    if (request.expectedHead !== fix.head || request.trunkSha !== fix.base) wrong("commits");
+    if (request.update !== "rebase" || !request.agent) wrong("update");
+    const asked = request.params.failures;
+    if (asked.length !== Math.min(fix.failures.length, Job.FAILURES_MAX)) wrong("failures");
+    fix.failures.slice(0, Job.FAILURES_MAX).forEach((f, i) => {
+      const a = asked[i];
+      if (a === undefined || a.name !== f.name) wrong("failures");
+      // Cut only to fit: whole, if the job's failures fit the request.
+      const whole = Job.bytesOf(JSON.stringify(fix.failures)) < Job.REQUEST_MAX_BYTES / 2;
+      if (whole ? a?.details !== f.details : !f.details.startsWith(a?.details ?? "\0"))
+        wrong("failures' details");
+    });
+  };
   // A stack layer's: its own PR, a rebase that only creates, the layer below named above the
   // bottom; what it goes onto is the run's, which its own tests hold.
   if (named.layer !== undefined) {
     const index = job.layers.findIndex((l) => l.number === named.layer);
     if (!job.stacked || index < 0 || request.prNumber !== named.layer) wrong("layer");
-    // A fix of its layer only creates its commit, from the head the queue read.
+    // A fix of its layer only creates its commit, from the head the queue read, onto the layer
+    // below as the queue read it (the trunk's head, for the bottom), as one PR's fix does.
     if (request.task === "fix") {
       if (job.task !== "fix" || index !== job.layer) return wrong("task");
-      if (request.publishMode !== "createOnly" || request.expectedHead !== job.head) wrong("fix");
-      return;
+      if (request.publishMode !== "createOnly") wrong("fix");
+      if (request.trunk !== job.trunk) wrong("trunk");
+      const below = job.layers[index - 1];
+      if (
+        request.base !== (below?.headRefName ?? null) ||
+        request.upstream !== (below === undefined ? null : job.base)
+      )
+        wrong("layer below");
+      if (
+        JSON.stringify(request.settings) !==
+        JSON.stringify(settingsOf(PLACE, job, "fix", false, false))
+      )
+        wrong("settings");
+      return holdsFix(job);
     }
     if (request.task !== "rebase" || request.publishMode !== "createOnly") wrong("task");
     if (request.trunk !== job.trunk) wrong("trunk");
@@ -153,18 +182,7 @@ const holdsTo = (
     if (request.update !== update) wrong("update");
   } else if (job.task === "fix") {
     if (request.task !== "fix") return wrong("task");
-    if (request.expectedHead !== job.head || request.trunkSha !== job.base) wrong("commits");
-    if (request.update !== "rebase" || !request.agent) wrong("update");
-    const asked = request.params.failures;
-    if (asked.length !== Math.min(job.failures.length, Job.FAILURES_MAX)) wrong("failures");
-    job.failures.slice(0, Job.FAILURES_MAX).forEach((f, i) => {
-      const a = asked[i];
-      if (a === undefined || a.name !== f.name) wrong("failures");
-      // Cut only to fit: whole, if the job's failures fit the request.
-      const whole = Job.bytesOf(JSON.stringify(job.failures)) < Job.REQUEST_MAX_BYTES / 2;
-      if (whole ? a?.details !== f.details : !f.details.startsWith(a?.details ?? "\0"))
-        wrong("failures' details");
-    });
+    holdsFix(job);
   } else wrong("task");
 };
 
@@ -491,6 +509,23 @@ const through = (run: Run) => {
   const runner = scriptedFront(REQUESTER_TAG, runnerOf);
   /** A re-check's commits, as GitHub would have them: on its parent, of its tree. */
   const recheckOf = new Map<string, string>();
+  /**
+   * A re-check's commit `sha` moved onto PR `n`'s branch: its message on the branch, if it is the
+   * re-check's own, and its checks as the script says.
+   */
+  const rechecked = (n: number, sha: string, own: boolean) => {
+    if (own)
+      s.commitMessages.set(n as never, [
+        ...(s.commitMessages.get(n as never) ?? []),
+        Trailers.RECHECK_MESSAGE,
+      ]);
+    if (run.rebase.recheckPasses) s.checksOn.set(sha, new Map([["ci", "Passed"]]));
+    else if (run.rebase.recheckSkipped) s.checksOn.set(sha, new Map());
+    else if (run.rebase.recheckReportsSkipped) {
+      s.checksOn.set(sha, new Map([["ci", "Passed"]]));
+      s.skippedOn.set(sha, ["ci"]);
+    }
+  };
   const adapter = make({
     place: PLACE,
     repo: REPO,
@@ -529,13 +564,7 @@ const through = (run: Run) => {
             return Effect.fail(new GitHubFailed({ reason: "502" }));
           }
           s.push(pr.number, after);
-          if (recheckOf.get(after) === before)
-            s.commitMessages.set(pr.number, [
-              ...(s.commitMessages.get(pr.number) ?? []),
-              Trailers.RECHECK_MESSAGE,
-            ]);
-          if (run.rebase.recheckPasses) s.checksOn.set(after, new Map([["ci", "Passed"]]));
-          else if (run.rebase.recheckSkipped) s.checksOn.set(after, new Map());
+          rechecked(pr.number, after, recheckOf.get(after) === before);
           return Effect.void;
         }),
       setTitle: () => Effect.void,
@@ -552,11 +581,8 @@ const through = (run: Run) => {
             const pr = s.sortedPrs().find((p) => p.headRefName === m.branch);
             if (pr === undefined) throw new Error(`no PR on ${m.branch}`);
             s.push(pr.number, m.after);
-            // A layer's re-check commit, as the script's: its checks as the script says.
-            if (recheckOf.get(m.after) === m.before) {
-              if (run.rebase.recheckPasses) s.checksOn.set(m.after, new Map([["ci", "Passed"]]));
-              else if (run.rebase.recheckSkipped) s.checksOn.set(m.after, new Map());
-            }
+            // A layer's re-check commit, as one PR's.
+            if (recheckOf.get(m.after) === m.before) rechecked(pr.number, m.after, true);
           }
           stackMoves.push(moves.map((m) => [m.branch, m.after, m.force] as const));
           return Effect.void;
@@ -584,9 +610,11 @@ const through = (run: Run) => {
         : run.entry(queue.jobExtended(id, ms)),
     history: { record: () => Effect.void, spent: () => Effect.void },
   });
-  /** On the script itself: what adapter I does not take. */
-  // A stack's rebase runs through the adapter and its run, a layer at a time (`layerRuns`); its
-  // fix and re-check, and a test's own sandbox, are the script's.
+  /**
+   * On the script itself: what the adapter does not take, and a stack's job under a test's own
+   * sandbox. A stack's rebase, fix and re-check otherwise run through the adapter and its run, a
+   * layer at a time (`layerRuns`).
+   */
   const scripted = (job: SandboxJob) =>
     (job.stacked && run.rebase.custom !== undefined) ||
     (!job.stacked && job.layers.length !== 1) ||
@@ -648,6 +676,16 @@ const through = (run: Run) => {
     sandbox: {
       start: (job: SandboxJob, counted: Counted) => {
         if (scripted(job)) {
+          // A stack's fix or re-check of the queue's own script, with no fork's PR, is never the
+          // script's: it is the adapter's to run.
+          if (
+            job.stacked &&
+            job.task !== "rebase" &&
+            run.rebase.custom === undefined &&
+            run.rebase.refuse !== "notPorted" &&
+            !job.layers.some((l) => l.isCrossRepository)
+          )
+            throw new Error(`a stack's ${job.task} sent to the script: ${job.id}`);
           bypassed.add(job.id);
           return run.rebase.start(job, counted);
         }

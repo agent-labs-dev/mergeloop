@@ -10,6 +10,7 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { make } from "../src/adapter.ts";
 import type { Delivered } from "../src/contract.ts";
+import { memoryJobLock } from "../src/jobLock.ts";
 import { fromRequesterId } from "../src/request.ts";
 import {
   answerEnded,
@@ -764,6 +765,7 @@ describe("the review's requester and the queue's", () => {
         place: PLACE,
         repo: Option.getOrThrow(RepoName.parse("o/r")),
         repoNodeId: Effect.succeed("R"),
+        lock: memoryJobLock(),
         runner,
         github: {
           behind: nothing,

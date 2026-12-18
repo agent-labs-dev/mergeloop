@@ -463,6 +463,7 @@ const statusWith = (o: {
         Layer.succeed(QueueLanes, {
           ofRepo: () => Effect.succeed([]),
           read: () => Effect.succeed({ lanes: [], exits: [] }),
+          events: () => Effect.succeed([]),
         }),
         Layer.effect(
           Vault,

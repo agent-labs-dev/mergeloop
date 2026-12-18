@@ -17,6 +17,8 @@
 //   transaction, so a PR that just left its lane is seen with its exit, never as neither queued nor
 //   gone. Any other repo's object is never asked, nor made: it has no lanes, and how its PRs last
 //   left reads from D1's projection of the exits (`History.lastExits`), as the Rust's store has it;
+// - a repo's events (`events`) likewise: its object's for a repo whose queue runs, else D1's
+//   projection of them (`History.events`);
 // - billing's gate, where billing is on (`QueueBilling`), and the vault's model keys. A failure of
 //   any read fails the status (`PullStatusFailed`): never read as off, nor as a key it has.
 //
@@ -227,11 +229,12 @@ export interface PullStatusShape {
     numbers: ReadonlyArray<PrNumber>,
   ) => Effect.Effect<ReadonlyArray<V1.PullStateView>, PullStatusFailed>;
   /**
-   * `repo`'s queue events in installation `installationId`, newest first, at most `limit`, of `pr`
-   * or of all: none for a repo the installation does not have.
+   * The queue events of the repo GitHub named to the caller (by its id), in installation
+   * `installationId`, newest first, at most `limit`, of `pr` or of all, under the name asked:
+   * none for a repo the installation has no row of.
    */
   readonly events: (
-    repo: RepoName,
+    repo: Asked,
     installationId: number,
     pr: Option.Option<PrNumber>,
     limit: number,
@@ -336,16 +339,16 @@ export class PullStatus extends Context.Service<PullStatus, PullStatusShape>()(
                 : yield* projected(id, repoId, numbers);
               return pullStates(name, config.publicUrl, mergeloop, read, numbers);
             }),
-          events: (repo, id, pr, limit) =>
+          events: ({ repoId, name }, id, pr, limit) =>
             Effect.gen(function* () {
-              const [known] = yield* history
-                .reposCalled(id, [repo.toString()])
-                .pipe(failed("the store"));
-              if (known === undefined) return [];
-              const events = yield* queues
-                .events(known.repoId, repo, pr, limit)
-                .pipe(failed("the repo's queue"));
-              return events.map((e) => eventView(known.name, e));
+              const state = yield* workspaces
+                .repoState(id, repoId)
+                .pipe(failed("the repo's row in D1"));
+              // As the status: a repo whose queue runs is asked; any other's events read from D1.
+              const events = Option.exists(state, isOn)
+                ? yield* queues.events(repoId, name, pr, limit).pipe(failed("the repo's object"))
+                : yield* history.events(id, repoId, pr, limit).pipe(failed("the events in D1"));
+              return events.map((e) => eventView(name.toString(), e));
             }),
         });
       }),

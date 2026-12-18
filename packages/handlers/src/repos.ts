@@ -152,13 +152,18 @@ export const make = (d: {
           const number = yield* prNumberOf(params.number);
           // `repo` refused a name that is none.
           const name = Option.getOrThrow(RepoName.parse(`${params.owner}/${params.name}`));
+          // The repo GitHub names to the caller there, by its id.
+          const seen = yield* Effect.flatMap(CurrentCaller, (c) =>
+            Effect.catch(c.repoSeen(name), authError),
+          );
+          const asked = { repoId: seen.repoId, name };
           const failed = internal("a PR's status");
           const [state] = yield* d.status
-            .of(name, Option.some(id), [number])
+            .of(asked, Option.some(id), [number])
             .pipe(Effect.mapError(failed));
           if (state === undefined) return yield* Effect.die("a read of one PR answered none");
           const events = yield* d.status
-            .events(name, id, Option.some(number), STATUS_EVENTS)
+            .events(asked, id, Option.some(number), STATUS_EVENTS)
             .pipe(Effect.mapError(failed));
           return { ...state, events };
         }),

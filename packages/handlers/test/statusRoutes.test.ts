@@ -2,16 +2,18 @@
 // `crates/web/src/api.rs`, and the Rust's tests of them in `crates/web/src/lib.rs` by name. The
 // read behind them is `PullStatus` (`pullStatus.test.ts`).
 import { describe, expect, it } from "@effect/vitest";
-import { Lane, Spend } from "@mergeloop/core";
+import { Lane, RepoName, Spend } from "@mergeloop/core";
+import { Workspaces } from "@mergeloop/workspace";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import { T0 } from "../../auth/test/support.ts";
 import { laneView } from "../src/laneViews.ts";
 import type { QueueEvent, QueueRead } from "../src/pullStatus.ts";
 import { EVENTS_LIMIT } from "../src/queue.ts";
 import { STATUS_EVENTS } from "../src/repos.ts";
-import { known, REPOS } from "./seed.ts";
-import { type AppOptions, app, req, session } from "./support.ts";
+import { eventRow, known, project, REPOS } from "./seed.ts";
+import { type AppOptions, app, github, req, session } from "./support.ts";
 
 const ID = REPOS.readable.repoId;
 const COOKIE = { cookie: "mp_session=tok" };
@@ -177,9 +179,9 @@ describe("crates/web/src/api.rs events", () => {
           [Option.some(4), EVENTS_LIMIT],
         ]);
         expect(EVENTS_LIMIT).toBe(200);
-        // Under the repo's name as it is stored, whatever case it was asked by.
+        // Under the name asked, as the status answers.
         const upper = yield* a.fetch(get("/api/w/1/events?repo=O/R"));
-        expect((JSON.parse(upper.text) as Array<{ repo: string }>)[0]?.repo).toBe("o/r");
+        expect((JSON.parse(upper.text) as Array<{ repo: string }>)[0]?.repo).toBe("O/R");
       }),
     );
   });
@@ -221,6 +223,57 @@ describe("crates/web/src/lib.rs", () => {
           expect([path, yield* status(path)]).toEqual([path, 404]);
           expect([ofA, yield* status(ofA)]).toEqual([ofA, 200]);
         }
+      }),
+    );
+  });
+});
+
+/** GitHub as the world's, but `o/r` is repo 1501 now: another repo than our rows keep there. */
+const reused = (call: Parameters<typeof github>[0]): ReturnType<typeof github> =>
+  call.path === "/repos/o/r"
+    ? [200, "", JSON.stringify({ id: 1501, full_name: "o/r", private: false })]
+    : github(call);
+
+describe("the repo pull_status and list_events are about", () => {
+  it.effect(
+    "is the one GitHub names by id: another repo our rows keep at the name tells nothing (differs from the Rust on purpose)",
+    () => {
+      const asked: Array<[Option.Option<number>, number]> = [];
+      const a = world(asked, { github: reused });
+      return a.run(
+        Effect.gen(function* () {
+          yield* session("tok");
+          yield* known(1, ID, "o/r");
+          const status = JSON.parse(
+            (yield* a.fetch(get("/api/w/1/repos/o/r/pulls/4/status"))).text,
+          ) as { mergeloop: { state: string }; queue: unknown; events: unknown };
+          expect([status.mergeloop.state, status.queue, status.events]).toEqual(["off", null, []]);
+          expect((yield* a.fetch(get("/api/w/1/events?repo=o/r"))).text).toBe("[]");
+          // The first repo's object is never asked.
+          expect([a.lanes, asked]).toEqual([[], []]);
+        }),
+      );
+    },
+  );
+
+  it.effect("of a repo whose queue does not run reads D1's events, and asks no object", () => {
+    const asked: Array<[Option.Option<number>, number]> = [];
+    const a = world(asked);
+    return a.run(
+      Effect.gen(function* () {
+        yield* session("tok");
+        yield* (yield* Workspaces).setHasConfig(
+          1,
+          { repoId: ID, name: Option.getOrThrow(RepoName.parse("o/r")) },
+          false,
+          0,
+        );
+        yield* project([eventRow({ installationId: 1, repoId: ID }, 1, 4, "enqueued", "", T0)]);
+        const res = yield* a.fetch(get("/api/w/1/events?repo=o/r&pr=4"));
+        expect((JSON.parse(res.text) as Array<{ kind: string }>).map((e) => e.kind)).toEqual([
+          "enqueued",
+        ]);
+        expect([a.lanes, asked]).toEqual([[], []]);
       }),
     );
   });

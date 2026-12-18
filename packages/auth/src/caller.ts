@@ -166,6 +166,14 @@ export interface CallerOps {
    * that repo, whatever name a store keeps.
    */
   readonly repoOn: (repo: RepoName) => Effect.Effect<RepoOn, AuthError>;
+  /**
+   * The repo GitHub names to the caller at `repo` now, by its id and its name today, as GitHub
+   * answered the caller's own read of it: `repoOn` without the installation, and nothing asked of
+   * the App.
+   */
+  readonly repoSeen: (
+    repo: RepoName,
+  ) => Effect.Effect<{ readonly repoId: number; readonly name: RepoName }, AuthError>;
   /** The GitHub token to act with, so GitHub checks what the caller may do. */
   readonly githubToken: Effect.Effect<Redacted.Redacted<string>, AuthError>;
   /** The caller's GitHub login. A token of no user, as an installation token, is refused. */
@@ -390,6 +398,7 @@ const makeCaller = (
     workspaceOf,
     installationOn,
     repoOn,
+    repoSeen: seenAs,
     githubToken,
     login:
       who._tag === "User"

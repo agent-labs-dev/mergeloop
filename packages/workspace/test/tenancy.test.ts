@@ -61,6 +61,7 @@ const everythingOf = (installationId: number) =>
         e.summary.title,
       ]),
       lastExits: (yield* h.lastExits(installationId, R, [1, 2])).map((e) => e.pr),
+      events: (yield* h.events(installationId, R, Option.none(), 10)).map((e) => e.kind),
       exitStats: (yield* Effect.map(
         h.exitStats(installationId, everything, 30, 0, NOW),
         (g) => g.rows,
@@ -124,6 +125,7 @@ describe("tenancy", () => {
       expect(yield* everythingOf(B)).toEqual({
         exits: [],
         lastExits: [],
+        events: [],
         exitStats: [0],
         developers: [],
         steps: 0,

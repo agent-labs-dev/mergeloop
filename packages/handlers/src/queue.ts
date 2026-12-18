@@ -397,7 +397,7 @@ export const EVENTS_LIMIT = 200;
 
 /**
  * `events`: `repo_name`, then `caller.repo(id, repo)`, then the repo's events, newest first, of
- * the PR asked or of all, from its object (`PullStatus.events`). A PR number past what a number
+ * the PR asked or of all (`PullStatus.events`), of the repo GitHub names to the caller by its id. A PR number past what a number
  * holds is no PR's: none.
  */
 const events = (
@@ -410,12 +410,17 @@ const events = (
       onNone: () => Effect.fail(new BadRequest({ message: "repo must be owner/name" })),
       onSome: Effect.succeed,
     });
-    const id = yield* Effect.flatMap(CurrentCaller, (caller) =>
-      Effect.catch(caller.repo(typeof params.id === "number" ? params.id : -1, repo), authError),
+    const caller = yield* CurrentCaller;
+    const id = yield* Effect.catch(
+      caller.repo(typeof params.id === "number" ? params.id : -1, repo),
+      authError,
     );
+    // The repo GitHub names to the caller there, by its id: never another repo our rows keep under
+    // the name.
+    const seen = yield* Effect.catch(caller.repoSeen(repo), authError);
     if (q.pr instanceof OutOfRange) return [];
     return yield* status
-      .events(repo, id, Option.fromNullishOr(q.pr), EVENTS_LIMIT)
+      .events({ repoId: seen.repoId, name: repo }, id, Option.fromNullishOr(q.pr), EVENTS_LIMIT)
       .pipe(Effect.mapError(internal("a repo's events")));
   });
 

@@ -114,6 +114,22 @@ type Asked = {
 /** A branch name as git's `check-ref-format --branch` takes it: the Publisher's spec checks the same. */
 export { isBranch };
 
+/** Where the requester makes a stack layer's restack refs: outside `refs/heads`, MergeLoop's own. */
+export const RESTACK_PREFIX = "refs/mergeloop/restack/";
+/** The highest PR number GitHub's API takes. */
+const PR_MAX = 2 ** 31 - 1;
+
+/**
+ * A restack ref, `refs/mergeloop/restack/<hash>/<pr>`: `<hash>` 8 to 64 lowercase hex digits (a
+ * short hash of the queue job's id), `<pr>` a PR's number in decimal, no leading zero. Nothing
+ * else: a request cannot name any other ref as what it goes onto.
+ */
+export const isRestackRef = (u: unknown): u is string => {
+  if (typeof u !== "string" || !u.startsWith(RESTACK_PREFIX)) return false;
+  const m = /^([0-9a-f]{8,64})\/([1-9][0-9]{0,9})$/.exec(u.slice(RESTACK_PREFIX.length));
+  return m !== null && Number(m[2]) <= PR_MAX;
+};
+
 /** A commit id: 40 or 64 lowercase hex digits, not all zeros. */
 export const isCommit = (u: unknown): u is string =>
   typeof u === "string" && /^([0-9a-f]{40}|[0-9a-f]{64})$/.test(u) && !/^0+$/.test(u);
@@ -266,7 +282,15 @@ const paramsInvalid = (task: "fix" | "review" | "answer", p: unknown): string | 
  * leaf a JSON value. What the record keeps, and what its digest covers, is exactly this.
  */
 export type Request =
-  | (Asked & { readonly task: "rebase" })
+  | (Asked & {
+      readonly task: "rebase";
+      /**
+       * A stack layer's: the ref at `trunkSha`, the layer below as rebased, which the requester
+       * makes (`isRestackRef`) and the Publisher fetches what it goes onto by. Set exactly when
+       * `base` is. `null` for a PR or a stack's bottom, whose onto is the trunk's branch.
+       */
+      readonly ontoRef: string | null;
+    })
   | (Asked & { readonly task: "fix"; readonly params: FixParams })
   | (Asked & { readonly task: "review"; readonly params: ReviewParams })
   | (Asked & { readonly task: "answer"; readonly params: AnswerParams });
@@ -399,7 +423,8 @@ const shaped = (
   if (task !== "rebase" && task !== "fix" && task !== "review" && task !== "answer")
     return invalid("task");
   const withParams = task !== "rebase";
-  if (!exactly(u, withParams ? [...ASKED, "params"] : ASKED)) return invalid("fields");
+  if (!exactly(u, withParams ? [...ASKED, "params"] : [...ASKED, "ontoRef"]))
+    return invalid("fields");
   if (!isText(u.requesterTag, TAG_MAX) || !isText(u.requesterId, TAG_MAX))
     return invalid("a text field");
   if (!isWho(u)) return invalid("who asked");
@@ -417,6 +442,9 @@ const shaped = (
   if (task === "rebase" || task === "fix") {
     if (u.base === null ? u.upstream !== null : !isCommit(u.upstream)) return invalid("upstream");
   } else if (u.upstream !== null) return invalid("upstream");
+  // A rebased layer goes onto the layer below as rebased, by the restack ref at it.
+  if (task === "rebase" && (u.base === null ? u.ontoRef !== null : !isRestackRef(u.ontoRef)))
+    return invalid("ontoRef");
   if (u.update !== "rebase" && u.update !== "merge" && u.update !== "either")
     return invalid("update");
   const settings = settingsInvalid(u.settings);

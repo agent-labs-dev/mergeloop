@@ -8,7 +8,7 @@ import * as Effect from "effect/Effect";
 import * as JR from "../src/JobRunner.ts";
 import * as J from "../src/job.ts";
 import * as R from "../src/runner.ts";
-import { requestOf } from "./support/request.ts";
+import { RESTACK, requestOf } from "./support/request.ts";
 
 const A = "a".repeat(40);
 const B = "b".repeat(64);
@@ -18,9 +18,18 @@ const decoded = (more: Record<string, unknown>) =>
 describe("what a job goes onto", () => {
   it("is taken for a PR, and for a stack layer with the layer below and its head", () => {
     expect(decoded({ trunkSha: A })._tag).toBe("Request");
-    expect(decoded({ trunkSha: B, base: "layer-1", upstream: A, update: "merge" })).toMatchObject({
+    expect(
+      decoded({ trunkSha: B, base: "layer-1", upstream: A, ontoRef: RESTACK, update: "merge" }),
+    ).toMatchObject({
       _tag: "Request",
-      request: { trunk: "main", trunkSha: B, base: "layer-1", upstream: A, update: "merge" },
+      request: {
+        trunk: "main",
+        trunkSha: B,
+        base: "layer-1",
+        upstream: A,
+        ontoRef: RESTACK,
+        update: "merge",
+      },
     });
     for (const update of ["rebase", "merge", "either"])
       expect(decoded({ update })._tag).toBe("Request");
@@ -90,15 +99,17 @@ describe("what a job goes onto", () => {
       });
     }
     for (const name of ["main", "release/1.2", "feat_x-y", "a@b", "x".repeat(255)])
-      expect(decoded({ trunk: name, base: name, upstream: A })._tag, name.slice(0, 20)).toBe(
-        "Request",
-      );
+      expect(
+        decoded({ trunk: name, base: name, upstream: A, ontoRef: RESTACK })._tag,
+        name.slice(0, 20),
+      ).toBe("Request");
   });
 
   it("names the layer below as its task's requester does: a review or an answer its branch alone", () => {
     for (const task of ["rebase", "fix"] as const) {
       const r = (more: Record<string, unknown>) => J.decodeRequest({ ...requestOf(task), ...more });
-      expect(r({ base: "layer-1", upstream: A })._tag, task).toBe("Request");
+      const onto = task === "rebase" ? { ontoRef: RESTACK } : {};
+      expect(r({ base: "layer-1", upstream: A, ...onto })._tag, task).toBe("Request");
       expect(r({ base: "layer-1", upstream: null }), task).toEqual({
         _tag: "Invalid",
         reason: "upstream",

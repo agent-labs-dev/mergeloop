@@ -9,7 +9,7 @@ import * as C from "../src/custody.ts";
 import * as JR from "../src/JobRunner.ts";
 import * as R from "../src/runner.ts";
 import { harness } from "./support/custodyHarness.ts";
-import { requestOf } from "./support/request.ts";
+import { RESTACK, requestOf } from "./support/request.ts";
 
 const caller = { attempt: 1, run: 1 };
 
@@ -84,8 +84,10 @@ describe("the preparing Publisher's window to create objects", () => {
       Effect.gen(function* () {
         const h = harness();
         const runner = yield* JR.make(h.storage, h.alarm, h.ports);
-        // A stack layer's rebase: no preparing spec is written for it.
-        yield* runner.start(requestOf("rebase", { base: "below", upstream: "c".repeat(40) }));
+        // A stack layer over the PR's own branch: its spec would fetch one ref twice, and is
+        // not written.
+        const layer = { base: "feat", upstream: "c".repeat(40), ontoRef: RESTACK };
+        expect((yield* runner.start(requestOf("rebase", layer)))._tag).toBe("Accepted");
         yield* runner.settled;
         expect([h.minted, h.started]).toEqual([[], []]);
         expect(h.s.job?.phase).toMatchObject({ result: { failure: "NotStarted" } });

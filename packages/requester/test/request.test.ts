@@ -38,6 +38,7 @@ describe("a rebase's request", () => {
       trunkSha: TRUNK_SHA,
       base: null,
       upstream: null,
+      ontoRef: null,
       update: "rebase",
       settings: {
         provider: "anthropic",

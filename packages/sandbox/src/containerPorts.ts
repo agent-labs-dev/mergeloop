@@ -1,12 +1,13 @@
 // The runner's containers (`JobRunner.ts`'s `Containers` port), over a handle for each image: the
-// JobBox's and the Publisher's. The two may be one container (one object's: two views of it, each
-// starting its own image) or two (two objects'). The port is right for either: one container a job
-// at a time, across both.
+// JobBox's and the Publisher's. The two may be views of one container (one object's: either image
+// is started in it) or two containers (two objects'); each handle says which container it views.
+// The port is right for either: one container a job at a time.
 //
-// What a container is, the port reads from the handle at the moment it acts on it: nothing
-// running; running labelled as one of this job's runs (`<attempt>/<run>`); or running but not as
-// any run of ours (unlabelled, or, seen from one handle of a shared container, the other image).
-// It acts on a container only when what runs there is labelled as the run it was asked about.
+// The port reads, judges and destroys containers, not handles: one container is read once (through
+// each handle that views it, taken together), judged once, and destroyed once. What runs in it is
+// nothing; one of the job's runs, labelled `<attempt>/<run>`, in one of the two images; or
+// something not ours to name (unlabelled, or an image the port does not start). It acts on a
+// container only as what runs there is read just before it acts.
 //
 // The box's row keeps the run each handle was last asked to start (and which try of that start it
 // is), and the latest run destroyed. It is changed only by one update under the rows' lock: read,
@@ -15,31 +16,37 @@
 // A run's container, as it is started (one start at a time; a destroy is never kept waiting):
 // - The record must still be on that run, in a phase that runs that container, not ending; else
 //   nothing is asked of the platform, and the start did not happen.
-// - A container running on the run's handle labelled as this run is a start issued again (after
-//   an eviction): its intercepts are registered again and its timer set, if the row has the run
-//   and it is not destroyed.
-// - Any other container running, on either handle (a run superseded, as the record is on this
-//   one; or one not of ours), is destroyed, and the answer is unknown: the next try finds the
-//   handles clear. A container labelled as the record's live run is never one of these.
+// - While the platform's start of an earlier try is still in flight, nothing is asked; unknown.
+// - The run's container running as this run is a start issued again (after an eviction): its
+//   intercepts are registered again and its timer set, if the row has the run and it is not
+//   destroyed, before the timer as after the registrations.
+// - Any other container running (a run superseded, as the record is on this one; or one not ours)
+//   is destroyed, the record read again and the container read again just before: one running as
+//   this run never is. The answer is unknown: the next try finds the containers clear.
 // - In one update, a run already destroyed (or one before it) is refused; else its handle's run is
 //   written, with this try's number. Its intercepts are registered, one per host its rows name,
 //   each with the run's props, only with nothing running. Destroyed by then, nothing is started.
-//   It is started, labelled as the run. Destroyed meanwhile, what was started is destroyed before
-//   anything more is asked; its inactivity timer is set, and checked again after; and the
-//   container running must read back as this run's, as the platform's start does nothing while
-//   any image runs.
+// - The platform's start runs in flight, the port's own: a caller that gives up on it interrupts
+//   it, and one that will not yield stays in flight (no later start goes on beside it). When it
+//   ends, as started or given up on, its own fiber reads the record and the row: its run
+//   destroyed, or no longer the record's, what it started is destroyed, whoever waits on it.
+// - What runs is read back before anything more: not this run's (a wrong image, unlabelled, one
+//   of another run come up as the platform's start did nothing), it is destroyed, and the answer
+//   is unknown. Destroyed meanwhile, what was started is destroyed, before its timer and after.
 //
 // What each answers:
 // - `start`: the platform refused it before it ran (no instance, rate limited), the run is
 //   destroyed, or the record has moved on: `DidNot`. Any other failure: `Unknown`, as the
 //   container may run.
-// - `stop`: a container labelled as the run is signalled; `Did`.
+// - `stop`: a container running as the run is signalled; `Did`.
 // - `destroy`, `destroyAttempt`: the run (or the attempt's every run) is written destroyed, then
-//   each container labelled as one of them is destroyed, as read just before; `Did`. With the row
-//   unwritable, the answer is `Unknown`: `destroy` still destroys a container labelled as its run,
-//   and `destroyAttempt` destroys every container, as one no one tracks is worse than a job ended.
-// - `status`: whether a container labelled as the run is running, asked of the handles every time;
-//   given a timeout, one found running gets its timer again.
+//   each container running as one of them is destroyed, read just before; and one running with no
+//   run's label at all, when the row has the run asked about as the last started on it. Never one
+//   running as another run. Every container is tried; `Did`, or `Unknown` if any failed. With the
+//   row unwritable, `Unknown`: `destroyAttempt` destroys every container, as one no one tracks is
+//   worse than a job ended.
+// - `status`: whether a container is running as the run, asked of the handles every time; given a
+//   timeout, one found running gets its timer again.
 // - A refusal the platform reports after a start marks that try of the run in the row, and only
 //   that try: what the runner may hear of it later. Nothing the port answers is read from it.
 // Every other failure is `Unknown`: the runner asks again.
@@ -56,9 +63,9 @@ import * as R from "./runner.ts";
 export type Started = "started" | "noInstance" | "rateLimited";
 
 /**
- * What runs on a handle's container: nothing; a container labelled as one of the job's runs; or
- * one running that is not ours to name: unlabelled, of an image the port does not start, or (on a
- * container both handles share) the other handle's image.
+ * What runs on a handle's container, as that handle sees it: nothing; its own image labelled as
+ * one of the job's runs; or something it cannot name as ours: unlabelled, an image the port does
+ * not start, or, on a container both handles view, the other handle's image.
  */
 export type Running =
   | { readonly _tag: "None" }
@@ -70,23 +77,26 @@ export const OTHER: Running = { _tag: "Other" };
 export const runningAs = (label: string): Running => ({ _tag: "Run", label });
 
 /**
- * One image's container, as its builder controls it. What the port relies on, and what the
- * builder must supply:
- * - `running` reads what runs on the container (inspecting it): `Run` only for this handle's
- *   image labelled as a run; `Other` for anything else running, the other handle's image on a
- *   shared container among it; `None` only when nothing runs.
+ * One image's view of a container, as its builder controls it. What the port relies on, and what
+ * the builder must supply:
+ * - `container` names the container it is a view of: equal for the two handles of a container
+ *   both images are started in, different for two containers.
+ * - `running` reads what runs (inspecting the container): `Run` only for this handle's image
+ *   labelled as a run; `Other` for anything else running; `None` only when nothing runs.
  * - `start(label, refused)` starts the image labelled `label`, with the internet off, the
  *   environment carrying no secret, the instance size of its image, and its entrypoint's own
- *   timeout. The platform's refusals before it ran are returned as `Started` values, never thrown,
- *   as a thrown error loses its tag across an object's call. A refusal the platform reports only
- *   later (its monitor) calls `refused`, once. While any image runs, the platform's start does
- *   nothing: the port reads back what runs.
- * - `destroy` destroys what runs on the container; on a shared container, whichever image.
+ *   timeout. It ends in bounded time: the platform's own retries are seconds. One that does not
+ *   end stays the port's start in flight, and no later start goes on until it does. The platform's
+ *   refusals before it ran are returned as `Started` values, never thrown, as a thrown error loses
+ *   its tag across an object's call. A refusal the platform reports only later (its monitor) calls
+ *   `refused`, once. While any image runs, the platform's start does nothing.
+ * - `destroy` destroys what runs on the container; on a shared one, whichever image.
  * - `intercept` registers the host's intercept for its own scheme (plain or TLS), to the gate,
  *   handed the registration's props; never one catch-all intercept.
  * - Any failure is returned as the effect's failure: the port answers it `Unknown`.
  */
 export interface Handle {
+  readonly container: string;
   readonly running: Effect.Effect<Running, unknown>;
   readonly start: (
     label: string,
@@ -162,7 +172,7 @@ export const destroyed = (row: Row | undefined, run: Run) =>
 /** The later of the two. */
 const later = (a: Run | undefined, b: Run): Run => (a !== undefined && atOrBefore(b, a) ? a : b);
 
-/** Whether `running` is labelled as `run`. */
+/** Whether `running`, as one handle sees it, is labelled as `run`. */
 export const runs = (running: Running, run: Run) =>
   running._tag === "Run" && running.label === labelOf(run);
 
@@ -174,6 +184,12 @@ export const current = (job: R.Job | undefined, c: Run & { readonly container: R
   return R.CONTAINER[p._tag] === c.container && p.run === c.run && p.ending === undefined;
 };
 
+/** What runs in a container, read through every handle that views it. */
+type Seen =
+  | { readonly _tag: "None" }
+  | { readonly _tag: "Other" }
+  | { readonly _tag: "Run"; readonly image: R.Container; readonly label: string };
+
 /** The runner's containers port. */
 export const make = (deps: Deps): Port => {
   /** Any failure of the call as nothing known. */
@@ -182,6 +198,39 @@ export const make = (deps: Deps): Port => {
   const row = Effect.map(deps.row.get, (r) => r ?? {});
   /** One start at a time. */
   const starting = Semaphore.makeUnsafe(1);
+  /** The platform's start in flight, if any: the port's own, until it ends. */
+  let inFlight: object | undefined;
+
+  /** The containers: each the images whose handles view it. */
+  const boxes: ReadonlyArray<ReadonlyArray<R.Container>> = (() => {
+    const by = new Map<string, Array<R.Container>>();
+    for (const k of CONTAINERS) {
+      const id = deps.handles[k].container;
+      by.set(id, [...(by.get(id) ?? []), k]);
+    }
+    return [...by.values()];
+  })();
+  const boxOf = (k: R.Container) => boxes.find((b) => b.includes(k)) as ReadonlyArray<R.Container>;
+
+  /** What runs in the container `box`, read through each of its handles. */
+  const read = (box: ReadonlyArray<R.Container>) =>
+    Effect.gen(function* () {
+      let other = false;
+      for (const k of box) {
+        const v = yield* deps.handles[k].running;
+        if (v._tag === "Run") return { _tag: "Run", image: k, label: v.label } as Seen;
+        if (v._tag === "Other") other = true;
+      }
+      return (other ? { _tag: "Other" } : { _tag: "None" }) as Seen;
+    });
+  /** Whether `seen` is `run` running, in `image` when it is named. */
+  const isRun = (seen: Seen, run: Run, image?: R.Container) =>
+    seen._tag === "Run" &&
+    seen.label === labelOf(run) &&
+    (image === undefined || seen.image === image);
+  /** The container `box` destroyed, through the first of its handles. */
+  const destroyBox = (box: ReadonlyArray<R.Container>) =>
+    deps.handles[box[0] as R.Container].destroy;
 
   /** The run's intercepts registered on `handle`, each with the run's props for its host. */
   const intercepted = (
@@ -195,31 +244,46 @@ export const make = (deps: Deps): Port => {
     });
 
   /**
-   * `run` written destroyed, then each container labelled as a run `asked` names destroyed, its
-   * label read just before. Never a container running as another run, but for `everyUnwritten`:
-   * with the row unwritable, every container.
+   * `run` written destroyed, then each container running as a run `asked` names destroyed, read
+   * just before; and one running with no run's label, when the row has a run `asked` names as the
+   * last started on it. Never a container running as another run. Every container is tried.
    */
   const destroying = (run: Run, asked: (labelled: Run) => boolean, everyUnwritten: boolean) =>
     Effect.gen(function* () {
       const written = yield* Effect.exit(
-        deps.row.update((r) => [{ ...r, destroyed: later(r.destroyed, run) }, undefined]),
+        deps.row.update((r) => [{ ...r, destroyed: later(r.destroyed, run) }, r] as const),
       );
       if (written._tag === "Failure" && everyUnwritten) {
         // No one could track a container left: every one goes.
-        yield* Effect.forEach(CONTAINERS, (k) => Effect.ignore(deps.handles[k].destroy), {
-          discard: true,
-        });
+        yield* Effect.forEach(boxes, (b) => Effect.ignore(destroyBox(b)), { discard: true });
         return JR.Unknown as JR.Answer<undefined, undefined>;
       }
-      for (const k of CONTAINERS) {
-        const handle = deps.handles[k];
-        const running = yield* handle.running;
-        const labelled = running._tag === "Run" ? runOfLabel(running.label) : undefined;
-        if (labelled !== undefined && asked(labelled)) yield* handle.destroy;
+      const before = written._tag === "Success" ? written.value : undefined;
+      let failed = written._tag === "Failure";
+      for (const box of boxes) {
+        const tried = yield* Effect.exit(
+          Effect.gen(function* () {
+            const seen = yield* read(box);
+            const labelled = seen._tag === "Run" ? runOfLabel(seen.label) : undefined;
+            if (labelled !== undefined) {
+              if (asked(labelled)) yield* destroyBox(box);
+              return;
+            }
+            if (seen._tag === "None" || before === undefined) return;
+            // Running with no run's label: this run's, if the row has it as the last started here.
+            const held = box
+              .map((k) => before.runs?.[k])
+              .filter((h): h is Held => h !== undefined)
+              .reduce<Held | undefined>(
+                (a, h) => (a === undefined || atOrBefore(a, h) ? h : a),
+                undefined,
+              );
+            if (held !== undefined && asked(held)) yield* destroyBox(box);
+          }),
+        );
+        if (tried._tag === "Failure") failed = true;
       }
-      return written._tag === "Failure"
-        ? (JR.Unknown as JR.Answer<undefined, undefined>)
-        : JR.Did();
+      return failed ? (JR.Unknown as JR.Answer<undefined, undefined>) : JR.Did();
     });
 
   return {
@@ -230,25 +294,33 @@ export const make = (deps: Deps): Port => {
           Effect.gen(function* () {
             const job = yield* deps.job;
             if (job === undefined || !current(job, c)) return JR.DidNot();
+            // An earlier try's start still in flight: nothing goes on beside it.
+            if (inFlight !== undefined) return JR.Unknown;
             const handle = deps.handles[c.container];
-            const views = yield* Effect.forEach(CONTAINERS, (k) => deps.handles[k].running);
-            if (runs(views[CONTAINERS.indexOf(c.container)] as Running, c)) {
+            const mine = boxOf(c.container);
+            const gone = Effect.map(row, (r) => destroyed(r, c));
+            if (isRun(yield* read(mine), c, c.container)) {
               // Issued again of its container running: its props refreshed, if still its own.
               const r = yield* row;
               if (!same(r.runs?.[c.container], c) || destroyed(r, c)) return JR.Unknown;
               yield* intercepted(handle, c, job);
+              if (yield* gone) return JR.Unknown;
               yield* handle.setInactivityTimeout(c.inactivityTimeoutMs);
               return JR.Did();
             }
             // Anything else running is no run the record is on: destroyed, and tried again.
-            const leftovers = CONTAINERS.filter((_, i) => views[i]?._tag !== "None");
-            if (leftovers.length > 0) {
-              for (const k of leftovers) {
-                const now = yield* deps.handles[k].running;
-                if (now._tag !== "None" && !runs(now, c)) yield* deps.handles[k].destroy;
-              }
-              return JR.Unknown;
+            let left = false;
+            for (const box of boxes) {
+              const seen = yield* read(box);
+              if (seen._tag === "None") continue;
+              left = true;
+              // Read again just before: the record still on this run, the container not this run's.
+              if (!current(yield* deps.job, c)) return JR.DidNot();
+              const again = yield* read(box);
+              if (again._tag === "None" || isRun(again, c, c.container)) continue;
+              yield* destroyBox(box);
             }
+            if (left) return JR.Unknown;
             const tried = yield* deps.row.update((r) => {
               if (destroyed(r, c)) return [r, undefined];
               const was = r.runs?.[c.container];
@@ -258,7 +330,6 @@ export const make = (deps: Deps): Port => {
             });
             if (tried === undefined) return JR.DidNot();
             yield* intercepted(handle, c, job);
-            const gone = Effect.map(row, (r) => destroyed(r, c));
             // Destroyed while its intercepts were registered: nothing is started.
             if (yield* gone) return JR.DidNot();
             // A refusal the platform reports later marks this try alone.
@@ -274,34 +345,68 @@ export const make = (deps: Deps): Port => {
                   ];
                 }),
               );
-            // Waited on, not held: a start the platform never ends, even uninterruptibly, keeps no
-            // later start waiting past the runner's bound. One it ends later is labelled as its
-            // run, as the next start finds it.
-            const started = yield* Fiber.join(
-              yield* Effect.forkDetach(handle.start(labelOf(c), refused)),
+            // The platform's start, in flight as the port's own. Ended as started or given up on,
+            // its own fiber destroys what it started if its run is destroyed or no longer the
+            // record's: uninterruptibly, as one given up on may still have started it.
+            const over = Effect.gen(function* () {
+              // Read under the rows' lock: a destroy writes before it reads the containers.
+              const ended = yield* deps.row.update((r) => [r, destroyed(r, c)] as const);
+              if (!ended && current(yield* deps.job, c)) return false;
+              if (isRun(yield* read(mine), c, c.container)) yield* destroyBox(mine);
+              return true;
+            });
+            const token = {};
+            inFlight = token;
+            const flight = yield* Effect.forkDetach(
+              Effect.uninterruptibleMask((restore) =>
+                Effect.gen(function* () {
+                  const started = yield* Effect.exit(restore(handle.start(labelOf(c), refused)));
+                  if (started._tag === "Success" && started.value !== "started")
+                    return started.value;
+                  const gone = yield* over;
+                  if (started._tag === "Failure") return yield* Effect.failCause(started.cause);
+                  return gone ? ("gone" as const) : started.value;
+                }),
+              ).pipe(
+                Effect.ensuring(
+                  Effect.sync(() => {
+                    if (inFlight === token) inFlight = undefined;
+                  }),
+                ),
+              ),
+            );
+            // A caller that gives up interrupts it; one that will not yield stays in flight.
+            const started = yield* Fiber.join(flight).pipe(
+              Effect.onInterrupt(() => Effect.sync(() => flight.interruptUnsafe())),
             );
             if (started !== "started") return JR.DidNot();
+            // Read back before anything more: what runs must be this run's.
+            const back = yield* read(mine);
+            if (!isRun(back, c, c.container)) {
+              if (back._tag !== "None") yield* destroyBox(mine);
+              return JR.Unknown;
+            }
             // Destroyed while it started: what it started never comes up.
             if (yield* gone) {
-              yield* handle.destroy;
+              yield* destroyBox(mine);
               return JR.DidNot();
             }
             yield* handle.setInactivityTimeout(c.inactivityTimeoutMs);
             if (yield* gone) {
-              yield* handle.destroy;
+              yield* destroyBox(mine);
               return JR.DidNot();
             }
-            // The platform's start does nothing while any image runs: this run's, or unknown.
-            return runs(yield* handle.running, c) ? JR.Did() : JR.Unknown;
+            return JR.Did();
           }),
         ),
       ),
     stop: (attempt, run) =>
       known(
         Effect.gen(function* () {
-          for (const k of CONTAINERS) {
-            const handle = deps.handles[k];
-            if (runs(yield* handle.running, { attempt, run })) yield* handle.signal(SIGTERM);
+          for (const box of boxes) {
+            const seen = yield* read(box);
+            if (seen._tag === "Run" && isRun(seen, { attempt, run }))
+              yield* deps.handles[seen.image].signal(SIGTERM);
           }
           return JR.Did();
         }),
@@ -309,11 +414,11 @@ export const make = (deps: Deps): Port => {
     status: (attempt, run, inactivityTimeoutMs) =>
       known(
         Effect.gen(function* () {
-          for (const k of CONTAINERS) {
-            const handle = deps.handles[k];
-            if (!runs(yield* handle.running, { attempt, run })) continue;
+          for (const box of boxes) {
+            const seen = yield* read(box);
+            if (seen._tag !== "Run" || !isRun(seen, { attempt, run })) continue;
             if (inactivityTimeoutMs !== undefined)
-              yield* handle.setInactivityTimeout(inactivityTimeoutMs);
+              yield* deps.handles[seen.image].setInactivityTimeout(inactivityTimeoutMs);
             return JR.Did(true);
           }
           return JR.Did(false);

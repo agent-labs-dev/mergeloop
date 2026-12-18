@@ -6,7 +6,8 @@
 // Shown: a run's intercepts registered with its whole props before its start, its timer set after;
 // the record checked first; one container a job at a time; anything left running that is not the
 // run cleared; a run's stop, status and destroy acting only on a container labelled as it, read as
-// they act; the box's row changed in one step; and a refusal reported late marking its own try.
+// they act; the box's row changed in one step; a refusal reported late marking its own try; one
+// start in flight at a time, given up on or ending late; and a platform whose inspect lags.
 import { describe, expect, it } from "@effect/vitest";
 import { Register } from "@mergeloop/gate";
 import * as Deferred from "effect/Deferred";
@@ -58,7 +59,13 @@ interface Hold {
 }
 
 /** A fake image's handle over `box`: its calls logged, as `<image> <call>`. */
-const fakeHandle = (image: R.Container, box: Box, log: Array<string>, rowNow: () => CP.Row) => {
+const fakeHandle = (
+  image: R.Container,
+  container: string,
+  box: Box,
+  log: Array<string>,
+  rowNow: () => CP.Row,
+) => {
   const s = {
     fails: new Set<Step>(),
     /** What `start` answers. */
@@ -69,6 +76,12 @@ const fakeHandle = (image: R.Container, box: Box, log: Array<string>, rowNow: ()
     /** Each refusal the platform may report later, as the port handed it, in order. */
     refused: [] as Array<() => Effect.Effect<void>>,
     rowAtIntercept: undefined as CP.Row | undefined,
+    /** A start that will not yield to interruption. */
+    stubborn: false,
+    /** The platform's starts begun and not yet ended. */
+    starting: 0,
+    /** What the next reads answer, before the box is read: an inspect that disagrees, briefly. */
+    seen: [] as Array<CP.Running>,
   };
   /** The step's hold, if armed: taken once, waited on. */
   const held = (step: Step) =>
@@ -86,23 +99,35 @@ const fakeHandle = (image: R.Container, box: Box, log: Array<string>, rowNow: ()
       if (s.fails.has(what)) return yield* Effect.fail(new Error("the platform failed"));
     });
   const handle: CP.Handle = {
+    container,
     running: Effect.gen(function* () {
       yield* held("running");
       if (s.fails.has("running")) return yield* Effect.fail(new Error("the platform failed"));
+      const brief = s.seen.shift();
+      if (brief !== undefined) return brief;
       const c = box.c;
       if (c === null) return CP.NONE;
       if (c.image !== image || c.label === null) return CP.OTHER;
       return CP.runningAs(c.label);
     }),
-    start: (label, refused) =>
-      Effect.gen(function* () {
+    start: (label, refused) => {
+      const started = Effect.gen(function* () {
         s.refused.push(refused);
+        s.starting += 1;
         yield* step("start", `start ${label}`);
         // The platform's start does nothing while anything runs in the box.
         if (s.answer === "started" && box.c === null)
           box.c = { image, label: s.unlabelled ? null : label };
         return s.answer;
-      }),
+      }).pipe(
+        Effect.ensuring(
+          Effect.sync(() => {
+            s.starting -= 1;
+          }),
+        ),
+      );
+      return s.stubborn ? Effect.uninterruptible(started) : started;
+    },
     signal: (signo) => step("signal", `signal ${signo}`),
     destroy: Effect.andThen(
       step("destroy", "destroy"),
@@ -139,8 +164,9 @@ const world = (job: R.Job | null = record("Running"), o: { shared?: boolean } = 
   const s = { job, rowFails: false };
   const boxes = { jobbox: { c: null } as Box, publisher: { c: null } as Box };
   if (o.shared === true) boxes.publisher = boxes.jobbox;
-  const jobbox = fakeHandle("jobbox", boxes.jobbox, log, () => row);
-  const publisher = fakeHandle("publisher", boxes.publisher, log, () => row);
+  const id = (k: R.Container) => (o.shared === true ? "box" : `box-${k}`);
+  const jobbox = fakeHandle("jobbox", id("jobbox"), boxes.jobbox, log, () => row);
+  const publisher = fakeHandle("publisher", id("publisher"), boxes.publisher, log, () => row);
   const deps: CP.Deps = {
     handles: { jobbox: jobbox.handle, publisher: publisher.handle },
     job: Effect.sync(() => s.job ?? undefined),
@@ -259,7 +285,9 @@ describe("a run's start", () => {
       const unlabelled = world();
       unlabelled.jobbox.unlabelled = true;
       expect(yield* unlabelled.port.start(startOf("jobbox"))).toEqual(JR.Unknown);
-      // Another image come up in the box as its intercepts were registered: the start did nothing.
+      expect(unlabelled.boxes.jobbox.c).toBe(null);
+      // Another image come up in the box as its intercepts were registered: the start did nothing,
+      // and what came up is destroyed there and then.
       const w = world(record("Running"), { shared: true });
       w.jobbox.holds.intercept = yield* holdOf();
       const hold = w.jobbox.holds.intercept;
@@ -268,7 +296,8 @@ describe("a run's start", () => {
       w.boxes.jobbox.c = { image: "publisher", label: "1/9" };
       yield* Deferred.succeed(hold.go, undefined);
       expect(yield* Fiber.join(start)).toEqual(JR.Unknown);
-      expect(w.boxes.jobbox.c).toEqual({ image: "publisher", label: "1/9" });
+      expect(w.boxes.jobbox.c).toBe(null);
+      expect(w.log).not.toContain("jobbox timeout 90000");
     }),
   );
 
@@ -348,6 +377,24 @@ describe("a run's start", () => {
           expect(w.boxes.jobbox.c).toEqual({ image: "jobbox", label: "1/2" });
         }),
     );
+
+  it.effect(
+    "meeting a container not the run's as the record moves on to it: not destroyed, and did not happen",
+    () =>
+      Effect.gen(function* () {
+        const w = world(record("Running", 1, 2));
+        w.boxes.publisher.c = { image: "publisher", label: "1/3" };
+        w.publisher.holds.running = yield* holdOf();
+        const hold = w.publisher.holds.running;
+        const start = yield* Effect.forkChild(w.port.start(startOf("jobbox", 1, 2)));
+        yield* Deferred.await(hold.asked);
+        w.s.job = record("Publishing", 1, 3);
+        yield* Deferred.succeed(hold.go, undefined);
+        expect(yield* Fiber.join(start)).toEqual(JR.DidNot());
+        expect(w.log).toEqual([]);
+        expect(w.boxes.publisher.c).toEqual({ image: "publisher", label: "1/3" });
+      }),
+  );
 
   it.effect(
     "meeting a container unlabelled, or of an earlier attempt, destroys it and is unknown",
@@ -691,41 +738,274 @@ describe("the port's own exclusion", () => {
   );
 });
 
-describe("a start the platform never ends", () => {
+describe("a start in flight", () => {
+  /** The caller's bound, as the runner's. */
+  const BOUND = 20;
+  /** Time for a start's own fiber to end, once its platform start is let go. */
+  const settle = Effect.sleep(10);
+  const given = <A, E>(e: Effect.Effect<A, E>) =>
+    Effect.map(Effect.timeoutOption(e, BOUND), (o) => (o._tag === "Some" ? o.value : "gave up"));
+
+  it.live("given up on by its caller, is interrupted, and the next start goes on", () =>
+    Effect.gen(function* () {
+      const w = world();
+      w.jobbox.holds.start = yield* holdOf();
+      expect(yield* given(w.port.start(startOf("jobbox")))).toBe("gave up");
+      expect(w.jobbox.starting).toBe(0);
+      w.s.job = record("Running", 2, 1);
+      expect(yield* given(w.port.start(startOf("jobbox", 2, 1)))).toEqual(JR.Did());
+      expect(w.boxes.jobbox.c).toEqual({ image: "jobbox", label: "2/1" });
+    }),
+  );
+
   it.live(
-    "keeps no later start waiting once its caller gives up on it, uninterruptible or not",
+    "that will not yield stays in flight: every start beside it registers nothing and is unknown, and none piles up",
     () =>
       Effect.gen(function* () {
-        for (const hanging of [
-          Effect.never as Effect.Effect<CP.Started>,
-          Effect.uninterruptible(Effect.never) as Effect.Effect<CP.Started>,
-        ]) {
-          const w = world();
-          let first = true;
-          const real = w.deps.handles.jobbox;
-          const port = CP.make({
-            ...w.deps,
-            handles: {
-              ...w.deps.handles,
-              // Its first start never ends; a later one is as the platform's.
-              jobbox: {
-                ...real,
-                start: (label, refused) => {
-                  if (!first) return real.start(label, refused);
-                  first = false;
-                  return hanging;
-                },
-              },
-            },
-          });
-          expect((yield* Effect.timeoutOption(port.start(startOf("jobbox")), 20))._tag).toBe(
-            "None",
-          );
-          // The next attempt's start is not kept waiting behind it.
-          w.s.job = record("Running", 2, 1);
-          const next = yield* Effect.timeoutOption(port.start(startOf("jobbox", 2, 1)), 20);
-          expect(next._tag === "Some" ? next.value : "kept waiting").toEqual(JR.Did());
-        }
+        const w = world();
+        w.jobbox.stubborn = true;
+        w.jobbox.holds.start = yield* holdOf();
+        const hold = w.jobbox.holds.start;
+        expect(yield* given(w.port.start(startOf("jobbox")))).toBe("gave up");
+        const registered = w.log.length;
+        for (let i = 0; i < 4; i++)
+          expect(yield* given(w.port.start(startOf("jobbox")))).toEqual(JR.Unknown);
+        expect(w.log).toHaveLength(registered);
+        expect(w.jobbox.starting).toBe(1);
+        expect(w.jobbox.refused).toHaveLength(1);
+        // It ends, its run still the record's: it is left running, and issued again it is set.
+        yield* Deferred.succeed(hold.go, undefined);
+        yield* settle;
+        expect(w.boxes.jobbox.c).toEqual({ image: "jobbox", label: "1/1" });
+        expect(yield* given(w.port.start(startOf("jobbox")))).toEqual(JR.Did());
+        expect(w.log.at(-1)).toBe("jobbox timeout 90000");
+        expect(w.log.filter((l) => l.startsWith("jobbox start"))).toHaveLength(1);
       }),
   );
+
+  it.live("ending after its run is destroyed: its own fiber destroys what it started", () =>
+    Effect.gen(function* () {
+      const w = world();
+      w.jobbox.stubborn = true;
+      w.jobbox.holds.start = yield* holdOf();
+      const hold = w.jobbox.holds.start;
+      expect(yield* given(w.port.start(startOf("jobbox")))).toBe("gave up");
+      expect(yield* w.port.destroy(1, 1)).toEqual(JR.Did());
+      expect(yield* w.port.status(1, 1)).toEqual(JR.Did(false));
+      yield* Deferred.succeed(hold.go, undefined);
+      yield* settle;
+      expect(w.log.slice(-2)).toEqual(["jobbox start 1/1", "jobbox destroy"]);
+      expect(w.boxes.jobbox.c).toBe(null);
+      expect(w.jobbox.starting).toBe(0);
+    }),
+  );
+
+  it.live("ending as another run's container came up: that one is never its to destroy", () =>
+    Effect.gen(function* () {
+      const w = world(record("Running"), { shared: true });
+      w.jobbox.stubborn = true;
+      w.jobbox.holds.start = yield* holdOf();
+      const hold = w.jobbox.holds.start;
+      expect(yield* given(w.port.start(startOf("jobbox")))).toBe("gave up");
+      expect(yield* w.port.destroy(1, 1)).toEqual(JR.Did());
+      w.boxes.jobbox.c = { image: "publisher", label: "1/9" };
+      yield* Deferred.succeed(hold.go, undefined);
+      yield* settle;
+      expect(w.log).not.toContain("jobbox destroy");
+      expect(w.boxes.jobbox.c).toEqual({ image: "publisher", label: "1/9" });
+    }),
+  );
+
+  it.live(
+    "ending after the record moved on, on one container: the Publisher's start beside it registers nothing; what it started is destroyed, and the Publisher then starts",
+    () =>
+      Effect.gen(function* () {
+        const w = world(record("Running", 1, 2), { shared: true });
+        w.jobbox.stubborn = true;
+        w.jobbox.holds.start = yield* holdOf();
+        const hold = w.jobbox.holds.start;
+        expect(yield* given(w.port.start(startOf("jobbox", 1, 2)))).toBe("gave up");
+        const job = record("Publishing", 1, 3);
+        w.s.job = job;
+        const publish = startOf("publisher", 1, 3);
+        expect(yield* given(w.port.start(publish))).toEqual(JR.Unknown);
+        expect(w.log.some((l) => l.startsWith("publisher"))).toBe(false);
+        yield* Deferred.succeed(hold.go, undefined);
+        yield* settle;
+        expect(w.log.slice(-2)).toEqual(["jobbox start 1/2", "jobbox destroy"]);
+        expect(w.boxes.jobbox.c).toBe(null);
+        w.log.length = 0;
+        expect(yield* given(w.port.start(publish))).toEqual(JR.Did());
+        expect(w.log).toEqual([
+          ...(yield* intercepts("publisher", job, publish)),
+          "publisher start 1/3",
+          "publisher timeout 90000",
+        ]);
+        expect(w.boxes.publisher.c).toEqual({ image: "publisher", label: "1/3" });
+      }),
+  );
+});
+
+describe("the platform as it is", () => {
+  it.effect(
+    "an inspect that briefly reads the run's new container as not ours: destroyed, unknown, and the next try starts it",
+    () =>
+      Effect.gen(function* () {
+        const w = world();
+        w.jobbox.holds.start = yield* holdOf();
+        const hold = w.jobbox.holds.start;
+        const start = yield* Effect.forkChild(w.port.start(startOf("jobbox")));
+        yield* Deferred.await(hold.asked);
+        w.jobbox.seen.push(CP.OTHER);
+        yield* Deferred.succeed(hold.go, undefined);
+        expect(yield* Fiber.join(start)).toEqual(JR.Unknown);
+        expect(w.boxes.jobbox.c).toBe(null);
+        expect(w.log).not.toContain("jobbox timeout 90000");
+        expect(yield* w.port.start(startOf("jobbox"))).toEqual(JR.Did());
+        expect(w.boxes.jobbox.c).toEqual({ image: "jobbox", label: "1/1" });
+      }),
+  );
+
+  it.effect(
+    "an inspect that briefly reads nothing as the run's container runs: unknown, and issued again it is set",
+    () =>
+      Effect.gen(function* () {
+        const w = world();
+        w.jobbox.holds.start = yield* holdOf();
+        const hold = w.jobbox.holds.start;
+        const start = yield* Effect.forkChild(w.port.start(startOf("jobbox")));
+        yield* Deferred.await(hold.asked);
+        w.jobbox.seen.push(CP.NONE);
+        yield* Deferred.succeed(hold.go, undefined);
+        expect(yield* Fiber.join(start)).toEqual(JR.Unknown);
+        expect(w.log).not.toContain("jobbox timeout 90000");
+        expect(yield* w.port.start(startOf("jobbox"))).toEqual(JR.Did());
+        expect(w.log.at(-1)).toBe("jobbox timeout 90000");
+        expect(w.log.filter((l) => l.startsWith("jobbox start"))).toHaveLength(1);
+      }),
+  );
+
+  it.effect(
+    "a start that returned, then failed through the platform's monitor: marked refused, not running, and started anew",
+    () =>
+      Effect.gen(function* () {
+        const w = world();
+        expect(yield* w.port.start(startOf("jobbox"))).toEqual(JR.Did());
+        // The monitor: the container is gone, and the refusal reported.
+        w.boxes.jobbox.c = null;
+        yield* (w.jobbox.refused[0] as () => Effect.Effect<void>)();
+        expect(w.row().runs?.jobbox).toEqual({ attempt: 1, run: 1, try: 1, refused: true });
+        expect(yield* w.port.status(1, 1)).toEqual(JR.Did(false));
+        expect(yield* w.port.start(startOf("jobbox"))).toEqual(JR.Did());
+        expect(w.row().runs?.jobbox).toEqual({ attempt: 1, run: 1, try: 2 });
+        expect(w.log.filter((l) => l.startsWith("jobbox start"))).toHaveLength(2);
+      }),
+  );
+});
+
+describe("a container running as the run", () => {
+  for (const shared of LAYOUTS)
+    it.effect(
+      `is never a leftover, as its label shows only after the first read (${named(shared)})`,
+      () =>
+        Effect.gen(function* () {
+          // The first read, then the first and the second of the leftovers' reads, see it unlabelled.
+          for (const brief of [1, 2]) {
+            const w = world(record("Running"), { shared });
+            w.boxes.jobbox.c = { image: "jobbox", label: "1/1" };
+            w.setRow({ runs: { jobbox: { attempt: 1, run: 1, try: 1 } } });
+            for (let i = 0; i < brief; i++) w.jobbox.seen.push(CP.OTHER);
+            expect(yield* w.port.start(startOf("jobbox")), `${brief}`).toEqual(JR.Unknown);
+            expect(w.log, `${brief}`).toEqual([]);
+            expect(w.boxes.jobbox.c, `${brief}`).toEqual({ image: "jobbox", label: "1/1" });
+            expect(yield* w.port.start(startOf("jobbox"))).toEqual(JR.Did());
+          }
+        }),
+    );
+
+  it.effect("issued again, destroyed as its intercepts are registered: no timer, unknown", () =>
+    Effect.gen(function* () {
+      const w = world();
+      expect(yield* w.port.start(startOf("jobbox"))).toEqual(JR.Did());
+      w.jobbox.holds.intercept = yield* holdOf();
+      const hold = w.jobbox.holds.intercept;
+      const again = yield* Effect.forkChild(w.port.start(startOf("jobbox")));
+      yield* Deferred.await(hold.asked);
+      expect(yield* w.port.destroy(1, 1)).toEqual(JR.Did());
+      w.log.length = 0;
+      yield* Deferred.succeed(hold.go, undefined);
+      expect(yield* Fiber.join(again)).toEqual(JR.Unknown);
+      expect(w.log.some((l) => l.includes("timeout"))).toBe(false);
+    }),
+  );
+});
+
+describe("a destroy of a container running with no run's label", () => {
+  const unlabelled = { image: "jobbox" as const, label: null };
+
+  for (const label of [null, "garbage"])
+    it.effect(
+      `takes it when the row has the run, or its attempt, as the last started on it (${label})`,
+      () =>
+        Effect.gen(function* () {
+          for (const destroy of ["run", "attempt"] as const) {
+            const w = world();
+            w.setRow({ runs: { jobbox: { attempt: 1, run: 1, try: 1 } } });
+            w.boxes.jobbox.c = { image: "jobbox", label };
+            const answer =
+              destroy === "run" ? yield* w.port.destroy(1, 1) : yield* w.port.destroyAttempt(1);
+            expect(answer, destroy).toEqual(JR.Did());
+            expect(w.boxes.jobbox.c, destroy).toBe(null);
+          }
+        }),
+    );
+
+  it.effect("spares it when the row has another run as the last started on it", () =>
+    Effect.gen(function* () {
+      const w = world();
+      w.setRow({ runs: { jobbox: { attempt: 1, run: 2, try: 1 } } });
+      w.boxes.jobbox.c = unlabelled;
+      expect(yield* w.port.destroy(1, 1)).toEqual(JR.Did());
+      expect(yield* w.port.destroyAttempt(2)).toEqual(JR.Did());
+      expect(w.boxes.jobbox.c).toEqual(unlabelled);
+      // On one container, the later of its two handles' runs is the last started on it.
+      const s = world(record("Running"), { shared: true });
+      s.setRow({
+        runs: {
+          jobbox: { attempt: 1, run: 1, try: 1 },
+          publisher: { attempt: 1, run: 2, try: 1 },
+        },
+      });
+      s.boxes.jobbox.c = unlabelled;
+      expect(yield* s.port.destroy(1, 1)).toEqual(JR.Did());
+      expect(s.boxes.jobbox.c).toEqual(unlabelled);
+      expect(yield* s.port.destroy(1, 2)).toEqual(JR.Did());
+      expect(s.boxes.jobbox.c).toBe(null);
+    }),
+  );
+
+  it.effect("never takes one labelled as another run, whatever the row has", () =>
+    Effect.gen(function* () {
+      const w = world();
+      w.setRow({ runs: { jobbox: { attempt: 1, run: 1, try: 1 } } });
+      w.boxes.jobbox.c = { image: "jobbox", label: "1/9" };
+      expect(yield* w.port.destroy(1, 1)).toEqual(JR.Did());
+      expect(w.boxes.jobbox.c).toEqual({ image: "jobbox", label: "1/9" });
+    }),
+  );
+});
+
+describe("a destroy that fails at one container", () => {
+  for (const step of ["running", "destroy"] as const)
+    it.effect(`tries every other, and is unknown (${step})`, () =>
+      Effect.gen(function* () {
+        const w = world();
+        w.boxes.jobbox.c = { image: "jobbox", label: "1/1" };
+        w.boxes.publisher.c = { image: "publisher", label: "1/2" };
+        w.jobbox.fails.add(step);
+        expect(yield* w.port.destroyAttempt(1)).toEqual(JR.Unknown);
+        expect(w.log).toContain("publisher destroy");
+        expect(w.boxes.publisher.c).toBe(null);
+      }),
+    );
 });

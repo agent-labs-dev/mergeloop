@@ -245,7 +245,12 @@ const queueOver = (wrap: (h: Reads) => Reads) =>
   Layer.effect(
     QueueHandlers,
     Effect.gen(function* () {
-      return queuePort(wrap(yield* History), yield* QueueLanes, yield* PullStatus);
+      return queuePort(
+        wrap(yield* History),
+        yield* QueueLanes,
+        yield* PullStatus,
+        yield* GitHubAccess,
+      );
     }),
   ) as unknown as Layer.Layer<never, never, never>;
 
@@ -275,7 +280,12 @@ export const readsAllTenants = queueOver((h) => {
 export const pageWithoutCursor = Layer.effect(
   QueueHandlers,
   Effect.gen(function* () {
-    const real = queuePort(yield* History, yield* QueueLanes, yield* PullStatus);
+    const real = queuePort(
+      yield* History,
+      yield* QueueLanes,
+      yield* PullStatus,
+      yield* GitHubAccess,
+    );
     return {
       ...real,
       history: (r: Parameters<typeof real.history>[0]) =>
@@ -288,7 +298,12 @@ export const pageWithoutCursor = Layer.effect(
 export const cursorDropsItsFilters = Layer.effect(
   QueueHandlers,
   Effect.gen(function* () {
-    const real = queuePort(yield* History, yield* QueueLanes, yield* PullStatus);
+    const real = queuePort(
+      yield* History,
+      yield* QueueLanes,
+      yield* PullStatus,
+      yield* GitHubAccess,
+    );
     type Request = Parameters<typeof real.history>[0];
     return {
       ...real,

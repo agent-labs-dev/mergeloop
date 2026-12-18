@@ -14,7 +14,7 @@
 // reads by name: a repo we keep under a name GitHub now gives another repo shows nothing of it.
 import { OutOfRange } from "@mergeloop/api";
 import { type ApiError, BadRequest } from "@mergeloop/api/errors";
-import { notImplementedPort, QueueHandlers } from "@mergeloop/api/handlers";
+import { QueueHandlers } from "@mergeloop/api/handlers";
 import type { ApiViews, Views } from "@mergeloop/api/routes";
 import { CurrentCaller, type Readable, readableId } from "@mergeloop/auth";
 import { type Lane, type PrNumber, RepoName, Steps } from "@mergeloop/core";
@@ -37,7 +37,9 @@ import * as Option from "effect/Option";
 import type { ReviewRead } from "./agentReview.ts";
 import { authError, internal } from "./common.ts";
 import { onOneClock } from "./OneClock.ts";
+import { openPulls } from "./openPulls.ts";
 import { PullStatus, type QueueEvent, type QueueRead } from "./pullStatus.ts";
+import { GitHubAccess, type GitHubAccessShape } from "./repoGitHub.ts";
 
 type HistoryQuery = {
   readonly days: number;
@@ -48,9 +50,7 @@ type HistoryQuery = {
   readonly pr?: number | OutOfRange | undefined;
 };
 
-const storeFailed = internal("the store");
-
-const later = notImplementedPort("queue");
+export const storeFailed = internal("the store");
 
 /** A repository's object did not answer with its lanes. */
 export class QueueLanesFailed extends Data.TaggedError("QueueLanesFailed")<{
@@ -563,21 +563,25 @@ export const make = (
   h: Reads,
   queues: Context.Service.Shape<typeof QueueLanes>,
   status: Context.Service.Shape<typeof PullStatus>,
+  access: GitHubAccessShape,
 ) =>
   onOneClock(
     QueueHandlers.of({
       lanes: ({ params, query }) => lanes(h, queues, params, query),
-      openPulls: later.openPulls,
+      openPulls: openPulls({ history: h, status, access }),
       events: ({ params, query }) => events(status, params, query),
       history: ({ params, query }) => history(h, params, query),
       historyStats: ({ params, query }) => historyStats(h, params, query),
     }),
   );
 
-export const QueueLive: Layer.Layer<QueueHandlers, never, History | QueueLanes | PullStatus> =
-  Layer.effect(
-    QueueHandlers,
-    Effect.gen(function* () {
-      return make(yield* History, yield* QueueLanes, yield* PullStatus);
-    }),
-  );
+export const QueueLive: Layer.Layer<
+  QueueHandlers,
+  never,
+  History | QueueLanes | PullStatus | GitHubAccess
+> = Layer.effect(
+  QueueHandlers,
+  Effect.gen(function* () {
+    return make(yield* History, yield* QueueLanes, yield* PullStatus, yield* GitHubAccess);
+  }),
+);

@@ -40,6 +40,8 @@ export interface Pull {
   open: boolean;
   /** From a fork: its head is another repo's branch of the same name. */
   readonly cross?: boolean;
+  /** A draft: none by default. */
+  readonly draft?: boolean;
   /** The stack it is a layer of, by the stack's number: none by default. */
   readonly stack?: number;
   readonly labels: Set<string>;
@@ -102,6 +104,8 @@ export interface RepoSeed {
   readonly rights?: Record<string, Rights>;
   /** Which repository `o/r` is: 501 by default, another after its name is reused. */
   readonly repoId?: number;
+  /** Other repos of `o`, by name, by their ids: the open-PRs query answers each with `o/r`'s PRs. */
+  readonly ids?: Record<string, number>;
   /** The installation's repos, as `/installation/repositories` lists them: `o/r` and `o/secret`. */
   readonly listing?: ReadonlyArray<{
     readonly id: number;
@@ -121,6 +125,7 @@ export class FakeGitHub {
   readonly owner = "o";
   readonly name = "r";
   readonly repoId: number;
+  readonly ids: Record<string, number>;
   readonly blobs = new Map<string, string>();
   readonly trees = new Map<string, Map<string, File>>();
   readonly commits = new Map<string, Commit>();
@@ -143,6 +148,7 @@ export class FakeGitHub {
   constructor(seed: RepoSeed = {}) {
     this.rights = seed.rights ?? {};
     this.repoId = seed.repoId ?? 501;
+    this.ids = seed.ids ?? {};
     this.listing = seed.listing ?? [
       { id: 501, full_name: "o/r", private: false },
       { id: 502, full_name: "o/secret", private: true, unread: true },
@@ -359,38 +365,47 @@ export class FakeGitHub {
       }
       return ok({ repository });
     }
-    if (query.includes("pullRequest(number:")) {
-      const n = variables.number as number;
-      const p = this.pulls.find((x) => x.number === n);
-      if (p === undefined) return ok({ repository: { pullRequest: null } });
+    const node = (p: Pull) => ({
+      number: p.number,
+      state: p.open ? "OPEN" : "CLOSED",
+      title: p.title,
+      body: p.body,
+      isDraft: p.draft === true,
+      isCrossRepository: false,
+      reviewDecision: null,
+      baseRefName: p.base,
+      headRefName: p.head,
+      headRefOid: this.refs.get(p.head) ?? "h",
+      labels: { nodes: [...p.labels].map((name) => ({ name })) },
+      files: { nodes: [] },
+      stack: p.stack === undefined ? null : { number: p.stack, baseRefName: p.base },
+      url: `https://github.com/o/r/pull/${p.number}`,
+      createdAt: "2026-12-01T00:00:00Z",
+      additions: 0,
+      deletions: 0,
+      changedFiles: 0,
+      author: { __typename: p.user.type, login: p.user.login, avatarUrl: "" },
+      latestOpinionatedReviews: { nodes: [] },
+      reviewRequests: { nodes: [] },
+      commits: { nodes: [] },
+    });
+    // The open PRs, in the order seeded: GitHub's by when each was last updated.
+    if (query.includes("pullRequests(states: OPEN")) {
+      const open = this.pulls.filter((p) => p.open);
+      // The repository GitHub answers for under the name asked: `o/r` itself, or another of `ids`.
+      const name = variables.name as string;
+      const databaseId = name === this.name ? this.repoId : (this.ids[name] ?? null);
       return ok({
         repository: {
-          pullRequest: {
-            number: n,
-            state: p.open ? "OPEN" : "CLOSED",
-            title: p.title,
-            body: p.body,
-            isDraft: false,
-            isCrossRepository: false,
-            reviewDecision: null,
-            baseRefName: p.base,
-            headRefName: p.head,
-            headRefOid: this.refs.get(p.head) ?? "h",
-            labels: { nodes: [...p.labels].map((name) => ({ name })) },
-            files: { nodes: [] },
-            stack: p.stack === undefined ? null : { number: p.stack, baseRefName: p.base },
-            url: `https://github.com/o/r/pull/${n}`,
-            createdAt: "2026-12-01T00:00:00Z",
-            additions: 0,
-            deletions: 0,
-            changedFiles: 0,
-            author: { __typename: p.user.type, login: p.user.login, avatarUrl: "" },
-            latestOpinionatedReviews: { nodes: [] },
-            reviewRequests: { nodes: [] },
-            commits: { nodes: [] },
-          },
+          databaseId,
+          pullRequests: { nodes: open.slice(0, variables.limit as number).map(node) },
         },
       });
+    }
+    if (query.includes("pullRequest(number:")) {
+      const p = this.pulls.find((x) => x.number === (variables.number as number));
+      if (p === undefined) return ok({ repository: { pullRequest: null } });
+      return ok({ repository: { pullRequest: node(p) } });
     }
     return [500, "", `{"message":"the fake has no answer for this query"}`];
   }

@@ -238,6 +238,39 @@ describe("User", () => {
     }),
   );
 
+  it.effect("open pull requests: the Rust's query, as the user; a GraphQL error fails it", () =>
+    Effect.gen(function* () {
+      const gh = over(() => [
+        200,
+        "",
+        '{"data":{"repository":{"databaseId":501,"pullRequests":{"nodes":[]}}}}',
+      ]);
+      expect(yield* gh.run((c) => User.openPullRequests(c, token("t"), repo("o/r"), 100))).toEqual({
+        repoId: 501,
+        pulls: [],
+      });
+      const sent = JSON.parse(gh.calls[0]?.body ?? "{}") as {
+        query: string;
+        variables: unknown;
+      };
+      expect([sent.query, sent.variables]).toEqual([
+        User.OPEN_PULLS_QUERY,
+        { owner: "o", name: "r", limit: 100 },
+      ]);
+      expect(gh.calls[0]?.token).toBe("t");
+      const failed = over(() => [200, "", '{"errors":[{"message":"no"}]}']);
+      const e = yield* Effect.flip(
+        failed.run((c) => User.openPullRequests(c, token("t"), repo("o/r"), 100)),
+      );
+      expect(e._tag).toBe("GitHubFailed");
+      const revoked = over(() => [401, "", "{}"]);
+      const r = yield* Effect.flip(
+        revoked.run((c) => User.openPullRequests(c, token("t"), repo("o/r"), 100)),
+      );
+      expect(r._tag).toBe("GitHubRevoked");
+    }),
+  );
+
   it.effect("anyOther403IsNoRateLimit", () =>
     Effect.gen(function* () {
       const gh = over(() => [403, "", '{"message":"Forbidden"}']);

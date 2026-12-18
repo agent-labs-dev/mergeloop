@@ -71,7 +71,7 @@ const reviewDecision = (d: Option.Option<string>): ApiViews.ReviewDecisionView |
   }
 };
 
-const pullView = (pr: Lane.PrSummary): ApiViews.PullView => ({
+export const pullView = (pr: Lane.PrSummary): ApiViews.PullView => ({
   title: pr.title,
   url: pr.url,
   author: Option.getOrNull(Option.map(pr.author, personView)),

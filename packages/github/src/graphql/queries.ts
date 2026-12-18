@@ -3,7 +3,7 @@
 import { RepoConfig } from "@mergeloop/core";
 
 /** `summary_fields!` in `crates/github/src/repo.rs`: what a PR shows on the dashboard. */
-const SUMMARY_FIELDS = `number state title body isDraft isCrossRepository reviewDecision baseRefName headRefName headRefOid labels(first: 100) { nodes { name } } stack { number baseRefName }
+export const SUMMARY_FIELDS = `number state title body isDraft isCrossRepository reviewDecision baseRefName headRefName headRefOid labels(first: 100) { nodes { name } } stack { number baseRefName }
   maintainerCanModify headRepository { nameWithOwner owner { __typename } }
   url createdAt additions deletions changedFiles author { __typename login avatarUrl }
   viewerDidAuthor latestOpinionatedReviews(first: 20) { nodes { state viewerDidAuthor author { login avatarUrl } } }

@@ -74,7 +74,9 @@ export interface Deps {
   /** The platform's client for each image. */
   readonly clients: Readonly<Record<R.Container, Client>>;
   /** The gate, as a binding the platform hands a container's requests for one host to. */
-  readonly gate: (props: Register.Registration["props"]) => Cloudflare.Fetcher;
+  readonly gate: (
+    props: Register.Registration["props"],
+  ) => Effect.Effect<Cloudflare.Fetcher, unknown, RuntimeContext>;
 }
 
 /** A refusal the platform makes before the container ran. */
@@ -179,7 +181,7 @@ export const make = (deps: Deps) =>
             if (r.scheme !== "https:" && r.scheme !== "http:")
               return Effect.fail(new Error(`no intercept for the scheme ${String(r.scheme)}`));
             return Effect.flatMap(
-              Effect.try(() => deps.gate(r.props)),
+              Effect.suspend(() => run(deps.gate(r.props))),
               (gate) =>
                 run(
                   r.scheme === "https:"

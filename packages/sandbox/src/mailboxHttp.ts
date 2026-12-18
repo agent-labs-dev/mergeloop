@@ -229,7 +229,8 @@ const publisher = <E, R>(
       if (a._tag === "Refused") return refuse(a);
       if (a._tag !== "Part") return text(500, "mergeloop mailbox: not a part");
       const stored = yield* box.readStream(a.key);
-      if (stored === undefined || stored.length !== a.part.length) {
+      // Read after the request's signal aborted: no one else may hold it, so it is let go of here.
+      if (request.signal.aborted || stored === undefined || stored.length !== a.part.length) {
         yield* Effect.promise(() => stored?.stream.cancel().catch(() => {}) ?? Promise.resolve());
         return text(502, "mergeloop mailbox: the part is not stored");
       }

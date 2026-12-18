@@ -92,7 +92,9 @@ const platform = () => {
 };
 
 /** Both handles over the platform's own client for each image, on the one fake container. */
-const world = (gate: CH.Deps["gate"] = (props) => ({ raw: { props } }) as unknown as Fetcher) =>
+const world = (
+  gate: CH.Deps["gate"] = (props) => Effect.succeed({ raw: { props } } as unknown as Fetcher),
+) =>
   Effect.gen(function* () {
     const p = platform();
     const clients = {
@@ -344,7 +346,7 @@ describe("the monitor's watch", () => {
       const handles = yield* Effect.provideService(
         CH.make({
           clients: { jobbox: own("JobBox"), publisher: own("Publisher") },
-          gate: () => ({}) as Fetcher,
+          gate: () => Effect.succeed({} as Fetcher),
         }),
         RuntimeContext,
         {} as never,
@@ -447,7 +449,10 @@ describe("the handles' other calls", () => {
         },
       });
       const handles = yield* Effect.provideService(
-        CH.make({ clients: { jobbox: client, publisher: client }, gate: () => ({}) as Fetcher }),
+        CH.make({
+          clients: { jobbox: client, publisher: client },
+          gate: () => Effect.succeed({} as Fetcher),
+        }),
         RuntimeContext,
         {} as never,
       );

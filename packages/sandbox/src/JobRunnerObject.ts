@@ -4,7 +4,10 @@
 //
 // Time: the machine judges every event by the object's clock when the event arrives, never by
 // anything a caller says.
-import type * as Cloudflare from "@alchemy.run/cloudflare";
+//
+// The object class is declared here with the calls it answers; its implementation needs what the
+// Worker binds (`runnerPorts.ts`), so the Worker that hosts it provides it (`implementation`).
+import * as Cloudflare from "@alchemy.run/cloudflare";
 import type * as cf from "@cloudflare/workers-types";
 import * as SqliteClient from "@effect/sql-sqlite-do/SqliteClient";
 import { RuntimeContext } from "alchemy/RuntimeContext";
@@ -12,10 +15,14 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Scope from "effect/Scope";
 import * as CheckPorts from "./checkPorts.ts";
+import type * as CP from "./containerPorts.ts";
 import * as JR from "./JobRunner.ts";
 import * as Rows from "./JobRunnerRows.ts";
 import type * as Mailbox from "./mailbox.ts";
 import type * as O from "./RunnerObject.ts";
+import type * as R from "./runner.ts";
+import * as RP from "./runnerPorts.ts";
+import type * as SP from "./slotsPort.ts";
 
 /** Done's check, and the delivery's reading of what was handed back by the same check. */
 type Check = Pick<JR.Ports, "check" | "handed">;
@@ -43,11 +50,21 @@ export const withOwnCheck = (
   return { ...ports, ...check };
 };
 
+/** The object's own, that its ports are built over: its record, and its rows of its key and box. */
+export interface Own {
+  readonly job: Effect.Effect<R.Job | undefined>;
+  readonly slotsKey: SP.KeyRow;
+  readonly containers: CP.Deps["row"];
+}
+
 /**
- * Activates the object: its rows, its alarm and its runner. Run inside the object's
- * activation, with its `RuntimeContext`.
+ * Activates the object: its rows, its alarm and its runner, given its ports or how to build them
+ * over its own. Run inside the object's activation, with its `RuntimeContext`.
  */
-export const activate = (state: Cloudflare.DurableObjectState["Service"], ports: Ports) =>
+export const activate = (
+  state: Cloudflare.DurableObjectState["Service"],
+  given: Ports | ((own: Own) => Effect.Effect<Ports, never, RuntimeContext>),
+) =>
   Effect.gen(function* () {
     const runtime = yield* RuntimeContext;
     const native = state.raw as unknown as cf.DurableObjectState;
@@ -63,10 +80,18 @@ export const activate = (state: Cloudflare.DurableObjectState["Service"], ports:
       set: (at) => inRuntime(state.storage.setAlarm(at)),
       delete: inRuntime(state.storage.deleteAlarm()),
     };
+    let made: { readonly job: Effect.Effect<R.Job | undefined> } | undefined;
+    const own: Own = {
+      job: Effect.suspend(() => made?.job ?? Effect.succeed(undefined)),
+      slotsKey: rows.slotsKey,
+      containers: rows.containers,
+    };
+    const ports = typeof given === "function" ? yield* given(own) : given;
     const runner = yield* JR.make(rows.storage, alarm, {
       ...withOwnCheck(ports, rows),
       parts: rows.parts,
     });
+    made = runner;
     return {
       ...runner,
       /** A part streamed from a request body, into this object's rows. */
@@ -80,3 +105,79 @@ export const activate = (state: Cloudflare.DurableObjectState["Service"], ports:
       readStream: rows.readStream,
     };
   });
+
+type Activated = Effect.Success<ReturnType<typeof activate>>;
+
+/** What the object answers: its requester's calls, the gate's, the slots', and its alarm. */
+export type JobRunnerShape = Pick<
+  Activated,
+  | "start"
+  | "cancel"
+  | "ack"
+  | "result"
+  | "grant"
+  | "responseBytes"
+  | "denied"
+  | "spec"
+  | "uploadStream"
+  | "done"
+  | "publisher"
+  | "publisherMay"
+  | "readStream"
+  | "confirm"
+  | "reconcile"
+  | "destroy"
+> & {
+  readonly status: () => Activated["status"];
+  readonly alarm: () => Activated["alarm"];
+};
+
+export class JobRunnerObject extends Cloudflare.DurableObject<JobRunnerObject, JobRunnerShape>()(
+  "JobRunner",
+) {}
+
+/**
+ * The object over its own rows and alarm, its ports each the one built for it (`runnerPorts.ts`)
+ * over what the Worker binds: none a test's, and done's check its own. Its containers' intercepts
+ * reach the Worker's own default fetch, the gate, with each registration's props.
+ */
+export const implementation = <Rq>(bindings: Effect.Effect<RP.Bindings, never, Rq>) =>
+  JobRunnerObject.make(
+    Effect.gen(function* () {
+      const bound = yield* bindings;
+      const state = yield* Cloudflare.DurableObjectState;
+      return Effect.gen(function* () {
+        const runner = yield* activate(
+          state,
+          RP.make(bound, (props) =>
+            Effect.suspend(() => {
+              const gate = state.exports.default;
+              return gate === undefined
+                ? Effect.fail(new Error("the Worker's default fetch is not exported"))
+                : gate({ props: { ...props } });
+            }),
+          ),
+        );
+        return {
+          start: runner.start,
+          cancel: runner.cancel,
+          ack: runner.ack,
+          result: runner.result,
+          status: () => runner.status,
+          grant: runner.grant,
+          responseBytes: runner.responseBytes,
+          denied: runner.denied,
+          spec: runner.spec,
+          uploadStream: runner.uploadStream,
+          done: runner.done,
+          publisher: runner.publisher,
+          publisherMay: runner.publisherMay,
+          readStream: runner.readStream,
+          confirm: runner.confirm,
+          reconcile: runner.reconcile,
+          destroy: runner.destroy,
+          alarm: () => runner.alarm,
+        } satisfies JobRunnerShape;
+      });
+    }),
+  );

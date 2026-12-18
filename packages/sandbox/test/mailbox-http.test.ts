@@ -750,6 +750,46 @@ describe("the mailbox over HTTP", () => {
     }),
   );
 
+  it.effect("lets go of a part's stream read after the request's signal aborted", () =>
+    Effect.gen(function* () {
+      const s = { cancelled: false };
+      const hangUp = new AbortController();
+      const late = {
+        publisher: () =>
+          Effect.succeed({
+            _tag: "Part",
+            key: { attempt: 1, run: 1, name: "result.bundle", seq: 0 },
+            part: { name: "result.bundle", seq: 0, length: 1, sha256: "a".repeat(64) },
+          }),
+        // The container hangs up as the part is read.
+        readStream: () =>
+          Effect.sync(() => {
+            hangUp.abort();
+            return {
+              length: 1,
+              stream: new ReadableStream<Uint8Array>({
+                cancel: () => {
+                  s.cancelled = true;
+                },
+              }),
+            };
+          }),
+      } as unknown as H.Box;
+      const p = props({
+        role: "publisher",
+        phase: "publishing",
+        host: "artifacts.mergeloop.internal",
+      });
+      const r = yield* H.serve(late)(
+        p,
+        new Request("http://artifacts.mergeloop.internal/jobs/self/bundle/0", {
+          signal: hangUp.signal,
+        }),
+      );
+      expect([r.body === null || r.status !== 200, s.cancelled]).toEqual([true, true]);
+    }),
+  );
+
   it("judges each Publisher's call against the record alone", () => {
     const job = (phase: Record<string, unknown>, runs = 1, attempt = 1) =>
       ({ attempt, acceptedAt: 0, runs, phase }) as unknown as R.Job;

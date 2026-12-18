@@ -11,12 +11,12 @@
 // is taken in this order, each part safe to do again, as the runner delivers it until acked: what
 // the job told, recorded to the PR's history; its spend, written under its queue job's key; what it
 // means, to the queue, but only for a queue job still open whose latest request this attempt is
-// (a late or replayed delivery changes nothing); then the ack.
+// (a late or replayed delivery changes nothing); then "ack", and the caller (`consumer.ts`) acks.
 //
 // While the runner is still accepting a request, nobody knows whether that job will exist; the
 // runner knows within its stale window. So the adapter neither attaches to it nor counts it
 // failed: a start answers "not yet" (`SandboxNotYet`), which the queue asks again by the same id,
-// and a delivery whose meaning waits on it is left unacked ("not yet"), which the runner brings
+// and a delivery whose meaning waits on it is left unacked ("leave"), which the runner tells
 // again.
 import {
   type Metered,
@@ -35,11 +35,18 @@ import {
   type SandboxJob,
   SandboxNotYet,
 } from "@mergeloop/queue";
-import { JobRunner, Runner } from "@mergeloop/sandbox";
+import { Front, JobRunner, Runner } from "@mergeloop/sandbox";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-import { ACCEPTING, type Delivered, type RunnerPort, type Taken, type Who } from "./contract.ts";
+import {
+  ACCEPTING,
+  type Delivered,
+  type JobOf,
+  type RunnerPort,
+  type Taken,
+  type Who,
+} from "./contract.ts";
 import {
   FIRST,
   fixRequest,
@@ -169,8 +176,8 @@ export const noKey = (provider: Providers.Provider, settingsUrl: string | null):
 
 export const make = (deps: Deps) => {
   const { place, repo, runner } = deps;
-  const who = (id: string, variant: Variant): Who => ({
-    requesterTag: REQUESTER_TAG,
+  if (runner.tag !== REQUESTER_TAG) throw new Error("the queue's adapter is built over its front");
+  const jobNamed = (id: string, variant: Variant): JobOf => ({
     installationId: place.installationId,
     repoId: place.repoId,
     requesterId: requesterIdOf(id, variant),
@@ -183,7 +190,7 @@ export const make = (deps: Deps) => {
    */
   const held = (id: string) =>
     Effect.flatMap(
-      Effect.forEach(VARIANTS, (v) => runner.status(who(id, v))),
+      Effect.forEach(VARIANTS, (v) => runner.status(jobNamed(id, v))),
       (all) =>
         all.some((s) => s !== undefined && ACCEPTING.has(s.state))
           ? Effect.fail(notYet())
@@ -202,22 +209,29 @@ export const make = (deps: Deps) => {
     });
 
   const ask = (request: Parameters<RunnerPort["start"]>[0]) =>
-    Effect.flatMap(runner.start(request), (reply) => {
-      switch (reply._tag) {
-        case "Accepted":
-          return Effect.succeed(undefined);
-        // A start replayed as another reached it first: the job is this one's.
-        case "IdReused":
-          return Effect.succeed(undefined);
-        // Still taking an earlier start of the same request: whether it will, it says later.
-        case "Refused":
-          return Effect.fail(
-            reply.reason === "Accepting"
-              ? notYet()
-              : new SandboxError({ reason: REFUSED[reply.reason] }),
-          );
-      }
-    });
+    Effect.flatMap(
+      Effect.catchTag(runner.start(request), "InvalidRequest", (e) =>
+        Effect.fail(
+          new SandboxError({ reason: `the job runner refused the request: ${e.reason}` }),
+        ),
+      ),
+      (reply) => {
+        switch (reply._tag) {
+          case "Accepted":
+            return Effect.succeed(undefined);
+          // A start replayed as another reached it first: the job is this one's.
+          case "IdReused":
+            return Effect.succeed(undefined);
+          // Still taking an earlier start of the same request: whether it will, it says later.
+          case "Refused":
+            return Effect.fail(
+              reply.reason === "Accepting"
+                ? notYet()
+                : new SandboxError({ reason: REFUSED[reply.reason] }),
+            );
+        }
+      },
+    );
 
   /**
    * A rebase of the PR onto the trunk's head as the job starts. One already on it the runner's
@@ -340,18 +354,36 @@ export const make = (deps: Deps) => {
       : Effect.forEach(
           VARIANTS,
           (v) =>
-            Effect.flatMap(runner.status(who(id, v)), (s) =>
-              s === undefined ? Effect.void : runner.cancel(who(id, v), s.digest),
+            Effect.flatMap(runner.status(jobNamed(id, v)), (s) =>
+              s === undefined ? Effect.void : runner.cancel(jobNamed(id, v), s.digest),
             ).pipe(Effect.ignore),
           { discard: true },
         );
 
-  /** Drops a delivery of ours that changes nothing, saying why, and acks it. */
+  /** Takes a delivery of ours that changes nothing, saying why: the caller acks it. */
   const drop = (d: Delivered, why: string) =>
-    Effect.andThen(
+    Effect.as(
       Effect.logInfo(`a delivery of ${d.who.requesterId}, attempt ${d.attempt}, dropped: ${why}`),
-      Effect.as(runner.ack(d.who, d.attempt), "taken" as const),
+      "ack" as const,
     );
+
+  /** Whether `who` names a job of this requester, installation and repository. */
+  const oursOf = (who: Who): Named | undefined => {
+    const named = fromRequesterId(who.requesterId);
+    return named !== undefined &&
+      who.requesterTag === runner.tag &&
+      who.installationId === place.installationId &&
+      who.repoId === place.repoId
+      ? named
+      : undefined;
+  };
+
+  /**
+   * Whether `who` can be a job this adapter asked for: this requester's, installation's and
+   * repository's, its id one this requester makes. One whose queue job is gone since is still ours:
+   * read, it is taken as changing nothing (`drop`).
+   */
+  const started = (who: Who): boolean => oursOf(who) !== undefined;
 
   /**
    * Whether `d` is the attempt its queue job waits for: the runner's latest attempt of that very
@@ -360,48 +392,53 @@ export const make = (deps: Deps) => {
    */
   const awaited = (d: Delivered, named: Named, id: string) =>
     Effect.gen(function* () {
-      const now = yield* runner.status(d.who);
+      const now = yield* runner.status(Front.jobOf(d.who));
       if (now === undefined || now.attempt !== d.attempt || now.digest !== d.digest)
         return "no" as const;
       if (named.variant.merge) return "yes" as const;
-      const merge = yield* runner.status(who(id, { ...named.variant, merge: true }));
+      const merge = yield* runner.status(jobNamed(id, { ...named.variant, merge: true }));
       if (merge === undefined) return "yes" as const;
       return ACCEPTING.has(merge.state) ? ("not yet" as const) : ("no" as const);
     });
 
-  /** Takes a delivered attempt: records, writes, tells the queue, acks; or leaves one not ours. */
+  /**
+   * Takes a delivered attempt: records, writes, tells the queue, then "ack", for the caller to ack;
+   * or "leave", one not ours, or one whose meaning waits on a request still being accepted.
+   */
   const delivered = (d: Delivered): Effect.Effect<Taken, unknown> =>
     Effect.gen(function* () {
-      const named = fromRequesterId(d.who.requesterId);
-      const ours =
-        named !== undefined &&
-        d.who.requesterTag === REQUESTER_TAG &&
-        d.who.installationId === place.installationId &&
-        d.who.repoId === place.repoId;
-      // Never acked here: its own requester is to have it.
-      if (!ours) return "not ours" as const;
+      const named = oursOf(d.who);
+      const task = d.request.task;
+      // Never acked here: its own requester is to have it. Only a rebase or a fix is the queue's.
+      if (named === undefined || (task !== "rebase" && task !== "fix")) return "leave" as const;
       const record = Option.getOrUndefined(yield* deps.job(named));
-      if (record === undefined) return yield* drop(d, "its queue job is gone");
-      const { id, spec: job } = record;
+      // Its queue job's id, as the queue made it (the repo's node id, the trunk, and the job's
+      // name): read again from the delivery when the queue has pruned the job's row.
+      const id =
+        record?.id ??
+        `${yield* deps.repoNodeId}/${d.request.trunk}/${named.pr}/${named.run}/${named.job}`;
       const pr = d.request.prNumber;
       const key = `${d.who.requesterId}:${d.attempt}`;
       const events = d.ran?.events ?? [];
-      // What it told and spent is kept whatever became of its queue job.
+      // What it told and spent is kept whatever became of its queue job, its row pruned or not:
+      // the delivery is the only way it leaves the runner, and the ack ends it.
       yield* deps.history.record(pr, events, key);
       if (d.metered !== null)
         yield* deps.history.spent({
           jobKey: id,
           attempt: rowAttempt(named.variant, d.attempt),
           pr,
-          task: d.request.task === "fix" ? "fix" : "rebase",
+          task,
           effort: d.request.settings.effort,
           metered: d.metered,
           events,
         });
+      if (record === undefined) return yield* drop(d, "its queue job is gone");
+      const job = record.spec;
       if (!record.open) return yield* drop(d, "its queue job has ended");
       const waits = yield* awaited(d, named, id);
       // Left unacked: the runner brings it again, by when the merge has gone through or not.
-      if (waits === "not yet") return "not yet" as const;
+      if (waits === "not yet") return "leave" as const;
       if (waits === "no") return yield* drop(d, "not the attempt its queue job waits for");
       const next = nextOf(d, named.variant, job.trunk);
       switch (next.kind) {
@@ -429,7 +466,7 @@ export const make = (deps: Deps) => {
               Effect.catchTag("SandboxNotYet", () => Effect.succeed(true)),
             )
           )
-            return "not yet" as const;
+            return "leave" as const;
           break;
         case "retitle": {
           const branch = yield* deps.github.branchSha(repo, layerOf(job).headRefName);
@@ -458,13 +495,13 @@ export const make = (deps: Deps) => {
           yield* deps.finished(id, next.result);
           break;
       }
-      yield* runner.ack(d.who, d.attempt);
-      return "taken" as const;
+      return "ack" as const;
     });
 
   return {
     sandbox: { start, cancel, waitsMs: JOB_WAIT_MS } satisfies Sandbox["Service"],
     delivered,
+    started,
   };
 };
 

@@ -3,10 +3,10 @@
 import { PrNumber, RepoConfig } from "@mergeloop/core";
 import type { JobResult } from "@mergeloop/protocol";
 import { defaultSettings, type SandboxJob } from "@mergeloop/queue";
-import type { Job, Runner } from "@mergeloop/sandbox";
+import { type Front, Job, type Runner } from "@mergeloop/sandbox";
 import * as Schema from "effect/Schema";
 import type { Delivered } from "../src/contract.ts";
-import { FIRST, type Place, rebaseRequest, type Variant } from "../src/request.ts";
+import { FIRST, type Place, REQUESTER_TAG, rebaseRequest, type Variant } from "../src/request.ts";
 
 export const PLACE: Place = { installationId: 7, repoId: 70, publicUrl: "https://mergeloop.test/" };
 
@@ -72,11 +72,26 @@ export const recheckJob = (): SandboxJob => ({
   head: HEAD,
 });
 
+/** What the runner makes of `request` as the front of `tag` sends it: "Request" if it takes it. */
+export const takenTag = (request: Front.Asked, tag: string = REQUESTER_TAG) =>
+  Job.decodeRequest(JSON.parse(JSON.stringify({ ...request, requesterTag: tag })))._tag;
+
 /** An attempt of `request` as the runner delivers it. */
 export const delivered = (
-  request: Job.Request,
+  asked: Front.Asked,
   ending: Runner.Result,
   ran: JobResult | null = null,
+  tag: string = REQUESTER_TAG,
+): Delivered => {
+  // The request as the runner holds it: with the tag its requester's front bound.
+  const request = { ...asked, requesterTag: tag } as Job.Request;
+  return deliveredOf(request, ending, ran);
+};
+
+const deliveredOf = (
+  request: Job.Request,
+  ending: Runner.Result,
+  ran: JobResult | null,
 ): Delivered => ({
   who: {
     requesterTag: request.requesterTag,

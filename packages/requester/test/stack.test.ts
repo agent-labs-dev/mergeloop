@@ -5,7 +5,14 @@
 import { describe, expect, it } from "@effect/vitest";
 import type { SandboxJob } from "@mergeloop/queue";
 import { Job } from "@mergeloop/sandbox";
-import { FIRST, fixRequest, fromRequesterId, requesterIdOf } from "../src/request.ts";
+import * as Effect from "effect/Effect";
+import {
+  FIRST,
+  fixRequest,
+  fromRequesterId,
+  REQUESTER_TAG,
+  requesterIdOf,
+} from "../src/request.ts";
 import {
   advance,
   layerRebaseRequest,
@@ -14,7 +21,8 @@ import {
   restackBranch,
   startAt,
 } from "../src/stack.ts";
-import { fixJob, PLACE, rebaseJob, TRUNK_SHA } from "./support.ts";
+import { FakeRunner } from "./fakeRunner.ts";
+import { fixJob, PLACE, rebaseJob, TRUNK_SHA, takenTag } from "./support.ts";
 
 const H1 = "1".repeat(40);
 const H2 = "2".repeat(40);
@@ -64,7 +72,7 @@ describe("crates/mergepatrol/src/queue.rs rebase_layers: a stack's request of ea
       agent: true,
       update: "either",
     });
-    expect(Job.decodeRequest(JSON.parse(JSON.stringify(r)))._tag).toBe("Request");
+    expect(takenTag(r)).toBe("Request");
   });
 
   it("a layer over one a job moved goes onto it, on the branch it waits on, from the head it had", () => {
@@ -78,7 +86,7 @@ describe("crates/mergepatrol/src/queue.rs rebase_layers: a stack's request of ea
       upstream: H1,
     });
     expect(restackBranch(1)).toBe("mergeloop/restack-1");
-    expect(Job.decodeRequest(JSON.parse(JSON.stringify(r)))._tag).toBe("Request");
+    expect(takenTag(r)).toBe("Request");
   });
 
   it("a layer over one already up to date goes onto it as it is, on its own branch", () => {
@@ -136,6 +144,21 @@ describe("crates/mergepatrol/src/queue.rs rebase_layers: a stack's request of ea
     );
     expect([merge.update, merge.requesterId]).toEqual(["merge", "q/1/1/0/1~merge"]);
   });
+
+  it.effect("goes without a tag, and the queue's front binds its own", () =>
+    Effect.gen(function* () {
+      const r = asked(["replayed"]);
+      expect(r).not.toHaveProperty("requesterTag");
+      const fake = new FakeRunner();
+      expect(yield* fake.port.start(r)).toMatchObject({ _tag: "Accepted" });
+      expect(fake.request("q/1/1/0/2")).toMatchObject({
+        requesterTag: REQUESTER_TAG,
+        base: restackBranch(1),
+        upstream: H1,
+        publishMode: "createOnly",
+      });
+    }),
+  );
 
   it("refuses a stack with a PR from a fork, which the queue ejects before it asks", () => {
     const forked = {
@@ -196,8 +219,7 @@ describe("crates/mergepatrol/src/queue.rs fix_and_publish: a fix on a stack's la
       upstream: null,
       trunkSha: TRUNK_SHA,
     });
-    for (const i of [0, 1, 2])
-      expect(Job.decodeRequest(JSON.parse(JSON.stringify(onLayer(i))))._tag).toBe("Request");
+    for (const i of [0, 1, 2]) expect(takenTag(onLayer(i))).toBe("Request");
   });
 });
 

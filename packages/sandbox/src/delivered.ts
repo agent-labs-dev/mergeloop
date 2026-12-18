@@ -21,6 +21,8 @@
 // record. Otherwise the requester is told `failed`, with the same reason.
 import type { Metered } from "@mergeloop/core";
 import type { JobOutcome, JobResult, ReviewOutput } from "@mergeloop/protocol";
+import { BUNDLE_FILE } from "@mergeloop/protocol";
+import * as Effect from "effect/Effect";
 import type * as J from "./job.ts";
 import type * as Mailbox from "./mailbox.ts";
 import type * as R from "./runner.ts";
@@ -65,6 +67,51 @@ export interface Delivered {
 
 /** The JobBox's files at done, each whole by name; the bundle only as there (`true`). */
 export type Files = Readonly<Record<string, Uint8Array | true>>;
+
+const concat = (a: Uint8Array, b: Uint8Array) => {
+  const out = new Uint8Array(a.length + b.length);
+  out.set(a);
+  out.set(b, a.length);
+  return out;
+};
+
+/**
+ * A done's files from its parts as stored (`read`): each file whole by name, its parts in order;
+ * the bundle only as there. Or the first part that cannot be read: one not stored, or one whose
+ * `seq` is no whole number from 0 or another part's, which the mailbox never stores. Kept on an
+ * object with no prototype, so every name is a file of its own.
+ */
+export const filesOf = <E>(
+  parts: ReadonlyArray<Mailbox.Part>,
+  read: (part: Mailbox.Part) => Effect.Effect<Uint8Array | undefined, E>,
+): Effect.Effect<
+  | { readonly _tag: "Files"; readonly files: Files }
+  | { readonly _tag: "Unreadable"; readonly part: Mailbox.Part; readonly why: string },
+  E
+> =>
+  Effect.gen(function* () {
+    const files: Record<string, Uint8Array | true> = Object.create(null);
+    const seqs = new Set<number>();
+    for (const p of parts) {
+      if (!Number.isSafeInteger(p.seq) || p.seq < 0)
+        return { _tag: "Unreadable", part: p, why: "has no seq of a part" } as const;
+      if (seqs.has(p.seq))
+        return { _tag: "Unreadable", part: p, why: "has the seq of another part" } as const;
+      seqs.add(p.seq);
+    }
+    for (const p of parts.toSorted((a, b) => a.seq - b.seq)) {
+      if (p.name === BUNDLE_FILE) {
+        files[p.name] = true;
+        continue;
+      }
+      const bytes = yield* read(p);
+      if (bytes === undefined)
+        return { _tag: "Unreadable", part: p, why: "is not stored" } as const;
+      const had = files[p.name];
+      files[p.name] = had instanceof Uint8Array ? concat(had, bytes) : bytes;
+    }
+    return { _tag: "Files", files } as const;
+  });
 
 /** What the job's program handed back, as the done check decoded it. */
 export interface Handed {

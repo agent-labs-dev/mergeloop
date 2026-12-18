@@ -2,9 +2,12 @@
 // the commit it goes onto, in the object store alone, with no worktree, no hook and nothing of the
 // repository's own configuration (`git.ts`).
 //
-// What it replays is what `git rebase <onto>` would (the Rust's job, `Git::rebase`): the PR's
-// commits that are not merges, oldest first, less those with content that are patch-equivalent to
-// one on the trunk; a commit empty to begin with is kept, as a rebase keeps it. Each is merged
+// What it replays is what `git rebase <onto>` would (the Rust's job, `Git::rebase`), or for a stack
+// layer `git rebase --onto <onto> <upstream>`: the commits of `<upstream>...<head>` on the head's
+// side (`<upstream>` is `<onto>` for a PR) that are not merges, oldest first, less those with
+// content that are patch-equivalent to one on the other side; a commit empty to begin with is
+// kept, as a rebase keeps it. A layer's own commits start at the layer below as it was
+// (`upstream`), and go onto that layer as its rebase left it (`onto`). Each is merged
 // onto the replay so far with its parent as the base (`merge-tree --write-tree --merge-base`), by
 // the trunk's attributes (`--attr-source`). A commit that becomes empty is dropped, as a rebase
 // drops it.
@@ -18,7 +21,7 @@
 //   them from `onto` is right by construction;
 // - a submodule on either side of any step;
 // - a path whose attributes at `onto` name a filter, or a merge driver other than git's own three;
-// - a stack layer; an update that merges, or a branch that holds merges where it may;
+// - an update that merges, or a branch that holds merges where it may;
 // - a message, or an author's name or mail, that is not UTF-8, or a commit that names its encoding:
 //   what is created from them could not carry them as they are;
 // - more commits than `COMMITS_MAX`, or a walk or a git past its bounds, or past the replay's
@@ -124,7 +127,9 @@ const attempt = async (
   most: number,
 ): Promise<Replayed> => {
   if (!OID.test(r.head) || !OID.test(r.onto)) unsure("not an object id");
-  if (r.upstream !== null) unsure("a stack layer");
+  if (r.upstream !== null && !OID.test(r.upstream)) unsure("not an object id");
+  // Where the commits replayed start: a layer's upstream, else what it goes onto.
+  const up = r.upstream ?? r.onto;
   if (r.update === "merge") unsure("an update that merges");
   /** A git of the replay's: within what is left of its time. */
   const git = (args: ReadonlyArray<string>, call: Git.Call = {}) => {
@@ -138,13 +143,18 @@ const attempt = async (
     const t = await text(args);
     return t === "" ? [] : t.split("\n");
   };
-  const base = await text(["merge-base", r.onto, r.head]);
-  // Already on `onto`, merges and all (a branch updated by a merge): a rebase leaves it as it is.
-  if (base === r.onto && r.head !== r.onto)
+  /** Whether `a` and `head` have one merge base, `onto`. */
+  const onOnto = async (a: string) => {
+    const bases = await lines(["merge-base", "--all", a, r.head]);
+    return bases.length === 1 && bases[0] === r.onto;
+  };
+  // Already on `onto`, merges and all (a branch updated by a merge): a rebase leaves it as it is,
+  // as git's fast-forward check has it (`can_fast_forward`), the upstream's base `onto` too.
+  if (r.head !== r.onto && (await onOnto(r.onto)) && (await onOnto(up)))
     return { _tag: "Clean", head: r.head, replayed: 0, commits: [] };
-  if ((await lines(["rev-list", "--merges", "-n1", `${base}..${r.head}`])).length > 0)
+  if ((await lines(["rev-list", "--merges", "-n1", `${up}..${r.head}`])).length > 0)
     unsure(r.update === "either" ? "an update that may merge" : "a merge commit");
-  const range = `${r.onto}...${r.head}`;
+  const range = `${up}...${r.head}`;
   const all = await lines(["rev-list", "--reverse", "--right-only", "--no-merges", range]);
   if (all.length > most) unsure(`more than ${most} commits`);
   const kept = new Set(

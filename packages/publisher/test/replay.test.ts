@@ -346,7 +346,7 @@ describe("a rebase's replay, against the Rust's rebase", () => {
 
   it("sends whatever else it cannot be sure of to the JobBox", async () => {
     const cases: ReadonlyArray<[string, Partial<Replay>]> = [
-      ["a stack layer", { upstream: "c".repeat(40) }],
+      ["a layer below it does not hold", { upstream: "c".repeat(40) }],
       ["an update that merges", { update: "merge" }],
       ["not an object id", { head: "-n" }],
     ];

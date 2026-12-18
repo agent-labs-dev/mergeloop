@@ -337,7 +337,6 @@ describe("step, rule by rule", () => {
         {
           _tag: "Deliver",
           attempt: 1,
-          result: { _tag: "Failure", failure: "NotStarted", reason: "NotStarted" },
           delivery: 1,
         },
       ]);
@@ -1050,8 +1049,7 @@ describe("step, rule by rule", () => {
     expect(R.current(drive({}).job, { _tag: "AcquireLease", attempt: 1, acceptedAt: 0 }, 2)).toBe(
       true,
     );
-    const result: R.Result = { _tag: "Output", output: "o" };
-    expect(R.current(fetched, { _tag: "Deliver", attempt: 1, result, delivery: 1 }, 2)).toBe(false);
+    expect(R.current(fetched, { _tag: "Deliver", attempt: 1, delivery: 1 }, 2)).toBe(false);
     expect(R.current(undefined, { _tag: "ReadPr", attempt: 1 }, 2)).toBe(false);
     expect(R.current(undefined, { _tag: "ReleaseLease", attempt: 1, acceptedAt: 0 }, 2)).toBe(true);
     // Acquiring is for an acceptance not yet leased only.

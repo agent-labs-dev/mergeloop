@@ -261,6 +261,14 @@ test(
 );
 
 test(
+  "reads a stored part's bytes without the lock only inside a transaction",
+  Effect.gen(function* () {
+    const r = yield* runner("partReads");
+    expect(yield* r.call("partReads")).toEqual({ outside: true, inside: false });
+  }),
+);
+
+test(
   "a transaction that fails partway keeps none of its writes",
   Effect.gen(function* () {
     const r = yield* runner("transaction");

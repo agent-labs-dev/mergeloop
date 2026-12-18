@@ -8,8 +8,9 @@
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import { TestClock } from "effect/testing";
-import type * as D from "../src/delivered.ts";
+import * as D from "../src/delivered.ts";
 import * as JR from "../src/JobRunner.ts";
+import * as J from "../src/job.ts";
 import * as R from "../src/runner.ts";
 import * as S from "../src/sender.ts";
 import { harness } from "./support/custodyHarness.ts";
@@ -148,6 +149,64 @@ describe("the message an attempt's result is told by", () => {
       expect([far.taken, far.dropped]).toEqual([[], ["Gone 1"]]);
     }),
   );
+
+  it.effect("gives up the telling at its end on a failed send, without waiting for the alarm", () =>
+    Effect.gen(function* () {
+      const h = harness();
+      // The first send is taken; the one sent a second before the telling's end fails after it.
+      let sends = 0;
+      const runner = yield* JR.make(h.storage, h.alarm, {
+        ...h.ports,
+        deliver: () =>
+          ++sends === 1
+            ? Effect.succeed(JR.Did())
+            : Effect.as(TestClock.adjust(2_000), JR.DidNot()),
+      });
+      yield* runner.start(requestOf("review"));
+      yield* runner.spec({ attempt: 1, run: 1 });
+      yield* runner.done({ attempt: 1, run: 1 });
+      yield* runner.settled;
+      expect(h.s.job?.phase._tag).toBe("Notifying");
+      yield* TestClock.adjust(R.NOTIFY_FOR_MS - 1_000);
+      yield* runner.alarm;
+      yield* runner.settled;
+      // The failed send is the step that finds the time over: undeliverable then, its lease let
+      // go, before any alarm after it.
+      expect(sends).toBe(2);
+      expect(h.s.job?.phase._tag).toBe("Undeliverable");
+    }),
+  );
+
+  it("reads back the who of every request that can be started, and of no other", () => {
+    const at = (who: Partial<S.Who>) => ({ ...requestOf("review"), ...who });
+    for (const who of [
+      { installationId: 1, repoId: 1 },
+      { requesterTag: "t".repeat(J.TAG_MAX), requesterId: "i".repeat(J.TAG_MAX) },
+      { requesterTag: "ü", requesterId: "漢" },
+    ]) {
+      const request = at(who);
+      expect(J.decodeRequest(request)._tag, JSON.stringify(who)).toBe("Request");
+      const m: S.Message = { who: D.whoOf(request), attempt: 1 };
+      expect(S.decode(S.encode(m)), JSON.stringify(who)).toEqual(m);
+    }
+    for (const who of [
+      { installationId: 0 },
+      { repoId: 0 },
+      { repoId: 1.5 },
+      { requesterTag: "" },
+      { requesterId: "a\u0000b" },
+      { requesterTag: "t".repeat(J.TAG_MAX + 1) },
+    ]) {
+      const request = at(who as Partial<S.Who>);
+      expect(J.decodeRequest(request)._tag, JSON.stringify(who)).toBe("Invalid");
+      const m = { who: { ...D.whoOf(requestOf("review")), ...who }, attempt: 1 };
+      expect(S.decode(JSON.stringify(m)), JSON.stringify(who)).toBeUndefined();
+    }
+    const who = D.whoOf(requestOf("review"));
+    expect(
+      S.decode(JSON.stringify({ who: { ...who, requesterId: 7 }, attempt: 1 })),
+    ).toBeUndefined();
+  });
 
   it("reads back exactly what was sent, and nothing else", () => {
     const m: S.Message = {

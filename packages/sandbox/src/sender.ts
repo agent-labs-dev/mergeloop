@@ -8,11 +8,11 @@
 // told `None`, or a read that failed (`JobRunner.DeliveryUnreadable`), is left unacked too. Until
 // the ack, the runner sends the message again, on its backoff, until its telling time ends
 // (`R.NOTIFY_FOR_MS`); a send that fails is tried again the same.
-import type * as J from "./job.ts";
+import * as D from "./delivered.ts";
+import * as J from "./job.ts";
 import type * as R from "./runner.ts";
 
-/** Who a job is: the parts of its request the runner's key is made of. */
-export type Who = Pick<J.Request, "requesterTag" | "installationId" | "repoId" | "requesterId">;
+export type Who = D.Who;
 
 /** The message that an attempt's result is told. */
 export interface Message {
@@ -22,12 +22,7 @@ export interface Message {
 
 /** The message for the record's attempt. */
 export const messageOf = (job: R.Job): Message => ({
-  who: {
-    requesterTag: job.request.requesterTag,
-    installationId: job.request.installationId,
-    repoId: job.request.repoId,
-    requesterId: job.request.requesterId,
-  },
+  who: D.whoOf(job.request),
   attempt: job.attempt,
 });
 
@@ -63,8 +58,7 @@ export const decode = (text: string): Message | undefined => {
   if (!exactly(o, ["who", "attempt"]) || !whole(o.attempt)) return undefined;
   const w = o.who;
   if (!exactly(w, ["requesterTag", "installationId", "repoId", "requesterId"])) return undefined;
-  if (typeof w.requesterTag !== "string" || typeof w.requesterId !== "string") return undefined;
-  if (!whole(w.installationId) || !whole(w.repoId)) return undefined;
+  if (!J.isWho(w)) return undefined;
   return {
     who: {
       requesterTag: w.requesterTag,

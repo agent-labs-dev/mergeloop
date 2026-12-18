@@ -115,6 +115,8 @@ export interface RunnerShape {
   ) => Effect.Effect<{ failed: string | null; left: boolean; cancelled: boolean }>;
   /** A transaction that writes the spec, then dies: what the spec is after. */
   readonly failedTransaction: () => Effect.Effect<string | null>;
+  /** A stored part read outside a transaction, and inside one: whether each was refused. */
+  readonly partReads: () => Effect.Effect<{ outside: boolean; inside: boolean }>;
   /**
    * Stores a record of attempt 2, with its box, its spec and its part, and parts of attempts 1
    * and 10, and the box keeping done's answers of a run of each attempt; then purges attempt 1:
@@ -403,9 +405,24 @@ export default class TestRunner extends Cloudflare.DurableObject<TestRunner>()(
               failed: Exit.isFailure(exit)
                 ? ((Cause.squash(exit.cause) as { reason?: string }).reason ?? "a defect")
                 : null,
-              left: (yield* rows.read(key)) !== undefined,
+              left: (yield* rows.storage.transaction(rows.parts.read(key))) !== undefined,
               cancelled,
             };
+          }),
+        partReads: () =>
+          Effect.gen(function* () {
+            const key = { attempt: 8, run: 1, name: "result.json" as const, seq: 0 };
+            const bytes = new TextEncoder().encode("{}");
+            const stream = new ReadableStream<Uint8Array>({
+              start: (c) => {
+                c.enqueue(bytes);
+                c.close();
+              },
+            });
+            yield* Effect.orDie(rows.parts.put(key, Rows.streamBody(stream), bytes.length));
+            const outside = yield* Effect.exit(rows.parts.read(key));
+            const inside = yield* Effect.exit(rows.storage.transaction(rows.parts.read(key)));
+            return { outside: Exit.isFailure(outside), inside: Exit.isFailure(inside) };
           }),
         failedTransaction: () =>
           Effect.gen(function* () {
@@ -469,7 +486,8 @@ export default class TestRunner extends Cloudflare.DurableObject<TestRunner>()(
             yield* rows.storage.transaction(rows.storage.purge(1));
             const meterSecond = (yield* rows.storage.meter) !== undefined;
             const parts: Record<string, boolean> = {};
-            for (const a of [1, 2, 10]) parts[a] = (yield* rows.read(key(a))) !== undefined;
+            for (const a of [1, 2, 10])
+              parts[a] = (yield* rows.storage.transaction(rows.parts.read(key(a)))) !== undefined;
             return {
               record: (yield* rows.storage.job)?.attempt ?? null,
               box: (yield* rows.storage.box)?.attempt ?? null,

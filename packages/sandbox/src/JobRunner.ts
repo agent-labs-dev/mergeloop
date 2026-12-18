@@ -873,9 +873,11 @@ export const make = <B extends Mailbox.Body = Mailbox.Body>(
        * platform binds (`J.keyOf`), so another asker reaches another object, and is told what an
        * attempt never begun is told.
        * - `Delivered`: the delivery, once the machine tells the result (`deliveryIn`), whole.
-       * - `Gone`: an attempt begun here of which no result is kept: its record purged, or replaced.
-       *   Told apart from one never begun by the last attempt's number alone, which a purge keeps
-       *   (`O.Storage.lastAttempt`); nothing of the job itself is kept.
+       * - `Gone`: an attempt begun here of which no result is kept: its record purged, or replaced,
+       *   or rolled back before it ran (at capacity, GitHub unavailable, or its acceptance gone
+       *   stale), which never has a result. A requester takes each `Gone` alike: nothing is left
+       *   to take. Told apart from one never begun by the last attempt's number alone, which a
+       *   purge or a rollback keeps (`O.Storage.lastAttempt`); nothing of the job itself is kept.
        * - `None`: not yet told, or never begun here.
        */
       result: (attempt: number) =>

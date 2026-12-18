@@ -305,6 +305,22 @@ const isObject = (u: unknown): u is Record<string, unknown> =>
 const exactly = (u: Record<string, unknown>, keys: ReadonlyArray<string>) =>
   Object.keys(u).length === keys.length && keys.every((k) => Object.hasOwn(u, k));
 const isInt = (u: unknown): u is number => Number.isSafeInteger(u);
+/** One of GitHub's ids: a whole number from 1. */
+const isId = (u: unknown): u is number => isInt(u) && u >= 1;
+
+/**
+ * Who a job is, as the request that starts it and the message that tells its result both carry
+ * it: the requester's tag and its own id, each a text within `TAG_MAX`; the installation and the
+ * repository, GitHub's ids. One check for both, so every job that can be started can be told.
+ */
+export const isWho = (
+  u: Readonly<Record<string, unknown>>,
+): u is Readonly<Record<string, unknown>> &
+  Pick<Request, "requesterTag" | "installationId" | "repoId" | "requesterId"> =>
+  isText(u.requesterTag, TAG_MAX) &&
+  isText(u.requesterId, TAG_MAX) &&
+  isId(u.installationId) &&
+  isId(u.repoId);
 const ASKED = [
   "requesterTag",
   "installationId",
@@ -386,9 +402,9 @@ const shaped = (
   if (!exactly(u, withParams ? [...ASKED, "params"] : ASKED)) return invalid("fields");
   if (!isText(u.requesterTag, TAG_MAX) || !isText(u.requesterId, TAG_MAX))
     return invalid("a text field");
+  if (!isWho(u)) return invalid("who asked");
   if (!isCommit(u.expectedHead)) return invalid("expectedHead");
-  if (!isInt(u.installationId) || !isInt(u.repoId) || !isInt(u.prNumber))
-    return invalid("a number field");
+  if (!isInt(u.prNumber)) return invalid("a number field");
   if (typeof u.agent !== "boolean") return invalid("agent");
   if (u.publishMode !== "move" && u.publishMode !== "createOnly") return invalid("publishMode");
   if (!isBranch(u.trunk)) return invalid("trunk");

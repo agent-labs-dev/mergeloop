@@ -50,6 +50,23 @@ describe("the result a requester asks for", () => {
     }),
   );
 
+  it.effect("is gone for an attempt rolled back before it ran, as for any other", () =>
+    Effect.gen(function* () {
+      const h = harness();
+      const runner = yield* JR.make(h.storage, h.alarm, {
+        ...h.ports,
+        slots: { ...h.ports.slots, acquire: () => Effect.succeed(JR.DidNot()) },
+      });
+      expect(yield* runner.start(requestOf("review"))).toMatchObject({
+        _tag: "Refused",
+        reason: "AtCapacity",
+      });
+      expect([h.s.job, h.s.last]).toEqual([undefined, 1]);
+      expect(yield* runner.result(1)).toEqual(GONE);
+      expect(yield* runner.result(2)).toEqual(NONE);
+    }),
+  );
+
   it.effect("is gone for an attempt the record has moved past", () =>
     Effect.gen(function* () {
       const { h, runner } = yield* started;

@@ -205,7 +205,11 @@ export interface Job {
   readonly runs: number;
   /** Container checks this attempt has issued: the last is check `checks`. Only grows. */
   readonly checks: number;
-  /** When the attempt's last container was confirmed stopped; none before any was. */
+  /**
+   * When the attempt's last container was confirmed stopped; none before any was. Each later stop
+   * moves it, on purpose: the bound counts from the last container, even for a call orphaned by an
+   * earlier one.
+   */
   readonly stoppedAt?: number;
   readonly phase: Phase;
   /**
@@ -257,7 +261,7 @@ export type Command =
   /** Reads the branch; its answer names `read`. */
   | ({ readonly _tag: "ReadBranch"; readonly ref: string; readonly read: number } & Of)
   /** Hands over the result; the `delivery`th time, wanted only until another is tried. */
-  | ({ readonly _tag: "Deliver"; readonly result: Result; readonly delivery: number } & Of);
+  | ({ readonly _tag: "Deliver"; readonly delivery: number } & Of);
 
 export type Event =
   | ({ readonly _tag: "Start"; readonly request: Request; readonly digest: string } & Of)
@@ -609,7 +613,7 @@ const notify = (job: Job, result: Result, now: number): Out =>
       },
     },
     ...ending(job),
-    { _tag: "Deliver", attempt: job.attempt, result, delivery: 1 },
+    { _tag: "Deliver", attempt: job.attempt, delivery: 1 },
   );
 
 /**
@@ -1017,7 +1021,7 @@ const transition = (job: Job | undefined, e: Event, now: number): Out => {
           phase: { ...p, attempts: p.attempts + 1, nextNotifyAt: now + backoff(p.attempts) },
         },
         ...ending(job),
-        { _tag: "Deliver", attempt: job.attempt, result: p.result, delivery: p.attempts + 1 },
+        { _tag: "Deliver", attempt: job.attempt, delivery: p.attempts + 1 },
       );
     }
     case "Delivered":

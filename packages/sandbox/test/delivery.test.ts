@@ -66,6 +66,21 @@ const upload = (
 ) => runner.upload(caller, name, text(s).length, body(s));
 
 describe("the delivery of an attempt", () => {
+  it.effect("puts a file handed in several parts together, in the order they were stored", () =>
+    Effect.gen(function* () {
+      const { runner } = yield* runnerFor("review");
+      const caller = { attempt: 1, run: 1 };
+      yield* runner.spec(caller);
+      yield* upload(runner, caller, "result.json", RESULT);
+      const half = Math.floor(REVIEW.length / 2);
+      yield* upload(runner, caller, "review.json", REVIEW.slice(0, half));
+      yield* upload(runner, caller, "review.json", REVIEW.slice(half));
+      yield* runner.done(caller);
+      yield* runner.settled;
+      expect(yield* runner.delivery(1)).toMatchObject({ review: JSON.parse(REVIEW) });
+    }),
+  );
+
   it.effect("is a review's files as its done stored them, read once told, the same again", () =>
     Effect.gen(function* () {
       const { h, runner, reads } = yield* runnerFor("review");

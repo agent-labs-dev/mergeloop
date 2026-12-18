@@ -79,16 +79,20 @@ export const publish = async (
   await world.mailbox.fetched();
   const path = join(world.work, "result.bundle");
   await world.mailbox.bundle(spec.parts, path);
-  const report = await created(world, repo, spec, path).catch((e: unknown) => {
-    // A result the bounds or the checks refuse, or one GitHub would make other than it is: never
-    // transient, so reported, its reason within the report's bound.
-    if (e instanceof Bundle.Refused || e instanceof Checks.Rejected || e instanceof Mismatch)
-      return { _tag: "Rejected", reason: Publisher.reasonWithin(e.message) } as const;
-    throw e;
-  });
+  const report = await created(world, repo, spec, path).catch(rejection);
   await world.mailbox.report(report);
   await world.mailbox.done();
   return report;
+};
+
+/**
+ * A result the bounds or the checks refuse, or one GitHub would make other than it is: never
+ * transient, so reported, its reason within the report's bound. Anything else is thrown again.
+ */
+export const rejection = (e: unknown): { readonly _tag: "Rejected"; readonly reason: string } => {
+  if (e instanceof Bundle.Refused || e instanceof Checks.Rejected || e instanceof Mismatch)
+    return { _tag: "Rejected", reason: Publisher.reasonWithin(e.message) };
+  throw e;
 };
 
 const created = async (

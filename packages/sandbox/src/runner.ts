@@ -100,7 +100,8 @@ export type Result =
 
 export type PrepareReport =
   | { readonly _tag: "Clean"; readonly created: string }
-  | { readonly _tag: "Conflict" };
+  | { readonly _tag: "Conflict" }
+  | { readonly _tag: "Rejected"; readonly reason: string };
 export type PublishReport =
   | { readonly _tag: "Created"; readonly created: string }
   | { readonly _tag: "Rejected"; readonly reason: string };

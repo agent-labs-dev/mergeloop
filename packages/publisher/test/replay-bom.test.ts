@@ -40,7 +40,7 @@ it.each(["message", "name", "email"] as const)(
       plain(s.dir, ["--git-dir", repo.gitDir, "fetch", "-q", source, "+refs/heads/*:refs/heads/*"]);
       const result = await replay(repo, { head, onto, upstream: null, update: "rebase" });
       expect(result).toMatchObject({ _tag: "Clean" });
-      if (result._tag !== "Clean") throw new Error(result.why);
+      if (result._tag !== "Clean") throw new Error(JSON.stringify(result));
       expect(result.commits).toHaveLength(1);
       expect(result.commits[0]).toEqual({ tree: prTree, message, author: { name, email } });
     } finally {

@@ -121,6 +121,20 @@ describe("replayed commits", () => {
     expect(onGitHub(["log", "-1", "--format=%an", made])).toBe("mergeloop[bot]");
   });
 
+  it("carry a message that begins with a byte-order mark with it", async () => {
+    const { A2, P, gone, head, onto } = history();
+    const g = build(here);
+    const result = g.commit(
+      g.tree(`100644 blob ${A2}\ta`, `100644 blob ${gone}\tgone`, `100644 blob ${P}\tp`),
+      "\uFEFFadd p",
+      onto,
+    );
+    await Create.commits(repo, Remote.remote("o/r", gh.send), { base: onto, head, result });
+    expect(gh.made.commits.map((c) => c.message)).toEqual([
+      "\uFEFFadd p\n\nCo-authored-by: Test <test@example.com>\n",
+    ]);
+  });
+
   it("are refused when none is left after the rebase, as the Rust", async () => {
     const { head, onto } = history();
     await expect(

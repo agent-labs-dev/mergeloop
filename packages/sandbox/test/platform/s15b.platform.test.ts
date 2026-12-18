@@ -1,14 +1,15 @@
 // A rebase with a conflict, on the local platform (`platform.ts`, `README.md`), run by the real
-// programs: the runner's object in local workerd; the Publisher's own program prepares it,
-// answering `Conflict` from the spec without rebasing; the JobBox's own program (`mergeloop-job`,
-// bundled into its image) fetches the PR from a repository inside its box, stops at the conflict,
-// has a scripted fake `claude` resolve it, and hands back its bundle through the gate and the
-// mailbox; the runner checks done's files with the job program's own check, and takes the bundle
-// on to publishing.
+// programs: the runner's object in local workerd; the Publisher's own program prepares it, which
+// fetches the PR and its trunk from GitHub through the gate's read row and replays it, so this
+// needs a GitHub behind the gate that this platform does not yet serve; the JobBox's own program
+// (`mergeloop-job`, bundled into its image) fetches the PR from a repository inside its box, stops
+// at the conflict, has a scripted fake `claude` resolve it, and hands back its bundle through the
+// gate and the mailbox; the runner checks done's files with the job program's own check, and takes
+// the bundle on to publishing.
 //
-// What stands in for GitHub: the repository is a fixture bundle copied into the box, its path the
-// spec's clone URL, so no fetch goes through the gate; the Publisher publishes nothing (no upstream
-// for GitHub here). Both come later: GitHub through the gate, and the branch moved. The test's
+// What stands in for GitHub: the JobBox's repository is a fixture bundle copied into the box, its
+// path the spec's clone URL, so its fetch does not go through the gate; the Publisher's does, and
+// nothing answers it here yet. GitHub through the gate, and the branch moved, come later. The test's
 // fields go over the runner's spec (`README.md`).
 //
 // Docker: the JobBox and the Publisher built (cached while their files are unchanged), each with

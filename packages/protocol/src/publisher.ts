@@ -2,8 +2,8 @@
 // (`GET /spec`), its report out (`result.json`).
 //
 // - Preparing: try a rebase's replay onto its base in the object store, with no agent; report the
-//   new head when it is clean, or `Conflict` to hand it to the JobBox. Until the pre-attempt is
-//   built, every preparing phase reports `Conflict`: only slower, never wrong.
+//   new head when it is clean, `Conflict` to hand it to the JobBox, or why it was rejected when
+//   nothing is left once rebased or its creation refused it.
 // - Publishing: import the job's bundle, check it, and create its result as blobs, trees and
 //   commits in the job's repository; report the new head, or why it was rejected.
 // - Push: push a head created in the job's repository to a fork's branch, leased on the branch's
@@ -103,10 +103,14 @@ export interface PushSpec {
 
 export type PublisherSpec = PreparingSpec | PublishingSpec | PushSpec;
 
-/** A preparing phase's report: the clean replay's head, or a conflict for the JobBox to resolve. */
+/**
+ * A preparing phase's report: the clean replay's head, a conflict for the JobBox to resolve, or why
+ * the replay was rejected with no agent.
+ */
 export type PrepareReport =
   | { readonly _tag: "Clean"; readonly created: string }
-  | { readonly _tag: "Conflict" };
+  | { readonly _tag: "Conflict" }
+  | { readonly _tag: "Rejected"; readonly reason: string };
 
 /** A publishing phase's report: the head it created, or why the result was rejected. */
 export type PublishReport =
@@ -318,6 +322,10 @@ export const decodePrepareReport = (text: string): Decoded<PrepareReport> => {
       : invalid("the report's head");
   if (u._tag === "Conflict")
     return exactly(u, ["_tag"]) ? decoded({ _tag: "Conflict" }) : invalid("the report's fields");
+  if (u._tag === "Rejected")
+    return exactly(u, ["_tag", "reason"]) && isReason(u.reason)
+      ? decoded(u as unknown as PrepareReport)
+      : invalid("the report's reason");
   return invalid("the report's outcome");
 };
 

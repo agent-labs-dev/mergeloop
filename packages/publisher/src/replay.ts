@@ -25,12 +25,12 @@
 //   deadline; and any git that fails.
 //
 // A PR with nothing left once rebased (no commit beyond the trunk, or every one become empty) is
-// not clean either: moving its branch to the trunk would close it. It is a conflict, with the
-// reason the Rust ends it with (`publish.rs`).
+// not clean either: moving its branch to the trunk would close it. It is `Empty`, which ends the
+// job as the Rust's creation ends it (`publish.rs`), with no agent: one would rebase to the same.
 //
-// The new commits are scaffolding for the next step's merge, and for creation to read: each holds
-// its tree, the commit's message byte for byte and its author's name and mail. Their dates and
-// committer are the replay's own and matter to nothing; they are not signed.
+// The new commits are scaffolding for the next step's merge, and for creation to walk: each holds
+// its tree on the one before. Their message, identity and date are the replay's own and matter to
+// nothing; what creation carries of each commit is in `Carried`, read from the original's bytes.
 import { Budget } from "@mergeloop/job";
 import * as Git from "./git.ts";
 import * as Trees from "./trees.ts";
@@ -81,7 +81,9 @@ export type Replayed =
       /** Oldest first; none when the PR is already on its trunk, which creates nothing. */
       readonly commits: ReadonlyArray<Carried>;
     }
-  | { readonly _tag: "Conflict"; readonly why: string };
+  | { readonly _tag: "Conflict"; readonly why: string }
+  /** Nothing left once rebased. */
+  | { readonly _tag: "Empty" };
 
 /** Why the replay is not sure: it ends there, a conflict for the JobBox. */
 class Unsure extends Error {}
@@ -207,7 +209,7 @@ const attempt = async (
     carried.push({ tree: tree.trim(), ...(await original(objects, budget, c.oid)) });
     current = await scaffold(git, tree.trim(), current);
   }
-  if (carried.length === 0) unsure("the PR has no changes left after the rebase");
+  if (carried.length === 0) return { _tag: "Empty" };
   return { _tag: "Clean", head: current, replayed: carried.length, commits: carried };
 };
 

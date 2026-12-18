@@ -79,18 +79,24 @@ describe("a preparing phase's spec", () => {
 describe("a preparing phase's report", () => {
   const report = (u: unknown) => Publisher.decodePrepareReport(JSON.stringify(u));
 
-  it("is a clean replay's head, or a conflict, exactly", () => {
+  it("is a clean replay's head, a conflict, or why it was rejected, exactly", () => {
     expect(report({ _tag: "Clean", created: A })).toEqual({
       _tag: "Decoded",
       value: { _tag: "Clean", created: A },
     });
     expect(report({ _tag: "Conflict" })).toEqual({ _tag: "Decoded", value: { _tag: "Conflict" } });
+    expect(report({ _tag: "Rejected", reason: "x" })).toEqual({
+      _tag: "Decoded",
+      value: { _tag: "Rejected", reason: "x" },
+    });
     for (const r of [
       { _tag: "Clean", created: "0".repeat(40) },
       { _tag: "Clean" },
       { _tag: "Clean", created: A, extra: 1 },
       { _tag: "Conflict", reason: "x" },
-      { _tag: "Rejected", reason: "x" },
+      { _tag: "Rejected" },
+      { _tag: "Rejected", reason: 1 },
+      { _tag: "Rejected", reason: "x", created: A },
       [],
     ])
       expect(report(r)._tag, JSON.stringify(r)).toBe("Invalid");
@@ -98,7 +104,11 @@ describe("a preparing phase's report", () => {
   });
 
   it("decodes as the encoder writes it", () => {
-    for (const r of [{ _tag: "Clean", created: A }, { _tag: "Conflict" }] as const)
+    for (const r of [
+      { _tag: "Clean", created: A },
+      { _tag: "Conflict" },
+      { _tag: "Rejected", reason: "the PR has no changes left after the rebase" },
+    ] as const)
       expect(Publisher.decodePrepareReport(Publisher.encodeReport(r))).toEqual({
         _tag: "Decoded",
         value: r,

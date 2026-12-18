@@ -420,6 +420,55 @@ describe("the review gate", () => {
     ),
   );
 
+  // A stack's rebase (`getting_ready.rs`): the Rust's `settle_reviews` carried each layer's
+  // approval to its new head unless the layer's agent resolved a conflict. The port gives the gate
+  // nothing from the rebase: it carries a review to a head whose changes, from the layer below,
+  // are those it approved, and a layer whose conflict the agent resolved changes, so it is reviewed.
+  it.effect("a_clean_rebase_keeps_every_layers_approval", () =>
+    run(
+      { diffIds: { "main..r1": "d1", "r1..r2": "d2" } },
+      Effect.gen(function* () {
+        yield* reviewed(1, "h1", "approved", Option.some("d1"));
+        yield* reviewed(2, "h2", "approved", Option.some("d2"));
+        const d = yield* hold(
+          [
+            [1, "r1", 0],
+            [2, "r2", 0],
+          ],
+          { stacked: true },
+        );
+        expect([d.hold, d.started]).toEqual([Option.none(), false]);
+        expect(d.events.map((e) => [e.pr, e.kind])).toEqual([
+          [1, "review-carried"],
+          [2, "review-carried"],
+        ]);
+      }),
+    ),
+  );
+
+  it.effect("only_the_layer_whose_conflict_the_agent_resolved_loses_its_approval", () =>
+    run(
+      { diffIds: { "main..r1": "d1", "r1..r2": "d2-resolved" } },
+      Effect.gen(function* () {
+        yield* reviewed(1, "h1", "approved", Option.some("d1"));
+        yield* reviewed(2, "h2", "approved", Option.some("d2"));
+        const d = yield* hold(
+          [
+            [1, "r1", 0],
+            [2, "r2", 0],
+          ],
+          { stacked: true },
+        );
+        expect(d.hold).toEqual(
+          Option.some({ kind: "layer", number: 2, hold: { kind: "reviewing" } }),
+        );
+        expect(d.events.filter((e) => e.pr === 1).map((e) => e.kind)).toEqual(["review-carried"]);
+        const r2 = Option.getOrThrow(yield* (yield* Store.ReviewStore).latestReview(pr(2)));
+        expect([r2.headSha, r2.status]).toEqual(["r2", "pending"]);
+      }),
+    ),
+  );
+
   // A review left stale by a worker that read GitHub before it caught up runs again.
   it.effect("runsAStaleReviewOfTheHeadAgain", () =>
     run(

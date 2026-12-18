@@ -40,6 +40,7 @@ import {
   settingsOf,
 } from "../../src/request.ts";
 import { RETITLED } from "../../src/result.ts";
+import { memoryStackRecords } from "../../src/stackRun.ts";
 
 const PLACE = { installationId: 1, repoId: 1, publicUrl: "https://mergeloop.test" };
 
@@ -370,6 +371,7 @@ const through = (run: Run) => {
     repo: REPO,
     repoNodeId: Effect.succeed("R_node"),
     lock: memoryJobLock(),
+    stacks: memoryStackRecords(),
     runner,
     github: gh,
     gitData: {
@@ -400,6 +402,10 @@ const through = (run: Run) => {
           return Effect.void;
         }),
       setTitle: () => Effect.void,
+      // A stack's job is the script's here (`scripted`): no layer of one reaches the adapter.
+      updateBranches: () => Effect.die("a stack's job is the script's"),
+      createRef: () => Effect.die("a stack's job is the script's"),
+      deleteRef: () => Effect.die("a stack's job is the script's"),
     },
     hasKey: () => Effect.succeed(true),
     onPlan: () => Effect.succeed(false),

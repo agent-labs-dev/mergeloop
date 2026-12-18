@@ -2,6 +2,7 @@
 // requester's front (`memoryRunners`), as the platform's queue hands each message to the consumer
 // of the requester it names. A job is started through the front, told by its runner, its result
 // read through the front, handed to the requester, and acked: the runner's own record says so.
+
 import { describe, expect, it } from "@effect/vitest";
 import { RepoName } from "@mergeloop/core";
 import type { SandboxJob } from "@mergeloop/queue";
@@ -17,6 +18,7 @@ import type { Delivered, RunnerPort, Taken } from "../src/contract.ts";
 import { memoryJobLock } from "../src/jobLock.ts";
 import { fixRequest, REQUESTER_TAG } from "../src/request.ts";
 import { REVIEW_TAG } from "../src/review.ts";
+import { memoryStackRecords } from "../src/stackRun.ts";
 import { FakeRunner } from "./fakeRunner.ts";
 import { fixJob, PLACE } from "./support.ts";
 
@@ -62,7 +64,15 @@ const adapterOf = (runner: RunnerPort) => {
       commitTree: nothing,
       commit: nothing,
     },
-    gitData: { createCommit: nothing, forceUpdateBranch: nothing, setTitle: nothing },
+    gitData: {
+      createCommit: nothing,
+      forceUpdateBranch: nothing,
+      setTitle: nothing,
+      updateBranches: nothing,
+      createRef: nothing,
+      deleteRef: nothing,
+    },
+    stacks: memoryStackRecords(),
     onPlan: nothing,
     hasKey: nothing,
     job: nothing,

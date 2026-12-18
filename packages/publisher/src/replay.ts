@@ -3,26 +3,58 @@
 // repository's own configuration (`git.ts`).
 //
 // What it replays is what `git rebase <onto>` would (the Rust's job, `Git::rebase`): the PR's
-// commits not already on `onto` by patch id, oldest first (`rev-list --reverse --cherry-pick
-// --right-only --no-merges <onto>...<head>`). Each commit is merged onto the replay so far with
-// its parent as the base (`merge-tree --write-tree --merge-base`), with `onto`'s attributes, as a
-// rebase reads them (`--attr-source`). A commit that becomes empty is dropped, as a rebase drops
-// it; one that was empty to begin with is kept, as a rebase keeps it. Each new commit keeps its
-// author, name, mail and date, and its message; MergeLoop commits it, as the Rust's job does; it is
-// not signed. Clean, the new head; already on `onto`, the PR's head as it is.
+// commits that are not merges, oldest first, less those with content that are patch-equivalent to
+// one on the trunk; a commit empty to begin with is kept, as a rebase keeps it. Each is merged
+// onto the replay so far with its parent as the base (`merge-tree --write-tree --merge-base`), by
+// the trunk's attributes (`--attr-source`). A commit that becomes empty is dropped, as a rebase
+// drops it.
 //
-// Anything it cannot be sure of is a conflict for the JobBox, never "clean": a stack layer; an
-// update that may merge, or must; a merge commit among the PR's; a submodule the PR changes; a
-// `.gitattributes` in `onto` or the head that names a merge driver other than git's own three, or
-// any filter; and any git that fails. Wrong in the clean direction is the one error it must not
-// make.
+// The replay refuses what it has not looked at: anything it cannot be sure of is a conflict for
+// the JobBox, never "clean". It looks with the Publisher's bounded tree walk (`Trees.diff`), whose
+// paths are the bytes git stores, at every commit it replays (`c^..c`) and at what each step wrote
+// (the replay so far to the step's tree, where a rename's destination shows):
+// - a PR's attributes do not hold still: any change to a `.gitattributes`, at any depth, in any of
+//   the PR's commits. With none, the trunk's attributes are the only ones there are, and reading
+//   them from `onto` is right by construction;
+// - a submodule on either side of any step;
+// - a path whose attributes at `onto` name a filter, or a merge driver other than git's own three;
+// - a stack layer; an update that merges, or a branch that holds merges where it may;
+// - a message, or an author's name or mail, that is not UTF-8, or a commit that names its encoding:
+//   what is created from them could not carry them as they are;
+// - more commits than `COMMITS_MAX`, or a walk or a git past its bounds, or past the replay's
+//   deadline; and any git that fails.
+//
+// A PR with nothing left once rebased (no commit beyond the trunk, or every one become empty) is
+// not clean either: moving its branch to the trunk would close it. It is a conflict, with the
+// reason the Rust ends it with (`publish.rs`).
+//
+// The new commits are scaffolding for the next step's merge, and for creation to read: each holds
+// its tree, the commit's message byte for byte and its author's name and mail. Their dates and
+// committer are the replay's own and matter to nothing; they are not signed.
+import { Budget } from "@mergeloop/job";
 import * as Git from "./git.ts";
+import * as Trees from "./trees.ts";
 
-/** Who commits a replay: the Rust's job's committer. */
+/** Who commits the scaffolding: the Rust's job's committer. */
 export const COMMITTER = { name: "MergeLoop", email: "mergeloop@users.noreply.github.com" };
+/**
+ * The most commits a replay takes: under creation's `COMMITS_MAX`, as each step is a git spawned
+ * and a walk, and every one of them must fit the replay's deadline.
+ */
+export const COMMITS_MAX = 1_000;
+/** The replay's whole time, every git and walk in it: well inside the preparing phase's. */
+export const REPLAY_MS = 5 * 60_000;
+/** What its object reads may take, together. */
+export const READ_BYTES = 256 * 1024 * 1024;
+/** Each walk's bounds, as the checks bound theirs. */
+const WALK_ENTRIES = 100_000;
+const WALK_BYTES = 64 * 1024 * 1024;
 
 /** The merge drivers a `.gitattributes` may name: git's own, which run no program. */
 const DRIVERS = new Set(["text", "binary", "union"]);
+const GITLINK = "160000";
+const OID = /^[0-9a-f]{40}([0-9a-f]{24})?$/;
+const utf8 = new TextDecoder("utf-8", { fatal: true });
 
 export interface Replay {
   readonly head: string;
@@ -35,117 +67,200 @@ export type Replayed =
   | { readonly _tag: "Clean"; readonly head: string; readonly replayed: number }
   | { readonly _tag: "Conflict"; readonly why: string };
 
-const conflict = (why: string): Replayed => ({ _tag: "Conflict", why });
+/** Why the replay is not sure: it ends there, a conflict for the JobBox. */
+class Unsure extends Error {}
+const unsure = (why: string): never => {
+  throw new Unsure(why);
+};
+
+/** The replay's bounds: its commits, and its whole time. */
+export interface Bounds {
+  readonly commits: number;
+  readonly ms: number;
+}
 
 /** The replay of `r` in `repo`, which holds both its commits. */
-export const replay = async (repo: Git.Repo, r: Replay): Promise<Replayed> => {
+export const replay = async (
+  repo: Git.Repo,
+  r: Replay,
+  bounds: Bounds = { commits: COMMITS_MAX, ms: REPLAY_MS },
+): Promise<Replayed> => {
+  const budget = Budget.of("the replay", { ms: bounds.ms, bytes: READ_BYTES, entries: 1e9 });
+  const objects = new Trees.Objects(repo);
   try {
-    return await attempt(repo, r);
+    return await attempt(repo, objects, budget, r, bounds.commits);
   } catch (e) {
-    return conflict(`git failed: ${e instanceof Error ? e.message.slice(0, 500) : String(e)}`);
+    if (e instanceof Unsure) return { _tag: "Conflict", why: e.message };
+    const why = e instanceof Error ? e.message.slice(0, 500) : String(e);
+    return { _tag: "Conflict", why: `not sure: ${why}` };
+  } finally {
+    await objects.close();
   }
 };
 
-const ancestor = async (repo: Git.Repo, a: string, b: string) =>
-  (await Git.run(repo, ["merge-base", "--is-ancestor", a, b], { exitIsAnswer: true })).code === 0;
-
-const lines = (t: string) => (t === "" ? [] : t.split("\n"));
-
-const attempt = async (repo: Git.Repo, r: Replay): Promise<Replayed> => {
-  if (r.upstream !== null) return conflict("a stack layer");
-  if (r.update === "merge") return conflict("an update that merges");
-  const base = await Git.text(repo, ["merge-base", r.onto, r.head]);
-  if (await ancestor(repo, r.onto, r.head)) {
-    // Already on `onto`: a rebase leaves it as it is, merges and all.
-    return { _tag: "Clean", head: r.head, replayed: 0 };
-  }
-  if ((await Git.text(repo, ["rev-list", "--merges", "-n1", `${base}..${r.head}`])) !== "")
-    return conflict(r.update === "either" ? "an update that may merge" : "a merge commit");
-  const changed = lines(
-    await Git.text(repo, ["diff-tree", "-r", "--raw", "--no-renames", base, r.head]),
-  ).map((l) => /^:(\d{6}) (\d{6}) \S+ \S+ \S+\t(.*)$/.exec(l));
-  if (changed.some((m) => m === null || m[1] === "160000" || m[2] === "160000"))
-    return conflict("a submodule");
-  const paths = changed.map((m) => m?.[3] ?? "");
-  for (const at of [r.onto, r.head]) {
-    const why = await attributes(repo, at, paths);
-    if (why !== undefined) return conflict(why);
-  }
-  const commits = lines(
-    await Git.text(repo, [
-      "rev-list",
-      "--reverse",
-      "--cherry-pick",
-      "--right-only",
-      "--no-merges",
-      `${r.onto}...${r.head}`,
-    ]),
+const attempt = async (
+  repo: Git.Repo,
+  objects: Trees.Objects,
+  budget: Budget.Budget,
+  r: Replay,
+  most: number,
+): Promise<Replayed> => {
+  if (!OID.test(r.head) || !OID.test(r.onto)) unsure("not an object id");
+  if (r.upstream !== null) unsure("a stack layer");
+  if (r.update === "merge") unsure("an update that merges");
+  /** A git of the replay's: within what is left of its time. */
+  const git = (args: ReadonlyArray<string>, call: Git.Call = {}) =>
+    Git.run(repo, args, { ...call, ms: Math.max(1, Budget.msLeft(budget)) });
+  const text = async (args: ReadonlyArray<string>) =>
+    (await git(args)).stdout.toString("utf8").trim();
+  const lines = async (args: ReadonlyArray<string>) => {
+    const t = await text(args);
+    return t === "" ? [] : t.split("\n");
+  };
+  const base = await text(["merge-base", r.onto, r.head]);
+  if ((await lines(["rev-list", "--merges", "-n1", `${base}..${r.head}`])).length > 0)
+    unsure(r.update === "either" ? "an update that may merge" : "a merge commit");
+  // Already on `onto`: a rebase leaves it as it is.
+  if (base === r.onto && r.head !== r.onto) return { _tag: "Clean", head: r.head, replayed: 0 };
+  const range = `${r.onto}...${r.head}`;
+  const all = await lines(["rev-list", "--reverse", "--right-only", "--no-merges", range]);
+  if (all.length > most) unsure(`more than ${most} commits`);
+  const kept = new Set(
+    await lines(["rev-list", "--right-only", "--cherry-pick", "--no-merges", range]),
   );
+  const commits: Array<{ oid: string; parent: string; empty: boolean }> = [];
+  for (const c of all) {
+    const o = await commitOf(objects, budget, c);
+    const empty = o.tree === (await commitOf(objects, budget, o.parent)).tree;
+    // Patch-equivalent to the trunk's: dropped; but one empty to begin with is kept.
+    if (kept.has(c) || empty) commits.push({ oid: c, parent: o.parent, empty });
+  }
+  /** Every path `to` changes of `from`, looked at: no submodule, attributes holding still. */
+  const look = async (from: string, to: string) => {
+    const paths: Array<string> = [];
+    await walk(objects, budget, from, to, (ch) => {
+      if (ch.from === GITLINK || ch.to === GITLINK) unsure(`a submodule at ${ch.path}`);
+      if (ch.path === ".gitattributes" || ch.path.endsWith("/.gitattributes"))
+        unsure(`the PR changes ${ch.path}`);
+      paths.push(ch.path);
+    });
+    await attributes(git, r.onto, paths);
+  };
   let current = r.onto;
   let replayed = 0;
   for (const c of commits) {
-    const merged = await Git.run(
-      repo,
+    await look(c.parent, c.oid);
+    const merged = await git(
       [
         `--attr-source=${r.onto}`,
         "merge-tree",
         "--write-tree",
         "--no-messages",
-        `--merge-base=${c}^`,
+        `--merge-base=${c.parent}`,
         current,
-        c,
+        c.oid,
       ],
       { exitIsAnswer: true },
     );
-    if (merged.code === 1) return conflict(`${c} conflicts`);
-    if (merged.code !== 0) return conflict(`git merge-tree ended ${merged.code}`);
-    const tree = merged.stdout.toString("utf8").split("\n")[0] ?? "";
-    const was = await Git.text(repo, ["rev-parse", `${current}^{tree}`]);
-    const empty =
-      (await Git.text(repo, ["rev-parse", `${c}^{tree}`])) ===
-      (await Git.text(repo, ["rev-parse", `${c}^^{tree}`]));
+    if (merged.code === 1) unsure(`${c.oid} conflicts`);
+    if (merged.code !== 0) unsure(`git merge-tree ended ${merged.code}`);
+    const tree = merged.stdout.toString("utf8");
+    if (!/^[0-9a-f]{40}([0-9a-f]{24})?\n$/.test(tree)) unsure("git merge-tree's answer is no tree");
+    const was = (await commitOf(objects, budget, current)).tree;
+    // What the step wrote, where a rename's destination shows.
+    await look(was, tree.trim());
     // Become empty: dropped. Empty to begin with: kept, as a rebase keeps it.
-    if (tree === was && !empty) continue;
-    current = await commit(repo, c, tree, current);
+    if (tree.trim() === was && !c.empty) continue;
+    current = await scaffold(objects, budget, git, c.oid, tree.trim(), current);
     replayed++;
   }
+  if (replayed === 0) unsure("the PR has no changes left after the rebase");
   return { _tag: "Clean", head: current, replayed };
 };
 
-/** `c` again, as `tree` on `parent`: its author and message, MergeLoop's commit. */
-const commit = async (repo: Git.Repo, c: string, tree: string, parent: string) => {
-  const [name = "", email = "", date = ""] = (
-    await Git.text(repo, ["show", "-s", "--format=%an%x00%ae%x00%aD", c])
-  ).split("\0");
-  const message = (await Git.run(repo, ["show", "-s", "--format=%B", c])).stdout;
-  return Git.text(repo, ["commit-tree", tree, "-p", parent, "-F", "-"], {
-    input: message,
-    identity: { author: { name, email, date }, committer: COMMITTER },
-  });
+/** A commit's tree, first parent, and its raw headers and message. */
+const commitOf = async (objects: Trees.Objects, budget: Budget.Budget, rev: string) => {
+  const o = await objects.read(rev, budget);
+  if (o.type !== "commit") unsure(`${rev} is no commit`);
+  const end = o.data.indexOf("\n\n");
+  const head = (end < 0 ? o.data : o.data.subarray(0, end)).toString("latin1");
+  const tree = /^tree ([0-9a-f]+)$/m.exec(head)?.[1] ?? unsure(`${rev} has no tree`);
+  const parent = /^parent ([0-9a-f]+)$/m.exec(head)?.[1] ?? "";
+  return { tree, parent, data: o.data, end };
 };
 
-/**
- * Why `at`'s attributes make the replay of `paths` unsure: a merge driver not git's own, or a
- * filter, on any of them, as `at`'s `.gitattributes` say.
- */
+/** `c` again, as `tree` on `parent`: its message byte for byte, its author's name and mail. */
+const scaffold = async (
+  objects: Trees.Objects,
+  budget: Budget.Budget,
+  git: (args: ReadonlyArray<string>, call?: Git.Call) => Promise<{ stdout: Buffer }>,
+  c: string,
+  tree: string,
+  parent: string,
+) => {
+  const o = await commitOf(objects, budget, c);
+  const headers = o.data.subarray(0, o.end < 0 ? o.data.length : o.end);
+  const message = o.end < 0 ? Buffer.alloc(0) : o.data.subarray(o.end + 2);
+  if (/^encoding /m.test(headers.toString("latin1"))) unsure(`${c} names its encoding`);
+  const author = /^author (.*) <(.*)> \d+ [+-]\d{4}$/m.exec(headers.toString("latin1"));
+  if (author === null) unsure(`${c} has no author git would print`);
+  const text = (bytes: Buffer, what: string) => {
+    try {
+      return utf8.decode(bytes);
+    } catch {
+      return unsure(`${c} has ${what} that is not UTF-8`);
+    }
+  };
+  text(message, "a message");
+  const name = text(Buffer.from(author?.[1] ?? "", "latin1"), "an author");
+  const email = text(Buffer.from(author?.[2] ?? "", "latin1"), "an author");
+  const out = await git(["commit-tree", tree, "-p", parent], {
+    input: message,
+    identity: { author: { name, email, date: "@0 +0000" }, committer: COMMITTER },
+  });
+  return out.stdout.toString("utf8").trim();
+};
+
+/** Hands each change `to` makes of `from` to `each`, within one walk's bounds and the replay's time. */
+const walk = async (
+  objects: Trees.Objects,
+  budget: Budget.Budget,
+  from: string,
+  to: string,
+  each: (c: Trees.Change) => void,
+) => {
+  const bounds = {
+    entries: WALK_ENTRIES,
+    bytes: WALK_BYTES,
+    ms: Math.max(1, Budget.msLeft(budget)),
+  };
+  try {
+    await Trees.diff(objects, from, to, Budget.of(`the walk from ${from} to ${to}`, bounds), each);
+  } catch (e) {
+    if (e instanceof Unsure) throw e;
+    unsure(`the walk from ${from} to ${to}: ${e instanceof Error ? e.message : String(e)}`);
+  }
+};
+
+/** Refuses `paths` if the trunk's attributes give any a filter, or a merge driver not git's own. */
 const attributes = async (
-  repo: Git.Repo,
-  at: string,
+  git: (args: ReadonlyArray<string>, call?: Git.Call) => Promise<{ stdout: Buffer }>,
+  onto: string,
   paths: ReadonlyArray<string>,
-): Promise<string | undefined> => {
-  if (paths.length === 0) return undefined;
+) => {
+  if (paths.length === 0) return;
   const out = (
-    await Git.run(repo, [`--attr-source=${at}`, "check-attr", "-z", "--stdin", "merge", "filter"], {
-      input: `${paths.join("\0")}\0`,
+    await git([`--attr-source=${onto}`, "check-attr", "-z", "--stdin", "merge", "filter"], {
+      input: Buffer.from(`${paths.join("\0")}\0`, "utf8"),
+      bytes: WALK_BYTES,
     })
-  ).stdout.toString("utf8");
-  const fields = out.split("\0");
+  ).stdout;
+  const fields = utf8.decode(out).split("\0");
   for (let i = 0; i + 2 < fields.length; i += 3) {
     const [path, attr, value] = [fields[i], fields[i + 1], fields[i + 2] ?? ""];
     const plain = value === "unspecified" || value === "unset";
-    if (attr === "filter" && !plain) return `${path} has a filter`;
+    if (attr === "filter" && !plain) unsure(`${path} has a filter`);
     if (attr === "merge" && !plain && value !== "set" && !DRIVERS.has(value))
-      return `${path} names the merge driver ${value}`;
+      unsure(`${path} names the merge driver ${value}`);
   }
-  return undefined;
 };

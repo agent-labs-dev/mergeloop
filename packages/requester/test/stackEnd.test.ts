@@ -163,7 +163,9 @@ describe("crates/mergepatrol/src/queue.rs rebase_and_publish: a stack's branches
         expect([w.updates, branch(w, 3)]).toEqual([[], H3]);
         expect(w.finished).toEqual([[ID, { kind: "event", event: { kind: "HeadMoved" } }]]);
         // The layer pushed to is named on its PR.
-        expect(w.recorded).toContain(`${ID}:head-moved`);
+        expect(w.told).toContain(
+          `#${pushed} head-moved: #${pushed} was pushed to while its stack was rebased`,
+        );
         expect(w.restacks()).toEqual([]);
       }),
     );

@@ -16,6 +16,9 @@ export const REFUSED = {
 
 export const notYet = () => new SandboxNotYet({ reason: REFUSED.Accepting });
 
+/** The runner refused the request itself, for good: asked again, it refuses it again. */
+export class RequestRefused extends SandboxError {}
+
 /**
  * Starts `request` through the front: taken, or attached to (`IdReused`: a replayed start another
  * reached first, the job this one's); still being taken, "not yet"; refused for now, transient.
@@ -23,7 +26,9 @@ export const notYet = () => new SandboxNotYet({ reason: REFUSED.Accepting });
 export const ask = (runner: RunnerPort, request: Front.Asked) =>
   Effect.flatMap(
     Effect.catchTag(runner.start(request), "InvalidRequest", (e) =>
-      Effect.fail(new SandboxError({ reason: `the job runner refused the request: ${e.reason}` })),
+      Effect.fail(
+        new RequestRefused({ reason: `the job runner refused the request: ${e.reason}` }),
+      ),
     ),
     (reply) => {
       switch (reply._tag) {

@@ -22,8 +22,8 @@ import { Front } from "@mergeloop/sandbox";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-import { digestOf, type History, type QueueJob } from "./adapter.ts";
-import { ask, mayMergeOf } from "./ask.ts";
+import { digestOf, type History, JOB_WAIT_MS, type QueueJob } from "./adapter.ts";
+import { ask, mayMergeOf, RequestRefused } from "./ask.ts";
 import { dropped } from "./consumer.ts";
 import { type Delivered, ownedBy, type RunnerPort, type Taken, type Who } from "./contract.ts";
 import {
@@ -36,8 +36,10 @@ import {
   REQUESTER_TAG,
   requesterIdOf,
 } from "./request.ts";
-import { layerRebaseRequest, mayMergeAt, nextLayer, restackRef } from "./stack.ts";
+import { nextOf } from "./result.ts";
+import { type LayerAt, layerRebaseRequest, mayMergeAt, nextLayer, restackRef } from "./stack.ts";
 import {
+  again,
   asked,
   asking,
   begun,
@@ -45,6 +47,7 @@ import {
   finished,
   gone,
   halted,
+  type InFlight,
   isAwaited,
   kept,
   LAYER_VARIANT,
@@ -117,7 +120,10 @@ export interface StackDeps {
     outcome: StackOutcome,
     job: SandboxJob,
   ) => Effect.Effect<void, unknown>;
-  /** The queue's `jobExtended`: the run may take `ms` more. When to ask is the next step's rule. */
+  /**
+   * The queue's `jobExtended`: the run may take `ms` more from now. Asked before each layer is
+   * asked of the runner, a merge's retry too, for the runner's whole allowance for a job.
+   */
   readonly extended: (id: string, ms: number) => Effect.Effect<void, unknown>;
 }
 
@@ -209,17 +215,35 @@ export const make = (deps: StackDeps) => {
             if (at === undefined || at.index !== f.index)
               return yield* Effect.die(new StackDefect("the record asks another layer"));
             const mayMerge = mayMergeAt(r.mayMerge, r.progress);
-            yield* ask(runner, layerRebaseRequest(place, job, at, f.variant, mayMerge, f.onPlan));
+            const request = layerRebaseRequest(place, job, at, f.variant, mayMerge, f.onPlan);
+            // Refused for now, or not yet taken: the step fails, and the next asks again.
+            const refused = yield* ask(runner, request).pipe(
+              Effect.as(null),
+              Effect.catchIf(
+                (e) => e instanceof RequestRefused,
+                (e) => Effect.succeed(e.reason),
+              ),
+            );
+            // Refused for good: asked again, it is refused again. The run ends, saying why.
+            if (refused !== null) {
+              yield* write(id, r, stopped(r, f.layer, refused));
+              continue;
+            }
             const now = yield* runner.status(jobOf(id, f));
             // The runner holds another request under the layer's name, ours from an earlier
             // asking: it is stopped, and the run ends, saying why.
-            yield* write(
-              id,
-              r,
-              now !== undefined && now.digest !== f.digest
-                ? stopped(r, f.layer, "the job runner holds another request under the layer's name")
-                : asked(r),
-            );
+            if (now !== undefined && now.digest !== f.digest) {
+              yield* write(
+                id,
+                r,
+                stopped(r, f.layer, "the job runner holds another request under the layer's name"),
+              );
+              continue;
+            }
+            // Started: the queue waits on the layer in flight, however many came before it. An
+            // ask that failed moves no deadline; a step that dies here asks again and attaches.
+            yield* deps.extended(id, JOB_WAIT_MS);
+            yield* write(id, r, asked(r));
             continue;
           }
           case "next": {
@@ -363,6 +387,28 @@ export const make = (deps: StackDeps) => {
               merged: commit.success.parents.length > 1,
               resolved: events.some((e) => e.kind === RESOLVED),
             };
+          }
+          // A replay that may merge ran out of time: the same layer is asked again as a merge of
+          // its base, as one PR's rebase is (`nextOf`).
+          const retry = created === null ? nextOf(d, named.variant, spec.trunk) : undefined;
+          if (retry?.kind === "again") {
+            const at = nextLayer(spec, r.heads, r.progress, r.trunkSha) as LayerAt;
+            const f = r.inFlight as InFlight;
+            const mayMerge = mayMergeAt(r.mayMerge, r.progress);
+            const request = layerRebaseRequest(place, spec, at, retry.variant, mayMerge, f.onPlan);
+            const digest = yield* digestOf({ ...request, requesterTag: REQUESTER_TAG });
+            yield* deps.history.record(
+              layer,
+              [{ kind: "merging-base", message: retry.why }],
+              `${d.who.requesterId}:again`,
+            );
+            yield* write(
+              id,
+              r,
+              again(r, d, layer, named.variant, { variant: retry.variant, digest }),
+            );
+            yield* settle(id, spec);
+            return "ack" as const;
           }
           yield* write(id, r, taken(r, d, layer, named.variant, created, restackRef(id, layer)));
           yield* settle(id, spec);

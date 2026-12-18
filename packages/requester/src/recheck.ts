@@ -1,6 +1,6 @@
 // The Rust's `push_recheck`: a new commit of a head's tree on it, its branch moved there, for the
-// checks to run again. A PR's re-check (`adapter.ts`) and a stack layer's (`stackRun.ts`) both
-// push it this way.
+// checks to run again: one PR's re-check (`adapter.ts`). A stack layer's re-check only creates its
+// commit, which moves with every layer (`stackRun.ts`).
 import { type RepoName, Trailers } from "@mergeloop/core";
 import { type GitData, type GitHub, isBudgetExceeded } from "@mergeloop/github";
 import * as Effect from "effect/Effect";

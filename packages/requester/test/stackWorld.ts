@@ -6,6 +6,7 @@
 import { type Metered, RepoName } from "@mergeloop/core";
 import {
   type BranchMove,
+  GitHubBudgetExceeded,
   GitHubFailed,
   GitHubNotFound,
   GitHubRateLimited,
@@ -64,7 +65,7 @@ export interface Options {
 }
 
 /** How GitHub answers the branches' update: refused while unmoved, or moved and its answer lost. */
-export type UpdateFault = "refused" | "lost" | "limited";
+export type UpdateFault = "refused" | "lost" | "limited" | "budget";
 
 export const world = (o: Options = {}) => {
   const runner = new FakeRunner();
@@ -174,6 +175,7 @@ export const world = (o: Options = {}) => {
             if (fault === "refused") return failed;
             if (fault === "limited")
               return Effect.fail(new GitHubRateLimited({ until: DateTime.makeUnsafe(0) }));
+            if (fault === "budget") return Effect.fail(new GitHubBudgetExceeded(1));
             if (moves.some((m) => refs.get(`refs/heads/${m.branch}`) !== m.before)) return failed;
             for (const m of moves) refs.set(`refs/heads/${m.branch}`, m.after);
             updates.push(moves);

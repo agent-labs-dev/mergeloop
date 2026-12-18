@@ -6,7 +6,7 @@ import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import { requesterIdOf } from "../src/request.ts";
 import { restackRef } from "../src/stack.ts";
-import { failedOf, movesOf, rebasedOf } from "../src/stackEnd.ts";
+import { afterRefused, failedOf, movesOf, rebasedOf } from "../src/stackEnd.ts";
 import type { StackOutcome } from "../src/stackMachine.ts";
 
 type Failed = Extract<StackOutcome, { readonly kind: "failed" }>;
@@ -111,6 +111,22 @@ describe("crates/mergepatrol/src/queue.rs rebase_and_publish: a stack's branches
       expect(at("update branches")).toBeGreaterThan(-1);
       expect(w.log.findIndex((l) => l.startsWith("delete"))).toBeGreaterThan(at(`finished ${ID}`));
       expect([w.finished, w.restacks()]).toEqual([[[ID, rebased(C3)]], []]);
+    }),
+  );
+
+  it.effect("an update that spends the call's budget is told nothing, every ref kept", () =>
+    Effect.gen(function* () {
+      const w = world();
+      yield* w.run.begin(stack());
+      yield* w.deliver(1, out(C1));
+      yield* w.deliver(2, out(C2));
+      w.faults.push("budget");
+      yield* Effect.exit(w.deliver(3, out(C3)));
+      expect([w.finished, w.restacks().length, w.records.get(ID)?.phase]).toEqual([
+        [],
+        3,
+        "ending",
+      ]);
     }),
   );
 
@@ -250,6 +266,12 @@ describe("crates/mergepatrol/src/queue.rs rebase_and_publish: a stack's ending, 
       [H2, C2, true],
       [H3, C3, false],
     ]);
+  });
+
+  it("a refused update after a fix, no branch moved by anyone, is not done: nothing moved", () => {
+    const o = { ...created([0, 1], [0]), fixed: { index: 0, sha: C1 } };
+    expect(afterRefused(o, [H1, H2, H3])).toEqual({ kind: "unmoved" });
+    expect(afterRefused(o, [C1, C2, C3])).toEqual({ kind: "done" });
   });
 
   it("a restack's failure after a fix is RestackFailed, naming its layer, nothing moved", () => {

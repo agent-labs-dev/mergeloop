@@ -25,7 +25,7 @@
 // keeps it and a layer whose agent resolved a conflict is reviewed again. The outcome keeps which
 // layers moved and which were resolved, for the record.
 import type { Job as Events, RepoName } from "@mergeloop/core";
-import type { BranchMove, GitData, GitHub } from "@mergeloop/github";
+import { type BranchMove, type GitData, type GitHub, isBudgetExceeded } from "@mergeloop/github";
 import type { JobResult, SandboxJob } from "@mergeloop/queue";
 import * as Effect from "effect/Effect";
 import type { History } from "./queueJob.ts";
@@ -144,8 +144,10 @@ export const ending =
         deps.git.updateBranches(yield* deps.repoNodeId, movesOf(job, outcome)),
       );
       if (moved._tag === "Success") return yield* deps.finished(id, rebasedOf(outcome));
-      // Rate limited: told nothing, the telling stays owed for the run's next step.
-      if (moved.failure._tag === "GitHubRateLimited") return yield* Effect.fail(moved.failure);
+      // Rate limited, or the call's own budget spent: no answer about the branches. Told nothing,
+      // the telling stays owed for the run's next step.
+      if (moved.failure._tag === "GitHubRateLimited" || isBudgetExceeded(moved.failure))
+        return yield* Effect.fail(moved.failure);
       const read = yield* Effect.forEach(job.layers, (l) =>
         deps.github.branchSha(deps.repo, l.headRefName),
       ).pipe(

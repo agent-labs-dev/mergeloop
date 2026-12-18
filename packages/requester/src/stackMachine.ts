@@ -55,7 +55,7 @@ export interface OwedRef {
 /**
  * What the run is for: the stack's rebase (`beforeFix`: of the whole stack, as a fix of its
  * bottom behind the trunk is), or a fix or a re-check of layer `index`, then the layers above it
- * restacked onto what it published.
+ * restacked onto what it created.
  */
 export type StackTask =
   | { readonly kind: "rebase"; readonly beforeFix: boolean }
@@ -63,7 +63,7 @@ export type StackTask =
 
 export const REBASE: StackTask = { kind: "rebase", beforeFix: false };
 
-/** The commit a fix or a re-check published on layer `index`'s branch. */
+/** The commit a fix or a re-check created on layer `index`, held at its restack ref. */
 export interface Fixed {
   readonly index: number;
   readonly sha: string;
@@ -79,7 +79,7 @@ export type StackOutcome =
       readonly progress: StackProgress;
       /** The layers whose agent resolved a conflict: the Rust's `resolved`, for the approvals. */
       readonly resolved: ReadonlyArray<number>;
-      /** A fix's or a re-check's commit, its branch already at it: none for a rebase. */
+      /** A fix's or a re-check's commit, which its layer's branch moves to: none for a rebase. */
       readonly fixed: Fixed | null;
     }
   | {
@@ -101,7 +101,7 @@ export interface StackRecord {
   /** Each write's own: under the run's lock, a write from another version is a defect. */
   readonly version: number;
   readonly task: StackTask;
-  /** What the fix or the re-check published, once it did: the layers above go onto it. */
+  /** What the fix or the re-check created, once it did: the layers above go onto it. */
   readonly fixed: Fixed | null;
   /** The layers' PRs, bottom to top; their heads and the trunk's as the run found them. */
   readonly layers: ReadonlyArray<number>;

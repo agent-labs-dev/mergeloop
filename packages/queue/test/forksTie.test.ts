@@ -468,6 +468,36 @@ describe("no fork PR loops past a bound without counting as failing", () => {
     );
   });
 
+  // A fork's rerun reads no head of its own before it asks: its pull ref may lag, and a lag is no
+  // push. The ask is on the head the lane judged.
+  it.effect("aForksRerunReadsNoHeadBeforeItsAsk", () => {
+    const run = webhooks(
+      Run.new(
+        new Fake((s) => {
+          fork(s);
+          s.actions = true;
+          s.behind.push("pr-1-v0");
+          s.checksOn.set("pr-1-v0", new Map([["ci", "Failed"]]));
+          s.checksOn.set("pr-1-r1", new Map([["ci", "Failed"]]));
+        }),
+      ),
+    );
+    const calls: Array<string> = [];
+    run.onCall = (_, name) => Effect.sync(() => void calls.push(name));
+    return against(
+      run,
+      Effect.gen(function* () {
+        yield* run.labeled(1, "pr-1-v0");
+        yield* run.tryTick();
+        expect(run.gh.state.reran).toEqual(["pr-1-r1"]);
+        const asked = calls.indexOf("failedJobs");
+        expect(asked).toBeGreaterThan(0);
+        // The step's own read of the PR and its pull ref, and no second read of its head.
+        expect(calls.slice(asked - 2, asked)).toEqual(["pullRequest", "pullHead"]);
+      }),
+    );
+  });
+
   const behindForkAndAnother = () =>
     webhooks(
       Run.new(

@@ -4,16 +4,17 @@
 // this port adds: the run and head the rule judged are the ones the call names, and a rerun asks
 // nothing of the runner.
 import { describe, expect } from "@effect/vitest";
-import { Job } from "@mergeloop/core";
+import { Job, Lane } from "@mergeloop/core";
 import { Loop } from "@mergeloop/queue";
-import { RepoStore } from "@mergeloop/store";
+import { QueueStore, RepoStore } from "@mergeloop/store";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Result from "effect/Result";
+import { TestClock } from "effect/testing";
 import { test } from "../../support/conformance.ts";
 import { FAILED, Fake, type State, TRIGGER } from "../../support/FakeGitHub.ts";
-import { Run } from "../../support/Run.ts";
+import { Run, seed } from "../../support/Run.ts";
 
 /** Rust's `failing_job`: `ci` fails on every commit, as a GitHub Actions job that may run again. */
 const failingJob = (s: State) => {
@@ -648,6 +649,74 @@ describe("a failed job run again in the lane, beyond the Rust's tests", () => {
       }),
   );
 
+  // Still settling a day on, the layer keeps its note: the prune that runs before the settle in a
+  // step keeps a settling layer's, as its merge comment is still to come.
+  test(
+    "aStacksLayerSettlingPastADayKeepsItsNoteForItsMergeComment",
+    () =>
+      Run.onTheLane(
+        new Fake((s) => {
+          s.addStack(10 as never, [1, 2] as never, [1, 2] as never);
+          s.required = ["ci"];
+          s.actions = true;
+          s.flaky = true;
+          s.checks.set("ci", "Passed");
+          s.checksOn.set("pr-1-r1", new Map([["ci", "Failed"]]));
+        }),
+      ),
+    (run) =>
+      Effect.gen(function* () {
+        // The read of whether the lower layer merged fails, until a day on.
+        let failing = true;
+        run.onCall = (_, name, args) =>
+          Effect.sync(() => {
+            if (failing && name === "mergeState" && args[1] === 1)
+              run.gh.state.failNext.push("mergeState");
+          });
+        yield* run.tick();
+        expect(run.commentsOn(1).at(-1)).not.toContain("likely flaky");
+        yield* TestClock.adjust(Duration.toMillis(Loop.KEEP_FOR));
+        failing = false;
+        yield* run.tick();
+        expect(run.merged()).toEqual([1, 2]);
+        expect(run.commentsOn(1).at(-1)).toContain("likely flaky");
+      }),
+  );
+
+  // A stack's layer whose own label is off, its stack still queued, keeps its refusal a day on:
+  // kept by every layer of a unit read, not by the labelled PRs alone.
+  test(
+    "aRefusalOfAStacksLayerIsKeptWhileItsStackIsQueuedPastADay",
+    () =>
+      Run.onTheLane(
+        new Fake((s) => {
+          s.addStack(10 as never, [1, 2] as never, [1, 2] as never);
+          s.required = ["ci"];
+          s.actions = true;
+          s.checks.set("ci", "Passed");
+          s.checksOn.set("pr-1-r1", new Map([["ci", "Failed"]]));
+          s.rerunRefused = Option.some("the App needs `actions: write`");
+        }),
+      ),
+    (run) =>
+      Effect.gen(function* () {
+        // A review asked for as the fix runs: the stack is held, still queued.
+        run.onCall = (_, name) =>
+          Effect.sync(() => {
+            if (name === "rerunFailedJobs")
+              run.gh.state.pr(2).reviewDecision = Option.some("REVIEW_REQUIRED");
+          });
+        yield* run.tick();
+        expect((yield* run.kinds(2)).at(-1)).toBe("held");
+        run.gh.state.pr(1).labels = [];
+        yield* TestClock.adjust(2 * Duration.toMillis(Loop.KEEP_FOR));
+        yield* run.tick();
+        expect((yield* run.flakes()).filter((f) => f.kind === "refused").map((f) => f.pr)).toEqual([
+          1,
+        ]);
+      }),
+  );
+
   // A PR that leaves the queue, here while held, takes its note with it: queued again, it merges
   // with none of it.
   test(
@@ -714,6 +783,83 @@ describe("a failed job run again in the lane, beyond the Rust's tests", () => {
         run.gh.state.pr(1).state = "OPEN";
         yield* run.tick();
         expect(yield* run.kinds(1)).not.toContain("merged");
+        expect(yield* run.flakes()).toEqual([]);
+      }),
+  );
+
+  // A stack's layer GitHub says at once did not merge, as its top merges, is let go: its note too.
+  test(
+    "aStacksLayerFoundNotMergedAsItsTopMergesForgetsItsNote",
+    () =>
+      Run.onTheLane(
+        new Fake((s) => {
+          s.addStack(10 as never, [1, 2] as never, [1, 2] as never);
+          s.required = ["ci"];
+          s.actions = true;
+          s.flaky = true;
+          s.checks.set("ci", "Passed");
+          s.checksOn.set("pr-1-r1", new Map([["ci", "Failed"]]));
+        }),
+      ),
+    (run) =>
+      Effect.gen(function* () {
+        // As its merge is read, the lower layer shows as not merged.
+        run.onCall = (_, name, args) =>
+          Effect.sync(() => {
+            if (name === "mergeState" && args[1] === 1) {
+              run.gh.state.merged = run.gh.state.merged.filter((n) => n !== 1);
+              run.gh.state.mergeCommits.delete(1 as never);
+              run.gh.state.pr(1).state = "OPEN";
+            }
+          });
+        yield* run.tick();
+        expect(run.merged()).toContain(2);
+        expect(yield* run.kinds(1)).not.toContain("merged");
+        expect(yield* run.flakes()).toEqual([]);
+      }),
+  );
+
+  // A stack retired as one layer's enqueue ended elsewhere: every layer leaves, its notes too.
+  test(
+    "aStackRetiredAsOneLayersEnqueueEndedForgetsEveryLayersNotes",
+    () =>
+      Run.onTheLane(
+        new Fake((s) => {
+          s.addStack(10 as never, [1, 2] as never, [1, 2] as never);
+          s.required = ["ci"];
+          s.actions = true;
+          s.rerunPending = true;
+          s.checks.set("ci", "Passed");
+          s.checksOn.set("pr-2-r1", new Map([["ci", "Failed"]]));
+        }),
+      ),
+    (run) =>
+      Effect.gen(function* () {
+        // Up to the jobs run again, their notes written for both layers.
+        yield* run.webhook();
+        yield* run.alarms(Effect.map(run.flakes(), (rows) => rows.length >= 2));
+        // Another step ends the lower layer's enqueue alone, as an ejection of it elsewhere does;
+        // the stack is unlabeled meanwhile, so no sync queues it again.
+        run.gh.state.pr(1).labels = [];
+        run.gh.state.pr(2).labels = [];
+        const now = yield* Effect.clockWith((c) => c.currentTimeMillis);
+        yield* seed(
+          Effect.flatMap(RepoStore, (store) =>
+            store.recordExit(
+              "main",
+              1 as never,
+              "dequeued",
+              "",
+              Option.none(),
+              Lane.emptyPrSummary,
+              now,
+            ),
+          ),
+        );
+        yield* run.tick();
+        // Retired, as the ending said it all: its notes go with every layer, the other's too.
+        expect(yield* run.kinds(2)).not.toContain("cancelled");
+        expect(Option.isNone(yield* Effect.flatMap(QueueStore, (q) => q.run("main")))).toBe(true);
         expect(yield* run.flakes()).toEqual([]);
       }),
   );
@@ -789,6 +935,191 @@ describe("a failed job run again in the lane, beyond the Rust's tests", () => {
         expect((yield* run.kinds(1)).filter((k) => k === "enqueued")).toHaveLength(2);
         expect(run.labels(1)).toContain(FAILED);
         expect(run.gh.log.filter(([name]) => name === "rerunFailedJobs")).toHaveLength(1);
+      }),
+  );
+});
+
+describe("the rerun's GitHub calls, each answer and failure", () => {
+  /** PR 1's failed `ci` judged on its rebased head, `then` done at the rerun's own branch read. */
+  const atTheBranchRead = (run: Run, then: () => void) => {
+    let judged = false;
+    let done = false;
+    run.onCall = (_, name, args) =>
+      Effect.sync(() => {
+        if (name === "failedJobs") done = true;
+        if (name === "checks" && args[1] === "pr-1-r1") judged = true;
+        if (judged && !done && name === "branchSha") {
+          done = true;
+          then();
+        }
+      });
+  };
+
+  // An answer that leaves in doubt whether a first ask started anything is a refusal at once: no
+  // rerun of this lane's is going, so nothing waits on one.
+  test(
+    "anInDoubtAnswerToAFirstAskIsARefusalAtOnce",
+    () =>
+      Run.onTheLane(
+        new Fake((s) => {
+          failingJob(s);
+          s.rerunInDoubt = Option.some("422 The workflow run cannot be rerun");
+        }),
+      ),
+    (run) =>
+      Effect.gen(function* () {
+        yield* run.tick();
+        expect(yield* run.messages(1, "rerun-failed")).toEqual([
+          "422 The workflow run cannot be rerun",
+        ]);
+        expect((yield* eventAt("rerun-failed")) - (yield* eventAt("rerunning"))).toBe(0);
+        expect(run.rebase.fixes).toEqual([["ci"]]);
+      }),
+  );
+
+  // GitHub's limit on the read of what failed stops the step: no rerun is asked under it.
+  test(
+    "aRateLimitReadingTheFailedJobsAsksNoRerunUntilItLifts",
+    () => Run.onTheLane(new Fake(flaky)),
+    (run) =>
+      Effect.gen(function* () {
+        let until = 0;
+        atTheBranchRead(run, () => {
+          until = (run.gh.state.clock?.currentTimeMillisUnsafe() ?? 0) + 60_000;
+          run.gh.state.rateLimitNext = Option.some(["failedJobs", until]);
+        });
+        yield* run.tryTick();
+        yield* run.tick();
+        expect(until).toBeGreaterThan(0);
+        // Asked once, once the limit lifted: none was asked under it.
+        expect(run.gh.log.filter(([name]) => name === "rerunFailedJobs")).toHaveLength(1);
+        expect(yield* eventAt("rerun-passed")).toBeGreaterThanOrEqual(until);
+        expect(run.gh.state.reran).toEqual(["pr-1-r1"]);
+        expect(run.merged()).toEqual([1]);
+      }),
+  );
+
+  // A branch gone is no head to run again: the ask waits a poll, and the next step reads the PR.
+  test(
+    "aBranchGoneAtTheRerunsReadAsksNothingAndPolls",
+    () => Run.onTheLane(new Fake(flaky)),
+    (run) =>
+      Effect.gen(function* () {
+        atTheBranchRead(run, () => run.gh.state.notFoundNext.push("branchSha"));
+        yield* run.tick();
+        expect(run.gh.log.filter(([name]) => name === "rerunFailedJobs")).toHaveLength(1);
+        // Asked a poll after the branch read that found nothing.
+        const asked = yield* eventAt("rerunning");
+        const published = yield* eventAt("published");
+        expect(asked - published).toBe(Duration.toMillis(Loop.RERUN_POLL));
+        expect(sandboxRuns(run)).toBe(1);
+        expect(run.merged()).toEqual([1]);
+      }),
+  );
+
+  // Any other failure of that read asks on the head the run read, at once, and the lane does not
+  // start the job over.
+  test(
+    "aBranchReadFailingAtTheRerunsReadAsksOnTheHeadRead",
+    () => Run.onTheLane(new Fake(flaky)),
+    (run) =>
+      Effect.gen(function* () {
+        atTheBranchRead(run, () => run.gh.state.failNext.push("branchSha"));
+        yield* run.tick();
+        expect(run.gh.state.reran).toEqual(["pr-1-r1"]);
+        expect((yield* eventAt("rerunning")) - (yield* eventAt("published"))).toBe(0);
+        expect(sandboxRuns(run)).toBe(1);
+        expect(run.merged()).toEqual([1]);
+      }),
+  );
+
+  // The replay of a step cut after its ask reads the checks again: that read failing is tried
+  // again in place, not the lane's to start over.
+  test(
+    "aReplaysChecksReadFailingIsTriedAgainInPlace",
+    () => Run.onTheLane(new Fake(flaky)),
+    (run) =>
+      Effect.gen(function* () {
+        let cut = false;
+        run.onCall = (_, name) =>
+          Effect.sync(() => {
+            if (!cut && name === "rerunFailedJobs") {
+              cut = true;
+              run.commitFault = run.commits + 1;
+              run.gh.state.failNext.push("checks");
+            }
+          });
+        yield* run.tick();
+        expect(run.evictions).toBeGreaterThan(0);
+        expect(run.gh.log.filter(([name]) => name === "rerunFailedJobs")).toHaveLength(1);
+        expect(sandboxRuns(run)).toBe(1);
+        expect(run.rebase.fixes).toEqual([]);
+        expect(run.merged()).toEqual([1]);
+      }),
+  );
+
+  // Runs started before an ask of a later one failed are recorded as run again: the replay asks
+  // only the runs still listed, and the merge comment names the jobs of both.
+  test(
+    "theRunsStartedBeforeAFailedAskKeepTheirJobs",
+    () =>
+      Run.onTheLane(
+        new Fake((s) => {
+          flaky(s);
+          s.required = ["ci", "e2e"];
+          s.checks.set("e2e", "Failed");
+          s.secondWorkflow = ["e2e"];
+        }),
+      ),
+    (run) =>
+      Effect.gen(function* () {
+        let asks = 0;
+        run.onCall = (_, name) =>
+          Effect.sync(() => {
+            if (name === "rerunFailedJobs" && ++asks === 2) run.gh.state.failNext.push(name);
+          });
+        yield* run.tick();
+        expect(run.gh.log.filter(([name]) => name === "rerunFailedJobs")).toHaveLength(3);
+        expect(run.rebase.fixes).toEqual([]);
+        expect(run.merged()).toEqual([1]);
+        // Each run's own failed attempts, the first run's among them.
+        const merged = run.commentsOn(1).at(-1) ?? "";
+        expect(merged).toContain("/actions/runs/1/job/");
+        expect(merged).toContain("/actions/runs/2/job/");
+      }),
+  );
+
+  // A refusal clears the run's ask with it: a stack's layer above, at the very head refused on the
+  // layer below, is asked afresh, not read as that ask replayed.
+  test(
+    "aStacksLayerAtTheHeadRefusedBelowIsAskedAfresh",
+    () =>
+      Run.onTheLane(
+        new Fake((s) => {
+          s.addStack(10 as never, [1, 2] as never, [1, 2] as never);
+          s.required = ["ci"];
+          s.actions = true;
+          s.checks.set("ci", "Passed");
+          s.checksOn.set("pr-1-r1", new Map([["ci", "Failed"]]));
+          s.rerunRefused = Option.some("the App needs `actions: write`");
+        }),
+      ),
+    (run) =>
+      Effect.gen(function* () {
+        run.rebase.custom = (job, gh) => {
+          if (job.task !== "fix") return { result: run.rebase.rebase(job, "resolve") };
+          if (job.layer !== 0) return { result: run.rebase.fix(job, job.layer, job.head) };
+          // The bottom fixed, the layer above lands on the bottom's head the refusal was of.
+          run.rebase.fixes.push(["ci"]);
+          gh.state.push(1, "fixed");
+          gh.state.checksOn.set("fixed", new Map([["ci", "Passed"]]));
+          gh.state.push(2, "pr-1-r1");
+          return { result: { kind: "event", event: { kind: "Fixed", head: "pr-1-r1" } } };
+        };
+        yield* run.tick();
+        // Asked on each layer, each time its own ask: said, and refused.
+        expect(yield* run.messages(1, "rerunning")).toHaveLength(2);
+        expect(run.gh.log.filter(([name]) => name === "rerunFailedJobs")).toHaveLength(2);
       }),
   );
 });

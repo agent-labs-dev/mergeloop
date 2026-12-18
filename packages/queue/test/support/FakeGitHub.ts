@@ -213,6 +213,8 @@ export class State {
   rerunRefused: Option.Option<string> = Option.none();
   /** GitHub takes a rerun's ask, and never starts it: the run stays one to run again. */
   rerunNeverStarts = false;
+  /** New: GitHub answers a rerun's ask with an error that leaves in doubt whether it started. */
+  rerunInDoubt: Option.Option<string> = Option.none();
   /**
    * New: how many reads of a commit's checks still list a run GitHub took to run again, as its
    * API lags; and asked again meanwhile, GitHub answers that it is already running.
@@ -665,6 +667,8 @@ export class State {
   rerun(run: number): Checks.RerunOutcome {
     if (Option.isSome(this.rerunRefused))
       return { kind: "refused", reason: this.rerunRefused.value };
+    if (Option.isSome(this.rerunInDoubt))
+      return { kind: "inDoubt", reason: this.rerunInDoubt.value };
     if (this.rerunNeverStarts) return { kind: "started" };
     const key = this.workflowRuns[run - 1];
     if (key === undefined) throw new Error(`no workflow run ${run}`);

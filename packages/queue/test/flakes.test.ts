@@ -91,6 +91,31 @@ describe("the failed jobs run again, kept in the store", () => {
       }),
   );
 
+  // A step reads its own drops and forgets over the store's, as it reads its own sets.
+  test(
+    "aStepReadsItsOwnDropAndForgetOfAFlake",
+    () => Run.onTheLane(new Fake(() => {})),
+    () =>
+      Effect.gen(function* () {
+        let p = step();
+        yield* FlakyJobs.ranAgain(p, [pr(1)], "a", [job("test")]);
+        yield* FlakyJobs.ranAgain(p, [pr(1)], "b", [job("test")]);
+        FlakyJobs.refusedRerun(p, pr(1), "c");
+        yield* commit(p);
+        const kept = (q: Pending) =>
+          Effect.map(q.flakesOf(pr(1)), (fs) => fs.map((f) => [f.head, f.kind]));
+        p = step(2);
+        p.dropFlake(pr(1), "a", "reran");
+        expect(yield* kept(p)).toEqual([
+          ["b", "reran"],
+          ["c", "refused"],
+        ]);
+        // Forgotten as the PR leaves: a refusal stays.
+        p.forgetFlakes(pr(1));
+        expect(yield* kept(p)).toEqual([["c", "refused"]]);
+      }),
+  );
+
   test(
     "aStepTakingAnothersWritesKeepsItsFlakes",
     () => Run.onTheLane(new Fake(() => {})),

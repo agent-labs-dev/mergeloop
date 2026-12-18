@@ -808,9 +808,16 @@ export const readRepo = (
       if (!queued.has(mark.pr) && p.now - mark.at >= ms(KEEP_FOR))
         p.dropPrepMark(mark.pr as PrNumber, mark.kind);
     }
-    // And the flakes, a refusal among them: as getting ready's marks.
+    // And the flakes, a refusal among them, as getting ready's marks; but kept by a layer's PR, so
+    // kept while any layer of a unit read, of a lane's entry, or of a merge still settling is.
+    const layered = new Set<number>([
+      ...shown,
+      ...all.flatMap((u) => u.layers.map((pr) => pr.number)),
+      ...lanes.flatMap(([, l]) => l.entries.flatMap((e) => Lane.prs(e))),
+      ...(yield* settlingLayers),
+    ]);
     for (const flake of yield* (yield* QueueStore).flakes) {
-      if (!queued.has(flake.pr) && p.now - flake.at >= ms(KEEP_FOR))
+      if (!layered.has(flake.pr) && p.now - flake.at >= ms(KEEP_FOR))
         p.dropFlake(flake.pr as PrNumber, flake.head, flake.kind);
     }
     const lagging = all.filter((u) => u.layers.some((pr) => merged.includes(pr.number)));
@@ -1796,6 +1803,8 @@ const merged = (
       const confirmed = yield* confirmLayer(repo, n);
       if (confirmed.kind === "merged") prs.push([n, Option.some(confirmed.head)]);
       if (confirmed.kind === "unconfirmed") unconfirmed.push(n);
+      // Let go, not merged: its notes were for a merge comment it will not get, as `settle`'s.
+      if (confirmed.kind === "notMerged") p.forgetFlakes(n);
     }
     yield* finalize(repo, p, summaries, trunk, settings, prs, sha);
     if (unconfirmed.length > 0) {
@@ -3140,6 +3149,8 @@ const retire = (
       } satisfies JobResult);
     }
     p.saveLane(trunk, leaveLane(p, trunk, yield* p.loadLane(trunk), number));
+    // The ending logged one layer's exit; every layer leaves with the unit, its notes too.
+    for (const l of run.unit.layers) p.forgetFlakes(l.number);
     p.deleteRun(trunk);
     p.arm(TICK, p.now);
     return "finished" as const;
@@ -3571,10 +3582,18 @@ const rerunning = (
     }
     const prs = unitPrs(now);
     // The branch read again: a push since is judged afresh, and the old head's runs not asked. A
-    // read that fails leaves the ask as the Rust's, which read nothing.
+    // branch gone is no head to run again: polled, the next step reads the PR as it is. A read
+    // that fails otherwise leaves the ask as the Rust's, which read nothing.
     if (!isFork(now)) {
       const branch = yield* rerunCall(branchHeads(c.repo, now.layers));
-      if (Result.isSuccess(branch) && branch.success.join("\n") !== c.run.heads.join("\n")) {
+      if (Result.isFailure(branch)) {
+        if (branch.failure._tag === "GitHubNotFound")
+          return save(c, { waiting: { kind: "poll" } }, c.p.now + ms(RERUN_POLL));
+        yield* Effect.logWarning(
+          "asking for a rerun on the head read: its branch read failed",
+          branch.failure,
+        );
+      } else if (branch.success.join("\n") !== c.run.heads.join("\n")) {
         recordAll(c.p, prs, "head-moved", "the PR branch was pushed to");
         c.run = { ...c.run, heads: branch.success };
         return yield* step(c, Option.some(now), { kind: "HeadMoved" });
@@ -3660,16 +3679,24 @@ const rerunAsk = (
     for (const run of runs) {
       // What failed, read before the run's latest attempt is the next one: a report only, so a
       // failed read leaves it out and the jobs still run again.
-      jobs.push(
-        ...(yield* bestEffort(gh.failedJobs(c.repo, run, phase.failed), [], "reading failed jobs")),
+      const failed = yield* bestEffort(
+        gh.failedJobs(c.repo, run, phase.failed),
+        [],
+        "reading failed jobs",
       );
       const outcome = yield* rerunCall(gh.rerunFailedJobs(c.repo, head, run));
-      if (Result.isFailure(outcome)) return yield* rerunRetry(c, now, head, at, outcome.failure);
+      if (Result.isFailure(outcome)) {
+        // The runs already started are recorded: the replay asks only those still listed.
+        if (jobs.length > 0) yield* Flakes.ranAgain(c.p, prs, head, jobs);
+        return yield* rerunRetry(c, now, head, at, outcome.failure);
+      }
       const answer = outcome.success;
       // Only a first ask knows no rerun of its own is going: a later one's doubt is the wait's.
       if (answer.kind === "refused" || (answer.kind === "inDoubt" && first)) {
         return yield* rerunFailed(c, now, head, answer.reason);
       }
+      // Started, or a later ask's doubt, which the wait reads as running: its jobs ran again.
+      jobs.push(...failed);
     }
     if (jobs.length > 0) yield* Flakes.ranAgain(c.p, prs, head, jobs);
     c.run = { ...c.run, rerunAsked: { at, head, answered: true } };

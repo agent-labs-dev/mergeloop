@@ -79,7 +79,16 @@ describe("a drain asked for while one runs", () => {
           start: () => Effect.succeed(++starts === 1 ? JR.DidNot() : JR.Did()),
         },
       };
-      const h = holding({ ...w, ports });
+      // Told once the transaction that records the second attempt has committed.
+      const recorded = yield* Deferred.make<void>();
+      const storage: JR.Storage = {
+        ...w.storage,
+        transaction: (e) =>
+          Effect.tap(w.storage.transaction(e), () =>
+            w.s.job?.attempt === 2 ? Deferred.succeed(recorded, undefined) : Effect.void,
+          ),
+      };
+      const h = holding({ ...w, storage, ports });
       const runner = yield* JR.make(h.storage, w.alarm, ports);
       const request = requestOf("review");
       yield* runner.start(request);
@@ -94,9 +103,13 @@ describe("a drain asked for while one runs", () => {
       const held = yield* h.hold(2);
       const ack = yield* Effect.forkChild(runner.ack(1));
       yield* Deferred.await(held.at);
+      // Let go only once the start is recorded, its lease owed, and its drain asked for, while
+      // that drain is held. Its record is awaited by its commit, never by a count of turns: its
+      // digest is the platform's work, not a fiber's. From its commit to its asking there is
+      // only the start's own fiber, which a few turns let on.
       const start = yield* Effect.forkChild(runner.start(request));
-      // Let go only once the start is recorded, its lease owed, while that drain is held.
-      for (let i = 0; i < 100 && w.s.job?.attempt !== 2; i++) yield* Effect.yieldNow;
+      yield* Deferred.await(recorded);
+      for (let i = 0; i < 20; i++) yield* Effect.yieldNow;
       expect(w.s.job?.attempt).toBe(2);
       yield* Deferred.succeed(held.go, undefined);
       yield* Fiber.join(ack);

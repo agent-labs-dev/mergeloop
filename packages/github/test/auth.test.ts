@@ -117,6 +117,7 @@ describe("auth", () => {
       );
       expect(Redacted.value(minted.token)).toBe("t1");
       expect(minted.expiresAt).toBe("2026-12-08T13:00:00Z");
+      expect(minted.expiresAtMs).toBe(Date.parse("2026-12-08T13:00:00Z"));
       expect(JSON.parse(calls[0]?.body ?? "")).toEqual({
         repository_ids: [501],
         permissions: { contents: "read" },
@@ -175,8 +176,16 @@ describe("auth", () => {
         [500, "", "{}", "GitHubFailed"],
         [429, "retry-after: 60\r\n", '{"message":"slow down"}', "GitHubRateLimited"],
         [404, "", '{"message":"Not Found"}', "GitHubNotFound"],
+        // A redirect is followed nowhere, whichever: neither sent again nor read as a refusal.
+        ...[301, 302, 303, 307, 308].map(
+          (s) => [s, "location: https://api.github.com/elsewhere\r\n", "", "GitHubFailed"] as const,
+        ),
       ] as const) {
-        const { http, calls } = answeredBy(() => [status, headers, body]);
+        const { http, calls } = answeredBy((call) =>
+          call.path === "/app/installations/9/access_tokens"
+            ? [status, headers, body]
+            : [404, "", '{"message":"Not Found"}'],
+        );
         const e = yield* Effect.flip(
           scopedToken(9, 501, { contents: "read" }).pipe(
             Effect.provide(appLayer(pkcs8).pipe(Layer.provide(http))),

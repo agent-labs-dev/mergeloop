@@ -439,6 +439,59 @@ describe("transport", () => {
     }),
   );
 
+  it.effect("a request sent once is not sent again on a network failure or a timeout", () =>
+    Effect.gen(function* () {
+      let sent = 0;
+      const refused = HttpClient.make((request) =>
+        Effect.suspend(() => {
+          sent++;
+          return Effect.fail(
+            new HttpClientError.HttpClientError({
+              reason: new HttpClientError.TransportError({ request, description: "refused" }),
+            }),
+          );
+        }),
+      );
+      const once = (client: HttpClient.HttpClient) =>
+        Effect.forkChild(
+          Effect.flip(
+            sendText(
+              client,
+              "make a thing",
+              Effect.succeed(githubRequest("POST", "/things", "fake-token", { a: 1 })),
+              { retries: false },
+            ),
+          ),
+        );
+      const lost = yield* once(refused);
+      yield* TestClock.adjust("5 minutes");
+      expect(yield* Fiber.join(lost)).toMatchObject({ _tag: "GitHubFailed" });
+      expect(sent).toBe(1);
+      let waited = 0;
+      const silent = HttpClient.make(() =>
+        Effect.suspend(() => {
+          waited++;
+          return Effect.never;
+        }),
+      );
+      const timedOut = yield* once(silent);
+      for (let i = 0; i < 10; i++) {
+        yield* Effect.promise(() => new Promise<void>((resolve) => setTimeout(resolve, 1)));
+        yield* TestClock.adjust("1 minute");
+      }
+      expect(yield* Fiber.join(timedOut)).toMatchObject({ _tag: "GitHubFailed" });
+      expect(waited).toBe(1);
+    }),
+  );
+
+  it.effect("a refused revoke's reason is its status, not its answer's body", () =>
+    Effect.gen(function* () {
+      const { http } = scripted([[403, "", '{"message":"PLANTED body"}']]);
+      const e = yield* Effect.flip(revokeToken(Redacted.make("t")).pipe(Effect.provide(http)));
+      expect(e).toMatchObject({ _tag: "GitHubFailed", reason: "revoke a token: 403" });
+    }),
+  );
+
   it.effect("aClientErrorIsNotSentAgain", () =>
     Effect.gen(function* () {
       const { effect, calls } = run([[404, "", '{"message":"Not Found"}']], (a) =>

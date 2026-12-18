@@ -171,30 +171,32 @@ describe("crates/web/src/api.rs pull_status", () => {
     );
   });
 
-  it.effect("reads the repo of GitHub once, cold, for a user and for a token", () => {
-    const repoReads: Array<string> = [];
-    const a = world([], {
-      github: (call) => {
-        if (call.path === "/repos/o/r") repoReads.push(call.token);
-        return github(call);
-      },
-    });
-    return a.run(
-      Effect.gen(function* () {
-        yield* session("tok");
-        yield* known(1, ID, "o/r");
-        const user = yield* a.fetch(get("/api/w/1/repos/o/r/pulls/4/status"));
-        expect([user.status, repoReads.length]).toEqual([200, 1]);
-        repoReads.length = 0;
-        const token = yield* a.fetch(
-          get("/api/w/1/repos/o/r/pulls/4/status", { authorization: "Bearer ghp_y" }),
-        );
-        expect([token.status, repoReads]).toEqual([200, ["ghp_y"]]);
-      }),
-    );
-  });
+  it.effect(
+    "cold, a user's status reads no repo of GitHub (the listing names it); a token's, once",
+    () => {
+      const repoReads: Array<string> = [];
+      const a = world([], {
+        github: (call) => {
+          if (call.path === "/repos/o/r") repoReads.push(call.token);
+          return github(call);
+        },
+      });
+      return a.run(
+        Effect.gen(function* () {
+          yield* session("tok");
+          yield* known(1, ID, "o/r");
+          const user = yield* a.fetch(get("/api/w/1/repos/o/r/pulls/4/status"));
+          expect([user.status, repoReads]).toEqual([200, []]);
+          const token = yield* a.fetch(
+            get("/api/w/1/repos/o/r/pulls/4/status", { authorization: "Bearer ghp_y" }),
+          );
+          expect([token.status, repoReads]).toEqual([200, ["ghp_y"]]);
+        }),
+      );
+    },
+  );
 
-  it.effect("answers under the name asked, of a repo GitHub names otherwise now", () => {
+  it.effect("answers a token under the name asked, of a repo GitHub names otherwise now", () => {
     const a = world([], {
       github: (call) =>
         call.path === "/repos/o/old"
@@ -207,13 +209,37 @@ describe("crates/web/src/api.rs pull_status", () => {
       Effect.gen(function* () {
         yield* session("tok");
         yield* known(1, ID, "o/r");
-        const res = yield* a.fetch(get("/api/w/1/repos/o/old/pulls/4/status"));
+        const res = yield* a.fetch(
+          get("/api/w/1/repos/o/old/pulls/4/status", { authorization: "Bearer ghp_y" }),
+        );
         expect(res.status).toBe(200);
         const view = JSON.parse(res.text) as { repo: string; events: Array<{ repo: string }> };
         expect([view.repo, ...view.events.map((e) => e.repo)]).toEqual(["o/old", "o/old", "o/old"]);
       }),
     );
   });
+
+  it.effect(
+    "reads the repo its rule judged: a user's from the listing, never GitHub's read of the name",
+    () => {
+      // The listing names 501 at `o/r`; GitHub's read of the name would say 1501.
+      const a = world([], {
+        github: (call) =>
+          call.path === "/repos/o/r"
+            ? [200, "", JSON.stringify({ id: 1501, full_name: "o/r", private: false })]
+            : github(call),
+      });
+      return a.run(
+        Effect.gen(function* () {
+          yield* session("tok");
+          yield* known(1, ID, "o/r");
+          expect((yield* a.fetch(get("/api/w/1/repos/o/r/pulls/4/status"))).status).toBe(200);
+          expect((yield* a.fetch(get("/api/w/1/events?repo=o/r"))).status).toBe(200);
+          expect(a.lanes).toEqual([ID, ID, ID]);
+        }),
+      );
+    },
+  );
 });
 
 describe("crates/web/src/api.rs events", () => {
@@ -285,11 +311,23 @@ describe("crates/web/src/lib.rs", () => {
   });
 });
 
-/** GitHub as the world's, but `o/r` is repo 1501 now: another repo than our rows keep there. */
+/**
+ * GitHub as the world's, but `o/r` is repo 1501 now, to the user's listing and to a token: another
+ * repo than our rows keep there.
+ */
 const reused = (call: Parameters<typeof github>[0]): ReturnType<typeof github> =>
-  call.path === "/repos/o/r"
-    ? [200, "", JSON.stringify({ id: 1501, full_name: "o/r", private: false })]
-    : github(call);
+  call.path.startsWith("/user/installations/1/repositories")
+    ? [
+        200,
+        "",
+        JSON.stringify({
+          total_count: 1,
+          repositories: [{ id: 1501, full_name: "o/r", private: false }],
+        }),
+      ]
+    : call.path === "/repos/o/r"
+      ? [200, "", JSON.stringify({ id: 1501, full_name: "o/r", private: false })]
+      : github(call);
 
 describe("the repo pull_status and list_events are about", () => {
   it.effect(

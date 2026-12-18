@@ -20,7 +20,7 @@ import { type AuthError, type AuthRefused, internal, refused } from "./errors.ts
 import { type Headers, sessionToken } from "./http.ts";
 import type { Who } from "./Limiter.ts";
 import { repoKey } from "./names.ts";
-import { type Readable, readable, readableContains } from "./Seen.ts";
+import { type Readable, readable, readableContains, readableId } from "./Seen.ts";
 import {
   currentSession,
   openUserToken,
@@ -167,9 +167,10 @@ export interface CallerOps {
    */
   readonly repoOn: (repo: RepoName) => Effect.Effect<RepoOn, AuthError>;
   /**
-   * The repo GitHub names to the caller at `repo` now, by its id and its name today, as GitHub
-   * answered the caller's own read of it: `repoOn` without the installation, and nothing asked of
-   * the App.
+   * The repo GitHub names to the caller at `repo`, by its id: after `repo` in the same call, the
+   * very one its rule judged (a user's from GitHub's listing to them, a token's from GitHub's read
+   * of it), so a route reads the repo it was let at; else GitHub's answer to the caller's own read,
+   * `repoOn` without the installation, and nothing asked of the App.
    */
   readonly repoSeen: (
     repo: RepoName,
@@ -302,6 +303,11 @@ const makeCaller = (
    * answer. A remembered read with a shared answer asks GitHub nothing. What remains: a rename
    * between the read and the App's answer, the two calls in a row.
    */
+  const seenAs = (repo: RepoName) => Effect.map(seenWith(repo), (w) => w.seen);
+
+  /** The repo each `repo` call of this caller judged, by the name asked: what `repoSeen` reads. */
+  const judged = new Map<string, { readonly repoId: number; readonly name: RepoName }>();
+
   const repoOn = (repo: RepoName) =>
     Effect.gen(function* () {
       yield* known(repo);
@@ -340,15 +346,23 @@ const makeCaller = (
    * repo asked by its old name is no repo to a user until every route reads by the id judged.
    */
   const repoCall = (installationId: number, repo: RepoName): Effect.Effect<number, AuthError> =>
-    who._tag === "User"
-      ? Effect.flatMap(
-          Effect.zip(known(repo), who.signedIn.readable(installationId)),
-          ([name, r]) =>
-            readableContains(r, name) ? Effect.succeed(installationId) : Effect.fail(noRepo(repo)),
-        )
-      : Effect.flatMap(workspaceOf(repo), (id) =>
-          id === installationId ? Effect.succeed(installationId) : Effect.fail(noRepo(repo)),
-        );
+    Effect.gen(function* () {
+      const name = yield* known(repo);
+      if (who._tag === "User") {
+        const r = yield* who.signedIn.readable(installationId);
+        if (!readableContains(r, name)) return yield* noRepo(repo);
+        const listed = readableId(r, name);
+        if (Option.isSome(listed)) judged.set(name, { repoId: listed.value, name: repo });
+        return installationId;
+      }
+      const on = yield* repoOn(repo);
+      if (Option.isNone(on.installation)) {
+        return yield* refused(404, `MergeLoop is not installed on ${repo}.`);
+      }
+      if (on.installation.value !== installationId) return yield* noRepo(repo);
+      judged.set(name, { repoId: on.repoId, name: on.name });
+      return installationId;
+    });
 
   const ops: CallerOps = {
     user,
@@ -398,7 +412,11 @@ const makeCaller = (
     workspaceOf,
     installationOn,
     repoOn,
-    repoSeen: seenAs,
+    repoSeen: (repo) =>
+      Effect.flatMap(known(repo), (name) => {
+        const it = judged.get(name);
+        return it === undefined ? seenAs(repo) : Effect.succeed(it);
+      }),
     githubToken,
     login:
       who._tag === "User"

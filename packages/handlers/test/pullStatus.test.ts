@@ -492,6 +492,13 @@ const statusWith = (o: {
           ofRepo: () => Effect.succeed([]),
           read: () => Effect.succeed({ lanes: [], exits: [] }),
           events: () => Effect.succeed([]),
+          need: () =>
+            Effect.succeed({
+              read: { lanes: [], exits: [] },
+              exit: null,
+              events: [],
+              enqueued: null,
+            }),
           review: () => Effect.succeed(Option.none()),
           retryForAuthor: () => Effect.succeed(false),
         }),
@@ -611,6 +618,13 @@ describe("the read's parts", () => {
             ofRepo: () => Effect.succeed([]),
             read: () => Effect.succeed({ lanes: [], exits: [] }),
             events: () => Effect.succeed([]),
+            need: () =>
+              Effect.succeed({
+                read: { lanes: [], exits: [] },
+                exit: null,
+                events: [],
+                enqueued: null,
+              }),
             review: () => Effect.succeed(Option.none()),
             retryForAuthor: () => Effect.succeed(false),
           }),

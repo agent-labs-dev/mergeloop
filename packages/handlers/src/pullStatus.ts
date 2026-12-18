@@ -229,6 +229,16 @@ export interface PullStatusShape {
     numbers: ReadonlyArray<PrNumber>,
   ) => Effect.Effect<ReadonlyArray<V1.PullStateView>, PullStatusFailed>;
   /**
+   * PR `number`'s state from what its repo's object read (`read`) and the repo's status read before
+   * (`mergeloop`, `repo`'s), named as `name`: `of`'s answer, the object read by the caller.
+   */
+  readonly stateOf: (
+    name: RepoName,
+    mergeloop: V1.RepoStatusView,
+    read: QueueRead,
+    number: PrNumber,
+  ) => V1.PullStateView;
+  /**
    * Whether the repo GitHub named to the caller uses MergeLoop, and what would hold a PR queued
    * there now: `of`'s `mergeloop`, without reading the repo's object.
    */
@@ -352,6 +362,8 @@ export class PullStatus extends Context.Service<PullStatus, PullStatusShape>()(
                 : yield* projected(installation.value, repoId, numbers);
               return pullStates(name, config.publicUrl, mergeloop, read, numbers);
             }),
+          stateOf: (name, mergeloop, read, number) =>
+            pullStates(name, config.publicUrl, mergeloop, read, [number])[0] as V1.PullStateView,
           repo: (asked, installation) =>
             Effect.map(statusOf(asked, installation), (s) => s.mergeloop),
           events: ({ repoId, name }, id, pr, limit) =>

@@ -36,6 +36,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import type { ReviewRead } from "./agentReview.ts";
 import { authError, internal } from "./common.ts";
+import type { NeedRead } from "./need.ts";
 import { onOneClock } from "./OneClock.ts";
 import { openPulls } from "./openPulls.ts";
 import { PullStatus, type QueueEvent, type QueueRead } from "./pullStatus.ts";
@@ -79,6 +80,17 @@ export class QueueLanes extends Context.Service<
       pr: Option.Option<PrNumber>,
       limit: number,
     ) => Effect.Effect<ReadonlyArray<QueueEvent>, QueueLanesFailed>;
+    /**
+     * What `next_need` reads of PR `pr` besides its status, from one transaction: its last exit,
+     * the newest `limit` events of `eventsOf` (the PR, or the stack's layer that holds it), and
+     * when it last joined the queue.
+     */
+    readonly need: (
+      repoId: number,
+      repo: RepoName,
+      pr: PrNumber,
+      limit: number,
+    ) => Effect.Effect<NeedRead, QueueLanesFailed>;
     /**
      * PR `pr`'s review of `head`, or its newest of any head without one, as `repo` names it
      * (`agentReview.ts`): none before its first.

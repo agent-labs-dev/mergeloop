@@ -5,8 +5,10 @@ import { type GitHub, RequestCount } from "@mergeloop/github";
 import {
   appKeyOf,
   InstanceDefaults,
+  type NeedRead,
   type QueueRead,
   queueEvents,
+  queueOf,
   queueRead,
   repoLanes,
   reviewRead,
@@ -156,6 +158,38 @@ export const objectEvents = (repoId: number, pr: Option.Option<number>, limit: n
  * PR `pr`'s review of `head`, or its newest of any head with none, as the caller named the repo
  * (`reviewRead`): `null` before its first. Refused for a repository id not the object's own.
  */
+/**
+ * What `next_need` reads of PR `pr` (`NeedRead`), inside the caller's transaction: the status's
+ * read (`objectRead`), its last exit, the newest `limit` events of the PR or of the stack layer
+ * that holds it, and when it last joined the queue. Refused for a repository id not the object's
+ * own.
+ */
+export const objectNeed = (repoId: number, repo: string, pr: number, limit: number) =>
+  Effect.gen(function* () {
+    const read = yield* objectRead(repoId, repo, [pr]);
+    const store = yield* Store.RepoStore;
+    const exit = (yield* store.lastExits([pr as PrNumber])).find((e) => e.pr === pr);
+    // A stack's hold is on a layer, whose review logs its events on that layer alone.
+    const eventsOf = queueOf(read.lanes, pr)?.hold?.layer ?? pr;
+    const events = yield* store.events(Option.some(eventsOf as PrNumber), limit);
+    const enqueued = yield* store.lastEnqueued(pr as PrNumber);
+    return {
+      read,
+      exit:
+        exit === undefined
+          ? null
+          : {
+              id: exit.id,
+              outcome: exit.outcome,
+              detail: exit.detail,
+              head: Option.getOrNull(exit.head),
+              at: exit.at,
+            },
+      events: events.map((e) => ({ at: e.at, kind: e.kind, message: e.message })),
+      enqueued: Option.getOrNull(enqueued),
+    } satisfies NeedRead;
+  });
+
 export const objectReview = (repoId: number, repo: string, pr: number, head: string | null) =>
   Effect.gen(function* () {
     yield* ownRepo(repoId);
@@ -546,6 +580,9 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
         /** Its queue events, newest first, of `pr` or of all, at most `limit` (`queueEvents`). */
         events: (repoId: number, pr: number | null, limit: number) =>
           provideStore(store.transaction(objectEvents(repoId, Option.fromNullishOr(pr), limit))),
+        /** What `next_need` reads of PR `pr` (`objectNeed`), from one transaction. */
+        need: (repoId: number, repo: string, pr: number, limit: number) =>
+          provideStore(store.transaction(objectNeed(repoId, repo, pr, limit))),
         /** PR `pr`'s review of `head`, or its newest (`objectReview`). */
         review: (repoId: number, repo: string, pr: number, head: string | null) =>
           provideStore(store.transaction(objectReview(repoId, repo, pr, head))),

@@ -138,6 +138,7 @@ const probing = (report: ProbeReport) =>
       lanes: () => Effect.die("unused"),
       read: () => Effect.die("unused"),
       events: () => Effect.die("unused"),
+      need: () => Effect.die("unused"),
       review: () => Effect.die("unused"),
       retryForAuthor: () => Effect.die("unused"),
       dev: () => Effect.die("unused") as never,

@@ -13,6 +13,7 @@ import { FAILING_AFTER, FAILURES } from "../src/Hosted.ts";
 import {
   FAILING,
   objectEvents,
+  objectNeed,
   objectRead,
   objectRetryForAuthor,
   objectReview,
@@ -192,6 +193,71 @@ describe("a review's retries at the object", () => {
         ran.push(yield* store.transaction(objectRetryForAuthor(42, 7, "a", 3)));
       }
       expect(ran).toEqual([true, true, true, false]);
+    }).pipe(Effect.provide(stores)),
+  );
+});
+
+describe("a repository object's read of a PR for its need", () => {
+  it.effect("is its last exit, the newest events of the PR asked, and when it last joined", () =>
+    Effect.gen(function* () {
+      const store = yield* Store.RepoStore;
+      yield* store.setMeta(REPO_ID, "42");
+      expect(yield* store.transaction(objectNeed(42, "o/r", 8, 10))).toEqual({
+        read: { lanes: [], exits: [] },
+        exit: null,
+        events: [],
+        enqueued: null,
+      });
+      yield* store.record(8 as PrNumber, "enqueued", "", 1);
+      yield* store.record(9 as PrNumber, "held", "not this PR's", 2);
+      yield* store.recordExit(
+        "main",
+        8,
+        "ejected",
+        "checks failed",
+        Option.some("h1"),
+        Lane.emptyPrSummary,
+        3,
+      );
+      const read = yield* store.transaction(objectNeed(42, "o/r", 8, 10));
+      expect([read.exit?.outcome, read.exit?.detail, read.exit?.head]).toEqual([
+        "ejected",
+        "checks failed",
+        "h1",
+      ]);
+      // PR 8's own, newest first: none of PR 9's.
+      expect(read.events.map((e) => e.kind)[0]).toBe("enqueued");
+      expect(read.events.every((e) => e.message !== "not this PR's")).toBe(true);
+      expect(read.enqueued).not.toBeNull();
+      const refused = yield* Effect.flip(store.transaction(objectNeed(43, "o/r", 8, 10)));
+      expect(refused.message).toBe("the object holds repository 42, not 43");
+    }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect("of a stack held on a layer, the events are that layer's, and its place is read", () =>
+    Effect.gen(function* () {
+      const store = yield* Store.RepoStore;
+      yield* store.setMeta(REPO_ID, "42");
+      const [waiting] = lane.entries;
+      if (waiting === undefined) throw new Error("no entry");
+      // Stack 7 of #7 and #9, its view's number its top, #9; #9 holds it. #7 asks.
+      const held: Lane.Entry = {
+        ...waiting,
+        number: 7 as PrNumber,
+        layers: [7 as PrNumber, 9 as PrNumber],
+        state: {
+          kind: "held",
+          hold: { kind: "layer", number: 9 as PrNumber, hold: { kind: "draft" } },
+        },
+      };
+      yield* store.saveLane("main", { ...Lane.emptyLane, entries: [held] });
+      yield* store.record(7 as PrNumber, "held", "of the PR asked", 1);
+      yield* store.record(9 as PrNumber, "held", "of the layer that holds it", 2);
+      const read = yield* store.transaction(objectNeed(42, "o/r", 7, 10));
+      expect(read.read.lanes.map((l) => l.entries.map((e) => [e.number, e.hold?.layer]))).toEqual([
+        [[9, 9]],
+      ]);
+      expect(read.events.map((e) => e.message)).toEqual(["of the layer that holds it"]);
     }).pipe(Effect.provide(stores)),
   );
 });

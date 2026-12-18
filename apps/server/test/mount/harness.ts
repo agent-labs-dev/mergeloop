@@ -39,6 +39,7 @@ import { handlersWith, routesWith } from "../../src/Http.ts";
 import { drainAfterDelivery } from "../../src/Mount.ts";
 import {
   objectEvents,
+  objectNeed,
   objectRead,
   objectRetryForAuthor,
   objectReview,
@@ -284,6 +285,20 @@ export const makeWorld = async (options: Options = {}) => {
         return obj === undefined
           ? Effect.succeed([])
           : objectEvents(repoId, pr, limit).pipe(Effect.provide(obj.context), Effect.orDie);
+      },
+      need: (repoId, repo, pr, limit) => {
+        const obj = objects.get(`repo:${repoId}`);
+        return obj === undefined
+          ? Effect.succeed({
+              read: { lanes: [], exits: [] },
+              exit: null,
+              events: [],
+              enqueued: null,
+            })
+          : objectNeed(repoId, repo.toString(), pr, limit).pipe(
+              Effect.provide(obj.context),
+              Effect.orDie,
+            );
       },
       review: (repoId, repo, pr, head) => {
         const obj = objects.get(`repo:${repoId}`);

@@ -456,28 +456,39 @@ describe("what the job's result carries of the record", () => {
         yield* TestClock.adjust(R.NOTIFY_FOR_MS);
         yield* b.runner.alarm;
         other.push([R.stateOf(b.h.s.job as R.Job), true, yield* b.runner.metered(1)]);
-        // Stopping holds the result too: the same record, its phase as the machine leaves it there.
-        const job = a.h.s.job as R.Job;
-        if (!("result" in job.phase)) throw new Error(job.phase._tag);
-        a.h.s.job = {
-          ...job,
-          phase: { _tag: "Stopping", result: job.phase.result, run: 1, aliveAt: 0, starts: 0 },
-        };
-        seen.push([R.stateOf(a.h.s.job as R.Job), true, yield* a.runner.metered(1)]);
         const states = [...seen, ...other].map(([state]) => state);
-        for (const state of [
-          "Running:working",
-          "Notifying",
-          "Delivered",
-          "Undeliverable",
-          "Stopping",
-        ])
+        for (const state of ["Running:working", "Notifying", "Delivered", "Undeliverable"])
           expect(states).toContain(state);
         const summary = seen.find(([, holds]) => holds)?.[2];
         expect(summary).toMatchObject({ amount: 0.5, responses: 1 });
         for (const [state, holds, read] of [...seen, ...other])
           expect(read, state).toEqual(holds ? summary : undefined);
       }),
+  );
+
+  it.effect("is not read while the container is stopping, its open call left its own", () =>
+    Effect.gen(function* () {
+      const { h, runner } = yield* startedWith("review");
+      const open = admitted(yield* runner.meter.admit(caller, "generation", "usd", 1));
+      yield* runner.done(caller);
+      yield* runner.settled;
+      // Stopping holds the result while the container may still run: the record's phase as the
+      // machine leaves it there.
+      const job = h.s.job as R.Job;
+      if (!("result" in job.phase)) throw new Error(job.phase._tag);
+      h.s.job = {
+        ...job,
+        phase: { _tag: "Stopping", result: job.phase.result, run: 1, aliveAt: 0, starts: 0 },
+      };
+      const row = yield* h.storage.meter;
+      expect(yield* runner.metered(1)).toBeUndefined();
+      expect(yield* runner.metering(1)).toBe(1);
+      expect(yield* h.storage.meter).toEqual(row);
+      // Its container stopped, the result is the attempt's to tell: the call is cut then.
+      h.s.job = job;
+      expect(yield* runner.metered(1)).toMatchObject({ amount: 1, cut: 1 });
+      expect(open.id).toBe(1);
+    }),
   );
 
   it.effect("gives the delivery one outcome however often it is read, a late refusal between", () =>

@@ -332,29 +332,16 @@ export const mayPushNow = (
 /**
  * The queue of a repo, told that PRs' labels changed from the dashboard: `relabeled` of the Rust,
  * which marks each PR changed and wakes the repo's queue, so it reads them before their webhooks
- * come. Best effort, as there: it never fails the request.
+ * come. The repo is the one GitHub named to the caller, by its id. Best effort, as there: it never
+ * fails the request.
  */
 export class QueueWake extends Context.Service<
   QueueWake,
   {
     readonly relabeled: (
       installationId: number,
-      repo: RepoName,
+      repo: { readonly repoId: number; readonly name: RepoName },
       prs: ReadonlyArray<number>,
     ) => Effect.Effect<void>;
   }
->()("@mergeloop/handlers/QueueWake") {
-  /**
-   * The queue is not ported: nothing is woken, and the PRs wait for their webhooks, which the
-   * Rust's wake only runs ahead of. Logged, so the gap shows.
-   */
-  static readonly notPorted: Layer.Layer<QueueWake> = Layer.succeed(
-    QueueWake,
-    QueueWake.of({
-      relabeled: (installationId, repo, prs) =>
-        Effect.logInfo("relabeled PRs wait for their webhooks: the queue is not ported").pipe(
-          Effect.annotateLogs({ installation: installationId, repo: repo.toString(), prs }),
-        ),
-    }),
-  );
-}
+>()("@mergeloop/handlers/QueueWake") {}

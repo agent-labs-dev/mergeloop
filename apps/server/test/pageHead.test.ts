@@ -29,7 +29,9 @@ it("preserves HEAD on existing GET routes when the dashboard fallback is mounted
           limiter: Limiter.memory(),
         }),
         Workspaces.layerMemory(1),
-        RepoQueues.lanes.pipe(Layer.provideMerge(RepoQueues.layerMemory)),
+        Layer.merge(RepoQueues.lanes, RepoQueues.wake).pipe(
+          Layer.provideMerge(RepoQueues.layerMemory),
+        ),
       ),
     ),
     Layer.provideMerge(stores),

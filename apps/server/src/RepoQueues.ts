@@ -1,9 +1,16 @@
 import type * as Cloudflare from "@alchemy.run/cloudflare";
 import type { Views } from "@mergeloop/api/routes";
-import type { RepoName } from "@mergeloop/core";
-import { type QueueEvent, QueueLanes, QueueLanesFailed, type QueueRead } from "@mergeloop/handlers";
+import type { PrNumber, RepoName } from "@mergeloop/core";
+import {
+  type QueueEvent,
+  QueueLanes,
+  QueueLanesFailed,
+  type QueueRead,
+  QueueWake,
+} from "@mergeloop/handlers";
 import type { ProbeReport } from "@mergeloop/store/probe";
-import type { DoorMessageEncoded } from "@mergeloop/webhooks";
+import { DoorMessage, type DoorMessageEncoded } from "@mergeloop/webhooks";
+import { isOn, Workspaces } from "@mergeloop/workspace";
 import type { RuntimeContext } from "alchemy/RuntimeContext";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -11,6 +18,7 @@ import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 import type { Applied, DoorView } from "./Delivery.ts";
 import type RepoQueue from "./RepoQueue.ts";
 import {
@@ -264,5 +272,49 @@ export class RepoQueues extends Context.Service<
           ),
       }),
     ),
+  );
+
+  /**
+   * The queue of a repo whose PRs' labels a route changed (`relabeled` of the Rust): when its
+   * queue runs, its object is handed a door message that marks each PR changed, and wakes, as a
+   * webhook's delivery does. A repo whose queue does not run is sent nothing: no object is made
+   * for it, and its PRs wait for their webhooks, which mark them as well. A wake naming no PR
+   * sends nothing. Best effort, as the Rust's: a failure is logged and never fails the request,
+   * whose labels changed already.
+   */
+  static readonly wake: Layer.Layer<QueueWake, never, RepoQueues | Workspaces> = Layer.effect(
+    QueueWake,
+    Effect.gen(function* () {
+      const queues = yield* RepoQueues;
+      const workspaces = yield* Workspaces;
+      const encode = Schema.encodeEffect(DoorMessage);
+      return QueueWake.of({
+        relabeled: (installationId, { repoId, name }, prs) =>
+          Effect.gen(function* () {
+            // A wake that names no PR would only wake the queue to read nothing new.
+            if (prs.length === 0) return;
+            const state = yield* workspaces.repoState(installationId, repoId);
+            if (!Option.exists(state, isOn)) return;
+            const message = yield* encode({
+              delivery: "",
+              repoId,
+              repo: name,
+              installationId,
+              changes: prs.map((number) => ({ kind: "pr" as const, number: number as PrNumber })),
+              pushed: Option.none(),
+              labeled: Option.none(),
+              forkLabeled: Option.none(),
+              unlabeled: Option.none(),
+              labelChanged: [],
+            });
+            yield* queues.deliver(repoId, message);
+          }).pipe(
+            Effect.catchCause((cause) =>
+              Effect.logWarning("relabeled PRs wait for their webhooks: the wake failed", cause),
+            ),
+            Effect.annotateLogs({ installation: installationId, repo: name.toString(), prs }),
+          ),
+      });
+    }),
   );
 }

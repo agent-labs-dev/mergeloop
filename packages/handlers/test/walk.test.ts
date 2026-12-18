@@ -87,14 +87,16 @@ describe("through MCP", () => {
         for (const kind of KINDS) {
           const bearer = bearerOf(kind);
           if (bearer === undefined) continue;
-          // The same request as a bearer, on a fresh world each, against its tool call on another.
-          const a = app();
+          // The same request as a bearer, on a fresh world each, against its tool call on another:
+          // GitHub as the route's walk has it.
+          const seeded = { seed: route.github?.seed };
+          const a = app(seeded);
           const viaHttp = yield* a.run(
             Effect.flatMap(seed, (request) =>
               a.fetch(httpRequest(route, "none", request, { authorization: `Bearer ${bearer}` })),
             ),
           );
-          const b = app();
+          const b = app(seeded);
           const viaMcp = yield* b.run(
             Effect.andThen(seed, b.fetch(toolCall(route.tool.name, route.tool.args, bearer))),
           );

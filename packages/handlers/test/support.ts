@@ -41,6 +41,7 @@ import {
   type Polled,
   ProviderFailed,
   PullStatus,
+  PullsLive,
   type QueueEvent,
   QueueLanes,
   QueueLanesFailed,
@@ -284,6 +285,7 @@ const LIVE = {
   webhooks: WebhooksLive,
   changelog: ChangelogLive,
   v1: V1Live,
+  pulls: PullsLive,
 } as const;
 
 export interface AppOptions extends Options {
@@ -413,7 +415,7 @@ export const app = (options: AppOptions = {}) => {
     },
   });
   const asked: Array<string> = [];
-  /** The PRs the handlers told the queue were relabeled, as `installation repo #n`. */
+  /** The PRs the handlers told the queue were relabeled, as `installation repo (repoId) #n`. */
   const woken: Array<string> = [];
   /** The handlers' calls to the stores, in order. */
   const store: Array<string> = [];
@@ -519,7 +521,7 @@ export const app = (options: AppOptions = {}) => {
       QueueWake.of({
         relabeled: (id, r, prs) =>
           Effect.sync(() => {
-            for (const n of prs) woken.push(`${id} ${r.toString()} #${n}`);
+            for (const n of prs) woken.push(`${id} ${r.name.toString()} (${r.repoId}) #${n}`);
           }),
       }),
     ),

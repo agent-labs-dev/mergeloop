@@ -89,7 +89,9 @@ export default class Api extends Cloudflare.Worker<Api>()(
       Layer.provideMerge(
         Layer.mergeAll(
           handlerServices({ publicUrl: url, secretKey: yield* secretKey, limiter }),
-          RepoQueues.lanes.pipe(Layer.provideMerge(RepoQueues.durable(queues))),
+          Layer.merge(RepoQueues.lanes, RepoQueues.wake).pipe(
+            Layer.provideMerge(RepoQueues.durable(queues)),
+          ),
         ),
       ),
       Layer.provideMerge(storesOn(sql)),

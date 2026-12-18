@@ -39,7 +39,7 @@
 // `propose_repo_config`: the config file (G), the defaults (D), without a file the skill dirs
 // (G); the open PRs (G), MergeLoop's PR's file (G); may the caller push (U); if MergeLoop's PR
 // loses comments and the default branch parses, its stack counted (G, G), at most
-// `MAX_DEQUEUED`, and its labels off (U, 2 a layer); the proposal (`proposeFile`: the open PRs
+// `MAX_RELABELED`, and its labels off (U, 2 a layer); the proposal (`proposeFile`: the open PRs
 // and the branch read, the blobs, tree and commit, the branch created or moved from the head
 // read, the branch read before and after the PR's write); whether the repo queues (D, 2); the
 // labels the file sets (G, D), the branch read (G), the label on (U), the branch read again (G),
@@ -70,13 +70,13 @@
 //   `repo_config`         5                                     1
 //   `propose_repo_config` 40; taking a stack out of the queue,  4
 //                         38 and 2 a layer, at most 10 layers
-//                         (`MAX_DEQUEUED`): 58
+//                         (`MAX_RELABELED`): 58
 //   `repo_skill`          3                                     0
 //   `update_repo_skill`   38                                    3
 //   `update_repo`         67                                    5
 //
 // Each runs within a budget of twice that (`BUDGETS`), room for retries: the request past it is
-// not sent, and the route fails, 500. A stack past `MAX_DEQUEUED` is refused before any of its
+// not sent, and the route fails, 500. A stack past `MAX_RELABELED` is refused before any of its
 // labels comes off, so a budget is never spent half-way through one.
 import type { OutOfRange } from "@mergeloop/api";
 import { type ApiError, Conflict, Unprocessable } from "@mergeloop/api/errors";
@@ -161,14 +161,14 @@ export const repoOf = (owner: string, name: string): RepoName =>
   Option.getOrThrow(RepoName.parse(`${owner}/${name}`));
 
 /** `caller.github_token`: the caller's own, to act as them. */
-const githubToken: Effect.Effect<
+export const githubToken: Effect.Effect<
   Redacted.Redacted<string>,
   ApiError,
   CurrentCaller
 > = Effect.flatMap(CurrentCaller, (c) => Effect.catch(c.githubToken, authError));
 
 /** `inherited`: what the workspace's repos follow where their config files say nothing. */
-const inherited = (d: RepoDeps, id: number) =>
+const inherited = (d: Pick<RepoDeps, "settings" | "instance">, id: number) =>
   d.settings.inherited(id, d.instance).pipe(Effect.mapError(storeFailed));
 
 /**
@@ -228,8 +228,12 @@ const ownership = (d: RepoDeps, i: Installation, name: RepoName, branch: string)
 const into = (prs: ReadonlyArray<Files.OpenPull>, base: string) =>
   Option.fromNullishOr(prs.find((p) => p.base === base));
 
-/** The most PRs of a stack a request takes out of the queue: 2 label writes each. */
-export const MAX_DEQUEUED = 10;
+/**
+ * The most PRs of a stack a request relabels: taking them out of the queue (2 label writes each),
+ * or taking their priority off (1 each). A stack past it is refused, 409, before any label is
+ * touched, so no request leaves a stack relabeled part-way for want of room.
+ */
+export const MAX_RELABELED = 10;
 
 /**
  * A branch as a request last saw it: its head then, and the base its PR merges into. A label goes
@@ -247,7 +251,11 @@ const changedSince = (branch: string) =>
   });
 
 /** `repo_labels`: the queue labels the config file sets, over the workspace's defaults. */
-const repoLabels = (d: RepoDeps, i: Installation, name: RepoName) =>
+export const repoLabels = (
+  d: Pick<RepoDeps, "settings" | "instance">,
+  i: Installation,
+  name: RepoName,
+) =>
   Effect.gen(function* () {
     const config = yield* onGitHub(i.github.configFile(name));
     const defaults = yield* inherited(d, i.id);
@@ -256,16 +264,38 @@ const repoLabels = (d: RepoDeps, i: Installation, name: RepoName) =>
     return RepoConfig.labels(settings.success);
   });
 
-/** `layers`: the PRs whose labels queue `number`, its stack's or its own. */
-const layers = (i: Installation, name: RepoName, number: PrNumber) =>
-  onGitHub(
-    Effect.flatMap(i.github.pullRequest(name, number), (pr) =>
+/**
+ * The PRs a change to `pr`'s place acts on: its stack's open layers, or itself alone. The PR
+ * asked is always among them, first when its stack no longer lists it (closed, or merged), so
+ * every such change is made with the caller's token on at least that PR, and GitHub judges it.
+ * The Rust acts on the open layers alone, so a PR whose stack has none acted on nothing:
+ * differs on purpose.
+ */
+export const layersOf = (
+  i: Installation,
+  name: RepoName,
+  pr: { readonly number: PrNumber; readonly stack: Option.Option<{ readonly number: PrNumber }> },
+) =>
+  Effect.map(
+    onGitHub(
       Option.match(pr.stack, {
-        onNone: () => Effect.succeed<ReadonlyArray<PrNumber>>([number]),
+        onNone: () => Effect.succeed<ReadonlyArray<PrNumber>>([]),
         onSome: (stack) => i.github.stackLayers(name, stack.number),
       }),
     ),
+    (open): ReadonlyArray<PrNumber> => (open.includes(pr.number) ? open : [pr.number, ...open]),
   );
+
+/** `layers`: `layersOf` the PR `number`, read as the App. */
+export const layers = (i: Installation, name: RepoName, number: PrNumber) =>
+  Effect.flatMap(onGitHub(i.github.pullRequest(name, number)), (pr) => layersOf(i, name, pr));
+
+/**
+ * A refusal of a stack past `MAX_RELABELED`, in the words of the route that met it: what
+ * MergeLoop does to at most that many at once, and what the caller can do instead.
+ */
+export const tooManyLayers = (count: number, does: string, then: string) =>
+  new Conflict({ message: `The PR is in a stack of ${count} PRs: MergeLoop ${does}. ${then}` });
 
 /**
  * `queue`, as an update calls it: the trigger label on the PR, as the caller, only while its
@@ -279,6 +309,7 @@ const queue = (
   i: Installation,
   token: Redacted.Redacted<string>,
   name: RepoName,
+  repoId: number,
   number: number,
   seen: Seen,
 ) =>
@@ -299,32 +330,39 @@ const queue = (
       yield* asUser(name)(User.removeLabel(i.http, token, name, number, labels.trigger));
       return yield* changedSince(seen.branch);
     }
-    yield* d.wake.relabeled(i.id, name, [number]);
+    yield* d.wake.relabeled(i.id, { repoId, name }, [number]);
   });
 
-/** `dequeue`: the queue labels off the PR and its stack, as the caller. */
-const dequeue = (
-  d: RepoDeps,
+/**
+ * `dequeue`: the queue labels off the PR and its stack, as the caller. A stack past
+ * `MAX_RELABELED` is refused with `then`: what the caller can do instead.
+ */
+export const dequeue = (
+  d: Pick<RepoDeps, "settings" | "instance" | "wake">,
   i: Installation,
   token: Redacted.Redacted<string>,
   name: RepoName,
+  repoId: number,
   number: number,
+  then: string,
 ) =>
   Effect.gen(function* () {
     const labels = yield* repoLabels(d, i, name);
     const all = yield* layers(i, name, number as PrNumber);
     // Counted before any label comes off: a stack the budget cannot take out whole is left as it is.
-    if (all.length > MAX_DEQUEUED) {
-      return yield* new Conflict({
-        message: `The PR is in a stack of ${all.length} PRs: MergeLoop takes at most ${MAX_DEQUEUED} out of the queue at once. Take the stack out of the queue, then propose again.`,
-      });
+    if (all.length > MAX_RELABELED) {
+      return yield* tooManyLayers(
+        all.length,
+        `takes at most ${MAX_RELABELED} out of the queue at once`,
+        then,
+      );
     }
     for (const n of all) {
       for (const label of [labels.trigger, labels.priority]) {
         yield* asUser(name)(User.removeLabel(i.http, token, name, n, label));
       }
     }
-    yield* d.wake.relabeled(i.id, name, all);
+    yield* d.wake.relabeled(i.id, { repoId, name }, all);
   });
 
 /** `queue_update`: the update's PR queued as the caller; a refusal goes with it, as its note. */
@@ -333,17 +371,20 @@ const queueUpdate = (
   i: Installation,
   token: Redacted.Redacted<string>,
   name: RepoName,
+  repoId: number,
   file: ApiViews.UpdatedFileView,
   pull_request: ApiViews.PullRequestRef,
   seen: Seen,
 ): Effect.Effect<UpdatePullView> =>
-  Effect.flatMap(Effect.result(queue(d, i, token, name, pull_request.number, seen)), (queued) =>
-    queued._tag === "Success"
-      ? Effect.succeed<UpdatePullView>({ file, pull_request, queued: true, note: null })
-      : Effect.map(
-          reason(queued.failure, "MergeLoop could not queue this PR."),
-          (note): UpdatePullView => ({ file, pull_request, queued: false, note }),
-        ),
+  Effect.flatMap(
+    Effect.result(queue(d, i, token, name, repoId, pull_request.number, seen)),
+    (queued) =>
+      queued._tag === "Success"
+        ? Effect.succeed<UpdatePullView>({ file, pull_request, queued: true, note: null })
+        : Effect.map(
+            reason(queued.failure, "MergeLoop could not queue this PR."),
+            (note): UpdatePullView => ({ file, pull_request, queued: false, note }),
+          ),
   );
 
 /**
@@ -506,7 +547,15 @@ export const repoRoutes = (d: RepoDeps) => {
             yield* mayPushNow(i.http, caller, name);
             // A queued PR stays queued through a push: this one has to wait for a human.
             if (Option.isSome(open) && dequeuesFirst(losesComments, base.text, defaults)) {
-              yield* dequeue(d, i, token, name, open.value.number);
+              yield* dequeue(
+                d,
+                i,
+                token,
+                name,
+                repoId,
+                open.value.number,
+                "Take the stack out of the queue, then propose again.",
+              );
             }
             const [title, body] = configPr(
               settings,
@@ -537,7 +586,7 @@ export const repoRoutes = (d: RepoDeps) => {
             const ref = pullRequestRef(pr);
             if (losesComments) return held("settings", ref, LOSES_COMMENTS);
             if (yield* repoQueues(d, id, repoId)) {
-              return yield* queueUpdate(d, i, token, name, "settings", ref, {
+              return yield* queueUpdate(d, i, token, name, repoId, "settings", ref, {
                 branch: CONFIG_BRANCH,
                 sha: pr.head,
                 base: base.branch,
@@ -583,7 +632,7 @@ export const repoRoutes = (d: RepoDeps) => {
             });
             const ref = pullRequestRef(pr);
             if (yield* repoQueues(d, id, repoId)) {
-              return yield* queueUpdate(d, i, token, name, "skill", ref, {
+              return yield* queueUpdate(d, i, token, name, repoId, "skill", ref, {
                 branch: SKILL_BRANCH,
                 sha: pr.head,
                 base: base.branch,
@@ -686,7 +735,7 @@ export const repoRoutes = (d: RepoDeps) => {
                       : undefined;
               pulls.push(
                 note === undefined
-                  ? yield* queueUpdate(d, i, token, name, "settings", ref, {
+                  ? yield* queueUpdate(d, i, token, name, repoId, "settings", ref, {
                       branch: CONFIG_BRANCH,
                       sha: pr.value.head,
                       base: file.branch,
@@ -716,7 +765,7 @@ export const repoRoutes = (d: RepoDeps) => {
                         return [pullRequestRef(pushed), pushed.head] as const;
                       });
                 return Option.some(
-                  yield* queueUpdate(d, i, token, name, "skill", ref, {
+                  yield* queueUpdate(d, i, token, name, repoId, "skill", ref, {
                     branch: SKILL_BRANCH,
                     sha,
                     base: base.branch,

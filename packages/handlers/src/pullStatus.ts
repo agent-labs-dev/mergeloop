@@ -229,6 +229,14 @@ export interface PullStatusShape {
     numbers: ReadonlyArray<PrNumber>,
   ) => Effect.Effect<ReadonlyArray<V1.PullStateView>, PullStatusFailed>;
   /**
+   * Whether the repo GitHub named to the caller uses MergeLoop, and what would hold a PR queued
+   * there now: `of`'s `mergeloop`, without reading the repo's object.
+   */
+  readonly repo: (
+    repo: Asked,
+    installation: Option.Option<number>,
+  ) => Effect.Effect<V1.RepoStatusView, PullStatusFailed>;
+  /**
    * The queue events of the repo GitHub named to the caller (by its id), in installation
    * `installationId`, newest first, at most `limit`, of `pr` or of all, under the name asked:
    * none for a repo the installation has no row of.
@@ -312,33 +320,40 @@ export class PullStatus extends Context.Service<PullStatus, PullStatusShape>()(
             }),
           );
 
+        /** The repo's row, if we hold a live one, and its status with what would hold a PR now. */
+        const statusOf = ({ repoId, name }: Asked, installation: Option.Option<number>) =>
+          Effect.gen(function* () {
+            if (Option.isNone(installation))
+              return {
+                state: Option.none<RepoState>(),
+                mergeloop: repoStatus(false, Option.none()),
+              };
+            const id = installation.value;
+            const state = yield* workspaces
+              .repoState(id, repoId)
+              .pipe(failed("the repo's row in D1"));
+            const view = repoStatus(true, state);
+            // A repo we hold no live row of, never ours or forgotten: off, and nothing of it read.
+            if (Option.isNone(state)) return { state, mergeloop: view };
+            return { state, mergeloop: yield* holding(name, id, state.value, view) };
+          });
+
         return PullStatus.of({
-          of: ({ repoId, name }, installation, numbers) =>
+          of: (asked, installation, numbers) =>
             Effect.gen(function* () {
-              if (Option.isNone(installation))
-                return pullStates(
-                  name,
-                  config.publicUrl,
-                  repoStatus(false, Option.none()),
-                  NONE,
-                  numbers,
-                );
-              const id = installation.value;
-              const state = yield* workspaces
-                .repoState(id, repoId)
-                .pipe(failed("the repo's row in D1"));
-              const view = repoStatus(true, state);
-              // A repo we hold no live row of, never ours or forgotten: off, and nothing of it read.
-              if (Option.isNone(state))
-                return pullStates(name, config.publicUrl, view, NONE, numbers);
-              const mergeloop = yield* holding(name, id, state.value, view);
+              const { repoId, name } = asked;
+              const { state, mergeloop } = yield* statusOf(asked, installation);
+              if (Option.isNone(installation) || Option.isNone(state))
+                return pullStates(name, config.publicUrl, mergeloop, NONE, numbers);
               // Only a repo whose queue runs has lanes: the rest are never asked, nor their objects
               // made. How their PRs last left reads from D1.
               const read = isOn(state.value)
                 ? yield* queues.read(repoId, name, numbers).pipe(failed("the repo's object"))
-                : yield* projected(id, repoId, numbers);
+                : yield* projected(installation.value, repoId, numbers);
               return pullStates(name, config.publicUrl, mergeloop, read, numbers);
             }),
+          repo: (asked, installation) =>
+            Effect.map(statusOf(asked, installation), (s) => s.mergeloop),
           events: ({ repoId, name }, id, pr, limit) =>
             Effect.gen(function* () {
               const state = yield* workspaces

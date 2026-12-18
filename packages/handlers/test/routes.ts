@@ -134,6 +134,21 @@ const READ_ONLY: RepoSeed = seeded({ rights: { ghu_PLANTED0user0session0token0a1
 /** A person's branch of MergeLoop's name, no PR from it. */
 const theirBranch = (branch: string): RepoSeed =>
   seeded({ branches: { [branch]: { files: { "x.txt": { text: "theirs\n" } }, by: ADA } } });
+/** A person's open PR #7, labeled to be queued. */
+const PR_SEVEN: RepoSeed = seeded({
+  pulls: [
+    {
+      number: 7,
+      head: "feature",
+      base: "main",
+      title: "Seven",
+      body: "",
+      user: ADA,
+      labels: ["mergeloop", "mergeloop:priority"],
+    },
+  ],
+});
+
 /** A person's PR from a branch of MergeLoop's name. */
 const theirPull = (branch: string): RepoSeed => ({
   ...theirBranch(branch),
@@ -760,6 +775,23 @@ export const ROUTES: ReadonlyArray<Route> = [
     body: json({ enabled: true }),
     tool: { name: "set_repo", args: { workspace: 1, repo: "o/r", enabled: true } },
     github: { seed: WALK_SEED, fault: transferred },
+  },
+  {
+    group: "pulls",
+    endpoint: "queuePull",
+    method: "PUT",
+    path: "/api/w/1/repos/o/r/pulls/7/queue",
+    body: { type: "application/json", text: '{"priority":true}' },
+    tool: { name: "queue_pull", args: { workspace: 1, repo: "o/r", number: 7, priority: true } },
+    github: { seed: PR_SEVEN },
+  },
+  {
+    group: "pulls",
+    endpoint: "dequeuePull",
+    method: "DELETE",
+    path: "/api/w/1/repos/o/r/pulls/7/queue",
+    tool: { name: "dequeue_pull", args: { workspace: 1, repo: "o/r", number: 7 } },
+    github: { seed: PR_SEVEN },
   },
   {
     group: "repos",

@@ -52,6 +52,7 @@ import {
   ModelProviders,
   OAuthLive,
   ProviderFailed,
+  PullsLive,
   QueueLive,
   ReposLive,
   ReviewSettingsLive,
@@ -82,6 +83,7 @@ const LIVE = {
   webhooks: WebhooksLive,
   changelog: ChangelogLive,
   v1: V1Live,
+  pulls: PullsLive,
 } as const;
 type AnyPort = Record<
   string,

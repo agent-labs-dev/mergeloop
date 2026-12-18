@@ -389,8 +389,11 @@ export type Event =
       readonly reason: string;
       readonly heads: ReadonlyArray<string>;
     }
-  /** It conflicts with the trunk, and the lane left that for off the lane. */
-  | { readonly kind: "RebaseConflict" }
+  /**
+   * It conflicts with the trunk, and the lane left that for off the lane: on the layers' branch
+   * `heads` the rebase read, bottom to top, where the sandbox says them.
+   */
+  | { readonly kind: "RebaseConflict"; readonly heads?: ReadonlyArray<string> }
   | { readonly kind: "ChecksPassed" }
   | { readonly kind: "ChecksFailed"; readonly failed: ReadonlyArray<string> }
   /** These required checks failed, and the workflow runs `runs` can run their failed jobs again. */

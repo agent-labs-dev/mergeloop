@@ -3635,8 +3635,10 @@ const afterSandbox = (
       });
     }
     // Getting ready resolves it off the lane: GitHub may not show the conflict yet.
+    // Of the head the rebase read: a stack's run reads its branches as it begins, after the job
+    // was saved; a sandbox that does not say read the job's.
     if (event.kind === "RebaseConflict")
-      yield* (yield* Prep).conflicted(c.p, c.run.unit.number, judged);
+      yield* (yield* Prep).conflicted(c.p, c.run.unit.number, event.heads?.at(-1) ?? judged);
     c.run = { ...c.run, publishedAt: at };
     // What the rebase judged, before any publish: not the refs as they are now.
     if (event.kind === "RebaseFailed") c.run = { ...c.run, heads: event.heads };

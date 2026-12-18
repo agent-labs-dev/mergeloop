@@ -327,7 +327,8 @@ describe("crates/mergepatrol/src/queue.rs rebase_and_publish: a stack's ending, 
   it("a conflict left is the stack's; a moved head, HeadMoved; the platform's, run again", () => {
     expect(failedOf(job, failedAt(failure("Conflict", "it conflicts"), false))).toEqual({
       kind: "event",
-      event: { kind: "RebaseConflict" },
+      // On the heads the stack's run read as it began.
+      event: { kind: "RebaseConflict", heads: [H1, H2, H3] },
     });
     expect(failedOf(job, failedAt(failure("HeadMoved")))).toEqual({
       kind: "event",

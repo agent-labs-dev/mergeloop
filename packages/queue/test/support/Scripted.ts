@@ -221,7 +221,7 @@ export class Scripted {
             reason: "the agent could not resolve it",
             heads: this.gh.fetched(layers),
           })
-        : event({ kind: "RebaseConflict" });
+        : event({ kind: "RebaseConflict", heads: this.gh.fetched(layers) });
     }
     const topLayer = job.layers[job.layers.length - 1];
     if (topLayer === undefined) throw new Error("a job without a layer");

@@ -4,7 +4,7 @@
 // lack uploaded. As the Rust's `create_commits` and `create_merge`, on synthetic repositories.
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { Checks, Create, Git, Remote, Upload } from "../src/index.ts";
+import { Bundle, Checks, Create, Git, Remote, Upload } from "../src/index.ts";
 import { fakeGitHub } from "./fakeGitHub.ts";
 import { plain, scratch } from "./support.ts";
 
@@ -390,7 +390,9 @@ describe("a merge's own", () => {
       onto,
     );
     // The merge commit, its tree and the one blob: three objects.
-    await expect(Upload.made(repo, [P], result, [head, onto], 2)).rejects.toThrow("past 2 entries");
+    await expect(Upload.made(repo, [P], result, [head, onto], 2)).rejects.toThrow(
+      new Bundle.Refused("more than 2 objects in the merge"),
+    );
     expect(await Upload.made(repo, [P], result, [head, onto], 3)).toEqual([]);
   });
 });

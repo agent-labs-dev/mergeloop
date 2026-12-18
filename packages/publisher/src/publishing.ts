@@ -7,10 +7,11 @@
 // 4. create it on GitHub (`Create`): a fix's commit on the PR's head, a rebase's commits on its
 //    base, or a merge;
 // 5. report the new head, `Created`, or why the result was rejected, `Rejected`, then `done`.
-// A result the bundle's bounds or the checks refuse, or an object GitHub made other than the one
-// asked for (`Mismatch`, never transient), is reported `Rejected` with why, bounded. Anything else
-// that fails (a fetch, a part, GitHub past its retries or the phase's deadline) ends the phase with
-// no report: the runner sees the Publisher stop, and the phase did not happen.
+// A result the bundle's bounds or the checks refuse, an object GitHub made other than the one
+// asked for (`Mismatch`), or a request GitHub refuses as it would again (`Refused`), none of them
+// transient, is reported `Rejected` with why, bounded. Anything else that fails (a fetch, a part,
+// GitHub past its retries or the phase's deadline) ends the phase with no report: the runner sees
+// the Publisher stop, and the phase did not happen.
 import { join } from "node:path";
 import { Publisher } from "@mergeloop/protocol";
 import * as Bundle from "./bundle.ts";
@@ -18,7 +19,7 @@ import * as Checks from "./checks.ts";
 import * as Create from "./create.ts";
 import * as Git from "./git.ts";
 import type { Mailbox } from "./mailbox.ts";
-import { Mismatch, type Remote } from "./remote.ts";
+import { Mismatch, Refused, type Remote } from "./remote.ts";
 
 /** How git fetches `refs` of the job's repository into `repo`. */
 export type Fetch = (repo: Git.Repo, url: string, refs: ReadonlyArray<string>) => Promise<void>;
@@ -86,11 +87,17 @@ export const publish = async (
 };
 
 /**
- * A result the bounds or the checks refuse, or one GitHub would make other than it is: never
- * transient, so reported, its reason within the report's bound. Anything else is thrown again.
+ * A result the bounds or the checks refuse, one GitHub would make other than it is, or a request
+ * GitHub refuses as it would again (`Refused`): never transient, so reported, its reason within
+ * the report's bound. Anything else is thrown again: the phase ends with no report.
  */
 export const rejection = (e: unknown): { readonly _tag: "Rejected"; readonly reason: string } => {
-  if (e instanceof Bundle.Refused || e instanceof Checks.Rejected || e instanceof Mismatch)
+  if (
+    e instanceof Bundle.Refused ||
+    e instanceof Checks.Rejected ||
+    e instanceof Mismatch ||
+    e instanceof Refused
+  )
     return { _tag: "Rejected", reason: Publisher.reasonWithin(e.message) };
   throw e;
 };

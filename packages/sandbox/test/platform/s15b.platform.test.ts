@@ -1,11 +1,11 @@
 // A rebase with a conflict, on the local platform (`platform.ts`, `README.md`), run by the real
 // programs: the runner's object in local workerd; the Publisher's own program prepares it, which
 // fetches the PR and its trunk from GitHub through the gate's read row and replays it, so this
-// needs a GitHub behind the gate that this platform does not yet serve; the JobBox's own program
-// (`mergeloop-job`, bundled into its image) fetches the PR from a repository inside its box, stops
-// at the conflict, has a scripted fake `claude` resolve it, and hands back its bundle through the
-// gate and the mailbox; the runner checks done's files with the job program's own check, and takes
-// the bundle on to publishing.
+// waits for a GitHub behind the gate that this platform does not yet serve, and is skipped until
+// then (`waits`); the JobBox's own program (`mergeloop-job`, bundled into its image) fetches the
+// PR from a repository inside its box, stops at the conflict, has a scripted fake `claude` resolve
+// it, and hands back its bundle through the gate and the mailbox; the runner checks done's files
+// with the job program's own check, and takes the bundle on to publishing.
 //
 // What stands in for GitHub: the JobBox's repository is a fixture bundle copied into the box, its
 // path the spec's clone URL, so its fetch does not go through the gate; the Publisher's does, and
@@ -62,7 +62,13 @@ echo '{"type": "result", "result": "Resolved.", "modelUsage": {"claude-opus-5-5"
 const JOBBOX_FAKE = "mergeloop-images/jobbox:test-fake-claude";
 const PUBLISHER_REAL = "mergeloop-images/publisher:test-program";
 
-const absent = P.dockerAbsent();
+/**
+ * What it waits for before it can run: the Publisher's own program fetches the PR and its trunk
+ * from GitHub through the gate, and this platform has no GitHub there. Set it to `undefined` once
+ * one stands in for GitHub behind the gate.
+ */
+const waits: string | undefined = "a stand-in for GitHub behind the gate";
+const absent = waits === undefined ? P.dockerAbsent() : `it waits for ${waits}`;
 
 const { test, beforeAll, afterAll, deploy, destroy } = Test.make({
   providers: Cloudflare.providers(),
@@ -149,7 +155,7 @@ const git = (cwd: string, ...args: Array<string>) =>
   execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
 
 if (absent !== undefined)
-  it.skip(`a rebase's conflict on the local platform needs Docker: ${absent}`, () => {});
+  it.skip(`a rebase's conflict on the local platform cannot run: ${absent}`, () => {});
 else {
   test(
     "a rebase's conflict is resolved by the job's own program and its agent, and its bundle is checked and handed on",

@@ -8,7 +8,8 @@
 //   nothing is created;
 // - `Conflict`, for the JobBox, when the replay is not sure;
 // - `Rejected`, saying why, when nothing is left once rebased, or when creation refuses the result
-//   (its bounds, or an object GitHub made other than asked for), as the publishing run reports it.
+//   (its bounds, checked before any request; an object GitHub made other than asked for; a request
+//   GitHub refuses as it would again), as the publishing run reports it.
 // What fails otherwise (GitHub past its retries, the phase's deadline) ends the phase with no
 // report. Nothing it created moves any ref: objects made before it stopped point nowhere.
 //

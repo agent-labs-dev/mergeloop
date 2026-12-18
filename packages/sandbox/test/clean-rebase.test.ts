@@ -1,5 +1,5 @@
 // A rebase the preparing Publisher found clean, as the runner takes its report: the branch moved
-// from the PR's head to the head it created; a PR head moved meanwhile refusing the move; a
+// from the PR's head to the head it created, or not at all when that is the PR's own head; a PR head moved meanwhile refusing the move; a
 // creation it rejected, or one GitHub refused part-way (no report), ending the job with no move.
 // And its window to create objects, route by route: none before its fetched, none after its report.
 import { describe, expect, it } from "@effect/vitest";
@@ -51,6 +51,17 @@ describe("a clean rebase's report", () => {
       yield* runner.settled;
       expect(updates).toEqual([`refs/heads/feat ${PR.headSha}->${CREATED}`]);
       expect(result(h.s.job)).toEqual({ _tag: "Output", output: CREATED });
+    }),
+  );
+
+  it.effect("of a PR already on its trunk moves nothing, and tells its head as a move would", () =>
+    Effect.gen(function* () {
+      const { h, runner, updates } = yield* fetched();
+      yield* runner.prepared(1, 1, { _tag: "Clean", created: PR.headSha });
+      yield* runner.settled;
+      expect(updates).toEqual([]);
+      expect(h.s.owed.map((o) => o.command._tag)).not.toContain("UpdateBranch");
+      expect(result(h.s.job)).toEqual({ _tag: "Output", output: PR.headSha });
     }),
   );
 

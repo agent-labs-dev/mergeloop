@@ -277,6 +277,31 @@ describe("a publishing phase", () => {
     expect(box.said.slice(-2)).toEqual(["POST /files/result.json", "POST /done"]);
   });
 
+  it("reports a request GitHub refuses as it would again, as the preparing run does", async () => {
+    const h = github();
+    const { parts } = bundled(
+      (g) => g.tree(`100644 blob ${h.A2}\ta`, `100644 blob ${h.P}\tp`),
+      h.onto,
+      [h.onto, h.head],
+    );
+    const spec = rebaseSpec(h, parts);
+    const box = mailboxFor(spec, parts);
+    const said = JSON.stringify({ message: "Validation Failed" });
+    const refusing = (async (url: string, init: RequestInit) =>
+      url.endsWith("/git/commits")
+        ? new Response(said, { status: 422 })
+        : gh.send(url, init)) as unknown as typeof fetch;
+    const report = await Publishing.publish(
+      { ...world(box), remote: Remote.remote("o/r", refusing) },
+      spec,
+    );
+    expect(report).toEqual({
+      _tag: "Rejected",
+      reason: `POST /repos/o/r/git/commits: 422 ${said}`,
+    });
+    expect(box.said.slice(-2)).toEqual(["POST /files/result.json", "POST /done"]);
+  });
+
   it("reports a refusal naming many long paths within the report's bound, decodably", async () => {
     const h = github();
     const long = (i: number) => `${"d".repeat(200)}/${"e".repeat(200)}/${i}`;

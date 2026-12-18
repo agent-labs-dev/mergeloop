@@ -694,7 +694,8 @@ const overdue = (job: Job, now: number): Out | undefined => {
 export const pastDeadline = (job: Job, now: number): boolean => overdue(job, now) !== undefined;
 
 const moving = (job: Job, created: string, now: number): Out => {
-  if (job.request.publishMode === "createOnly")
+  // Nothing to move (a PR already on its trunk), as the Rust skips a layer that did not move.
+  if (job.request.publishMode === "createOnly" || created === job.request.expectedHead)
     return finish(job, { _tag: "Output", output: created }, now);
   // The push to a fork lands with the fork's own slice.
   if (job.derived?.fork !== false) return finish(job, fail("Refused", "fork push"), now);

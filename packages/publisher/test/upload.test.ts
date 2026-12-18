@@ -155,7 +155,7 @@ describe("which blobs", () => {
     const found = await changes(base, result);
     // The PR's commit, its tree and three blobs: five objects.
     await expect(Upload.missing(repo, Upload.blobsOf(found), base, head, 4)).rejects.toThrow(
-      "past 4 entries",
+      new Bundle.Refused("more than 4 objects in the PR's commits"),
     );
     expect(await Upload.missing(repo, Upload.blobsOf(found), base, head, 5)).toHaveLength(1);
   });
@@ -171,15 +171,30 @@ describe("each upload", () => {
     expect(gh.sent).toEqual([ids[0]]);
   });
 
-  it("refuses a blob past the bundle's bound before it is sent", async () => {
+  it("refuses a blob past the bundle's bound before any is sent, a small one beside it", async () => {
     const file = join(s.dir, "big");
     writeFileSync(file, Buffer.alloc(Bundle.BLOB_MAX + 1, 1));
     const big = git(["hash-object", "-w", file]);
     const gh = fake();
-    await expect(Upload.upload(repo, gh.remote, [big])).rejects.toThrow(
-      `past ${Bundle.BLOB_MAX} bytes`,
+    await expect(Upload.upload(repo, gh.remote, [blob("small"), big])).rejects.toThrow(
+      new Bundle.Refused(
+        `the result holds the blob ${big} of ${Bundle.BLOB_MAX + 1} bytes, over the ${Bundle.BLOB_MAX} limit`,
+      ),
     );
     expect(gh.sent).toEqual([]);
+  });
+});
+
+describe("how many", () => {
+  it("are refused past the bound before any is sent", async () => {
+    const ids = ["one", "two"].map(blob);
+    const gh = fake();
+    await expect(
+      Upload.upload(repo, gh.remote, ids, { uploads: 8, bytes: 1 << 20, blobs: 1 }),
+    ).rejects.toThrow(new Bundle.Refused("the result has 2 blobs to upload, over the 1 limit"));
+    expect(gh.sent).toEqual([]);
+    await Upload.upload(repo, gh.remote, ids, { uploads: 8, bytes: 1 << 20, blobs: 2 });
+    expect(gh.sent.sort()).toEqual([...ids].sort());
   });
 });
 

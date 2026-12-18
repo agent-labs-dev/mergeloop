@@ -9,8 +9,10 @@
 //
 // Bounds: at most `UPLOADS` uploads and `UPLOAD_BYTES` bytes of blobs held, from before a blob is
 // read until GitHub answers for it: its size is learned from git first, without its contents, and
-// its place and its bytes taken before it is read; each blob within `Bundle.BLOB_MAX` bytes; the PR's
-// objects listed within `KNOWN_MAX` entries, of which only those the result names are kept.
+// its place and its bytes taken before it is read. Before any is sent, every one is checked: at
+// most `Bundle.OBJECTS_MAX` of them, each within `Bundle.BLOB_MAX` bytes; what is past a bound is
+// `Bundle.Refused`, never retried, and nothing is uploaded. The PR's objects are listed within
+// `KNOWN_MAX` entries, of which only those the result names are kept; past it, `Bundle.Refused`.
 // `KNOWN_MAX` is the Publisher's own: the PR's objects came from GitHub, not from the job, and the
 // bound keeps a listing of them from running without one.
 import { Budget } from "@mergeloop/job";
@@ -57,17 +59,33 @@ export const missing = async (
   const wanted = new Set(blobs);
   if (wanted.size === 0) return [];
   const known = new Set<string>();
-  await Git.stream(
-    repo,
-    ["rev-list", "--objects", "--no-object-names", head, "--not", base],
-    { entries: knownMax, bytes: (knownMax + 1) * LINE, sep: "\n" },
-    (e) => {
-      const oid = e.toString("latin1");
-      if (wanted.has(oid)) known.add(oid);
-    },
-  );
+  await listed(repo, [head, "--not", base], knownMax, "the PR's commits", (oid) => {
+    if (wanted.has(oid)) known.add(oid);
+  });
   return [...wanted].filter((oid) => !known.has(oid));
 };
+
+/**
+ * `rev-list --objects` of `args` within `knownMax` entries, each to `each`; past it, refused,
+ * naming `what` it lists.
+ */
+const listed = (
+  repo: Git.Repo,
+  args: ReadonlyArray<string>,
+  knownMax: number,
+  what: string,
+  each: (oid: string) => void,
+) =>
+  Git.stream(
+    repo,
+    ["rev-list", "--objects", "--no-object-names", ...args],
+    { entries: knownMax, bytes: (knownMax + 1) * LINE, sep: "\n" },
+    (e) => each(e.toString("latin1")),
+  ).catch((e: unknown) => {
+    if (e instanceof Git.GitFailed && (e.bound === "entries" || e.bound === "bytes"))
+      throw new Bundle.Refused(`more than ${knownMax} objects in ${what}`);
+    throw e;
+  });
 
 /** Each of `oids`' type and size, as git has them, read without their contents. */
 const headers = async (
@@ -109,25 +127,22 @@ export const made = async (
   const wanted = new Set(blobs);
   if (wanted.size === 0) return [];
   const found = new Set<string>();
-  await Git.stream(
-    repo,
-    ["rev-list", "--objects", "--no-object-names", tip, "--not", ...known],
-    { entries: knownMax, bytes: (knownMax + 1) * LINE, sep: "\n" },
-    (e) => {
-      const oid = e.toString("latin1");
-      if (wanted.has(oid)) found.add(oid);
-    },
-  );
+  await listed(repo, [tip, "--not", ...known], knownMax, "the merge", (oid) => {
+    if (wanted.has(oid)) found.add(oid);
+  });
   return [...wanted].filter((oid) => found.has(oid));
 };
 
 export interface Bounds {
   readonly uploads: number;
   readonly bytes: number;
+  /** The most blobs uploaded: `Bundle.OBJECTS_MAX` by default. */
+  readonly blobs?: number;
 }
 
 /**
- * Uploads each blob of `oids` through `remote`, within `bounds` held: a blob's bytes count from
+ * Uploads each blob of `oids` through `remote`, once all of them are checked against the bounds
+ * (else `Bundle.Refused`, nothing sent), within `bounds` held: a blob's bytes count from
  * before it is read until GitHub answers for it, and a blob larger than the bytes allowed goes
  * alone. Fails at the first upload that fails, or that GitHub answers with
  * another id (`Mismatch`), once the uploads already sent have ended; none is started after.
@@ -139,7 +154,21 @@ export const upload = async (
   bounds: Bounds = { uploads: UPLOADS, bytes: UPLOAD_BYTES },
 ): Promise<void> => {
   if (oids.length === 0) return;
+  const most = bounds.blobs ?? Bundle.OBJECTS_MAX;
+  if (oids.length > most)
+    throw new Bundle.Refused(
+      `the result has ${oids.length} blobs to upload, over the ${most} limit`,
+    );
   const known = await headers(repo, oids);
+  for (const oid of oids) {
+    const header = known.get(oid);
+    if (header === undefined) throw new Error(`git cat-file: no object ${oid}`);
+    if (header.type !== "blob") throw new Error(`${oid} is no blob`);
+    if (header.size > Bundle.BLOB_MAX)
+      throw new Bundle.Refused(
+        `the result holds the blob ${oid} of ${header.size} bytes, over the ${Bundle.BLOB_MAX} limit`,
+      );
+  }
   const objects = new Trees.Objects(repo);
   let inFlight = 0;
   let bytes = 0;
@@ -154,16 +183,12 @@ export const upload = async (
   const sent: Array<Promise<void>> = [];
   try {
     for (const oid of oids) {
-      const header = known.get(oid);
-      if (header === undefined) throw new Error(`git cat-file: no object ${oid}`);
-      if (header.type !== "blob") throw new Error(`${oid} is no blob`);
       const budget = Budget.of(`the blob ${oid}`, {
         bytes: Bundle.BLOB_MAX,
         entries: 1,
         ms: Git.TIMEOUT_MS,
       });
-      if (header.size > Bundle.BLOB_MAX) throw new Budget.Spent(budget, "bytes");
-      const size = header.size;
+      const size = (known.get(oid) as { readonly size: number }).size;
       // A place and room for its bytes, or nothing else in flight, before it is read: what is
       // held counts from its read.
       while (

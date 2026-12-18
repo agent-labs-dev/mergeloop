@@ -1,13 +1,13 @@
 // The preparing phase past its replay: a clean one's commits created on GitHub by the publishing
 // run's creation, each with its original message and author, only once `fetched` is said; the PR
-// already on its trunk creating nothing; and what it reports when nothing is left, when creation
-// refuses the result, and when GitHub fails part-way.
+// already on its trunk creating nothing; and what it reports for a conflict, when nothing is left,
+// when creation refuses the result, and when GitHub refuses part-way or fails for now.
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import type { Publisher } from "@mergeloop/protocol";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import * as Create from "../src/create.ts";
-import { Main, type Publishing, Remote } from "../src/index.ts";
+import { Bundle, Main, type Publishing, Remote } from "../src/index.ts";
 import { prepare } from "../src/prepare.ts";
 import { fakeGitHub } from "./fakeGitHub.ts";
 import { plain, scratch } from "./support.ts";
@@ -83,6 +83,13 @@ const counted = (send: typeof fetch) => {
   return { asked, send: counting };
 };
 
+/** A clock that waits for nothing: GitHub's retries at once. */
+const atOnce: Remote.Clock = {
+  now: () => 0,
+  sleep: async () => {},
+  deadline: Number.POSITIVE_INFINITY,
+};
+
 const run = (spec: Publisher.PreparingSpec, send: typeof fetch = gh.send) => {
   const work = join(s.dir, `work-${Math.random().toString(36).slice(2)}`);
   mkdirSync(work);
@@ -91,7 +98,7 @@ const run = (spec: Publisher.PreparingSpec, send: typeof fetch = gh.send) => {
     {
       work,
       fetch: fetchHere,
-      remote: Remote.remote("o/r", send),
+      remote: Remote.remote("o/r", send, atOnce),
       fetched: async () => {
         said.push(
           `fetched with ${gh.made.blobs.length + gh.made.trees.length + gh.made.commits.length} made`,
@@ -122,6 +129,8 @@ describe("a clean replay", () => {
       `add p\n\nwhy p\n\nCo-authored-by: ${ANN}\n`,
       `add q\n\nCo-authored-by: ${ANN}\n`,
     ]);
+    // The PR's own blobs GitHub has: none sent again.
+    expect(gh.made.blobs).toEqual([]);
     // On the trunk, each on the one before, the last the head reported.
     expect(gh.made.commits[0]?.parents).toEqual([h.onto]);
     expect(g(["rev-list", "--first-parent", `${h.onto}..${r.created}`]).split("\n")).toHaveLength(
@@ -154,6 +163,41 @@ describe("a clean replay", () => {
 });
 
 describe("a replay that is not created", () => {
+  it("with a blob past the bound beside a small one is rejected, nothing asked of GitHub", async () => {
+    // Both sides change each file, in lines apart: the merge makes new blobs, one too large.
+    const big = (first: string, last: string) =>
+      `${first}\n${"x".repeat(Bundle.BLOB_MAX)}\n${last}\n`;
+    const small = (first: string, last: string) => `${first}\nmiddle\n${last}\n`;
+    const base = commit({ big: big("1", "9"), small: small("1", "9") }, "", "base\n");
+    const onto = commit({ big: big("1t", "9"), small: small("1t", "9") }, base, "trunk\n");
+    const head = commit({ big: big("1", "9p"), small: small("1", "9p") }, base, "pr\n");
+    g(["update-ref", "refs/heads/main", onto]);
+    g(["update-ref", "refs/heads/pr", head]);
+    const { asked, send } = counted(gh.send);
+    const r = await run(specOf({ head, onto }), send).report;
+    expect(r).toMatchObject({ _tag: "Rejected" });
+    expect(r._tag === "Rejected" && r.reason).toContain(`over the ${Bundle.BLOB_MAX} limit`);
+    expect(asked).toEqual([]);
+  }, 60_000);
+
+  it("that conflicts is reported a conflict, for the JobBox, nothing made", async () => {
+    const h = github([[{ t: "the PR's t\n" }, "change t\n"]]);
+    expect(await run(specOf(h)).report).toEqual({ _tag: "Conflict" });
+    nothingMade();
+  });
+
+  it("with a message past its bound only by its trailing whitespace is rejected", async () => {
+    // Trimmed, with its trailer, it would fit: its own bytes do not.
+    const message = `${"x".repeat(65400)}${" ".repeat(150)}`;
+    const h = github([[{ p: "p\n" }, message]]);
+    const r = await run(specOf(h)).report;
+    expect(r).toMatchObject({ _tag: "Rejected" });
+    expect(r._tag === "Rejected" && r.reason).toContain(
+      `has a message past ${Remote.MESSAGE_MAX} bytes`,
+    );
+    nothingMade();
+  });
+
   it("with nothing left once rebased is rejected as the Rust's creation rejects it, nothing made", async () => {
     // The PR's one change is the trunk's.
     const h = github([[{ t: "t\n" }, "add t\n"]]);
@@ -198,27 +242,77 @@ describe("a replay that is not created", () => {
     expect(other.made.commits).toEqual([]);
   });
 
-  it("that GitHub refuses part-way ends with no report, what it made pointing nowhere", async () => {
-    const h = github([
+  /** GitHub answering the second commit's creation, every time, with `status` and `body`. */
+  const refusing = (status: number, body: string) => {
+    let commits = 0;
+    return counted((async (url: string, init?: RequestInit) =>
+      url.endsWith("/commits") && ++commits >= 2
+        ? new Response(body, { status })
+        : gh.send(url, init)) as unknown as typeof fetch);
+  };
+  const two = () =>
+    github([
       [{ p: "p\n" }, "add p\n"],
       [{ p: "p\n", q: "q\n" }, "add q\n"],
     ]);
-    let commits = 0;
-    const { asked, send } = counted((async (url: string, init?: RequestInit) =>
-      url.endsWith("/commits") && ++commits === 2
-        ? new Response(JSON.stringify({ message: "refused" }), { status: 422 })
-        : gh.send(url, init)) as unknown as typeof fetch);
-    await expect(run(specOf(h), send).report).rejects.toBeInstanceOf(Remote.RemoteFailed);
-    expect(gh.made.commits).toHaveLength(1);
-    // Only objects were asked for: no ref of GitHub's names any of them.
+  /** Only objects were asked for: no ref of GitHub's names any of them. */
+  const pointingNowhere = (h: ReturnType<typeof two>, asked: ReadonlyArray<string>) => {
     expect(new Set(asked.map((a) => a.split("/")[0]))).toEqual(new Set(["git"]));
     expect(g(["for-each-ref", "--format=%(refname) %(objectname)"]).split("\n").sort()).toEqual(
       [`refs/heads/main ${h.onto}`, `refs/heads/pr ${h.head}`].sort(),
     );
+  };
+
+  it("that GitHub refuses part-way as it would again is rejected with what it said", async () => {
+    const h = two();
+    const said = JSON.stringify({ message: "Validation Failed" });
+    const { asked, send } = refusing(422, said);
+    expect(await run(specOf(h), send).report).toEqual({
+      _tag: "Rejected",
+      reason: `POST /repos/o/r/git/commits: 422 ${said}`,
+    });
+    expect(gh.made.commits).toHaveLength(1);
+    pointingNowhere(h, asked);
+  });
+
+  it("that GitHub fails part-way, for now, ends with no report, what it made pointing nowhere", async () => {
+    const h = two();
+    const { asked, send } = refusing(503, "{}");
+    await expect(run(specOf(h), send).report).rejects.toBeInstanceOf(Remote.RemoteFailed);
+    // Tried as often as a transient failure is.
+    expect(asked.filter((a) => a === "git/commits")).toHaveLength(1 + Remote.ATTEMPTS);
+    expect(gh.made.commits).toHaveLength(1);
+    pointingNowhere(h, asked);
   });
 });
 
 describe("the program", () => {
+  it("waits for GitHub by the phase's clock: none past its deadline", async () => {
+    const h = github([[{ p: "p\n" }, "add p\n"]]);
+    const spec = specOf(h);
+    const send = (async (url: string, init?: RequestInit) => {
+      if (url.startsWith("http://m/jobs/self"))
+        return new Response(init?.method === "POST" ? "{}" : JSON.stringify(spec));
+      return new Response("{}", { status: 503 });
+    }) as unknown as typeof fetch;
+    const clock: Remote.Clock = {
+      now: () => 0,
+      sleep: () => Promise.reject(new Error("waited")),
+      deadline: 0,
+    };
+    const work = join(s.dir, "main-clock");
+    mkdirSync(work);
+    let said = "";
+    expect(
+      await Main.main(
+        ["--remote", "http://m/jobs/self", "--work", work],
+        { send, fetch: fetchHere, clock },
+        (t) => (said += t),
+      ),
+    ).toBe(1);
+    expect(said).toContain("no time is left to try again");
+  });
+
   it("says fetched before it asks GitHub for anything, then reports the clean head, then done", async () => {
     const h = github([[{ p: "p\n" }, "add p\n"]]);
     const spec = specOf(h);

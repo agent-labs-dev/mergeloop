@@ -89,6 +89,11 @@ describe("a preparing phase's report", () => {
       _tag: "Decoded",
       value: { _tag: "Rejected", reason: "x" },
     });
+    const most = "x".repeat(Publisher.REASON_MAX);
+    expect(report({ _tag: "Rejected", reason: most })).toEqual({
+      _tag: "Decoded",
+      value: { _tag: "Rejected", reason: most },
+    });
     for (const r of [
       { _tag: "Clean", created: "0".repeat(40) },
       { _tag: "Clean" },
@@ -96,6 +101,9 @@ describe("a preparing phase's report", () => {
       { _tag: "Conflict", reason: "x" },
       { _tag: "Rejected" },
       { _tag: "Rejected", reason: 1 },
+      { _tag: "Rejected", reason: "" },
+      { _tag: "Rejected", reason: "a\u0000b" },
+      { _tag: "Rejected", reason: `${most}x` },
       { _tag: "Rejected", reason: "x", created: A },
       [],
     ])

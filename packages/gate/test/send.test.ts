@@ -523,7 +523,7 @@ describe("a grant and its fetch", () => {
 });
 
 describe("response bytes asked for at once", () => {
-  it("by 97 responses together, take one lease, all waiting on it", async () => {
+  it("by 97 responses together: each that found the pool empty asks, and every body is served", async () => {
     const npm = props({ host: "registry.npmjs.org" });
     const h = harness(npm);
     h.set({ answer: () => new Response("x") });
@@ -532,7 +532,62 @@ describe("response bytes asked for at once", () => {
     );
     const texts = await Promise.all(answers.map((r) => r.text()));
     expect(texts.every((t) => t === "x")).toBe(true);
-    expect(h.leased).toEqual([64 * 1024 ** 2]);
+    expect(h.leased.length).toBeGreaterThan(0);
+    expect(h.leased.length).toBeLessThanOrEqual(97);
+    // The pool they filled serves what follows.
+    const asked = h.leased.length;
+    expect(await (await h.ask(npm, "GET", "https://registry.npmjs.org/after")).text()).toBe("x");
+    expect(h.leased).toHaveLength(asked);
+  });
+
+  /** Two responses of one run, each lease answered as the test says, by the call that asked. */
+  const two = () => {
+    const npm = props({ host: "registry.npmjs.org" });
+    const asked: Array<{
+      readonly call: string;
+      readonly answer: (ok: boolean) => void;
+      readonly fail: (e: Error) => void;
+    }> = [];
+    const send = Send.sender<string>({
+      grant: async () => ({ _tag: "Pass" }),
+      budgets: {
+        responseBytes: (_n, call) =>
+          new Promise<boolean>((answer, fail) => asked.push({ call, answer, fail })),
+        denied: async () => true,
+      },
+      fetch: async () => new Response("ok"),
+      lease: 10,
+    });
+    const ask = (call: string) =>
+      send(npm, new Request(`https://registry.npmjs.org/${call}`), call);
+    /** Lets the streams' pulls run until `done`. */
+    const until = async (done: () => boolean) => {
+      for (let i = 0; i < 100 && !done(); i++) await new Promise((r) => setTimeout(r, 0));
+    };
+    return { asked, ask, until };
+  };
+
+  it("by two responses, each asks with its own call: the first's failing leaves the second's", async () => {
+    const t = two();
+    const a = await t.ask("A");
+    const b = await t.ask("B");
+    const bodies = [a.text(), b.text()];
+    await t.until(() => t.asked.length === 2);
+    expect(t.asked.map((x) => x.call)).toEqual(["A", "B"]);
+    t.asked[0]?.fail(new Error("A hung up"));
+    await expect(bodies[0]).rejects.toThrow("A hung up");
+    t.asked[1]?.answer(true);
+    expect(await bodies[1]).toBe("ok");
+  });
+
+  it("answered no while another's lease filled the pool, goes on from the pool", async () => {
+    const t = two();
+    const bodies = [(await t.ask("A")).text(), (await t.ask("B")).text()];
+    await t.until(() => t.asked.length === 2);
+    t.asked[0]?.answer(true);
+    expect(await bodies[0]).toBe("ok");
+    t.asked[1]?.answer(false);
+    expect(await bodies[1]).toBe("ok");
   });
 });
 
@@ -604,5 +659,63 @@ describe("a lease the runner refuses", () => {
       await expect(
         (await h.ask(npm, "GET", `https://registry.npmjs.org/${path}`)).text(),
       ).rejects.toThrow(/response bytes/);
+  });
+});
+
+describe("each request's call", () => {
+  it("reaches every dependency the request reaches, and fetch gets the request's signal", async () => {
+    const npm = props({ host: "registry.npmjs.org" });
+    const seen: Array<string> = [];
+    const signals: Array<AbortSignal> = [];
+    const send = Send.sender<string>({
+      grant: async (_decision, _external, call) => {
+        seen.push(`grant ${call}`);
+        // The run's custody refuses the third request's window.
+        return call === "third" ? { _tag: "Refused" } : { _tag: "Pass" };
+      },
+      budgets: {
+        responseBytes: async (_n, call) => {
+          seen.push(`responseBytes ${call}`);
+          return true;
+        },
+        denied: async (_d, call) => {
+          seen.push(`denied ${call}`);
+          return true;
+        },
+      },
+      fetch: async (_url, init, call) => {
+        seen.push(`fetch ${call}`);
+        signals.push(init.signal);
+        return new Response("ok");
+      },
+      lease: 1,
+    });
+    const hangUp = new AbortController();
+    const req = new Request("https://registry.npmjs.org/left-pad", { signal: hangUp.signal });
+    expect(await (await send(npm, req, "first")).text()).toBe("ok");
+    const out = new Request("https://example.com/", {});
+    expect((await send(npm, out, "second")).status).toBe(403);
+    const refused = new Request("https://registry.npmjs.org/left-pad");
+    expect((await send(npm, refused, "third")).status).toBe(403);
+    // A later response asks its own leases.
+    const later = new Request("https://registry.npmjs.org/left-pad");
+    expect(await (await send(npm, later, "fourth")).text()).toBe("ok");
+    expect(seen).toEqual([
+      "grant first",
+      "fetch first",
+      "responseBytes first",
+      "responseBytes first",
+      "grant second",
+      "denied second",
+      "grant third",
+      "denied third",
+      "grant fourth",
+      "fetch fourth",
+      "responseBytes fourth",
+      "responseBytes fourth",
+    ]);
+    expect(signals[0]?.aborted).toBe(false);
+    hangUp.abort();
+    expect(signals[0]?.aborted).toBe(true);
   });
 });

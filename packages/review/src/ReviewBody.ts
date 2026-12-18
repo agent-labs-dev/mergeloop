@@ -82,7 +82,7 @@ export const reviewBody = (
   if (Option.isSome(done.error)) {
     const next = Option.isSome(done.ranOut)
       ? "A retry on the same budget fails the same way, so a human reviews it instead"
-      : "Its author can retry the review with `mergeloop call retry_agent_review`, or a human reviews it instead";
+      : "Its author can retry the review with `mergeloop call retry_agent_review`, signed in as themselves (`mergeloop login`, or `MERGELOOP_TOKEN=$(gh auth token)`), or a human reviews it instead";
     return `${body}\n\nThe agent could not review this PR: ${Review.clip(done.error.value, TEXT_CHARS)}\n\n${next}: approve it, or request changes, here on GitHub.`;
   }
   if (done.summary !== "") body += `\n\n${Review.clip(done.summary, TEXT_CHARS)}`;

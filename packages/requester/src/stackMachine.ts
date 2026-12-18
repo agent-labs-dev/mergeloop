@@ -1,0 +1,318 @@
+// A stack's rebase as a record and its transitions, pure: the Rust's `rebase_layers`
+// (`crates/mergepatrol/src/queue.rs`) as one runner job of each layer, bottom to top, each started
+// once the one below is delivered. What must be true on GitHub and at the runner follows from the
+// record alone (`owed`). The driver (`stackRun.ts`) runs one step of a run at a time, under the
+// run's lock: it writes each transition, then makes what the record owes true in order, writing
+// each action's completion before the next begins. A step that dies part-way leaves a record that
+// owes exactly what is left; the next step of the run (a replay, a delivery, the sweep) finishes it.
+//
+// - `running`: a layer is to be asked, asked (`inFlight`), or the next is to be found. Every layer
+//   above the bottom goes onto a restack ref the record owes at the layer below as the rebase left
+//   it, made before that layer is asked, owed gone once it is taken.
+// - `ending`: every layer created, or one failed: the outcome is held and told (`ended`) until a
+//   telling returned, so at least once.
+// - `done`: told. `cancelled`: the queue no longer waits.
+// - A layer owed a stop (`stop`): the runner is asked to stop it until it says it has stopped, or
+//   never ran. A cancel owes it; so does an asking that finds the runner holding another request
+//   under the layer's name, which is ours from an earlier asking: stopped before the run ends.
+//
+// A ref owed gone stays owed until GitHub says it is gone. A record is forgotten only with the
+// queue's own job row, never because it is settled: a replayed start finds it, and changes nothing.
+import type { Delivered } from "./contract.ts";
+import { FIRST, type Variant } from "./request.ts";
+import { advance, type StackProgress, startAt } from "./stack.ts";
+
+/** The layer the run asks the runner for: its place, PR, how it is asked, its digest. */
+export interface InFlight {
+  readonly index: number;
+  readonly layer: number;
+  readonly variant: Variant;
+  /** The digest of the request, as the runner keys a request: a delivery is of this one. */
+  readonly digest: string;
+  /** Whether the workspace's credential was a ChatGPT login: kept, so a replay asks the same. */
+  readonly onPlan: boolean;
+  /** The runner has taken it, or attached to it. */
+  readonly asked: boolean;
+}
+
+/** A layer's job the runner is to stop, by its name. */
+export interface Stop {
+  readonly layer: number;
+  readonly variant: Variant;
+}
+
+/** A restack ref the run owes, at a commit; `made` once GitHub holds it. */
+export interface OwedRef {
+  readonly ref: string;
+  readonly sha: string;
+  readonly made: boolean;
+}
+
+/** How a run ended, for the next step to move the branches or name the failure. */
+export type StackOutcome =
+  | {
+      readonly kind: "created";
+      /** The trunk's head the bottom layer went onto. */
+      readonly trunkSha: string;
+      readonly heads: ReadonlyArray<string>;
+      readonly progress: StackProgress;
+      /** The layers whose agent resolved a conflict: the Rust's `resolved`, for the approvals. */
+      readonly resolved: ReadonlyArray<number>;
+    }
+  | {
+      readonly kind: "failed";
+      readonly index: number;
+      readonly heads: ReadonlyArray<string>;
+      /** The failing layer's delivery, its report and request; none when there was none. */
+      readonly delivery: Delivered | null;
+      readonly reason: string;
+    };
+
+export type Phase = "running" | "ending" | "done" | "cancelled";
+
+export interface StackRecord {
+  /** Each write's own: under the run's lock, a write from another version is a defect. */
+  readonly version: number;
+  /** The layers' PRs, bottom to top; their heads and the trunk's as the run found them. */
+  readonly layers: ReadonlyArray<number>;
+  readonly heads: ReadonlyArray<string>;
+  readonly trunkSha: string;
+  readonly mayMerge: boolean;
+  readonly progress: StackProgress;
+  /** The layers whose agent resolved a conflict. */
+  readonly resolved: ReadonlyArray<number>;
+  readonly phase: Phase;
+  readonly inFlight: InFlight | null;
+  readonly stop: Stop | null;
+  readonly refs: { readonly owed: ReadonlyArray<OwedRef>; readonly gone: ReadonlyArray<string> };
+  readonly outcome: StackOutcome | null;
+}
+
+export const begun = (
+  layers: ReadonlyArray<number>,
+  heads: ReadonlyArray<string>,
+  trunkSha: string,
+  mayMerge: boolean,
+): StackRecord => ({
+  version: 1,
+  layers,
+  heads,
+  trunkSha,
+  mayMerge,
+  progress: startAt(heads, 0),
+  resolved: [],
+  phase: "running",
+  inFlight: null,
+  stop: null,
+  refs: { owed: [], gone: [] },
+  outcome: null,
+});
+
+const next = (r: StackRecord, change: Partial<StackRecord>): StackRecord => ({
+  ...r,
+  ...change,
+  version: r.version + 1,
+});
+
+/** Every ref the run owes, owed gone. */
+const allGone = (r: StackRecord) => ({
+  owed: [],
+  gone: [...r.refs.gone, ...r.refs.owed.map((o) => o.ref)],
+});
+
+/**
+ * Layer `index` up to date at `head`: the ref it went onto owed gone, and, under any layer above
+ * it, a ref owed at `head` (`ref`, none for the top).
+ */
+const upToDate = (r: StackRecord, head: string, ref: string | null) => ({
+  owed: ref === null ? [] : [{ ref, sha: head, made: false }],
+  gone: [...r.refs.gone, ...r.refs.owed.map((o) => o.ref)],
+});
+
+/** Whether the run waits on no layer and its next is `index`, a layer of the stack. */
+const atNext = (r: StackRecord, index: number) =>
+  r.phase === "running" &&
+  r.inFlight === null &&
+  index < r.layers.length &&
+  r.progress.rebased.length === index;
+
+/** The next layer already on its base: kept as it is, no job; `ref` owed at its head. */
+export const kept = (
+  r: StackRecord,
+  index: number,
+  head: string,
+  ref: string | null,
+): StackRecord | undefined =>
+  atNext(r, index)
+    ? next(r, { progress: advance(r.progress, head, "kept"), refs: upToDate(r, head, ref) })
+    : undefined;
+
+/** The next layer to be asked for: recorded before the runner is asked. */
+export const asking = (r: StackRecord, f: Omit<InFlight, "asked">): StackRecord | undefined =>
+  atNext(r, f.index) && r.layers[f.index] === f.layer
+    ? next(r, { inFlight: { ...f, asked: false } })
+    : undefined;
+
+/** The runner took the layer asked, or attached to it. */
+export const asked = (r: StackRecord): StackRecord | undefined =>
+  r.phase === "running" && r.inFlight !== null && !r.inFlight.asked
+    ? next(r, { inFlight: { ...r.inFlight, asked: true } })
+    : undefined;
+
+/** GitHub holds `ref` where the record owes it. */
+export const made = (r: StackRecord, ref: string): StackRecord | undefined =>
+  r.refs.owed.some((o) => o.ref === ref && !o.made)
+    ? next(r, {
+        refs: {
+          owed: r.refs.owed.map((o) => (o.ref === ref ? { ...o, made: true } : o)),
+          gone: r.refs.gone,
+        },
+      })
+    : undefined;
+
+/** Whether a delivery of `layer`, `variant` and `digest` is the one the run waits on. */
+export const isAwaited = (r: StackRecord, layer: number, variant: Variant, digest: string) =>
+  r.phase === "running" &&
+  r.inFlight !== null &&
+  r.inFlight.layer === layer &&
+  r.inFlight.digest === digest &&
+  r.inFlight.variant.beforeFix === variant.beforeFix &&
+  r.inFlight.variant.merge === variant.merge;
+
+/**
+ * The awaited layer delivered. With its created commit (`made`): up to date, merged or replayed,
+ * its agent having resolved a conflict or not; `ref` owed at the commit for the layer above (none
+ * for the top). Without: the run ends, failed, with the delivery.
+ */
+export const taken = (
+  r: StackRecord,
+  d: Delivered,
+  layer: number,
+  variant: Variant,
+  created: { readonly sha: string; readonly merged: boolean; readonly resolved: boolean } | null,
+  ref: string | null,
+): StackRecord | undefined => {
+  if (!isAwaited(r, layer, variant, d.digest)) return undefined;
+  const index = (r.inFlight as InFlight).index;
+  if (created === null)
+    return next(r, {
+      phase: "ending",
+      inFlight: null,
+      refs: allGone(r),
+      outcome: {
+        kind: "failed",
+        index,
+        heads: r.heads,
+        delivery: d,
+        reason: d.ending._tag === "Failure" ? d.ending.reason : "",
+      },
+    });
+  return next(r, {
+    inFlight: null,
+    progress: advance(r.progress, created.sha, created.merged ? "merged" : "replayed"),
+    resolved: created.resolved ? [...r.resolved, index] : r.resolved,
+    refs: upToDate(r, created.sha, ref),
+  });
+};
+
+/** Every layer is created: the run ends with what the next step moves. */
+export const finished = (r: StackRecord): StackRecord | undefined =>
+  r.phase === "running" && r.inFlight === null && r.progress.rebased.length === r.layers.length
+    ? next(r, {
+        phase: "ending",
+        refs: allGone(r),
+        outcome: {
+          kind: "created",
+          trunkSha: r.trunkSha,
+          heads: r.heads,
+          progress: r.progress,
+          resolved: r.resolved,
+        },
+      })
+    : undefined;
+
+/**
+ * The layer in flight, `layer`, cannot be had: the runner holds another request under its name,
+ * ours from an earlier asking. That job owed a stop; the run ends, failed, saying why.
+ */
+export const stopped = (r: StackRecord, layer: number, reason: string): StackRecord | undefined =>
+  r.phase === "running" && r.inFlight !== null && r.inFlight.layer === layer
+    ? next(r, {
+        phase: "ending",
+        inFlight: null,
+        stop: { layer, variant: r.inFlight.variant },
+        refs: allGone(r),
+        outcome: {
+          kind: "failed",
+          index: r.inFlight.index,
+          heads: r.heads,
+          delivery: null,
+          reason,
+        },
+      })
+    : undefined;
+
+/** The queue told of the outcome, and the telling returned: once any stop owed is confirmed. */
+export const told = (r: StackRecord): StackRecord | undefined =>
+  r.phase === "ending" && r.stop === null ? next(r, { phase: "done" }) : undefined;
+
+/** The queue no longer waits: the layer in flight owed a stop, every ref owed gone. */
+export const cancelled = (r: StackRecord): StackRecord | undefined =>
+  r.phase === "running" || r.phase === "ending"
+    ? next(r, {
+        phase: "cancelled",
+        inFlight: null,
+        stop:
+          r.inFlight === null ? r.stop : { layer: r.inFlight.layer, variant: r.inFlight.variant },
+        refs: allGone(r),
+      })
+    : undefined;
+
+/** The runner says the layer owed a stop has stopped, or never ran. */
+export const halted = (r: StackRecord): StackRecord | undefined =>
+  r.stop !== null ? next(r, { stop: null }) : undefined;
+
+/** GitHub says `ref` is gone: owed no more. */
+export const gone = (r: StackRecord, ref: string): StackRecord | undefined =>
+  r.refs.gone.includes(ref)
+    ? next(r, { refs: { owed: r.refs.owed, gone: r.refs.gone.filter((g) => g !== ref) } })
+    : undefined;
+
+/** What the record owes, in order: refs to make, refs to delete, then one action. */
+export interface Owed {
+  readonly make: ReadonlyArray<OwedRef>;
+  readonly gone: ReadonlyArray<string>;
+  readonly action:
+    | { readonly kind: "halt"; readonly stop: Stop }
+    | { readonly kind: "ask"; readonly inFlight: InFlight }
+    | { readonly kind: "next" }
+    | { readonly kind: "tell"; readonly outcome: StackOutcome }
+    | { readonly kind: "wait" };
+}
+
+export const owed = (r: StackRecord): Owed => {
+  const make = r.phase === "running" ? r.refs.owed.filter((o) => !o.made) : [];
+  const action: Owed["action"] =
+    r.stop !== null
+      ? { kind: "halt", stop: r.stop }
+      : r.phase === "running"
+        ? r.inFlight === null
+          ? { kind: "next" }
+          : r.inFlight.asked
+            ? { kind: "wait" }
+            : { kind: "ask", inFlight: r.inFlight }
+        : r.phase === "ending" && r.outcome !== null
+          ? { kind: "tell", outcome: r.outcome }
+          : { kind: "wait" };
+  return { make, gone: r.refs.gone, action };
+};
+
+/** Whether the run owes nothing more: done or cancelled, no stop owed, no ref owed. */
+export const settled = (r: StackRecord): boolean =>
+  (r.phase === "done" || r.phase === "cancelled") &&
+  r.stop === null &&
+  r.refs.owed.length === 0 &&
+  r.refs.gone.length === 0;
+
+/** The variant a stack's rebase of a layer is asked as: its first; a merge's later rule moves it. */
+export const LAYER_VARIANT: Variant = FIRST;

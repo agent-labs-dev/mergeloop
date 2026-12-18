@@ -34,6 +34,7 @@ import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import type { ReviewRead } from "./agentReview.ts";
 import { authError, internal } from "./common.ts";
 import { onOneClock } from "./OneClock.ts";
 import { PullStatus, type QueueEvent, type QueueRead } from "./pullStatus.ts";
@@ -78,6 +79,26 @@ export class QueueLanes extends Context.Service<
       pr: Option.Option<PrNumber>,
       limit: number,
     ) => Effect.Effect<ReadonlyArray<QueueEvent>, QueueLanesFailed>;
+    /**
+     * PR `pr`'s review of `head`, or its newest of any head without one, as `repo` names it
+     * (`agentReview.ts`): none before its first.
+     */
+    readonly review: (
+      repoId: number,
+      repo: RepoName,
+      pr: PrNumber,
+      head: Option.Option<string>,
+    ) => Effect.Effect<Option.Option<ReviewRead>, QueueLanesFailed>;
+    /**
+     * Runs PR `pr`'s failed review of exactly `head` again, as its author asked, unless it ran
+     * `max` times: whether it will run.
+     */
+    readonly retryForAuthor: (
+      repoId: number,
+      pr: PrNumber,
+      head: string,
+      max: number,
+    ) => Effect.Effect<boolean, QueueLanesFailed>;
   }
 >()("@mergeloop/handlers/QueueLanes") {}
 

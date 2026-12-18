@@ -43,6 +43,7 @@ import {
 import { at, type Json } from "../../../github/src/wire/json.ts";
 import { workspace } from "../../src/common.ts";
 import {
+  AgentReviewLive,
   AuthLive,
   BillingLive,
   ChangelogLive,
@@ -84,6 +85,7 @@ const LIVE = {
   changelog: ChangelogLive,
   v1: V1Live,
   pulls: PullsLive,
+  agentReview: AgentReviewLive,
 } as const;
 type AnyPort = Record<
   string,

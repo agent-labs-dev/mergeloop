@@ -27,6 +27,7 @@ import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
 import * as ManagedRuntime from "effect/ManagedRuntime";
+import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
 import * as References from "effect/References";
 import * as Scope_ from "effect/Scope";
@@ -36,7 +37,12 @@ import { type DoorAlarm, type DoorView, deliver, view } from "../../src/Delivery
 import { devApp } from "../../src/DevApi.ts";
 import { handlersWith, routesWith } from "../../src/Http.ts";
 import { drainAfterDelivery } from "../../src/Mount.ts";
-import { objectEvents, objectRead } from "../../src/RepoQueue.ts";
+import {
+  objectEvents,
+  objectRead,
+  objectRetryForAuthor,
+  objectReview,
+} from "../../src/RepoQueue.ts";
 import { QueueUnavailable, RepoQueues } from "../../src/RepoQueues.ts";
 import { handlerServices, pullStatusOver } from "../../src/Services.ts";
 import { Background, Drain, logged, WebhooksLive } from "../../src/Webhooks.ts";
@@ -278,6 +284,25 @@ export const makeWorld = async (options: Options = {}) => {
         return obj === undefined
           ? Effect.succeed([])
           : objectEvents(repoId, pr, limit).pipe(Effect.provide(obj.context), Effect.orDie);
+      },
+      review: (repoId, repo, pr, head) => {
+        const obj = objects.get(`repo:${repoId}`);
+        return obj === undefined
+          ? Effect.succeed(Option.none())
+          : objectReview(repoId, repo.toString(), pr, Option.getOrNull(head)).pipe(
+              Effect.map(Option.fromNullishOr),
+              Effect.provide(obj.context),
+              Effect.orDie,
+            );
+      },
+      retryForAuthor: (repoId, pr, head, max) => {
+        const obj = objects.get(`repo:${repoId}`);
+        return obj === undefined
+          ? Effect.succeed(false)
+          : objectRetryForAuthor(repoId, pr, head, max).pipe(
+              Effect.provide(obj.context),
+              Effect.orDie,
+            );
       },
     }),
   );

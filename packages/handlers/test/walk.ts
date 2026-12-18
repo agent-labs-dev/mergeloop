@@ -380,6 +380,11 @@ export const RULES: Readonly<Record<string, Rule>> = {
       : "not a QueuedView",
   ),
   "pulls.dequeuePull": pullsRule(204),
+  // No review stored in the walk's world: none to read, none to retry.
+  "agentReview.agentReview": repoRule(false, 200, (t) => (t === "null" ? undefined : "not null")),
+  "agentReview.retryAgentReview": repoRule(false, 400, (t) =>
+    t === "There is no failed review for the current head." ? undefined : "says another thing",
+  ),
   "v1.pull": v1Rule(true, (j) => pullState(j, 1)),
   "v1.pulls": v1Rule(true, (j) => {
     const pulls = (j as { pulls: Array<unknown> }).pulls;

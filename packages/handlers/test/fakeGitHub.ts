@@ -384,7 +384,7 @@ export class FakeGitHub {
             additions: 0,
             deletions: 0,
             changedFiles: 0,
-            author: null,
+            author: { __typename: p.user.type, login: p.user.login, avatarUrl: "" },
             latestOpinionatedReviews: { nodes: [] },
             reviewRequests: { nodes: [] },
             commits: { nodes: [] },

@@ -794,6 +794,22 @@ export const ROUTES: ReadonlyArray<Route> = [
     github: { seed: PR_SEVEN },
   },
   {
+    group: "agentReview",
+    endpoint: "agentReview",
+    method: "GET",
+    path: "/api/w/1/repos/o/r/pulls/7/agent-review",
+    tool: { name: "get_agent_review", args: { workspace: 1, repo: "o/r", number: 7 } },
+    github: { seed: PR_SEVEN },
+  },
+  {
+    group: "agentReview",
+    endpoint: "retryAgentReview",
+    method: "POST",
+    path: "/api/w/1/repos/o/r/pulls/7/agent-review/retry",
+    tool: { name: "retry_agent_review", args: { workspace: 1, repo: "o/r", number: 7 } },
+    github: { seed: PR_SEVEN },
+  },
+  {
     group: "repos",
     endpoint: "pullStatus",
     method: "GET",

@@ -13,6 +13,7 @@ import { Register } from "@mergeloop/gate";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
+import * as Option from "effect/Option";
 import * as CP from "../src/containerPorts.ts";
 import * as C from "../src/custody.ts";
 import * as JR from "../src/JobRunner.ts";
@@ -616,6 +617,62 @@ describe("a destroy and a start at once", () => {
     }),
   );
 
+  for (const [shared, held, lag] of [
+    [true, "publisher", false],
+    [true, "jobbox", true],
+    [false, "jobbox", true],
+  ] as const)
+    it.effect(
+      `a late destroy of an earlier attempt, the next attempt's container read as no run's, leaves it (${named(shared)}${lag ? ", its label lagging" : ""})`,
+      () =>
+        Effect.gen(function* () {
+          // The row has attempt 1's JobBox as the last started; its container has ended.
+          const w = world(record("Running"), { shared });
+          expect(yield* w.port.start(startOf("jobbox"))).toEqual(JR.Did());
+          w.boxes.jobbox.c = null;
+          // The late destroy, held as it reads the container through one of its views.
+          w[held].holds.running = yield* holdOf();
+          const hold = w[held].holds.running as Hold;
+          const late = yield* Effect.forkChild(w.port.destroyAttempt(1));
+          yield* Deferred.await(hold.asked);
+          w.s.job = record("Running", 2, 1);
+          expect(yield* w.port.start(startOf("jobbox", 2, 1))).toEqual(JR.Did());
+          if (lag) w.jobbox.seen.push(CP.OTHER);
+          w.log.length = 0;
+          yield* Deferred.succeed(hold.go, undefined);
+          expect(yield* Fiber.join(late)).toEqual(JR.Did());
+          expect(w.log).toEqual([]);
+          expect(w.boxes.jobbox.c).toEqual({ image: "jobbox", label: "2/1" });
+        }),
+    );
+
+  it.effect(
+    "a destroy landing as the start reads its container back: destroyed before its timer is set",
+    () =>
+      Effect.gen(function* () {
+        const w = world();
+        w.jobbox.holds.start = yield* holdOf();
+        const started = w.jobbox.holds.start;
+        const start = yield* Effect.forkChild(w.port.start(startOf("jobbox")));
+        yield* Deferred.await(started.asked);
+        w.jobbox.holds.running = yield* holdOf();
+        const back = w.jobbox.holds.running;
+        yield* Deferred.succeed(started.go, undefined);
+        yield* Deferred.await(back.asked);
+        // The destroy writes the run destroyed, and is held at the container's destroy.
+        w.jobbox.holds.destroy = yield* holdOf();
+        const destroying = w.jobbox.holds.destroy;
+        const destroy = yield* Effect.forkChild(w.port.destroy(1, 1));
+        yield* Deferred.await(destroying.asked);
+        yield* Deferred.succeed(back.go, undefined);
+        expect(yield* Fiber.join(start)).toEqual(JR.DidNot());
+        expect(w.log.some((l) => l.includes("timeout"))).toBe(false);
+        yield* Deferred.succeed(destroying.go, undefined);
+        expect(yield* Fiber.join(destroy)).toEqual(JR.Did());
+        expect(w.boxes.jobbox.c).toBe(null);
+      }),
+  );
+
   it.effect(
     "a late destroy of an earlier attempt, overlapping the next attempt's start, leaves that run's container",
     () =>
@@ -843,6 +900,76 @@ describe("a start in flight", () => {
         ]);
         expect(w.boxes.publisher.c).toEqual({ image: "publisher", label: "1/3" });
       }),
+  );
+});
+
+describe("a start in flight, at its edges", () => {
+  it.live("interrupted before its platform start's first turn: nothing is left in flight", () =>
+    Effect.gen(function* () {
+      const w = world();
+      let gets = 0;
+      let first: Fiber.Fiber<unknown, unknown> | undefined;
+      // The caller interrupted as it reads the row just before the platform's start.
+      const port = CP.make({
+        ...w.deps,
+        row: {
+          ...w.deps.row,
+          get: Effect.suspend(() => {
+            gets += 1;
+            if (gets === 1)
+              queueMicrotask(() => {
+                first?.interruptUnsafe();
+              });
+            return w.deps.row.get;
+          }),
+        },
+      });
+      first = yield* Effect.forkChild(port.start(startOf("jobbox")));
+      yield* Fiber.await(first);
+      yield* Effect.sleep(10);
+      expect(yield* port.start(startOf("jobbox"))).toEqual(JR.Did());
+      expect(w.boxes.jobbox.c).toEqual({ image: "jobbox", label: "1/1" });
+    }),
+  );
+
+  for (const stubborn of [false, true])
+    it.live(
+      `ending unlabelled after its run is destroyed: what it started is destroyed (${stubborn ? "its caller gone" : "its caller waiting"})`,
+      () =>
+        Effect.gen(function* () {
+          const w = world();
+          w.jobbox.unlabelled = true;
+          w.jobbox.stubborn = stubborn;
+          w.jobbox.holds.start = yield* holdOf();
+          const hold = w.jobbox.holds.start;
+          const start = yield* Effect.forkChild(
+            Effect.timeoutOption(w.port.start(startOf("jobbox")), stubborn ? 20 : 5_000),
+          );
+          yield* Deferred.await(hold.asked);
+          if (stubborn) yield* Effect.sleep(30);
+          expect(yield* w.port.destroy(1, 1)).toEqual(JR.Did());
+          yield* Deferred.succeed(hold.go, undefined);
+          const answered = yield* Fiber.join(start);
+          if (!stubborn) expect(answered).toEqual(Option.some(JR.DidNot()));
+          yield* Effect.sleep(10);
+          expect(w.boxes.jobbox.c).toBe(null);
+          expect(w.log.at(-1)).toBe("jobbox destroy");
+        }),
+    );
+
+  it.live("ending as another run's container runs: never destroyed by it", () =>
+    Effect.gen(function* () {
+      const w = world();
+      w.jobbox.holds.start = yield* holdOf();
+      const hold = w.jobbox.holds.start;
+      const start = yield* Effect.forkChild(w.port.start(startOf("jobbox")));
+      yield* Deferred.await(hold.asked);
+      expect(yield* w.port.destroy(1, 1)).toEqual(JR.Did());
+      w.boxes.jobbox.c = { image: "jobbox", label: "1/9" };
+      yield* Deferred.succeed(hold.go, undefined);
+      expect(yield* Fiber.join(start)).toEqual(JR.DidNot());
+      expect(w.boxes.jobbox.c).toEqual({ image: "jobbox", label: "1/9" });
+    }),
   );
 });
 

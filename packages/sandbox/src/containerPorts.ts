@@ -86,13 +86,19 @@ export const runningAs = (label: string): Running => ({ _tag: "Run", label });
  * - `start(label, refused)` starts the image labelled `label`, with the internet off, the
  *   environment carrying no secret, the instance size of its image, and its entrypoint's own
  *   timeout. It ends in bounded time: the platform's own retries are seconds. One that does not
- *   end stays the port's start in flight, and no later start goes on until it does. The platform's
- *   refusals before it ran are returned as `Started` values, never thrown, as a thrown error loses
- *   its tag across an object's call. A refusal the platform reports only later (its monitor) calls
- *   `refused`, once. While any image runs, the platform's start does nothing.
+ *   end stays the port's start in flight, and no later start goes on until it does; nothing but
+ *   the object's eviction ends it. Its waits between tries are interruptible; the platform's call
+ *   itself, which cannot be taken back once sent, is not, and has a hard bound of its own: wrapped
+ *   interruptibly, the port's check after the start would run before the container comes up. The
+ *   platform's refusals before it ran are returned as `Started` values, never thrown, as a thrown
+ *   error loses its tag across an object's call. A refusal the platform reports only later (its
+ *   monitor) calls `refused`, once. While any image runs, the platform's start does nothing.
  * - `destroy` destroys what runs on the container; on a shared one, whichever image.
  * - `intercept` registers the host's intercept for its own scheme (plain or TLS), to the gate,
  *   handed the registration's props; never one catch-all intercept.
+ * - `running`, `intercept` and `setInactivityTimeout` are interruptible: a bound on a start or a
+ *   wake fires only on a wait that yields to it. A wake waits its turn behind a start, so it may
+ *   take twice the bound.
  * - Any failure is returned as the effect's failure: the port answers it `Unknown`.
  */
 export interface Handle {
@@ -223,6 +229,10 @@ export const make = (deps: Deps): Port => {
       }
       return (other ? { _tag: "Other" } : { _tag: "None" }) as Seen;
     });
+  /** Whether `seen` is `run` running, or running with no run's label: never another run's. */
+  const startedAs = (seen: Seen, run: Run, image: R.Container) =>
+    seen._tag === "Other" ||
+    (seen._tag === "Run" && (runOfLabel(seen.label) === undefined || isRun(seen, run, image)));
   /** Whether `seen` is `run` running, in `image` when it is named. */
   const isRun = (seen: Seen, run: Run, image?: R.Container) =>
     seen._tag === "Run" &&
@@ -251,14 +261,13 @@ export const make = (deps: Deps): Port => {
   const destroying = (run: Run, asked: (labelled: Run) => boolean, everyUnwritten: boolean) =>
     Effect.gen(function* () {
       const written = yield* Effect.exit(
-        deps.row.update((r) => [{ ...r, destroyed: later(r.destroyed, run) }, r] as const),
+        deps.row.update((r) => [{ ...r, destroyed: later(r.destroyed, run) }, undefined] as const),
       );
       if (written._tag === "Failure" && everyUnwritten) {
         // No one could track a container left: every one goes.
         yield* Effect.forEach(boxes, (b) => Effect.ignore(destroyBox(b)), { discard: true });
         return JR.Unknown as JR.Answer<undefined, undefined>;
       }
-      const before = written._tag === "Success" ? written.value : undefined;
       let failed = written._tag === "Failure";
       for (const box of boxes) {
         const tried = yield* Effect.exit(
@@ -269,10 +278,12 @@ export const make = (deps: Deps): Port => {
               if (asked(labelled)) yield* destroyBox(box);
               return;
             }
-            if (seen._tag === "None" || before === undefined) return;
-            // Running with no run's label: this run's, if the row has it as the last started here.
+            if (seen._tag === "None" || written._tag === "Failure") return;
+            // Running with no run's label: this run's, if the row has it as the last started here,
+            // the row read after the container: a start writes its run before it asks the platform.
+            const now = yield* row;
             const held = box
-              .map((k) => before.runs?.[k])
+              .map((k) => now.runs?.[k])
               .filter((h): h is Held => h !== undefined)
               .reduce<Held | undefined>(
                 (a, h) => (a === undefined || atOrBefore(a, h) ? h : a),
@@ -317,6 +328,7 @@ export const make = (deps: Deps): Port => {
               // Read again just before: the record still on this run, the container not this run's.
               if (!current(yield* deps.job, c)) return JR.DidNot();
               const again = yield* read(box);
+              // Defence in depth: nothing running now is nothing to destroy.
               if (again._tag === "None" || isRun(again, c, c.container)) continue;
               yield* destroyBox(box);
             }
@@ -352,32 +364,34 @@ export const make = (deps: Deps): Port => {
               // Read under the rows' lock: a destroy writes before it reads the containers.
               const ended = yield* deps.row.update((r) => [r, destroyed(r, c)] as const);
               if (!ended && current(yield* deps.job, c)) return false;
-              if (isRun(yield* read(mine), c, c.container)) yield* destroyBox(mine);
+              if (startedAs(yield* read(mine), c, c.container)) yield* destroyBox(mine);
               return true;
             });
-            const token = {};
-            inFlight = token;
-            const flight = yield* Effect.forkDetach(
-              Effect.uninterruptibleMask((restore) =>
-                Effect.gen(function* () {
-                  const started = yield* Effect.exit(restore(handle.start(labelOf(c), refused)));
-                  if (started._tag === "Success" && started.value !== "started")
-                    return started.value;
-                  const gone = yield* over;
-                  if (started._tag === "Failure") return yield* Effect.failCause(started.cause);
-                  return gone ? ("gone" as const) : started.value;
-                }),
-              ).pipe(
-                Effect.ensuring(
-                  Effect.sync(() => {
-                    if (inFlight === token) inFlight = undefined;
-                  }),
-                ),
-              ),
-            );
-            // A caller that gives up interrupts it; one that will not yield stays in flight.
-            const started = yield* Fiber.join(flight).pipe(
-              Effect.onInterrupt(() => Effect.sync(() => flight.interruptUnsafe())),
+            // Marked in flight, forked and observed in one step; the mark goes when the fiber ends
+            // by any exit, even one before its first turn. A caller that gives up interrupts it.
+            const started = yield* Effect.uninterruptibleMask((restore) =>
+              Effect.gen(function* () {
+                const token = {};
+                inFlight = token;
+                const flight = yield* Effect.forkDetach(
+                  Effect.uninterruptibleMask((inner) =>
+                    Effect.gen(function* () {
+                      const started = yield* Effect.exit(inner(handle.start(labelOf(c), refused)));
+                      if (started._tag === "Success" && started.value !== "started")
+                        return started.value;
+                      const gone = yield* over;
+                      if (started._tag === "Failure") return yield* Effect.failCause(started.cause);
+                      return gone ? ("gone" as const) : started.value;
+                    }),
+                  ),
+                );
+                flight.addObserver(() => {
+                  if (inFlight === token) inFlight = undefined;
+                });
+                return yield* restore(Fiber.join(flight)).pipe(
+                  Effect.onInterrupt(() => Effect.sync(() => flight.interruptUnsafe())),
+                );
+              }),
             );
             if (started !== "started") return JR.DidNot();
             // Read back before anything more: what runs must be this run's.

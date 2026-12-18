@@ -181,20 +181,86 @@ describe("a Publisher's windows", () => {
     expect(Windows.see(run, decide(p, ...FETCH), 100)).toMatchObject({ refused: true });
   });
 
-  it("writes objects only while publishing, past its fetch, to its deadline", () => {
-    const api = publisher("publishing", "api.github.com");
-    const run = Windows.open(api, 0, 100);
-    const seen = seeAll(run, [
-      [mailbox("publishing"), FETCHED],
+  const REPORT = ["POST", "http://job.mergeloop.internal/jobs/self/files/result.json"] as const;
+
+  for (const phase of ["preparing", "publishing"] as const)
+    it(`creates objects while ${phase} only from its fetched to its report, and to its deadline`, () => {
+      const api = publisher(phase, "api.github.com");
+      const box = mailbox(phase);
+      const seen = seeAll(Windows.open(api, 0, 100), [
+        [api, BLOB],
+        [box, FETCHED],
+        [api, BLOB],
+        [box, REPORT],
+        [api, BLOB],
+      ]);
+      expect(seen.map((s) => [s.inject, s.refused])).toEqual([
+        [null, true],
+        [null, false],
+        ["write", false],
+        [null, false],
+        [null, true],
+      ]);
+      // The read window closes, and this one opens, on the one fetched; the report closes it, its
+      // token to be revoked.
+      expect(seen[1]?.closed.map((w) => [w.credential, w.closed])).toEqual([["read", "fetched"]]);
+      expect(seen[3]?.closed.map((w) => [w.credential, w.closed])).toEqual([["write", "reported"]]);
+      const open = seen[2]?.run as Windows.Run;
+      expect(Windows.see(open, decide(api, ...BLOB), 100)).toMatchObject({ refused: true });
+    });
+
+  it("closes the waiting window on a report before fetched, and fetched never reopens one", () => {
+    const api = publisher("preparing", "api.github.com");
+    const box = mailbox("preparing");
+    // Reported first: the window that waits closes then, its token to be revoked.
+    const early = seeAll(Windows.open(api, 0, 100), [
+      [box, REPORT],
+      [box, FETCHED],
       [api, BLOB],
     ]);
-    expect(seen[1]?.inject).toBe("write");
-    expect(Windows.see(seen[1]?.run as Windows.Run, decide(api, ...BLOB), 100)).toMatchObject({
-      refused: true,
-    });
-    expect(Windows.open(publisher("preparing"), 0, 100).windows.map((w) => w.credential)).toEqual([
-      "read",
+    expect(early[0]?.closed.map((w) => [w.credential, w.closed])).toEqual([["write", "reported"]]);
+    expect(early[2]).toMatchObject({ inject: null, refused: true });
+    // Run out at its deadline while waiting: a fetched after it opens nothing.
+    const late = Windows.expire(Windows.open(api, 0, 100), 100);
+    expect(late.closed.map((w) => [w.credential, w.closed])).toEqual([
+      ["read", "expired"],
+      ["write", "expired"],
     ]);
+    const after = seeAll(late.run, [
+      [box, FETCHED],
+      [api, BLOB],
+    ]);
+    expect(after[1]).toMatchObject({ inject: null, refused: true });
+  });
+
+  it("closes on a report only the windows that close on one", () => {
+    // A preparing run's read window stays open past a report made before its fetched.
+    const p = publisher("preparing");
+    const reported = seeAll(Windows.open(p, 0, 100), [
+      [mailbox("preparing"), REPORT],
+      [p, FETCH],
+    ]);
+    expect(reported[1]?.inject).toBe("read");
+    // A push step's write window stays open past a report.
+    const push = publisher("push");
+    const pushed = seeAll(Windows.open(push, 0, 100), [
+      [mailbox("push"), REPORT],
+      [push, PUSH],
+    ]);
+    expect(pushed[1]?.inject).toBe("write");
+  });
+
+  it("creates objects in no run but a preparing or publishing Publisher's", () => {
+    expect(Windows.open(job(), 0, 100).windows.map((w) => w.rows)).toEqual([["1"]]);
+    expect(Windows.open(publisher("push"), 0, 100).windows.map((w) => w.rows)).toEqual([
+      ["P1"],
+      ["P2"],
+    ]);
+    for (const phase of ["preparing", "publishing"] as const)
+      expect(
+        Windows.open(publisher(phase), 0, 100).windows.map((w) => w.rows),
+        phase,
+      ).toEqual([["P1"], ["P3"]]);
   });
 
   it("pushes to the fork only in its push step", () => {

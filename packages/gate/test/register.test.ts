@@ -35,7 +35,11 @@ describe("a container is registered for its rows' hosts alone", () => {
   it("a Publisher, by phase", () => {
     const pub = (phase: "preparing" | "publishing" | "push") =>
       hosts(base({ role: "publisher", phase, ...(phase === "push" ? { fork: "a/b" } : {}) }));
-    expect(pub("preparing")).toEqual(["http://job.mergeloop.internal", "https://github.com"]);
+    expect(pub("preparing")).toEqual([
+      "http://job.mergeloop.internal",
+      "https://api.github.com",
+      "https://github.com",
+    ]);
     expect(pub("publishing")).toEqual([
       "http://artifacts.mergeloop.internal",
       "http://job.mergeloop.internal",

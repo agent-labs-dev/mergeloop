@@ -9,6 +9,12 @@ import { build } from "rolldown";
 
 const at = (path: string) => fileURLToPath(new URL(path, import.meta.url));
 
+/**
+ * The repository's root, the build's own: what the file says of its modules is said from here,
+ * never from wherever the build was run, so the same source gives the same bytes from anywhere.
+ */
+const ROOT = at("../../");
+
 /** Each program: its entry in the repository, and the file in this build context it becomes. */
 export const PROGRAMS: ReadonlyArray<{ readonly entry: string; readonly file: string }> = [
   { entry: "../job/src/main.ts", file: "jobbox/program/mergeloop-job.mjs" },
@@ -19,6 +25,7 @@ export const bundle = async (): Promise<ReadonlyArray<string>> => {
   for (const p of PROGRAMS) {
     await build({
       input: at(p.entry),
+      cwd: ROOT,
       platform: "node",
       logLevel: "warn",
       output: {

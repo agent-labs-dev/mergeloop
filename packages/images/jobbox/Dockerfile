@@ -57,7 +57,9 @@ COPY --from=cli /opt/mergeloop-cli/node_modules/@openai /opt/mergeloop-cli/node_
 RUN --network=none ln -s /opt/mergeloop-cli/node_modules/@anthropic-ai/claude-code/bin/claude.exe /usr/local/bin/claude \
     && ln -s /opt/mergeloop-cli/node_modules/@openai/codex/bin/codex.js /usr/local/bin/codex
 COPY --chmod=0755 jobbox/entrypoint.sh /usr/local/bin/entrypoint
-# The job program, one file of Node built from the repository by `bundle.ts` before the build.
+# The job program, one file of Node built from the repository by `bundle.ts` before the build. Named
+# with no extension, Node reads it as a module by its syntax: no `package.json` above it says
+# otherwise, and every directory above it is root's alone, so none can be put there.
 COPY --chmod=0755 jobbox/program/mergeloop-job.mjs /usr/local/bin/mergeloop-job
 ENTRYPOINT ["/usr/local/bin/entrypoint"]
 # The base image's command is not the entrypoint's: it takes none.

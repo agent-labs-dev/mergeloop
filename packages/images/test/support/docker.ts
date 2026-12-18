@@ -203,9 +203,12 @@ const fresh = (what: string) => `mergeloop-images-${what}-${process.pid}-${++mad
  * Runs `f` with a network that reaches nothing outside it, and a fake mailbox on it at
  * `job.mergeloop.internal` serving `spec`. The mailbox runs from `image`, which has Node.
  */
+/** A spec the fake mailbox never answers: the program waits on it until it is stopped. */
+export const HELD = Symbol("the spec held");
+
 export const withMailbox = async <A>(
   image: Image,
-  spec: unknown,
+  spec: unknown | typeof HELD,
   f: (m: { readonly network: string; readonly taken: () => Array<Taken> }) => Promise<A> | A,
 ): Promise<A> => {
   const network = fresh("net");
@@ -229,7 +232,7 @@ export const withMailbox = async <A>(
       "--entrypoint",
       "node",
       "-e",
-      `SPEC=${JSON.stringify(spec)}`,
+      spec === HELD ? "SPEC_HELD=1" : `SPEC=${JSON.stringify(spec)}`,
       "-v",
       `${join(CONTEXT, "test/support/mailbox.mjs")}:/mailbox.mjs:ro`,
       image.tag,

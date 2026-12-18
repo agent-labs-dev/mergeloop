@@ -11,6 +11,7 @@
     "bundle": "node bundle.ts"
   },
   "devDependencies": {
+    "@mergeloop/job": "workspace:*",
     "@types/node": "^24.19.4",
     "rolldown": "1.3.4",
     "vitest": "^5.1.2"

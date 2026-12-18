@@ -10,6 +10,7 @@ import { bundle } from "../../bundle.ts";
 import {
   build,
   contents,
+  HELD,
   type Image,
   layer,
   must,
@@ -267,6 +268,26 @@ export const describeImage = (c: Contract) => {
       });
     }
 
+    if (built)
+      it("stops its own program at once on SIGTERM while it waits for its spec, sending nothing more", async () => {
+        await withMailbox(image, HELD, async ({ network, taken }) => {
+          const box = startBox(image, network, { ca: ca.path });
+          try {
+            for (let i = 0; i < 300 && taken().length < 1; i++)
+              await new Promise((done) => setTimeout(done, 100));
+            const start = Date.now();
+            must(["docker", "stop", "-t", "30", box.name]);
+            const stopped = Date.now() - start;
+            const ran = box.wait();
+            expect(stopped).toBeLessThan(5_000);
+            expect(ran.status).toBe(143);
+            expect(taken().map((t) => t.url)).toEqual(["/jobs/self/spec"]);
+          } finally {
+            box.remove();
+          }
+        });
+      });
+
     it("holds no credential: none in any layer, deleted files included, nor in its config", async () => {
       const scan = await scanLayers(image.tag, c.fixtures);
       expect(scan.layers).toBeGreaterThan(0);
@@ -295,8 +316,10 @@ export const describeImage = (c: Contract) => {
       }
     });
 
-    it("builds the same files again from nothing", () => {
+    it("builds the same files again from nothing", async () => {
       const rebuilt = `mergeloop-images/${c.spec.name}:rebuilt`;
+      // From the program's source too: the bundle made again, as before the first build.
+      if (built) await bundle();
       expect(build(image.dockerfile, rebuilt, { noCache: true }).status).toBe(0);
       const first = contents(image.tag);
       const second = contents(rebuilt);

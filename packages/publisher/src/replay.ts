@@ -36,10 +36,15 @@
 // - more commits than `COMMITS_MAX`, or a walk or a git past its bounds, or past the replay's
 //   deadline; and any git that fails.
 //
-// A stack layer that does not sit on the layer below as it was (that layer pushed again since, and
-// the layer above never put on it) is `Unstacked`: its range would take in the layer below's old
-// commits, or drop one of its own, and `git rebase --onto`, the JobBox's, would do the same with
-// nothing downstream to tell. It ends the job, for the PR's author to restack, with no agent.
+// A stack layer whose `upstream` is not an ancestor of its head is `Unstacked`, and ends the job,
+// for the PR's author to restack, with no agent. That covers a layer below that was pushed again
+// (amended, squashed) without the layer above being put back on it: its range would take in the
+// layer below's old commits, or drop one of its own, and `git rebase --onto`, the JobBox's, would do
+// the same with nothing downstream to tell. It also covers a layer below that only gained commits
+// (a fixup, its branch updated, or MergeLoop's own fix on it) when `upstream` names its new head:
+// the commits are the same shape as an amended one, so the replay cannot tell them apart, and the
+// Rust rebases that case cleanly. The remedy there is in what the request names as `upstream` (the
+// commit the layer sits on), not in the replay.
 //
 // A PR with nothing left once rebased (no commit beyond the trunk, or every one become empty) is
 // not clean either: moving its branch to the trunk would close it. It is `Empty`, which ends the

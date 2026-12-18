@@ -98,6 +98,50 @@ const stack = () => {
   return { base, trunk, l1, g1: g1.head };
 };
 
+/** The preparing run of layer `head` (PR 7) onto `onto` from `upstream`: its report, and what it asked GitHub. */
+const preparing = async (onto: string, upstream: string, head: string) => {
+  plain(w, ["update-ref", `refs/up/${upstream}`, upstream]);
+  const work = join(s.dir, `work-${Math.random().toString(36).slice(2)}`);
+  mkdirSync(work);
+  const asked: Array<string> = [];
+  const send = (async (url: string) => {
+    asked.push(url);
+    throw new Error("no request");
+  }) as unknown as typeof fetch;
+  const report = await prepare(
+    {
+      work,
+      fetched: async () => {},
+      remote: Remote.remote("o/r", send),
+      fetch: async (repo, _url, refs) => {
+        plain(s.dir, [
+          "--git-dir",
+          repo.gitDir,
+          "fetch",
+          "-q",
+          w,
+          ...refs.map((r) => `+${r}:${r}`),
+        ]);
+      },
+    },
+    {
+      phase: "preparing",
+      repo: "o/r",
+      pr: 7,
+      head,
+      onto,
+      upstream,
+      update: "rebase",
+      refs: {
+        head: `refs/keep/${head}`,
+        onto: `refs/keep/${onto}`,
+        upstream: `refs/up/${upstream}`,
+      },
+    },
+  );
+  return { report, asked };
+};
+
 describe("a stack layer's replay, as git rebase --onto", () => {
   it("is clean where it is: the layer's own commits onto the layer below rebased", async () => {
     const { l1, g1 } = stack();
@@ -323,6 +367,78 @@ describe("a stack layer's replay, as git rebase --onto", () => {
       why: "a shallow repository",
     });
   });
+  it("refuses a shallow repository for a single PR too", async () => {
+    const { trunk, l1 } = stack();
+    plain(w, ["update-ref", "refs/heads/top", l1]);
+    const repo = await Git.init(join(s.dir, "shallow-pr.git"));
+    plain(s.dir, [
+      "--git-dir",
+      repo.gitDir,
+      "fetch",
+      "-q",
+      "--depth=1",
+      `file://${w}`,
+      "+refs/heads/top:refs/heads/top",
+    ]);
+    expect(await replay(repo, { head: l1, onto: trunk, upstream: null, update: "rebase" })).toEqual(
+      {
+        _tag: "Conflict",
+        why: "a shallow repository",
+      },
+    );
+  });
+
+  it("refuses a merge commit in its own range where its update may merge", async () => {
+    const { l1, g1 } = stack();
+    const side = commit(l1, "side", { "side.txt": "s\n" });
+    const c2 = commit(l1, "layer 2", { "two.txt": "2\n" });
+    plain(w, ["checkout", "-q", "--detach", c2]);
+    plain(w, ["merge", "-q", "--no-ff", "-m", "merge side", side]);
+    const l2 = kept(plain(w, ["rev-parse", "HEAD"]));
+    const repo = await bare();
+    expect(await replay(repo, { ...layerOf(g1, l1, l2), update: "either" })).toEqual({
+      _tag: "Conflict",
+      why: "an update that may merge",
+    });
+  });
+
+  it("refuses a change to a .gitattributes in its own range", async () => {
+    const { l1, g1 } = stack();
+    const l2 = commit(l1, "layer 2", { ".gitattributes": "*.txt text\n", "two.txt": "2\n" });
+    const repo = await bare();
+    expect(await replay(repo, layerOf(g1, l1, l2))).toEqual({
+      _tag: "Conflict",
+      why: "the PR changes .gitattributes",
+    });
+  });
+
+  it("reports nothing left as the rejection it is, not as a conflict", async () => {
+    const { l1, trunk } = stack();
+    const g1 = commit(trunk, "layer 1", { "one.txt": "1\n", "c.txt": "c\n" });
+    const c1 = commit(l1, "layer 2 c", { "c.txt": "c\n" });
+    expect((await preparing(g1, l1, c1)).report).toEqual({
+      _tag: "Rejected",
+      reason: "the PR has no changes left after the rebase",
+    });
+  });
+
+  it("replays onto a commit unrelated to the layer, as git does", async () => {
+    const { l1 } = stack();
+    const l2 = commit(l1, "layer 2", { "two.txt": "2\n" });
+    plain(w, ["checkout", "-q", "--orphan", "elsewhere"]);
+    plain(w, ["rm", "-rfq", "."]);
+    const onto = commit(null, "elsewhere", { "o.txt": "o\n" });
+    const repo = await bare();
+    const r = await replay(repo, layerOf(onto, l1, l2));
+    expect(r).toMatchObject({ _tag: "Clean", replayed: 1 });
+    expect(shape(repo, r)).toEqual(withoutHead(rebasedOnto(onto, l1, l2)));
+  });
+
+  it("finds a head behind its upstream not on the layer below", async () => {
+    const { base, l1 } = stack();
+    const repo = await bare();
+    expect(await replay(repo, layerOf(l1, l1, base))).toEqual({ _tag: "Unstacked" });
+  });
 });
 
 describe("a layer that does not sit on the layer below as it was", () => {
@@ -330,50 +446,6 @@ describe("a layer that does not sit on the layer below as it was", () => {
   // `rebase --onto` takes in the layer below's old commits, or drops one of the layer's own, and
   // the JobBox's would too. The replay says so (`Unstacked`), and the preparing run ends the job
   // with it, for the PR's author: nothing asked of GitHub. Each stack but the last is the review's.
-
-  /** The preparing run of layer `head` (PR 7) onto `onto` from `upstream`: its report, and what it asked GitHub. */
-  const preparing = async (onto: string, upstream: string, head: string) => {
-    plain(w, ["update-ref", `refs/up/${upstream}`, upstream]);
-    const work = join(s.dir, `work-${Math.random().toString(36).slice(2)}`);
-    mkdirSync(work);
-    const asked: Array<string> = [];
-    const send = (async (url: string) => {
-      asked.push(url);
-      throw new Error("no request");
-    }) as unknown as typeof fetch;
-    const report = await prepare(
-      {
-        work,
-        fetched: async () => {},
-        remote: Remote.remote("o/r", send),
-        fetch: async (repo, _url, refs) => {
-          plain(s.dir, [
-            "--git-dir",
-            repo.gitDir,
-            "fetch",
-            "-q",
-            w,
-            ...refs.map((r) => `+${r}:${r}`),
-          ]);
-        },
-      },
-      {
-        phase: "preparing",
-        repo: "o/r",
-        pr: 7,
-        head,
-        onto,
-        upstream,
-        update: "rebase",
-        refs: {
-          head: `refs/keep/${head}`,
-          onto: `refs/keep/${onto}`,
-          upstream: `refs/up/${upstream}`,
-        },
-      },
-    );
-    return { report, asked };
-  };
 
   /** The replay says the layer is not on the layer below, and the preparing run ends the job so. */
   const ended = async (onto: string, upstream: string, head: string) => {

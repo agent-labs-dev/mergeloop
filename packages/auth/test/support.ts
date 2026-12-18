@@ -303,3 +303,14 @@ export const storeGate = () => {
     hold: Effect.andThen(Deferred.succeed(begun, undefined), Deferred.await(release)),
   };
 };
+
+/**
+ * A repo as `GET /repos/{owner}/{name}` answers it: its full name from the path, and an id of its
+ * own, the same for the same name whatever its case, as GitHub's names are.
+ */
+export const asRepo = (path: string): { readonly id: number; readonly full_name: string } => {
+  const full_name = path.replace(/^\/repos\//, "");
+  let id = 7;
+  for (const c of full_name.toLowerCase()) id = (id * 31 + c.charCodeAt(0)) % 1_000_000_007;
+  return { id, full_name };
+};

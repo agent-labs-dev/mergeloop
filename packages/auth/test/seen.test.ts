@@ -14,7 +14,7 @@ import { SEEN_FOR } from "../src/constants.ts";
 import { recent, SEEN_CAP, Seen } from "../src/Seen.ts";
 import { BREAKS, unbroken } from "./fixtures/brokenRecent.ts";
 import { checkRecent } from "./fixtures/recentSpec.ts";
-import { bearer, type Call, gate, type Scripted, T0, world } from "./support.ts";
+import { asRepo, bearer, type Call, gate, type Scripted, T0, world } from "./support.ts";
 
 const ok = (body: unknown): Scripted => [200, "", JSON.stringify(body)];
 const repo = (s: string) => Option.getOrThrow(RepoName.parse(s));
@@ -26,7 +26,8 @@ describe("the cache, as sequences", () => {
     const held = gate((_, url) => url.endsWith("/repos/o/slow"));
     const github = (call: Call): Scripted => {
       if (call.path === "/rate_limit") return ok({});
-      if (call.path === "/repos/o/slow" || call.path === "/repos/o/fast") return ok({});
+      if (call.path === "/repos/o/slow" || call.path === "/repos/o/fast")
+        return ok(asRepo(call.path));
       if (call.path.endsWith("/installation")) return ok({ id: 1 });
       return [404, "", "{}"];
     };
@@ -53,7 +54,8 @@ describe("the cache, as sequences", () => {
     const w = world({
       github: (call: Call) => {
         if (call.path === "/rate_limit") return ok({});
-        if (call.path === "/repos/o/r") return ok({ permissions: { push: true, admin } });
+        if (call.path === "/repos/o/r")
+          return ok({ ...asRepo(call.path), permissions: { push: true, admin } });
         if (call.path === "/repos/o/r/installation") return ok({ id: 1 });
         return [404, "", "{}"];
       },
@@ -145,8 +147,10 @@ describe("the cache, when the clock goes back", () => {
     const w = world({
       github: (call: Call) => {
         if (call.path === "/rate_limit") return ok({});
-        if (call.path === "/repos/o/r") return ok({ permissions: { push: true, admin } });
-        if (call.path === "/repos/o/other") return ok({ permissions: { push: true, admin: true } });
+        if (call.path === "/repos/o/r")
+          return ok({ ...asRepo(call.path), permissions: { push: true, admin } });
+        if (call.path === "/repos/o/other")
+          return ok({ ...asRepo(call.path), permissions: { push: true, admin: true } });
         if (call.path.endsWith("/installation")) return ok({ id: 1 });
         return [404, "", "{}"];
       },

@@ -147,17 +147,25 @@ export const installations = (
   );
 
 /**
- * The repos of installation `id` that the user can read, as `owner/name`: those they own,
+ * The repos of installation `id` that the user can read, as `owner/name` with the id GitHub lists
+ * for each: those they own,
  * collaborate on, or reach through their organization.
  */
 export const installationRepos = (
   client: HttpClient.HttpClient,
   token: Redacted.Redacted<string>,
   id: number,
-): Effect.Effect<Array<string>, UserError> =>
+): Effect.Effect<
+  Array<{ readonly name: string; readonly repoId: number | undefined }>,
+  UserError
+> =>
   Effect.map(
     pages(client, token, `/user/installations/${id}/repositories`, "repositories"),
-    (items) => items.flatMap((r) => J.str(J.at(r, "full_name")) ?? []),
+    (items) =>
+      items.flatMap((r) => {
+        const name = J.str(J.at(r, "full_name"));
+        return name === undefined ? [] : [{ name, repoId: J.u64(J.at(r, "id")) }];
+      }),
   );
 
 /**

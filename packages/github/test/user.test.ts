@@ -223,6 +223,21 @@ describe("User", () => {
     }),
   );
 
+  it.effect("a repo's answer without its id or its name is refused, never read as a repo", () =>
+    Effect.gen(function* () {
+      for (const body of ['{"id":501}', '{"full_name":"o/r"}', '{"id":501,"full_name":"nope"}']) {
+        const gh = over(() => [200, "", body]);
+        const e = yield* Effect.flip(gh.run((c) => User.seenAs(c, token("t"), repo("o/r"))));
+        expect([body, e._tag]).toEqual([body, "GitHubFailed"]);
+      }
+      const gh = over(() => [200, "", '{"id":501,"full_name":"o/new"}']);
+      const seen = yield* gh.run((c) => User.seenAs(c, token("t"), repo("o/r")));
+      expect(Option.map(seen, (s) => [s.repoId, s.name.toString()])).toEqual(
+        Option.some([501, "o/new"]),
+      );
+    }),
+  );
+
   it.effect("anyOther403IsNoRateLimit", () =>
     Effect.gen(function* () {
       const gh = over(() => [403, "", '{"message":"Forbidden"}']);

@@ -261,7 +261,8 @@ describe("calls", () => {
     // GitHub says the caller reads o/r, on which the App's installation is 1.
     const a = app({
       github: (call) => {
-        if (call.path === "/repos/o/r") return [200, "", '{"permissions":{"pull":true}}'];
+        if (call.path === "/repos/o/r")
+          return [200, "", '{"id":501,"full_name":"o/r","permissions":{"pull":true}}'];
         if (call.path === "/repos/o/r/installation") return [200, "", '{"id":1}'];
         if (call.path === "/app/installations/1/access_tokens")
           return [201, "", '{"token":"ghs_x","expires_at":"2026-12-08T13:00:00Z"}'];

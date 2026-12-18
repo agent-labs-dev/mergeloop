@@ -296,7 +296,8 @@ const moved = (call: Parameters<typeof github>[0]): ReturnType<typeof github> =>
     [200, "", JSON.stringify({ id, full_name: full, private: false })] as ReturnType<typeof github>;
   if (call.path === "/repos/o/r") return repo(1501, "o/r");
   if (call.path === "/repos/o/old") return repo(ID, "o/new");
-  if (call.path === "/repos/o/old/installation") return [200, "", JSON.stringify({ id: 1 })];
+  // The App is asked under the name GitHub gives the repo today.
+  if (call.path === "/repos/o/new/installation") return [200, "", JSON.stringify({ id: 1 })];
   const x = /^\/repos\/o\/x(\d+)(\/installation)?$/.exec(call.path);
   if (x !== null)
     return x[2] === undefined ? repo(2000 + Number(x[1]), `o/x${x[1]}`) : [404, "", "{}"];

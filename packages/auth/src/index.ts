@@ -72,7 +72,7 @@ export { McpClient, mcpRedirect } from "./mcpClient.ts";
 export { CallerMiddleware, CurrentCaller } from "./middleware.ts";
 export { nameOf, validChallenge, validName } from "./oauth.ts";
 export { hosted, loopback, redirectAllowed } from "./redirects.ts";
-export { type Readable, readableContains, Seen } from "./Seen.ts";
+export { type Readable, readable, readableContains, readableId, Seen } from "./Seen.ts";
 export { checkDue, type Deadline, deadline, stillValid } from "./sessions.ts";
 export { installDestination, TOO_MANY_INSTALLATIONS } from "./signIn.ts";
 export { SessionView } from "./views.ts";

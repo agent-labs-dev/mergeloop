@@ -87,12 +87,33 @@ export interface Readable {
   readonly names: ReadonlyArray<string>;
   /** Their keys, by `fullNameKey`: a name GitHub could not have has none, and matches nothing. */
   readonly keys: ReadonlySet<string>;
+  /** Each one's id as GitHub listed it, by its key: one listed without an id has none. */
+  readonly ids: ReadonlyMap<string, number>;
 }
 
-export const readable = (names: ReadonlyArray<string>): Readable => ({
-  names,
-  keys: new Set(names.flatMap((n) => Option.toArray(fullNameKey(n)))),
-});
+/** A repo as GitHub lists it to the user: its name, and its id when the listing gives one. */
+export interface Listed {
+  readonly name: string;
+  readonly repoId?: number | undefined;
+}
+
+export const readable = (repos: ReadonlyArray<Listed | string>): Readable => {
+  const listed = repos.map((r): Listed => (typeof r === "string" ? { name: r } : r));
+  const ids = new Map<string, number>();
+  for (const r of listed) {
+    const key = fullNameKey(r.name);
+    if (Option.isSome(key) && r.repoId !== undefined) ids.set(key.value, r.repoId);
+  }
+  return {
+    names: listed.map((r) => r.name),
+    keys: new Set(listed.flatMap((r) => Option.toArray(fullNameKey(r.name)))),
+    ids,
+  };
+};
+
+/** The id GitHub listed for `fullName`, whatever its ASCII case. */
+export const readableId = (r: Readable, fullName: string): Option.Option<number> =>
+  Option.flatMap(fullNameKey(fullName), (key) => Option.fromNullishOr(r.ids.get(key)));
 
 /** Whether the repo of `key`, a `repoKey`, is among them. */
 export const readableContains = (r: Readable, key: string): boolean => r.keys.has(key);
@@ -102,16 +123,17 @@ export class Seen extends Context.Service<
   {
     /** The tokens GitHub takes, by their hash. */
     readonly tokens: Recent<true>;
-    /** The repos each token can read: `<hash> <owner/name>`. */
-    readonly reads: Recent<true>;
+    /**
+     * The repo GitHub names to each token at each name asked, its id and its name today:
+     * `<hash> <owner/name>`. The one thing kept under a name: all else of a repo is kept by id.
+     */
+    readonly reads: Recent<{ readonly repoId: number; readonly name: RepoName }>;
     /** The repos of each installation each signed-in user's token reads: `<hash> <id>`. */
     readonly repos: Recent<Readable>;
-    /** The App's installation on each repo: `<owner/name>`. */
+    /** The App's installation on each repo, by GitHub's id of it. */
     readonly installations: Recent<number>;
-    /** The repos the App is not installed on: `<owner/name>`, each for `NOT_INSTALLED_FOR`. */
+    /** The repos the App is not installed on, by id, each for `NOT_INSTALLED_FOR`. */
     readonly uninstalled: Recent<true>;
-    /** Each repo as GitHub named it to each token, its id and its name: `<hash> <owner/name>`. */
-    readonly seenAs: Recent<{ readonly repoId: number; readonly name: RepoName }>;
     /** Whether each token's user administers a repo: `<hash> <owner/name>`. */
     readonly admins: Recent<true>;
     /** The repos each token's user may push to: `<hash> <owner/name>`. */
@@ -128,7 +150,6 @@ export class Seen extends Context.Service<
         repos: recent(),
         installations: recent(),
         uninstalled: recent(SEEN_CAP, undefined, NOT_INSTALLED_FOR),
-        seenAs: recent(),
         admins: recent(),
         writers: recent(),
       }),

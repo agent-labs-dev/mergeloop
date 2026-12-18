@@ -60,7 +60,7 @@ const PATHS: ReadonlyArray<Path> = [
     world: () => Effect.sync(() => fixWorld()[0]),
     run: (w) =>
       Effect.gen(function* () {
-        yield* replayed(() => w.run.begin(fixWorld()[1]));
+        yield* replayed(() => w.run.begin(fixWorld()[1], Effect.void));
         yield* told(w, 1, out(FIXED));
         yield* told(w, 2, out(C2));
         yield* told(w, 3, out(C3));
@@ -73,7 +73,7 @@ const PATHS: ReadonlyArray<Path> = [
     world: () => Effect.sync(() => recheckWorld()[0]),
     run: (w) =>
       Effect.gen(function* () {
-        yield* replayed(() => w.run.begin(recheckWorld()[1]));
+        yield* replayed(() => w.run.begin(recheckWorld()[1], Effect.void));
         yield* told(w, 3, out(C3));
       }),
     ends: "done",

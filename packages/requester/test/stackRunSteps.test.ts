@@ -83,7 +83,7 @@ describe("a step of the run, alone", () => {
     () =>
       Effect.gen(function* () {
         const w = world();
-        yield* w.run.begin(stack());
+        yield* w.run.begin(stack(), Effect.void);
         const d = w.runner.delivery(rid(1), out(C1), null, null);
         const asReview = { ...d, request: { ...d.request, task: "review" } } as typeof d;
         w.runner.told.set(`${w.runner.find(rid(1)).key}#1`, asReview);

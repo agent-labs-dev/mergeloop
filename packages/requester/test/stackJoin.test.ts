@@ -52,7 +52,7 @@ describe("a stack's rebase, through the queue's adapter", () => {
         failures: [{ name: "ci", details: "1 failed" }],
       } as SandboxJob;
       w.jobs.set(ID, { spec: fix, open: true });
-      expect(yield* w.adapter.sandbox.start(fix)).toBeUndefined();
+      expect(yield* w.adapter.sandbox.start(fix, Effect.void)).toBeUndefined();
       expect(w.runner.request(rid(1))).toMatchObject({ task: "fix", publishMode: "createOnly" });
       expect(yield* told(w, 1, out(FIXED))).toBe("acked");
       expect(w.runner.request(rid(2))).toMatchObject({
@@ -71,7 +71,7 @@ describe("a stack's rebase, through the queue's adapter", () => {
         const w = world();
         const recheck = { ...stack(), task: "recheck", layer: 1, head: H2 } as SandboxJob;
         w.jobs.set(ID, { spec: recheck, open: true });
-        expect(yield* w.adapter.sandbox.start(recheck)).toBeUndefined();
+        expect(yield* w.adapter.sandbox.start(recheck, Effect.void)).toBeUndefined();
         expect(w.refs.get("refs/heads/pr-2")).toBe(H2);
         expect(w.starts()).toEqual([`start ${rid(3)}`]);
       }),

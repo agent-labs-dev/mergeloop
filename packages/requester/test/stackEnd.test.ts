@@ -117,7 +117,7 @@ describe("crates/mergepatrol/src/queue.rs rebase_and_publish: a stack's branches
   it.effect("an update that spends the call's budget is told nothing, every ref kept", () =>
     Effect.gen(function* () {
       const w = world();
-      yield* w.run.begin(stack());
+      yield* w.run.begin(stack(), Effect.void);
       yield* w.deliver(1, out(C1));
       yield* w.deliver(2, out(C2));
       w.faults.push("budget");

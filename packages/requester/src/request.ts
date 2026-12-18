@@ -9,7 +9,9 @@
 // and never starts a second. It names the queue job by what makes it unique in its repo, which the
 // runner's key holds besides: its PR, its run's number and its own (the last three parts of the
 // queue's id, `<repo>/<trunk>/<pr>/<run>/<job>`), and what the request is of it. It never holds
-// the trunk's name, so it fits the runner's bound whatever branch git allows.
+// the trunk's name, so it fits the runner's bound whatever branch git allows. A stack's job asks
+// one request of each layer (`stack.ts`), as the Rust ran one job of each: its id names the
+// layer's PR besides.
 import { RepoConfig, type Spend } from "@mergeloop/core";
 import type { SandboxJob } from "@mergeloop/queue";
 import { Job } from "@mergeloop/sandbox";
@@ -34,6 +36,8 @@ export interface Named {
   readonly run: number;
   readonly job: number;
   readonly variant: Variant;
+  /** A stack's job's: the PR of the layer the request is of. Absent for a job on one PR. */
+  readonly layer?: number;
 }
 
 const SUFFIXES = ["", "~before-fix", "~merge", "~before-fix~merge"] as const;
@@ -46,29 +50,32 @@ export const partsOf = (id: string): Omit<Named, "variant"> | undefined => {
 };
 
 /**
- * The requester id of `variant` of queue job `id`: `q/<pr>/<run>/<job>` and what the request is of
- * it, at most 66 bytes, far within the runner's `TAG_MAX`.
+ * The requester id of `variant` of queue job `id`: `q/<pr>/<run>/<job>`, a stack layer's PR
+ * (`/<layer>`), and what the request is of it: at most 82 bytes, far within the runner's
+ * `TAG_MAX`.
  */
-export const requesterIdOf = (id: string, variant: Variant): string => {
+export const requesterIdOf = (id: string, variant: Variant, layer?: number): string => {
   const parts = partsOf(id);
   if (parts === undefined) throw new Error(`a queue job's id of another shape: ${id}`);
-  return `q/${parts.pr}/${parts.run}/${parts.job}${suffixOf(variant)}`;
+  const of = layer === undefined ? "" : `/${layer}`;
+  return `q/${parts.pr}/${parts.run}/${parts.job}${of}${suffixOf(variant)}`;
 };
 
 /** A number as this requester writes one: no leading zero, at most 15 digits. */
 const N = "(0|[1-9]\\d{0,14})";
-const MADE = new RegExp(`^q/${N}/${N}/${N}((?:~before-fix)?(?:~merge)?)$`);
+const MADE = new RegExp(`^q/${N}/${N}/${N}(?:/${N})?((?:~before-fix)?(?:~merge)?)$`);
 
 /** What a requester id names, or none for one this requester never made. */
 export const fromRequesterId = (requesterId: string): Named | undefined => {
   const m = MADE.exec(requesterId);
   if (m === null) return undefined;
-  const suffix = m[4] ?? "";
+  const suffix = m[5] ?? "";
   return {
     pr: Number(m[1]),
     run: Number(m[2]),
     job: Number(m[3]),
     variant: { beforeFix: suffix.includes("before-fix"), merge: suffix.includes("merge") },
+    ...(m[4] === undefined ? {} : { layer: Number(m[4]) }),
   };
 };
 
@@ -135,12 +142,36 @@ export const layerOf = (job: SandboxJob) => {
   return only;
 };
 
-const asked = (place: Place, job: SandboxJob, variant: Variant) => ({
+/**
+ * The layer a fix is of, and where it starts: the PR, or a stack's layer `job.layer`, whose own
+ * changes start at the layer below as it was (`job.base`), on that layer's branch: the Rust's
+ * `Below` of `fix_and_publish`. A stack with a PR from a fork is never asked of: the queue ejects
+ * it first.
+ */
+const fixedLayer = (job: Extract<SandboxJob, { readonly task: "fix" }>) => {
+  if (!job.stacked) {
+    const pr = layerOf(job);
+    return { pr, requesterId: requesterIdOf(job.id, FIRST), base: null, upstream: null };
+  }
+  const pr = job.layers[job.layer];
+  if (pr === undefined) throw new Error(`no layer ${job.layer} in the stack`);
+  if (job.layers.some((l) => l.isCrossRepository)) throw new Error("a stack with a fork's PR");
+  const below = job.layer === 0 ? undefined : job.layers[job.layer - 1];
+  return {
+    pr,
+    requesterId: requesterIdOf(job.id, FIRST, pr.number),
+    base: below === undefined ? null : below.headRefName,
+    upstream: below === undefined ? null : job.base,
+  };
+};
+
+/** What every request of the job names: who asks, of which PR, in what repo and trunk. */
+export const asked = (place: Place, job: SandboxJob, requesterId: string, pr: number) => ({
   requesterTag: REQUESTER_TAG,
   installationId: place.installationId,
   repoId: place.repoId,
-  requesterId: requesterIdOf(job.id, variant),
-  prNumber: layerOf(job).number,
+  requesterId,
+  prNumber: pr,
   publishMode: "move" as const,
   trunk: job.trunk,
   base: null,
@@ -163,7 +194,7 @@ export const rebaseRequest = (
   const pr = layerOf(job);
   const resolve = variant.beforeFix || (job.task === "rebase" && job.conflicts === "resolve");
   return {
-    ...asked(place, job, variant),
+    ...asked(place, job, requesterIdOf(job.id, variant), pr.number),
     task: "rebase",
     // A fix's head is the one it was asked on, which the PR's own read may lag behind.
     expectedHead: job.task === "fix" ? job.head : pr.headRefOid,
@@ -189,14 +220,17 @@ export const fixRequest = (
   onPlan: boolean,
 ): Job.Request => {
   const failures = job.failures.slice(0, Job.FAILURES_MAX);
+  const { pr, requesterId, base, upstream } = fixedLayer(job);
   const build = (details: number): Job.Request => ({
-    ...asked(place, job, FIRST),
+    ...asked(place, job, requesterId, pr.number),
+    base,
+    upstream,
     task: "fix",
     expectedHead: job.head,
     agent: true,
     trunkSha: job.base,
     update: "rebase",
-    settings: settingsOf(place, job, "fix", layerOf(job).isCrossRepository, onPlan),
+    settings: settingsOf(place, job, "fix", pr.isCrossRepository, onPlan),
     params: {
       failures: failures.map((f) => ({
         name: Job.cut(f.name, Job.CHECK_NAME_MAX),

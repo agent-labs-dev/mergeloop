@@ -251,8 +251,8 @@ describe("a token custody learns of outside a live run", () => {
       yield* runner.publisherFetched(1, 1);
       expect(h.revoked).toEqual([]);
       yield* runner.prepared(1, 1, { _tag: "Clean", created: "c".repeat(40) });
-      // The report ends its run's windows: its read is revoked before the move.
-      expect(h.revoked).toEqual(["fake-read-1"]);
+      // The report ends its run's windows: its read and its write are revoked before the move.
+      expect(h.revoked).toEqual(["fake-read-1", "fake-write-2"]);
     }),
   );
 });

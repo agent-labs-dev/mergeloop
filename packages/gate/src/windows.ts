@@ -14,8 +14,10 @@
 // alarm then closes it.
 //
 // A Publisher's read window (P1) opens as it starts and closes when it reports `fetched` to its
-// mailbox, or at its phase's deadline. Its write window (P3 while `publishing`, P2 for a fork's
-// `push`) lasts the phase, to its deadline.
+// mailbox, or at its phase's deadline. Its window for creating objects (P3, preparing or
+// publishing) opens on that same `fetched`, in the step that closes the read window, and closes
+// when it posts its report (`result.json`), or at its phase's deadline: never before its fetch is
+// over, never after its report. A fork's push step's write window (P2) lasts the step.
 //
 // Every window closes when the job ends.
 import type { Decision } from "./decide.ts";
@@ -25,7 +27,7 @@ export const FETCH_WINDOW_MS = 20 * 60_000;
 export const FETCH_USES = 12;
 
 /** Why a window closed. */
-export type Closed = "left-fetch" | "uses" | "expired" | "fetched" | "ended";
+export type Closed = "left-fetch" | "uses" | "expired" | "fetched" | "reported" | "ended";
 
 export interface Window {
   readonly credential: Credential;
@@ -37,6 +39,9 @@ export interface Window {
   readonly uses: number;
   readonly most: number | null;
   readonly closed: Closed | null;
+  /** Not yet open: it opens on the Publisher's `fetched`, and closes on its report. */
+  readonly waits?: boolean;
+  readonly reports?: boolean;
 }
 
 export interface Run {
@@ -63,8 +68,8 @@ export const open = (props: Props, now: number, deadline: number): Run => {
       windows: [window("read", "1", Math.min(now + FETCH_WINDOW_MS, deadline), FETCH_USES)],
     };
   const writes =
-    props.phase === "publishing"
-      ? [window("write", "P3", deadline)]
+    props.phase === "preparing" || props.phase === "publishing"
+      ? [{ ...window("write", "P3", deadline), waits: true, reports: true }]
       : props.phase === "push"
         ? [window("write", "P2", deadline)]
         : [];
@@ -102,23 +107,33 @@ export const see = (run: Run, decision: Decision, now: number): Seen => {
   const allowed = decision._tag === "Allow" ? decision : undefined;
   const row = allowed?.row;
   const path = allowed === undefined ? "" : pathOf(allowed.url);
+  const mailbox = (route: string) =>
+    run.role === "publisher" && row === "P4" && allowed?.method === "POST" && path === route;
+  const fetched = mailbox("/jobs/self/fetched");
+  const reported = mailbox("/jobs/self/files/result.json");
   const first = closing(run, (w) => {
     if (now >= w.until) return "expired";
+    if (w.reports === true && reported) return "reported";
     if (w.credential !== "read") return null;
     if (run.role === "job") {
       const fetching =
         row === "1" || (row === "9" && allowed?.method === "GET" && path === "/jobs/self/spec");
       return fetching ? null : "left-fetch";
     }
-    return row === "P4" && allowed?.method === "POST" && path === "/jobs/self/fetched"
-      ? "fetched"
-      : null;
+    return fetched ? "fetched" : null;
   });
+  // The fetch over: the window for creating objects opens, in the step that closed the read one.
+  if (fetched)
+    first.run = {
+      ...first.run,
+      windows: first.run.windows.map((w) => (w.waits === true ? { ...w, waits: false } : w)),
+    };
   const credential = allowed?.credential ?? null;
   if (credential === null || row === undefined)
     return { run: first.run, inject: null, refused: false, closed: first.closed };
   const at = first.run.windows.findIndex(
-    (w) => w.closed === null && w.credential === credential && w.rows.includes(row),
+    (w) =>
+      w.closed === null && w.waits !== true && w.credential === credential && w.rows.includes(row),
   );
   const w = first.run.windows[at];
   if (w === undefined) return { run: first.run, inject: null, refused: true, closed: first.closed };

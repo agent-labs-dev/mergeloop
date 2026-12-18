@@ -74,7 +74,7 @@ describe("the table", () => {
     ]);
     // A job without an agent, a fork's included: its fetch and its mailbox.
     expect(ids(props({ agent: false }))).toEqual(["1", "9"]);
-    expect(ids(props({ role: "publisher", phase: "preparing" }))).toEqual(["P1", "P4"]);
+    expect(ids(props({ role: "publisher", phase: "preparing" }))).toEqual(["P1", "P3", "P4"]);
     expect(ids(props({ role: "publisher", phase: "publishing" }))).toEqual([
       "P1",
       "P3",
@@ -108,7 +108,7 @@ const PINNED: ReadonlyArray<string> = [
   "10 / job / http://models.mergeloop.internal / POST /anthropic/v1/{messages|messages/count_tokens}?{|beta=true}; HEAD /anthropic/api/hello; POST /openai/v1/responses / agent / - / no token /  / accept,content-type,user-agent,accept-encoding,authorization,x-api-key,anthropic-beta,anthropic-dangerous-direct-browser-access,anthropic-version,x-app,x-claude-code-session-id,x-stainless-arch,x-stainless-lang,x-stainless-os,x-stainless-package-version,x-stainless-retry-count,x-stainless-runtime,x-stainless-runtime-version,x-stainless-timeout,originator,session-id,thread-id,x-client-request-id,x-codex-beta-features,x-codex-exclude,x-codex-turn-metadata,x-codex-window-id,x-openai-internal-codex-responses-lite,openai-beta,session_id / connection,content-length,host",
   "P1 / publisher / https://github.com / GET /{job}(.git)?/info/refs?{service=git-upload-pack}; POST /{job}(.git)?/git-upload-pack / any job / preparing|publishing|push / read /  / accept,accept-encoding,accept-language,cache-control,if-modified-since,if-none-match,range,user-agent,content-encoding,content-type,git-protocol / ",
   "P2 / publisher / https://github.com / GET /{fork}(.git)?/info/refs?{service=git-receive-pack}; POST /{fork}(.git)?/git-receive-pack / any job / push / write /  / accept,accept-encoding,accept-language,cache-control,if-modified-since,if-none-match,range,user-agent,content-encoding,content-type,git-protocol / ",
-  "P3 / publisher / https://api.github.com / POST /repos/{job}/git/{blobs|trees|commits} / any job / publishing / write /  / accept,content-type,user-agent,x-github-api-version / ",
+  "P3 / publisher / https://api.github.com / POST /repos/{job}/git/{blobs|trees|commits} / any job / preparing|publishing / write /  / accept,content-type,user-agent,x-github-api-version / ",
   "P4 / publisher / http://job.mergeloop.internal / GET /jobs/self/spec; POST /jobs/self/{done|fetched}; POST /jobs/self/files/{result.json} / any job / preparing|publishing|push / no token /  / accept,content-type,user-agent / ",
   "P5 / publisher / http://artifacts.mergeloop.internal / GET /jobs/self/bundle/{0|1|2|3|4|5|6|7|8|9|10|11|12|13|14|15|16|17|18|19|20|21|22|23|24|25|26|27|28|29|30|31} / any job / publishing / no token /  / accept,user-agent / ",
 ];

@@ -23,7 +23,7 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { digestOf, type History, JOB_WAIT_MS, type QueueJob } from "./adapter.ts";
-import { ask, mayMergeOf } from "./ask.ts";
+import { ask, mayMergeOf, RequestRefused } from "./ask.ts";
 import { dropped } from "./consumer.ts";
 import { type Delivered, ownedBy, type RunnerPort, type Taken, type Who } from "./contract.ts";
 import {
@@ -215,19 +215,35 @@ export const make = (deps: StackDeps) => {
             if (at === undefined || at.index !== f.index)
               return yield* Effect.die(new StackDefect("the record asks another layer"));
             const mayMerge = mayMergeAt(r.mayMerge, r.progress);
-            // The queue waits on the layer in flight, however many came before it.
-            yield* deps.extended(id, JOB_WAIT_MS);
-            yield* ask(runner, layerRebaseRequest(place, job, at, f.variant, mayMerge, f.onPlan));
+            const request = layerRebaseRequest(place, job, at, f.variant, mayMerge, f.onPlan);
+            // Refused for now, or not yet taken: the step fails, and the next asks again.
+            const refused = yield* ask(runner, request).pipe(
+              Effect.as(null),
+              Effect.catchIf(
+                (e) => e instanceof RequestRefused,
+                (e) => Effect.succeed(e.reason),
+              ),
+            );
+            // Refused for good: asked again, it is refused again. The run ends, saying why.
+            if (refused !== null) {
+              yield* write(id, r, stopped(r, f.layer, refused));
+              continue;
+            }
             const now = yield* runner.status(jobOf(id, f));
             // The runner holds another request under the layer's name, ours from an earlier
             // asking: it is stopped, and the run ends, saying why.
-            yield* write(
-              id,
-              r,
-              now !== undefined && now.digest !== f.digest
-                ? stopped(r, f.layer, "the job runner holds another request under the layer's name")
-                : asked(r),
-            );
+            if (now !== undefined && now.digest !== f.digest) {
+              yield* write(
+                id,
+                r,
+                stopped(r, f.layer, "the job runner holds another request under the layer's name"),
+              );
+              continue;
+            }
+            // Started: the queue waits on the layer in flight, however many came before it. An
+            // ask that failed moves no deadline; a step that dies here asks again and attaches.
+            yield* deps.extended(id, JOB_WAIT_MS);
+            yield* write(id, r, asked(r));
             continue;
           }
           case "next": {

@@ -260,7 +260,7 @@ describe("a layer asked again as a merge of its base", () => {
   const MERGE = { beforeFix: false, merge: true };
 
   it("is the awaited layer only, the same layer under the merge's name, to be asked", () => {
-    const r = must(asked(must(asking(fresh(), flight(0)))));
+    const r = must(asked(must(askingOf(fresh(), 0))));
     const retry = { variant: MERGE, digest: "m0" };
     expect(again(r, delivery("other"), 1, FIRST, retry)).toBeUndefined();
     expect(again(r, delivery("d0"), 2, FIRST, retry)).toBeUndefined();

@@ -262,7 +262,8 @@ export const finished = (r: StackRecord): StackRecord | undefined =>
 
 /**
  * The layer in flight, `layer`, cannot be had: the runner holds another request under its name,
- * ours from an earlier asking. That job owed a stop; the run ends, failed, saying why.
+ * ours from an earlier asking, or refuses its request for good. Its job is owed a stop (one never
+ * taken is confirmed at once); the run ends, failed, saying why.
  */
 export const stopped = (r: StackRecord, layer: number, reason: string): StackRecord | undefined =>
   r.phase === "running" && r.inFlight !== null && r.inFlight.layer === layer

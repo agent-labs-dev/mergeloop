@@ -11,7 +11,7 @@ import {
   GitHubRateLimited,
 } from "@mergeloop/github";
 import type { JobResult, SandboxJob } from "@mergeloop/queue";
-import type { Front, Job, Runner } from "@mergeloop/sandbox";
+import { type Front, type Job, JobRunner, type Runner } from "@mergeloop/sandbox";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -120,9 +120,14 @@ export const world = (o: Options = {}) => {
       return kill ? Effect.die(new Killed(`killed after ${what}`)) : Effect.void;
     });
   const act = <A, E>(what: string, e: Effect.Effect<A, E>) => Effect.tap(e, () => counted(what));
+  /** The requests the runner refuses for good, by requester id. */
+  const invalid = new Set<string>();
   const front: RunnerPort = {
     ...runner.port,
-    start: (r) => act(`start ${r.requesterId}`, runner.port.start(r)),
+    start: (r) =>
+      invalid.has(r.requesterId)
+        ? Effect.fail(new JobRunner.InvalidRequest({ reason: "settings" }))
+        : act(`start ${r.requesterId}`, runner.port.start(r)),
     cancel: (j, digest) => act(`cancel ${j.requesterId}`, runner.port.cancel(j, digest)),
   };
   /** One step of a run at a time: a second for the same run waits for the first. */
@@ -311,6 +316,7 @@ export const world = (o: Options = {}) => {
   return {
     runner,
     front,
+    invalid,
     refs,
     log,
     refusing,

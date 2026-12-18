@@ -162,9 +162,12 @@ describe("a stack's run, its step killed after each action and each write in tur
             // Each completion is written before the next action: a replay takes again only the
             // action the step died after, never one before it.
             const killed = w.log[start + n - 1] ?? "";
+            // Killed between a layer's start and the deadline it then moves, the replay asks it
+            // again: the runner attaches.
+            const asked = killed.startsWith("extended") ? (w.log[start + n - 2] ?? "") : killed;
             for (const [action, times] of counts(w.log.slice(start)))
               expect(times, `${path.name}, killed after ${killed}: ${action}`).toBeLessThanOrEqual(
-                (once.get(action) ?? 0) + (action === killed ? 1 : 0),
+                (once.get(action) ?? 0) + (action === killed || action === asked ? 1 : 0),
               );
             const where = `${path.name}, killed after ${n}: ${killed}`;
             const r = w.records.get(ID);

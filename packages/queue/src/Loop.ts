@@ -3111,15 +3111,8 @@ export const laneStep = (
         if (record === undefined) {
           return yield* new QueueFailed({ reason: `the sandbox job ${w.id} was never recorded` });
         }
-        const isPrivate = c.run.snap.private;
         if (Option.isSome(record.result)) {
           const result = record.result.value as JobResult;
-          // As the Rust's `counted`: a job whose agent the model provider would not run did no
-          // work, and its count is taken back. No other end is told: a job that failed or was
-          // dropped as it ran still counts.
-          if (result.kind === "error" && result.agentUnavailable !== null) {
-            yield* counting((yield* Billing).jobEnded(isPrivate, w.id));
-          }
           const at = Option.getOrElse(record.finishedAt, () => p.now);
           return yield* afterSandbox(c, result, at);
         }
@@ -3138,15 +3131,9 @@ export const laneStep = (
         // again first: a PR that left meanwhile gets no job.
         const screened = yield* screen(c);
         if (Result.isFailure(screened)) return screened.failure;
-        // Counted by the sandbox just before it asks the runner for a run, as the Rust's
-        // `counted` counts a job just before its executor runs it: a job answered without a run
-        // is never counted. A step that repeats tells it again by the same id.
-        const answered = yield* counting(
-          (yield* Sandbox).start(
-            record.spec as SandboxJob,
-            (yield* Billing).jobStarted(isPrivate, w.id),
-          ),
-        );
+        // The sandbox counts each run it asks of its runner, and a count it could not make
+        // fails the job, as the Rust's `counted` does.
+        const answered = yield* counting((yield* Sandbox).start(record.spec as SandboxJob));
         p.jobStarted(w.id);
         // Answered at its start: its result, read by the next step, as any job's.
         if (answered !== undefined) {
@@ -3548,6 +3535,7 @@ const addJob = (c: Ctx, now: Unit, task: Task): Effect.Effect<StepResult, LoopEr
     const job: SandboxJob = {
       id,
       repo: c.repo.toString(),
+      private: c.run.snap.private,
       trunk: c.trunk,
       trunkSha: c.run.snap.trunkSha,
       settings: c.run.settings,

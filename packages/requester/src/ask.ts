@@ -2,15 +2,12 @@
 // is read, and whether a rebase may merge its base in.
 import type { RepoName } from "@mergeloop/core";
 import { Checks, type GitHub } from "@mergeloop/github";
-import {
-  type BillingUnavailable,
-  SandboxError,
-  type SandboxJob,
-  SandboxNotYet,
-} from "@mergeloop/queue";
+import { SandboxError, type SandboxJob, SandboxNotYet } from "@mergeloop/queue";
 import type { Front } from "@mergeloop/sandbox";
 import * as Effect from "effect/Effect";
 import type { RunnerPort } from "./contract.ts";
+import type { RunCounts } from "./queueJob.ts";
+import { runKeyOf } from "./request.ts";
 
 /** Why the runner refused a start for now, as a person reads it. */
 export const REFUSED = {
@@ -18,9 +15,6 @@ export const REFUSED = {
   GitHubUnavailable: "the sandbox could not read the PR from GitHub",
   Accepting: "the sandbox is still taking the job",
 } as const;
-
-/** The job's fair-use count, the queue's: run just before a run of the job is asked of the runner. */
-export type Counted = Effect.Effect<void, BillingUnavailable>;
 
 export const notYet = () => new SandboxNotYet({ reason: REFUSED.Accepting });
 
@@ -31,27 +25,53 @@ export class RequestRefused extends SandboxError {}
  * Starts `request` through the front: taken, or attached to (`IdReused`: a replayed start another
  * reached first, the job this one's); still being taken, "not yet"; refused for now, transient.
  */
-export const ask = (runner: RunnerPort, request: Front.Asked) =>
+export const ask = (
+  runner: RunnerPort,
+  request: Front.Asked,
+  /** Run on the runner's own answer that it refused the start for now: the start never began. */
+  refusedForNow: Effect.Effect<void, never, never> = Effect.void,
+) =>
   Effect.flatMap(
     Effect.catchTag(runner.start(request), "InvalidRequest", (e) =>
       Effect.fail(
         new RequestRefused({ reason: `the job runner refused the request: ${e.reason}` }),
       ),
     ),
-    (reply) => {
+    (reply): Effect.Effect<undefined, SandboxError | SandboxNotYet> => {
       switch (reply._tag) {
         case "Accepted":
         case "IdReused":
           return Effect.succeed(undefined);
         case "Refused":
-          return Effect.fail(
-            reply.reason === "Accepting"
-              ? notYet()
-              : new SandboxError({ reason: REFUSED[reply.reason] }),
-          );
+          return reply.reason === "Accepting"
+            ? Effect.fail(notYet())
+            : Effect.flatMap(refusedForNow, () =>
+                Effect.fail(new SandboxError({ reason: REFUSED[reply.reason] })),
+              );
       }
     },
   );
+
+/**
+ * Asks `request` of the runner as a run of queue job `queueJobId`, counted first: the Rust's
+ * `counted` around a sandbox call. A count that fails asks nothing. Unlike the Rust, which kept the
+ * count of a job its executor did not start: a run the runner refused for now, by its own answer,
+ * has its count taken back, and the refusal fails the start as before.
+ */
+export const askCounted = (
+  runner: RunnerPort,
+  runs: RunCounts,
+  queueJobId: string,
+  isPrivate: boolean,
+  request: Front.Asked,
+) => {
+  const run = runKeyOf(queueJobId, request.requesterId);
+  return Effect.andThen(
+    runs.counted(run, isPrivate),
+    // A take-back that fails leaves the count standing: the refusal is the start's answer.
+    ask(runner, request, Effect.ignore(runs.takenBack(run, isPrivate, "refused"))),
+  );
+};
 
 /** Whether a rebase onto the trunk may merge it in instead: the Rust's `merge_method`. */
 export const mayMergeOf = (

@@ -26,6 +26,8 @@ export interface LayerSpec {
  */
 export interface JobContext {
   readonly repo: string;
+  /** Whether the repo is private, as the run read it: what billing counts its runs by. */
+  readonly private?: boolean;
   readonly trunk: string;
   readonly trunkSha: string;
   /** `RepoSettings`, encoded. */
@@ -116,14 +118,12 @@ export class Sandbox extends Context.Service<
      * Fails with `SandboxNotYet` while the sandbox has yet to say whether it takes the job: the
      * same job is started again at the next poll, until its deadline.
      *
-     * `counted` counts the job toward the workspace's fair use. It is run just before a run of
-     * the job is first asked of the runner, and never otherwise: a job answered at once, or
-     * refused before it is asked, is not counted. Its `BillingUnavailable` asks nothing and
-     * fails the start with it.
+     * The sandbox reports each run it asks of its runner to billing, counted just before it is
+     * asked, and taken back if its agent was not run. A count it could not make fails the start
+     * with `BillingUnavailable`, and asks nothing.
      */
     readonly start: (
       job: SandboxJob,
-      counted: Effect.Effect<void, BillingUnavailable>,
     ) => Effect.Effect<
       JobResult | undefined,
       SandboxError | SandboxNotYet | NotPorted | BillingUnavailable

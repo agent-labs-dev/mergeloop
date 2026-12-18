@@ -68,6 +68,7 @@ export const keyCase = (
         return Effect.void;
       }),
     jobStarted: () => Effect.void,
+    jobRefused: () => Effect.void,
     jobEnded: () => Effect.void,
   };
   let now = START;

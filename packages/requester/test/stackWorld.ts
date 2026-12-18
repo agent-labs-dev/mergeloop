@@ -13,6 +13,7 @@ import {
 } from "@mergeloop/github";
 import type { JobResult, SandboxJob } from "@mergeloop/queue";
 import { type Front, type Job, JobRunner, type Runner } from "@mergeloop/sandbox";
+import * as Data from "effect/Data";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -69,6 +70,9 @@ export interface Options {
 /** How GitHub answers the branches' update: refused while unmoved, or moved and its answer lost. */
 export type UpdateFault = "refused" | "lost" | "limited" | "budget";
 
+/** The plan's store down, as the billing service raises it. */
+class Unavailable extends Data.TaggedError("BillingUnavailable")<{ readonly reason: string }> {}
+
 export const world = (o: Options = {}) => {
   const runner = new FakeRunner();
   const refs = new Map<string, string>([
@@ -82,8 +86,8 @@ export const world = (o: Options = {}) => {
   const refusing = new Map<string, number>();
   const records = new Map<string, StackRecord>();
   const locks = new Map<string, Semaphore.Semaphore>();
-  const jobs = new Map<string, { spec: SandboxJob; open: boolean }>([
-    [ID, { spec: stack(), open: true }],
+  const jobs = new Map<string, { spec: SandboxJob; open: boolean; startedAt: number }>([
+    [ID, { spec: stack(), open: true, startedAt: 0 }],
   ]);
   const ended: Array<[string, StackOutcome]> = [];
   /** Commits made in this world, by sha, as GitHub reads them; titles set on PRs; a key held. */
@@ -211,11 +215,36 @@ export const world = (o: Options = {}) => {
         }),
       ),
   };
+  const runsCounted: Array<[string, number]> = [];
+  const takenBack: Array<[string, string]> = [];
+  const counts = { down: false, backDown: false };
+  /** Whether each count and take-back was told of a private repo. */
+  const privately: Array<[string, boolean]> = [];
   const end = ending(endDeps);
   const runDeps: StackDeps = {
     place: PLACE,
     repo: REPO,
     repoNodeId: Effect.succeed("R"),
+    runs: {
+      counted: (run, isPrivate) =>
+        Effect.suspend(() =>
+          counts.down
+            ? Effect.fail(new Unavailable({ reason: "the plan's store is down" }))
+            : Effect.sync(() => {
+                runsCounted.push([run, runner.calls.filter((c) => c.startsWith("start")).length]);
+                privately.push(["counted", isPrivate]);
+              }),
+        ),
+      takenBack: (run, isPrivate, why) =>
+        Effect.suspend(() =>
+          counts.backDown
+            ? Effect.fail(new Unavailable({ reason: "the plan's store is down" }))
+            : Effect.sync(() => {
+                takenBack.push([run, why]);
+                privately.push(["takenBack", isPrivate]);
+              }),
+        ),
+    },
     runner: front,
     github: {
       behind: (_, base, head) =>
@@ -333,6 +362,7 @@ export const world = (o: Options = {}) => {
     place: PLACE,
     repo: REPO,
     repoNodeId: runDeps.repoNodeId,
+    runs: runDeps.runs,
     runner: front,
     lock,
     stacks: runDeps.records,
@@ -372,6 +402,13 @@ export const world = (o: Options = {}) => {
       .filter((h) => h.state === "Running:working")
       .map((h) => h.request.requesterId);
   return {
+    /** Each run counted: its key, and how many layers were asked before it. */
+    runsCounted,
+    /** Each run taken back, by its key. */
+    takenBack,
+    /** Whether the plan's store is down: each count fails, or each take-back. */
+    counts,
+    privately,
     runner,
     front,
     invalid,

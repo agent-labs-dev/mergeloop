@@ -9,6 +9,7 @@ import * as Effect from "effect/Effect";
 import * as SqlClient from "effect/sql/SqlClient";
 import { Fake, type State } from "./support/FakeGitHub.ts";
 import { Run } from "./support/Run.ts";
+import { jobOfRun } from "./support/Scripted.ts";
 
 /** `ci` fails on the PR's every commit. */
 const failingCi = (s: State) => {
@@ -17,7 +18,7 @@ const failingCi = (s: State) => {
   s.checks.set("ci", "Failed");
 };
 
-/** A plan that keeps each job counted by its id; down once `down` says so. */
+/** A plan that keeps each run counted, by the job it is of; down once `down` says so. */
 const plan = (run: Run, down: () => boolean) => {
   const counted = new Set<string>();
   run.billing = {
@@ -26,7 +27,8 @@ const plan = (run: Run, down: () => boolean) => {
     jobStarted: (_, id) =>
       down()
         ? Effect.fail(new BillingUnavailable({ reason: "the plan's store is down" }))
-        : Effect.sync(() => void counted.add(id)),
+        : Effect.sync(() => void counted.add(jobOfRun(id))),
+    jobRefused: () => Effect.void,
     jobEnded: () => Effect.void,
   };
   return counted;
@@ -102,12 +104,8 @@ describe("a fix in the lane and the workspace's fair use", () => {
       run.layer,
     );
   });
-
-  // Not yet as the Rust's: it counts each run it asks of the sandbox; here a job counts once.
-  it.todo(
-    "a stack's every layer's run counts, and a merge asked again after a rebase that ran out of time counts again; an agent the provider would not run takes back its own run's count only",
-  );
-  it.todo(
-    "a start the runner refused for now (at capacity, GitHub unavailable) did no work: its count does not stand when it is asked again under a new job",
-  );
 });
+
+// Each run counted as it is asked, a stack's layers', a merge asked again, a run taken back alone,
+// and a start the runner refuses for now taken back: the requester's, where runs are asked
+// (`adapter.test.ts`, `stackRun.test.ts`). The queue's script runs one run per job.

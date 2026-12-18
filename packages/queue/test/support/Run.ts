@@ -29,7 +29,7 @@ import * as Result from "effect/Result";
 import * as Statement from "effect/sql/Statement";
 import { TestClock } from "effect/testing";
 import { type Fake, Hung, type Intercept, TRIGGER } from "./FakeGitHub.ts";
-import { Scripted } from "./Scripted.ts";
+import { Scripted, scriptRun } from "./Scripted.ts";
 
 export const REPO = Option.getOrThrow(RepoName.parse("o/r"));
 
@@ -275,15 +275,28 @@ export class Run {
             Effect.map(QueueStore, (q) => QueueStore.of({ ...q, ...patch(q) })),
           ).pipe(Layer.provide(QueueStore.layer));
     const stores = Layer.mergeAll(hooked, queueStore).pipe(Layer.provideMerge(db));
+    // The sandbox reports its runs to the test's billing, as the server binds the requester's: read
+    // as each is told, for a test that sets its billing after the run is made.
+    this.rebase.runs = {
+      counted: (run, isPrivate) =>
+        Effect.suspend(() => this.billing?.jobStarted(isPrivate, run) ?? Effect.void),
+      // A refused run taken back as the billing's own refusal, never as a run not run.
+      takenBack: (run, isPrivate, why) =>
+        Effect.suspend(() =>
+          why === "refused"
+            ? (this.billing?.jobRefused(isPrivate, run) ?? Effect.void)
+            : (this.billing?.jobEnded(isPrivate, run) ?? Effect.void),
+        ),
+    };
     const through = jobsThrough.current?.sandbox(this);
     const sandbox = Layer.succeed(
       Sandbox,
       Sandbox.of({
-        start: (job, counted) =>
+        start: (job) =>
           this.intercept(
             "sandbox.start",
             ["sandbox", job.number, job.id],
-            through === undefined ? this.rebase.start(job, counted) : through.start(job, counted),
+            through === undefined ? this.rebase.start(job) : through.start(job),
           ),
         // Not a call a fault is placed at: a cancel is best effort, and changes nothing here.
         cancel: (id) => (through === undefined ? this.rebase.cancel(id) : through.cancel(id)),
@@ -724,6 +737,20 @@ export class Run {
       if (through !== undefined) return yield* through.results(self, queue);
       // A callback the object was evicted in is delivered again, as the sandbox retries it.
       for (const c of self.rebase.completions.filter((c) => c.at <= now)) {
+        // A run whose agent the provider would not run has its count taken back as its result is
+        // delivered; one that cannot be is delivered again, later.
+        if (c.result.kind === "error" && c.result.agentUnavailable !== null) {
+          const back = yield* Effect.result(
+            self.rebase.runs.takenBack(scriptRun(c.id), c.private ?? false, "not run"),
+          );
+          if (back._tag === "Failure") {
+            // As a runner brings an unacked delivery again, a minute on.
+            self.rebase.completions = self.rebase.completions.map((d) =>
+              d === c ? { ...d, at: now + 60_000 } : d,
+            );
+            continue;
+          }
+        }
         yield* self.entry(queue.jobFinished(c.id, c.result));
         self.rebase.completions = self.rebase.completions.filter((d) => d !== c);
       }

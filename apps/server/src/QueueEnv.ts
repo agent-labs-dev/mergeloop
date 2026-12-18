@@ -30,7 +30,13 @@
 //   PR leaves once, told MergeLoop cannot run a job in this deployment yet.
 // - QueueConfig: the Rust's, its `webhooks` as `webhooksOn` says.
 
-import { forQueue, ProviderVerdict, plansFromWorkspace, QueueBilling } from "@mergeloop/billing";
+import {
+  forQueue,
+  type LoopBilling,
+  ProviderVerdict,
+  plansFromWorkspace,
+  QueueBilling,
+} from "@mergeloop/billing";
 import { type Provider, RepoConfig, type RepoName, ReviewSettings } from "@mergeloop/core";
 import { App, Client, GitHub, Tokens, User } from "@mergeloop/github";
 import { InstanceDefaults, STRIPE_ENV, stripeConfig } from "@mergeloop/handlers";
@@ -212,6 +218,30 @@ export const onPlanOf =
       ? Effect.map(vault.status(Scope.installation(installationId), CHATGPT_LOGIN), Option.isSome)
       : Effect.succeed(false);
 
+/**
+ * The queue's adapter's `runs` (`@mergeloop/requester`'s `RunCounts`): each run it asks of the
+ * runner counted, and taken back, by the billing service the queue's `Billing` is made from
+ * (`forQueue`): a run the provider would not run, as the proxy's record shows; a run the runner
+ * refused to start, on the runner's answer. The queue decides who may run; the adapter only
+ * reports runs.
+ */
+export const runCountsOf = ({
+  jobStarted,
+  jobEnded,
+  jobRefused,
+}: LoopBilling): {
+  readonly counted: (run: string, isPrivate: boolean) => Effect.Effect<void, unknown>;
+  readonly takenBack: (
+    run: string,
+    isPrivate: boolean,
+    why: "not run" | "refused",
+  ) => Effect.Effect<void, unknown>;
+} => ({
+  counted: (run, isPrivate) => jobStarted(isPrivate, run),
+  takenBack: (run, isPrivate, why) =>
+    why === "refused" ? jobRefused(isPrivate, run) : jobEnded(isPrivate, run),
+});
+
 /** A store's failure as a reason, with what caused it, for the step's log. */
 const withCause = (e: StoreError): string =>
   e.cause === undefined ? e.message : `${e.message}: ${String(e.cause)}`;
@@ -276,6 +306,7 @@ const billing = (held: Held, given: Given) =>
             ),
           queued: () => Effect.void,
           jobStarted: () => Effect.void,
+          jobRefused: () => Effect.void,
           jobEnded: () => Effect.void,
         }),
       );
@@ -322,6 +353,7 @@ export const doorEnv = Layer.mergeAll(
       gate: () => Effect.fail(new NotPorted({ feature: "billing", where: "the door" })),
       queued: () => Effect.void,
       jobStarted: () => Effect.void,
+      jobRefused: () => Effect.void,
       jobEnded: () => Effect.void,
     }),
   ),

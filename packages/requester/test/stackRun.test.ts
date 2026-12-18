@@ -2,13 +2,12 @@
 // writing its transition, then making what the record owes true in order. Over the queue's front
 // and the requester's fake runner; each delivery through the consumer.
 import { describe, expect, it } from "@effect/vitest";
-import { BillingUnavailable } from "@mergeloop/queue";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
-import { FIRST, layerRowAttempt } from "../src/request.ts";
+import { FIRST, layerRowAttempt, runKeyOf } from "../src/request.ts";
 import { restackRef } from "../src/stack.ts";
-import { C1, C2, C3, H1, H2, H3, ID, out, rid, stack, world } from "./stackWorld.ts";
-import { TRUNK_SHA } from "./support.ts";
+import { C1, C2, C3, H1, H2, H3, ID, METERED, out, rid, stack, world } from "./stackWorld.ts";
+import { failure, TRUNK_SHA, unfinished } from "./support.ts";
 
 const ref = (pr: number) => restackRef(ID, pr);
 
@@ -18,7 +17,7 @@ describe("crates/mergepatrol/src/queue.rs rebase_layers: a stack's layers, one j
     () =>
       Effect.gen(function* () {
         const w = world();
-        yield* w.run.begin(stack(), Effect.void);
+        yield* w.run.begin(stack());
         expect(w.starts()).toEqual([`start ${rid(1)}`]);
         expect(yield* w.deliver(1, out(C1))).toBe("acked");
         expect([w.restacks(), w.refs.get(ref(1))]).toEqual([[ref(1)], C1]);
@@ -78,7 +77,7 @@ describe("crates/mergepatrol/src/queue.rs rebase_layers: a stack's layers, one j
     () =>
       Effect.gen(function* () {
         const w = world({ upToDate: [`${TRUNK_SHA}..${H1}`] });
-        yield* w.run.begin(stack(), Effect.void);
+        yield* w.run.begin(stack());
         expect(w.starts()).toEqual([`start ${rid(2)}`]);
         expect([w.refs.get(ref(1)), w.runner.request(rid(2))]).toMatchObject([
           H1,
@@ -86,7 +85,7 @@ describe("crates/mergepatrol/src/queue.rs rebase_layers: a stack's layers, one j
         ]);
         // Unrelated histories: GitHub's compare finds no base: not on it, as the Rust's ancestry.
         const u = world({ unrelated: [`${TRUNK_SHA}..${H1}`] });
-        yield* u.run.begin(stack(), Effect.void);
+        yield* u.run.begin(stack());
         expect(u.starts()).toEqual([`start ${rid(1)}`]);
       }),
   );
@@ -94,7 +93,7 @@ describe("crates/mergepatrol/src/queue.rs rebase_layers: a stack's layers, one j
   it.effect("a top layer already on its base gets no job, and no ref", () =>
     Effect.gen(function* () {
       const w = world({ upToDate: [`${C2}..${H3}`] });
-      yield* w.run.begin(stack(), Effect.void);
+      yield* w.run.begin(stack());
       yield* w.deliver(1, out(C1));
       yield* w.deliver(2, out(C2));
       expect(w.log.filter((l) => l.startsWith("create"))).toEqual([
@@ -109,7 +108,7 @@ describe("crates/mergepatrol/src/queue.rs rebase_layers: a stack's layers, one j
   it.effect("a_layer_over_a_rebased_one_is_rebased_too", () =>
     Effect.gen(function* () {
       const w = world();
-      yield* w.run.begin(stack(), Effect.void);
+      yield* w.run.begin(stack());
       expect(w.runner.request(rid(1)).update).toBe("either");
       yield* w.deliver(1, out(C1));
       expect(w.runner.request(rid(2)).update).toBe("rebase");
@@ -119,7 +118,7 @@ describe("crates/mergepatrol/src/queue.rs rebase_layers: a stack's layers, one j
   it.effect("a_layer_over_a_merged_one_may_merge_too", () =>
     Effect.gen(function* () {
       const w = world({ merges: [C1] });
-      yield* w.run.begin(stack(), Effect.void);
+      yield* w.run.begin(stack());
       yield* w.deliver(1, out(C1));
       expect(w.runner.request(rid(2)).update).toBe("either");
     }),
@@ -128,7 +127,7 @@ describe("crates/mergepatrol/src/queue.rs rebase_layers: a stack's layers, one j
   it.effect("a layer whose agent resolved a conflict is told so, for its approval", () =>
     Effect.gen(function* () {
       const w = world();
-      yield* w.run.begin(stack(), Effect.void);
+      yield* w.run.begin(stack());
       const resolved = {
         outcome: { type: "done" as const },
         events: [{ kind: "resolved", message: "" }],
@@ -140,10 +139,10 @@ describe("crates/mergepatrol/src/queue.rs rebase_layers: a stack's layers, one j
     }),
   );
 
-  it.effect("each layer's spend under its own key, the stack's job's", () =>
+  it.effect("each layer's spend under its own run's key, of the stack's job", () =>
     Effect.gen(function* () {
       const w = world();
-      yield* w.run.begin(stack(), Effect.void);
+      yield* w.run.begin(stack());
       for (const [pr, c] of [
         [1, C1],
         [2, C2],
@@ -151,53 +150,150 @@ describe("crates/mergepatrol/src/queue.rs rebase_layers: a stack's layers, one j
       ] as const)
         yield* w.deliver(pr, out(c));
       expect(w.spent.map((s) => [s.jobKey, s.pr, s.attempt])).toEqual(
-        [1, 2, 3].map((pr) => [ID, pr, layerRowAttempt(pr, FIRST, 1)]),
+        [1, 2, 3].map((pr) => [runKeyOf(ID, rid(pr)), pr, layerRowAttempt(pr, FIRST, 1)]),
       );
     }),
   );
 });
 
-describe("a stack's run and the job's fair-use count", () => {
-  it.effect("is counted once, as the run begins and before its first layer is asked", () =>
-    Effect.gen(function* () {
-      const w = world();
-      const counted: Array<number> = [];
-      const count = Effect.sync(() => void counted.push(w.starts().length));
-      yield* w.run.begin(stack(), count);
-      yield* w.run.begin(stack(), count);
-      expect([counted, w.starts()]).toEqual([[0], [`start ${rid(1)}`]]);
-    }),
+describe("a stack's run and the fair-use count of its runs", () => {
+  const key = (pr: number) => runKeyOf(ID, rid(pr));
+
+  it.effect(
+    "counts each layer's run just before it is asked, once however often the run is begun",
+    () =>
+      Effect.gen(function* () {
+        const w = world();
+        yield* w.run.begin(stack());
+        yield* w.run.begin(stack());
+        expect(w.runsCounted).toEqual([[key(1), 0]]);
+        expect(yield* w.deliver(1, out(C1))).toBe("acked");
+        expect(w.runsCounted).toEqual([
+          [key(1), 0],
+          [key(2), 1],
+        ]);
+      }),
   );
 
-  it.effect("that fails asks no layer, and the next start counts it, then asks", () =>
-    Effect.gen(function* () {
-      const w = world();
-      const down = Effect.fail(new BillingUnavailable({ reason: "the plan's store is down" }));
-      const exit = yield* Effect.exit(w.run.begin(stack(), down));
-      expect(Exit.isFailure(exit)).toBe(true);
-      expect(w.starts()).toEqual([]);
-      const counted: Array<number> = [];
-      yield* w.run.begin(
-        stack(),
-        Effect.sync(() => void counted.push(w.starts().length)),
-      );
-      expect([counted, w.starts()]).toEqual([[0], [`start ${rid(1)}`]]);
-    }),
+  it.effect(
+    "a count that fails asks no layer; begun again once the plan is back, it counts, then asks",
+    () =>
+      Effect.gen(function* () {
+        const w = world();
+        w.counts.down = true;
+        const exit = yield* Effect.exit(w.run.begin(stack()));
+        expect(Exit.isFailure(exit)).toBe(true);
+        expect(w.starts()).toEqual([]);
+        w.counts.down = false;
+        yield* w.run.begin(stack());
+        expect([w.runsCounted, w.starts()]).toEqual([[[key(1), 0]], [`start ${rid(1)}`]]);
+      }),
   );
 
   it.effect("is never counted for a stack whose every layer is up to date: no run is asked", () =>
     Effect.gen(function* () {
       const w = world({ upToDate: [`${TRUNK_SHA}..${H1}`, `${H1}..${H2}`, `${H2}..${H3}`] });
-      const counted: Array<number> = [];
-      yield* w.run.begin(
-        stack(),
-        Effect.sync(() => void counted.push(w.starts().length)),
-      );
-      expect([counted, w.starts()]).toEqual([[], []]);
+      yield* w.run.begin(stack());
+      expect([w.runsCounted, w.starts()]).toEqual([[], []]);
     }),
   );
 
-  // Not yet: the count runs only in the start's own step, so a run the sweep settles first goes
-  // on without it.
-  it.todo("a run the sweep picks up before its start counted asks its first layer uncounted");
+  it.effect(
+    "a run the sweep picks up before its start counted counts its first layer as it asks it",
+    () =>
+      Effect.gen(function* () {
+        // The start wrote the run's record and failed at its count: the run owes its first ask.
+        const w = world();
+        w.counts.down = true;
+        yield* Effect.exit(w.run.begin(stack()));
+        // The sweep while the plan is still down asks nothing.
+        yield* Effect.exit(w.run.sweep(ID));
+        expect([w.runsCounted, w.starts()]).toEqual([[], []]);
+        // Once it is back, the sweep counts the layer as it asks it; the start begun again then
+        // counts nothing more, its layer in flight.
+        w.counts.down = false;
+        yield* w.run.sweep(ID);
+        yield* w.run.begin(stack());
+        expect([w.runsCounted, w.starts()]).toEqual([[[key(1), 0]], [`start ${rid(1)}`]]);
+      }),
+  );
+
+  it.effect(
+    "a start begun again late counts nothing for a layer already asked, and a plan down then fails nothing",
+    () =>
+      Effect.gen(function* () {
+        const w = world();
+        yield* w.run.begin(stack());
+        expect(yield* w.deliver(1, out(C1))).toBe("acked");
+        w.counts.down = true;
+        yield* w.run.begin(stack());
+        expect(w.runsCounted.map(([k]) => k)).toEqual([key(1), key(2)]);
+        expect(w.starts()).toEqual([`start ${rid(1)}`, `start ${rid(2)}`]);
+      }),
+  );
+
+  it.effect(
+    "is told whether its repo is private, counted and taken back: a stack that does not say is public",
+    () =>
+      Effect.gen(function* () {
+        for (const isPrivate of [true, false, undefined]) {
+          const w = world();
+          const job = isPrivate === undefined ? stack() : { ...stack(), private: isPrivate };
+          // The queue's own record of the job, as it began.
+          w.jobs.set(ID, { spec: job, open: true, startedAt: 0 });
+          yield* w.run.begin(job);
+          yield* w.take(
+            w.runner.delivery(
+              rid(1),
+              failure("Unfinished"),
+              unfinished("unavailable", "credit balance is too low"),
+              METERED,
+            ),
+          );
+          expect(w.privately, `${isPrivate}`).toEqual([
+            ["counted", isPrivate === true],
+            ["takenBack", isPrivate === true],
+          ]);
+        }
+      }),
+  );
+
+  it.effect("a layer's delivery whose take-back fails is left unacked, to come again", () =>
+    Effect.gen(function* () {
+      const w = world();
+      yield* w.run.begin(stack());
+      w.counts.backDown = true;
+      const exit = yield* Effect.exit(
+        w.take(
+          w.runner.delivery(
+            rid(1),
+            failure("Unfinished"),
+            unfinished("unavailable", "credit balance is too low"),
+            METERED,
+          ),
+        ),
+      );
+      const acked = w.runner.calls.some((c) => c.startsWith(`ack ${rid(1)}`));
+      expect([Exit.isFailure(exit) || exit.value !== "acked", acked]).toEqual([true, false]);
+    }),
+  );
+
+  it.effect(
+    "takes back the run of a layer whose agent the provider would not run, and that layer's alone",
+    () =>
+      Effect.gen(function* () {
+        const w = world();
+        yield* w.run.begin(stack());
+        yield* w.deliver(1, out(C1));
+        yield* w.take(
+          w.runner.delivery(
+            rid(2),
+            failure("Unfinished"),
+            unfinished("unavailable", "credit balance is too low"),
+            METERED,
+          ),
+        );
+        expect(w.takenBack).toEqual([[key(2), "not run"]]);
+      }),
+  );
 });

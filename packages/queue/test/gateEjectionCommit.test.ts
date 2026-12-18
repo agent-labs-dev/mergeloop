@@ -30,6 +30,7 @@ for (const later of ["reviewRead", "billingCount"] as const) {
           ? Effect.fail(new BillingUnavailable({ reason: "count is down" }))
           : Effect.void,
       jobStarted: () => Effect.void,
+      jobRefused: () => Effect.void,
       jobEnded: () => Effect.void,
     };
     return Effect.provide(

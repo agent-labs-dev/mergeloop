@@ -767,6 +767,7 @@ describe("the review's requester and the queue's", () => {
         place: PLACE,
         repo: Option.getOrThrow(RepoName.parse("o/r")),
         repoNodeId: Effect.succeed("R"),
+        runs: { counted: () => Effect.void, takenBack: () => Effect.void },
         lock: memoryJobLock(),
         runner,
         github: {

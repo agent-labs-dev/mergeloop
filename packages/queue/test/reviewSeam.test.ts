@@ -216,6 +216,7 @@ describe("what the gate writes", () => {
         }),
       queued: () => Effect.void,
       jobStarted: () => Effect.void,
+      jobRefused: () => Effect.void,
       jobEnded: () => Effect.void,
     };
     return against(
@@ -407,6 +408,7 @@ const billing = (run: Run, calls: Array<string>, refusing: () => boolean) => {
       }),
     queued: () => Effect.void,
     jobStarted: () => Effect.void,
+    jobRefused: () => Effect.void,
     jobEnded: () => Effect.void,
   };
 };
@@ -642,6 +644,7 @@ describe("what the gate writes on GitHub", () => {
         }),
       queued: () => Effect.void,
       jobStarted: () => Effect.void,
+      jobRefused: () => Effect.void,
       jobEnded: () => Effect.void,
     };
     return against(

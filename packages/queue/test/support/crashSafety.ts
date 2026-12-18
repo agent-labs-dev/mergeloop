@@ -21,6 +21,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import { TestClock } from "effect/testing";
 import { FAILED, Fake, TRIGGER } from "./FakeGitHub.ts";
 import { ENQUEUED, type Env, type Fault, onHold, Run, seed } from "./Run.ts";
+import { jobOfRun } from "./Scripted.ts";
 import { generated } from "./shapes.ts";
 
 interface Scenario {
@@ -1015,6 +1016,7 @@ const counting = (run: Run): Told | undefined => {
     gate: () => Effect.succeedNone,
     queued: () => Effect.void,
     jobStarted: (_, id) => Effect.sync(() => void told.started.add(id)),
+    jobRefused: () => Effect.void,
     jobEnded: (_, id) => Effect.sync(() => void told.ended.add(id)),
   };
   return told;
@@ -1038,7 +1040,10 @@ const countedAsTheRust = (run: Run, told: Told | undefined) =>
         .filter((j) => j.result !== null && JSON.parse(j.result).agentUnavailable != null)
         .map((j) => j.id),
     );
-    const counted = [...told.started].filter((id) => !told.ended.has(id)).sort();
+    // Each run's count, by the job it is of: the script runs one per job.
+    const counted = [
+      ...new Set([...told.started].filter((id) => !told.ended.has(id)).map(jobOfRun)),
+    ].sort();
     const rust = [...asked].filter((id) => !notRun.has(id)).sort();
     const more = counted.filter((id) => !rust.includes(id));
     expect(

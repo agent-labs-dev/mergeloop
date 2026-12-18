@@ -43,6 +43,7 @@ import {
   billingSetup,
   queueEnv,
   readApp,
+  runCountsOf,
   webhooksOn,
 } from "../src/QueueEnv.ts";
 
@@ -218,7 +219,7 @@ describe("the queue's world in a repository's object", () => {
   it.effect("refusesEveryJobAsNotPorted", () =>
     Effect.gen(function* () {
       const sandbox = yield* Sandbox;
-      const refused = yield* Effect.flip(sandbox.start({} as never, Effect.void));
+      const refused = yield* Effect.flip(sandbox.start({} as never));
       expect(refused._tag).toBe("NotPorted");
       expect(refused._tag === "NotPorted" && refused.feature).toBe("sandbox");
     }).pipe(Effect.provide(env())),
@@ -235,7 +236,7 @@ describe("the queue's world in a repository's object", () => {
       cancel: () => Effect.void,
     });
     return Effect.gen(function* () {
-      yield* (yield* Sandbox).start({ id: "j1" } as never, Effect.void);
+      yield* (yield* Sandbox).start({ id: "j1" } as never);
       expect(started).toEqual(["j1"]);
     }).pipe(
       Effect.provide(
@@ -454,6 +455,17 @@ describe("the billing gate", () => {
     }).pipe(Effect.provide(env({ plans: store }, "on")));
   });
 
+  it.effect("takesBackARunTheRunnerRefusedOutOfThePlansStore", () => {
+    const store = plansOf({});
+    return Effect.gen(function* () {
+      const billing = yield* Billing;
+      yield* billing.jobStarted(false, "node/main/1/1/0 q/1/1/0");
+      expect(yield* store.fairUseSince(7, "job", 0)).toBe(1);
+      yield* billing.jobRefused(false, "node/main/1/1/0 q/1/1/0");
+      expect(yield* store.fairUseSince(7, "job", 0)).toBe(0);
+    }).pipe(Effect.provide(env({ plans: store }, "on")));
+  });
+
   it.effect("takesBackAJobItsRecordSaysWasNotRunAndKeepsOneItSaysRan", () => {
     const store = plansOf({});
     return Effect.gen(function* () {
@@ -537,10 +549,44 @@ describe("the billing gate", () => {
           queued: () => Effect.void,
           jobStarted: () => Effect.void,
           jobEnded: () => Effect.void,
+          jobRefused: () => Effect.void,
         }),
         { installationId: 7, account: "o" },
       );
       expect(yield* seam.gate(true)).toEqual(Option.none());
+    }),
+  );
+});
+
+// The adapter's runs reported to the same billing the queue's gate reads: each by its run's key.
+describe("the adapter's runs", () => {
+  it.effect("countsEachRunAndTakesItBackByItsKeyAndWhyInTheQueuesBilling", () =>
+    Effect.gen(function* () {
+      const told: Array<string> = [];
+      const runs = runCountsOf({
+        gate: () => Effect.succeedNone,
+        queued: () => Effect.void,
+        jobStarted: (isPrivate, run) =>
+          Effect.sync(() => void told.push(`counted ${run} ${isPrivate}`)),
+        jobEnded: (isPrivate, run) =>
+          Effect.sync(() => void told.push(`not run ${run} ${isPrivate}`)),
+        jobRefused: (isPrivate, run) =>
+          Effect.sync(() => void told.push(`refused ${run} ${isPrivate}`)),
+      });
+      const run = "R/main/1/1/0 q/1/1/0";
+      for (const isPrivate of [false, true]) {
+        yield* runs.counted(run, isPrivate);
+        yield* runs.takenBack(run, isPrivate, "not run");
+        yield* runs.takenBack(run, isPrivate, "refused");
+      }
+      expect(told).toEqual([
+        `counted ${run} false`,
+        `not run ${run} false`,
+        `refused ${run} false`,
+        `counted ${run} true`,
+        `not run ${run} true`,
+        `refused ${run} true`,
+      ]);
     }),
   );
 });

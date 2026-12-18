@@ -25,11 +25,18 @@ export const settings = (agent: Partial<RepoConfig.AgentSettings> = {}) => {
 };
 
 /** What a test may set of a job's context: `prHead` is the head the PR's own read shows. */
-type Context = { fork?: boolean; settings?: unknown; trunk?: string; prHead?: string };
+type Context = {
+  fork?: boolean;
+  settings?: unknown;
+  trunk?: string;
+  prHead?: string;
+  private?: boolean;
+};
 
 const context = (o: Context = {}) => ({
   id: `R/${o.trunk ?? "main"}/1/1/0`,
   repo: "o/r",
+  ...(o.private === undefined ? {} : { private: o.private }),
   trunk: o.trunk ?? "main",
   trunkSha: TRUNK_SHA,
   settings: o.settings ?? settings(),

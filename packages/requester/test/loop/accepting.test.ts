@@ -8,6 +8,7 @@ import { Queue } from "@mergeloop/queue";
 import * as Clock from "effect/Clock";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as SqlClient from "effect/sql/SqlClient";
 import { Fake, type State } from "../../../queue/test/support/FakeGitHub.ts";
 import { jobsThrough, Run } from "../../../queue/test/support/Run.ts";
 import { JOB_WAIT_MS } from "../../src/adapter.ts";
@@ -115,6 +116,13 @@ describe("a merge asked after a rebase ran out of time, which the runner takes s
           expect(runnerOf(run).began()).toBe(2);
           expect(run.rebase.started.filter((id) => id.endsWith("~merge"))).toHaveLength(1);
           expect(run.rebase.cancelled).toEqual([]);
+          // The merge the runner took gave its job as long again, though no step saw it asked.
+          const jobs = yield* (yield* SqlClient.SqlClient)<{
+            started_at: number;
+            deadline: number;
+          }>`
+            SELECT started_at, deadline FROM jobs`;
+          expect(jobs.map((j) => j.deadline - j.started_at)).toEqual([2 * JOB_WAIT_MS]);
         }),
         run.layer,
       );

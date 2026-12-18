@@ -29,6 +29,7 @@ it.effect("aStartWithNoSandboxIsNeitherCountedNorTakenBack", () => {
     gate: () => Effect.succeedNone,
     queued: () => Effect.void,
     jobStarted: (_, id) => Effect.sync(() => void started.push(id)),
+    jobRefused: () => Effect.void,
     jobEnded: (_, id) => Effect.sync(() => void ended.push(id)),
   };
   return Effect.provide(
@@ -48,7 +49,7 @@ it.effect("aStartWithNoSandboxIsNeitherCountedNorTakenBack", () => {
  * The deployment's billing, as the server binds it: its store down raises the billing package's
  * own `BillingUnavailable`, another class under the queue's tag.
  */
-const deployed = (down: { jobStarted: boolean; jobEnded: boolean }) =>
+const deployed = (down: { jobStarted: boolean; jobEnded: boolean }, ended: Array<string> = []) =>
   forQueue(
     {
       gate: () => Effect.succeedNone,
@@ -57,10 +58,11 @@ const deployed = (down: { jobStarted: boolean; jobEnded: boolean }) =>
         down.jobStarted
           ? Effect.fail(new Unavailable({ reason: "the plan's store is down", cause: undefined }))
           : Effect.void,
-      jobEnded: () =>
+      jobEnded: (_, __, run) =>
         down.jobEnded
           ? Effect.fail(new Unavailable({ reason: "the plan's store is down", cause: undefined }))
-          : Effect.void,
+          : Effect.sync(() => void ended.push(run)),
+      jobRefused: () => Effect.void,
     },
     { installationId: 1, account: "o" },
   );
@@ -103,35 +105,43 @@ it.effect("billingUnavailableAtJobStartedEjectsOnThePrsClockOfFailuresWithItsRea
   );
 });
 
-it.effect("billingUnavailableAtAJobsTakeBackFailsItOnThePrsClockOfFailures", () => {
-  const run = Run.new(
-    new Fake((s) => {
-      s.addPr(1);
-      s.required = ["ci"];
-      s.strict = true;
-      s.behind.push("pr-1-v0");
-    }),
-  );
-  // Each job's agent the provider will not run, and the plan down as its count is taken back.
-  run.rebase.unavailable = "the provider is down";
-  // Each failed job runs again on the PR's clock: each a rebase of the script's.
-  run.rebase.maxRebases = 1_000;
-  run.billing = deployed({ jobStarted: false, jobEnded: true });
-  return Effect.provide(
-    Effect.gen(function* () {
-      yield* Effect.flatMap(Queue, (q) => q.wake);
-      yield* run.alarms(
-        Effect.map(Clock.currentTimeMillis, (t) => t >= 85 * 60_000),
-        2_000,
-      );
-      const [at, said] = (yield* ejection) ?? [Number.NaN, ""];
-      expect(at).toBeGreaterThanOrEqual(Duration.toMillis(Loop.JOB_ERRORS_FOR));
-      expect(at).toBeLessThan(Duration.toMillis((yield* QueueConfig).jobTimeout));
-      expect(said).toContain("the plan could not be read");
-    }),
-    run.layer,
-  );
-});
+// Unlike the Rust, on purpose: its take-back failing failed the job. Here a run is taken back as
+// its result is delivered, and a delivery that cannot take it back waits, to be delivered again.
+it.effect(
+  "billingUnavailableAtARunsTakeBackHoldsItsResultUntilTheRunIsTakenBackDifferingFromTheRustOnPurpose",
+  () => {
+    const run = Run.new(
+      new Fake((s) => {
+        s.addPr(1);
+        s.required = ["ci"];
+        s.strict = true;
+        s.behind.push("pr-1-v0");
+      }),
+    );
+    // The first job's agent the provider will not run, as the plan is down for its take-back.
+    run.rebase.unavailable = "the provider is down";
+    const down = { jobStarted: false, jobEnded: true };
+    const ended: Array<string> = [];
+    run.billing = deployed(down, ended);
+    run.at(10 * 60_000, () => {
+      down.jobEnded = false;
+      run.rebase.unavailable = undefined;
+    });
+    return Effect.provide(
+      Effect.gen(function* () {
+        yield* Effect.flatMap(Queue, (q) => q.wake);
+        yield* run.alarms(
+          Effect.map(Clock.currentTimeMillis, (t) => t >= 40 * 60_000),
+          2_000,
+        );
+        expect(ended.length, "the run is taken back once the plan is back").toBeGreaterThan(0);
+        expect(yield* ejection, "the plan's outage fails no job").toBeUndefined();
+        expect(run.merged()).toEqual([1]);
+      }),
+      run.layer,
+    );
+  },
+);
 
 it.effect("normalRebaseFailedCallsBillingJobEndedOnce", () => {
   const run = Run.new(
@@ -148,6 +158,7 @@ it.effect("normalRebaseFailedCallsBillingJobEndedOnce", () => {
     gate: () => Effect.succeedNone,
     queued: () => Effect.void,
     jobStarted: () => Effect.void,
+    jobRefused: () => Effect.void,
     jobEnded: (_, id) => Effect.sync(() => void ended.push(id)),
   };
   return Effect.provide(
@@ -180,6 +191,7 @@ it.effect("aJobThatFailedForAnotherReasonIsNotTakenBack", () => {
     gate: () => Effect.succeedNone,
     queued: () => Effect.void,
     jobStarted: (_, id) => Effect.sync(() => void started.push(id)),
+    jobRefused: () => Effect.void,
     jobEnded: (_, id) => Effect.sync(() => void ended.push(id)),
   };
   return Effect.provide(

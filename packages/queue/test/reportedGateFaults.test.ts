@@ -27,6 +27,7 @@ it.effect("repoFlippedToPrivateWhileJobRunsDoesNotMergePastBillingRefusal", () =
         : Effect.succeedNone,
     queued: () => Effect.void,
     jobStarted: () => Effect.void,
+    jobRefused: () => Effect.void,
     jobEnded: () => Effect.void,
   };
   run.onCall = (_, name) =>
@@ -103,6 +104,7 @@ it.effect("prUnlabeledAsItsJobIsCountedStillCountsTheJobThatRan", () => {
         started.push(id);
         run.gh.state.pr(1).labels = [];
       }),
+    jobRefused: () => Effect.void,
     jobEnded: (_, id) => Effect.sync(() => void ended.push(id)),
   };
   return Effect.provide(
@@ -136,6 +138,7 @@ it.effect("aJobWhosePrLeftBeforeItsStartIsNeverCounted", () => {
     gate: () => Effect.succeedNone,
     queued: () => Effect.void,
     jobStarted: (_, id) => Effect.sync(() => void started.push(id)),
+    jobRefused: () => Effect.void,
     jobEnded: () => Effect.void,
   };
   let left = false;

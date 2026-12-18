@@ -36,8 +36,8 @@ import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import { type Jobs, REPO, type Run } from "../../../queue/test/support/Run.ts";
+import { scriptRun } from "../../../queue/test/support/Scripted.ts";
 import { digestOf, make, type QueueJob } from "../../src/adapter.ts";
-import type { Counted } from "../../src/ask.ts";
 import { consumer, dispatch } from "../../src/consumer.ts";
 import type { Delivered, RunnerPort, RunnerUnavailable, Status } from "../../src/contract.ts";
 import { memoryJobLock } from "../../src/jobLock.ts";
@@ -214,6 +214,11 @@ export interface Control {
   restackFails: string | undefined;
   /** How many runner jobs began: each new record and each fresh attempt. */
   readonly began: () => number;
+  /**
+   * One PR's rebase finds its head where GitHub says it is: on its trunk or not. By default the
+   * script rebases a head whatever it is on.
+   */
+  asGitHubSays: boolean;
 }
 
 /**
@@ -242,7 +247,7 @@ const through = (run: Run) => {
   const s = run.gh.state;
   const gh = run.gh.service();
   /** Each queue job as the adapter was given it, and whether the queue still waits for it. */
-  const jobs = new Map<string, { spec: SandboxJob; open: boolean }>();
+  const jobs = new Map<string, { spec: SandboxJob; open: boolean; startedAt: number }>();
   /** The request the script's job of each id is, by the script's job id. */
   const asked = new Map<string, string>();
   /** The first request of each queue job. */
@@ -269,6 +274,7 @@ const through = (run: Run) => {
     timesOut: false,
     restackFails: undefined,
     began: () => began,
+    asGitHubSays: false,
   };
   let began = 0;
   const queueJob = (named: Named): QueueJob | undefined => {
@@ -290,6 +296,11 @@ const through = (run: Run) => {
   const stackFixes = new Map<string, number>();
   /** The heads of the stacks' layers as their jobs found them. */
   const stackHeads = new Set<string>();
+  /**
+   * One PR's rebase is starting: the script rebases its head whatever it is on. One flag will do:
+   * the queue takes one step at a time, and a step starts its jobs one after another.
+   */
+  let rebaseStarting = false;
   /** The restack refs GitHub holds, and each move of a stack's branches it made. */
   const restackRefs = new Map<string, string>();
   const stackMoves: Array<ReadonlyArray<readonly [string, string, boolean]>> = [];
@@ -406,7 +417,8 @@ const through = (run: Run) => {
       const scripted: SandboxJob = named.variant.beforeFix
         ? { ...job, id: scriptId, task: "rebase", conflicts: "resolve" }
         : { ...job, id: scriptId };
-      const answered = yield* Effect.orDie(run.rebase.start(scripted));
+      // The runner's run of the request, which the adapter counted as it asked it.
+      const answered = yield* Effect.orDie(run.rebase.start(scripted, { counts: false }));
       // A script that answers at once: the runner delivers it at once.
       if (answered !== undefined)
         run.rebase.completions.push({ id: scriptId, at: now, result: answered });
@@ -533,13 +545,26 @@ const through = (run: Run) => {
     repoNodeId: Effect.sync(() => s.repoNodeId),
     lock: memoryJobLock(),
     stacks: memoryStackRecords(),
+    // Each run reported to the test's billing, as the server binds the requester's.
+    runs: {
+      counted: (key, isPrivate) =>
+        Effect.suspend(() => run.billing?.jobStarted(isPrivate, key) ?? Effect.void),
+      // A refused run taken back as the billing's own refusal, never as a run not run.
+      takenBack: (key, isPrivate, why) =>
+        Effect.suspend(() =>
+          why === "refused"
+            ? (run.billing?.jobRefused(isPrivate, key) ?? Effect.void)
+            : (run.billing?.jobEnded(isPrivate, key) ?? Effect.void),
+        ),
+    },
     runner,
     github: {
       ...gh,
       // The script rebases every layer of a stack each time, as the Rust's fake did: a stack
       // layer's head is behind what it goes onto, as the script's every other head the trunk.
+      // So is the head of one PR's rebase as it starts: the script rebases it whatever it is on.
       behind: (repo, base, head) =>
-        stackHeads.has(head) ? Effect.succeed(true) : gh.behind(repo, base, head),
+        stackHeads.has(head) || rebaseStarting ? Effect.succeed(true) : gh.behind(repo, base, head),
     },
     gitData: {
       // A re-check, as the script's: `<head>-c` on the PR's branch, its checks as the script says.
@@ -651,9 +676,12 @@ const through = (run: Run) => {
       };
       // The runner's message, through the requester's consumer, as the platform would hand it.
       results.set(`${k}#${delivered.attempt}`, delivered);
+      // A hand-over that fails is not acked: the runner tells it again, as one left for later.
       const taken = yield* dispatch([
         consumer({ runner, delivered: adapter.delivered, started: adapter.started }),
-      ])(Sender.encode({ who: delivered.who, attempt: delivered.attempt }));
+      ])(Sender.encode({ who: delivered.who, attempt: delivered.attempt })).pipe(
+        Effect.catch(() => Effect.succeed("left" as const)),
+      );
       if (taken === "left") {
         const now = yield* Clock.currentTimeMillis;
         return owe(k, now + Runner.TICK_MS * 2 ** Math.min(tries, 8), ending, ran, tries + 1);
@@ -674,7 +702,7 @@ const through = (run: Run) => {
       queue = q;
     },
     sandbox: {
-      start: (job: SandboxJob, counted: Counted) => {
+      start: (job: SandboxJob) => {
         if (scripted(job)) {
           // A stack's fix or re-check of the queue's own script, with no fork's PR, is never the
           // script's: it is the adapter's to run.
@@ -687,15 +715,27 @@ const through = (run: Run) => {
           )
             throw new Error(`a stack's ${job.task} sent to the script: ${job.id}`);
           bypassed.add(job.id);
-          return run.rebase.start(job, counted);
+          return run.rebase.start(job);
         }
-        if (!jobs.has(job.id)) jobs.set(job.id, { spec: job, open: true });
+        // Recorded by the queue in the step that starts it: at the clock's now.
+        const startedAt = run.gh.state.clock?.currentTimeMillisUnsafe() ?? 0;
+        if (!jobs.has(job.id)) jobs.set(job.id, { spec: job, open: true, startedAt });
         // A stack's layers the run rebases: all of a rebase's, those above a fix's or re-check's.
         if (job.stacked)
           for (const l of job.layers.slice(job.task === "rebase" ? 0 : job.layer + 1))
             stackHeads.add(l.headRefOid);
         // The script logs each start; a job the adapter answers itself is one too.
-        return Effect.map(adapter.sandbox.start(job, counted), (answered) => {
+        const starting = Effect.acquireUseRelease(
+          Effect.sync(() => {
+            rebaseStarting = job.task === "rebase" && !job.stacked && !control.asGitHubSays;
+          }),
+          () => adapter.sandbox.start(job),
+          () =>
+            Effect.sync(() => {
+              rebaseStarting = false;
+            }),
+        );
+        return Effect.map(starting, (answered) => {
           if (answered !== undefined) {
             run.gh.log.push(["sandbox.start", job.number, job.id]);
             const j = jobs.get(job.id);
@@ -755,6 +795,16 @@ export const scriptedJobs: Jobs = {
         const k = t.asked.get(c.id);
         const request = k === undefined ? undefined : t.held.get(k)?.request;
         if (t.bypassed.has(c.id) || k === undefined || request === undefined) {
+          // The script's own job: its run taken back as the queue's own script takes it back.
+          if (c.result.kind === "error" && c.result.agentUnavailable !== null) {
+            const back = yield* Effect.result(
+              run.rebase.runs.takenBack(scriptRun(c.id), c.private ?? false, "not run"),
+            );
+            if (back._tag === "Failure") {
+              run.rebase.completions = [...run.rebase.completions, { ...c, at: now + 60_000 }];
+              continue;
+            }
+          }
           yield* run.entry(queue.jobFinished(c.id, c.result));
           continue;
         }

@@ -33,10 +33,11 @@ import {
   SandboxNotYet,
 } from "@mergeloop/queue";
 import { Front } from "@mergeloop/sandbox";
+import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-import { ask, type Counted, mayMergeOf, notYet } from "./ask.ts";
+import { askCounted, mayMergeOf, notYet } from "./ask.ts";
 import { dropped } from "./consumer.ts";
 import {
   ACCEPTING,
@@ -48,7 +49,13 @@ import {
   type Who,
 } from "./contract.ts";
 import type { JobLock } from "./jobLock.ts";
-import { type History, JOB_WAIT_MS, type QueueJob } from "./queueJob.ts";
+import {
+  type History,
+  JOB_WAIT_MS,
+  mergeWaitsUntil,
+  type QueueJob,
+  type RunCounts,
+} from "./queueJob.ts";
 import { pushRecheck } from "./recheck.ts";
 import {
   FIRST,
@@ -62,10 +69,11 @@ import {
   rebaseRequest,
   requesterIdOf,
   rowAttempt,
+  runKeyOf,
   settingsUrlOf,
   type Variant,
 } from "./request.ts";
-import { nextOf, noKey, validTitle } from "./result.ts";
+import { nextOf, noKey, notRun, validTitle } from "./result.ts";
 
 export { noKey } from "./result.ts";
 
@@ -78,6 +86,7 @@ export {
   type History,
   JOB_WAIT_MS,
   type QueueJob,
+  type RunCounts,
   type Spent,
 } from "./queueJob.ts";
 
@@ -113,9 +122,11 @@ export interface Deps {
   readonly job: (named: Named) => Effect.Effect<Option.Option<QueueJob>, unknown>;
   /** The queue's `jobFinished`. */
   readonly finished: (id: string, result: JobResult) => Effect.Effect<void, unknown>;
-  /** The queue's `jobExtended`: job `id` may take `ms` more from now. */
-  readonly extended: (id: string, ms: number) => Effect.Effect<void, unknown>;
+  /** The queue's `jobExtended`: job `id` may take until `until`, in unix milliseconds. */
+  readonly extended: (id: string, until: number) => Effect.Effect<void, unknown>;
   readonly history: History;
+  /** Where each run asked of the runner is counted, and taken back. */
+  readonly runs: RunCounts;
 }
 
 const decodeSettings = Schema.decodeUnknownSync(RepoConfig.RepoSettings);
@@ -158,6 +169,7 @@ export const make = (deps: Deps) => {
     onPlan: deps.onPlan,
     job: deps.job,
     history: deps.history,
+    runs: deps.runs,
     records: deps.stacks,
     lock: deps.lock,
     ended: ending({
@@ -168,7 +180,9 @@ export const make = (deps: Deps) => {
       history: deps.history,
       finished: deps.finished,
     }),
-    extended: deps.extended,
+    // A stack's run waits as long again from each ask.
+    extended: (id, ms) =>
+      Effect.flatMap(Clock.currentTimeMillis, (now) => deps.extended(id, now + ms)),
   });
   const jobNamed = (id: string, variant: Variant): JobOf => ({
     installationId: place.installationId,
@@ -191,24 +205,43 @@ export const make = (deps: Deps) => {
     );
 
   /**
-   * A rebase of the PR onto the trunk's head as the job starts. One already on it the runner's
-   * Publisher finds clean, and publishes as it is.
-   */
-  /**
    * Whether the credential for `task`'s provider is a ChatGPT login. A fork's job, which would
    * have none, is not ported (`start`): it never asks.
    */
   const planOf = (job: SandboxJob, task: "rebase" | "fix") =>
     deps.onPlan(RepoConfig.agentModel(decodeSettings(job.settings).agent, task)[0]);
 
-  const rebase = (job: SandboxJob, variant: Variant, counted: Counted) =>
+  /**
+   * Asks `request` of the runner as a run of `job`, counted first. A job with no `private` in its
+   * spec, written before the spec said, counts as public.
+   */
+  const asked = (job: SandboxJob, request: Front.Asked) =>
+    askCounted(runner, deps.runs, job.id, job.private ?? false, request);
+
+  /**
+   * A rebase of the PR onto the trunk's head as the job starts. As the Rust's `restack`, which reads
+   * the branch as it is: one pushed to since the job was asked is the queue's to read again
+   * (`HeadMoved`), and one already on its trunk is kept as it is, asked of no runner and counted
+   * nothing. A fix's rebase first was asked because its head, read then, is behind.
+   */
+  const rebase = (job: SandboxJob, variant: Variant) =>
     Effect.gen(function* () {
       const onto = yield* deps.github.branchSha(repo, job.trunk);
+      if (!variant.beforeFix) {
+        const pr = layerOf(job);
+        const head = yield* deps.github.branchSha(repo, pr.headRefName);
+        if (head !== pr.headRefOid) return event({ kind: "HeadMoved" });
+        const behind = yield* deps.github
+          .behind(repo, onto, head)
+          // Unrelated histories: GitHub's compare finds no base, which the Rust's ancestry read as
+          // not on it.
+          .pipe(Effect.catchTag("GitHubNotFound", () => Effect.succeed(true)));
+        if (!behind) return event({ kind: "Rebased", head, base: onto });
+      }
       const plan = yield* planOf(job, "rebase");
       const mayMerge = yield* mayMergeOf(deps.github, repo, job);
       // Counted only once nothing is left to read before the runner is asked.
-      yield* counted;
-      yield* ask(runner, rebaseRequest(place, job, variant, mayMerge, onto, plan));
+      yield* asked(job, rebaseRequest(place, job, variant, mayMerge, onto, plan));
       return undefined;
     });
 
@@ -226,7 +259,6 @@ export const make = (deps: Deps) => {
 
   const start = (
     job: SandboxJob,
-    counted: Counted,
   ): Effect.Effect<
     JobResult | undefined,
     SandboxError | SandboxNotYet | NotPorted | BillingUnavailable
@@ -238,7 +270,7 @@ export const make = (deps: Deps) => {
         // The queue ejects a stack with a fork's PR before it asks.
         if (job.layers.some((l) => l.isCrossRepository))
           return yield* new NotPorted({ feature: "sandbox", where: "a stack with a fork's PR" });
-        yield* stack.begin(job, counted).pipe(Effect.mapError(kept("the stack's start")));
+        yield* stack.begin(job).pipe(Effect.mapError(kept("the stack's start")));
         return undefined;
       }
       if (job.layers.length !== 1)
@@ -251,7 +283,7 @@ export const make = (deps: Deps) => {
       if (yield* held(job.id).pipe(Effect.mapError(kept("the runner could not be asked"))))
         return undefined;
       if (job.task === "rebase")
-        return yield* rebase(job, FIRST, counted).pipe(Effect.mapError(kept("the rebase's start")));
+        return yield* rebase(job, FIRST).pipe(Effect.mapError(kept("the rebase's start")));
       // As the Rust's `fix_and_publish`: the head first, then the trunk, then the key.
       if (
         (yield* deps.github
@@ -268,7 +300,7 @@ export const make = (deps: Deps) => {
         .pipe(Effect.catchTag("GitHubNotFound", () => Effect.succeed(true)))
         .pipe(Effect.mapError(transient("the fix's start")));
       if (behind)
-        return yield* rebase(job, { beforeFix: true, merge: false }, counted).pipe(
+        return yield* rebase(job, { beforeFix: true, merge: false }).pipe(
           Effect.mapError(kept("the fix's start")),
         );
       const settings = decodeSettings(job.settings);
@@ -280,8 +312,7 @@ export const make = (deps: Deps) => {
           reason: noKey(provider, settingsUrlOf(place, job, pr.isCrossRepository)),
         });
       const plan = yield* planOf(job, "fix").pipe(Effect.mapError(transient("the key")));
-      yield* counted;
-      yield* ask(runner, fixRequest(place, job, plan)).pipe(
+      yield* asked(job, fixRequest(place, job, plan)).pipe(
         Effect.mapError(kept("the fix's start")),
       );
       return undefined;
@@ -330,7 +361,8 @@ export const make = (deps: Deps) => {
   /**
    * Whether `d` is the attempt its queue job waits for: the runner's latest attempt of that very
    * request, and no later request of the job started (a merge after a rebase that ran out of
-   * time). A merge the runner is still accepting may go through or roll back: not yet known.
+   * time: "merging"). A merge the runner is still accepting may go through or roll back: not yet
+   * known.
    */
   const awaited = (d: Delivered, named: Named, id: string) =>
     Effect.gen(function* () {
@@ -340,7 +372,7 @@ export const make = (deps: Deps) => {
       if (named.variant.merge) return "yes" as const;
       const merge = yield* runner.status(jobNamed(id, { ...named.variant, merge: true }));
       if (merge === undefined) return "yes" as const;
-      return ACCEPTING.has(merge.state) ? ("not yet" as const) : ("no" as const);
+      return ACCEPTING.has(merge.state) ? ("not yet" as const) : ("merging" as const);
     });
 
   /**
@@ -375,10 +407,11 @@ export const make = (deps: Deps) => {
       const id = record?.id ?? lockKey;
       // What it told and spent is kept whatever became of its queue job, its row pruned or not:
       // the delivery is the only way it leaves the runner, and the ack ends it.
+      const run = runKeyOf(id, d.who.requesterId);
       yield* deps.history.record(pr, events, key);
       if (d.metered !== null)
         yield* deps.history.spent({
-          jobKey: id,
+          jobKey: run,
           attempt: rowAttempt(named.variant, d.attempt),
           pr,
           task: d.request.task === "fix" ? "fix" : "rebase",
@@ -386,6 +419,9 @@ export const make = (deps: Deps) => {
           metered: d.metered,
           events,
         });
+      // A run whose agent the provider would not run has its own count taken back, whatever
+      // became of its queue job; one that cannot be is left unacked, to come again.
+      if (notRun(d)) yield* deps.runs.takenBack(run, record?.spec.private ?? false, "not run");
       if (record === undefined) return yield* dropped(d, "its queue job is gone");
       const job = record.spec;
       if (!record.open) return yield* dropped(d, "its queue job has ended");
@@ -395,6 +431,12 @@ export const make = (deps: Deps) => {
       // Left unacked: the runner brings it again, by when the merge has gone through or not.
       if (waits === "not yet") return "leave" as const;
       if (waits === "no") return yield* dropped(d, "not the attempt its queue job waits for");
+      // Its merge was taken, whether or not this delivery's step saw it through: the job waits for
+      // the merge, to the same deadline however often this comes.
+      if (waits === "merging") {
+        yield* deps.extended(id, mergeWaitsUntil(record));
+        return yield* dropped(d, "its merge was asked");
+      }
       const next = nextOf(d, named.variant, job.trunk);
       switch (next.kind) {
         case "again":
@@ -403,14 +445,13 @@ export const make = (deps: Deps) => {
             [{ kind: "merging-base", message: next.why }],
             `${key}:again`,
           );
-          // The same rebase, onto the same head, as a merge: a second runner job, with as long
-          // again from now. One the runner is still taking leaves this unacked, to come again.
-          yield* deps.extended(id, JOB_WAIT_MS);
+          // The same rebase, onto the same head, as a merge: a second runner job. One the runner
+          // is still taking, or one whose ask failed, leaves this unacked, to come again.
           // Closed meanwhile (the queue ends a job outside this lock): no merge for it.
           if (!(yield* open(named))) return yield* dropped(d, "its queue job has ended");
           if (
-            yield* ask(
-              runner,
+            yield* asked(
+              job,
               rebaseRequest(
                 place,
                 job,
@@ -421,10 +462,15 @@ export const make = (deps: Deps) => {
               ),
             ).pipe(
               Effect.as(false),
-              Effect.catchTag("SandboxNotYet", () => Effect.succeed(true)),
+              Effect.catchIf(
+                (e) => e instanceof SandboxNotYet,
+                () => Effect.succeed(true),
+              ),
             )
           )
             return "leave" as const;
+          // Once the merge is asked: an ask that failed moves no deadline.
+          yield* deps.extended(id, mergeWaitsUntil(record));
           break;
         case "retitle": {
           const branch = yield* deps.github

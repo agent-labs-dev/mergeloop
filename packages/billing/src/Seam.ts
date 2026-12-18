@@ -38,6 +38,11 @@ export interface LoopBilling {
     jobId: string,
   ) => Effect.Effect<void, BillingUnavailable>;
   readonly jobEnded: (isPrivate: boolean, jobId: string) => Effect.Effect<void, BillingUnavailable>;
+  /** A run its runner refused to start for now: its count taken back (`QueueBilling.jobRefused`). */
+  readonly jobRefused: (
+    isPrivate: boolean,
+    jobId: string,
+  ) => Effect.Effect<void, BillingUnavailable>;
 }
 
 /**
@@ -59,4 +64,5 @@ export const forQueue = (billing: QueueBillingShape, repo: RepoOfWorkspace): Loo
     billing.queued(repo.installationId, isPrivate, authors, enqueueKey(key)),
   jobStarted: (isPrivate, jobId) => billing.jobStarted(repo.installationId, isPrivate, jobId),
   jobEnded: (isPrivate, jobId) => billing.jobEnded(repo.installationId, isPrivate, jobId),
+  jobRefused: (isPrivate, jobId) => billing.jobRefused(repo.installationId, isPrivate, jobId),
 });

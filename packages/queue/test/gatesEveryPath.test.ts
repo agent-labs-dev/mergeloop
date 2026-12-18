@@ -36,6 +36,7 @@ const gate = (run: Run, which: "billing" | "review", refusing: () => boolean) =>
       gate: () => (refusing() ? refuses("billing") : Effect.succeedNone),
       queued: () => Effect.void,
       jobStarted: () => Effect.void,
+      jobRefused: () => Effect.void,
       jobEnded: () => Effect.void,
     };
   } else {
@@ -205,6 +206,7 @@ describe("a billing gate that cannot read the plan", () => {
         down ? Effect.fail(new BillingUnavailable({ reason: "D1 is down" })) : Effect.succeedNone,
       queued: () => Effect.void,
       jobStarted: () => Effect.void,
+      jobRefused: () => Effect.void,
       jobEnded: () => Effect.void,
     };
     return against(
@@ -239,6 +241,7 @@ describe("what billing is told", () => {
           keys.push(`${key.repo} #${key.pr}`);
         }),
       jobStarted: () => Effect.void,
+      jobRefused: () => Effect.void,
       jobEnded: () => Effect.void,
     };
     return against(
@@ -266,6 +269,7 @@ describe("what billing is told", () => {
       gate: () => Effect.succeedNone,
       queued: () => Effect.void,
       jobStarted: (_, id) => Effect.sync(() => void told.push(`started ${id}`)),
+      jobRefused: () => Effect.void,
       jobEnded: (_, id) => Effect.sync(() => void told.push(`ended ${id}`)),
     };
     return against(
@@ -493,6 +497,7 @@ describe("a resumed merge's billing ask", () => {
         }),
       queued: () => Effect.void,
       jobStarted: () => Effect.void,
+      jobRefused: () => Effect.void,
       jobEnded: () => Effect.void,
     };
     let flipped = false;
@@ -536,6 +541,7 @@ describe("a job's merge left pending by a failed step", () => {
         }),
       queued: () => Effect.void,
       jobStarted: () => Effect.void,
+      jobRefused: () => Effect.void,
       jobEnded: () => Effect.void,
     };
     let statuses = 0;

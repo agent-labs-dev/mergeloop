@@ -15,6 +15,7 @@ it.effect("aStackRequeuedAtTheSameHeadGetsANewBillingKey", () => {
     gate: () => Effect.succeedSome({ reason: { kind: "no_subscription" }, comment: "Subscribe." }),
     queued: (_, __, key) => Effect.sync(() => void keys.push(key)),
     jobStarted: () => Effect.void,
+    jobRefused: () => Effect.void,
     jobEnded: () => Effect.void,
   };
   return Effect.provide(
@@ -42,6 +43,7 @@ it.effect("twoReenqueuesInTheSameMillisecondGetDistinctBillingKeys", () => {
     gate: () => Effect.succeedSome({ reason: { kind: "no_subscription" }, comment: "Subscribe." }),
     queued: (_, __, key) => Effect.sync(() => void keys.push(key)),
     jobStarted: () => Effect.void,
+    jobRefused: () => Effect.void,
     jobEnded: () => Effect.void,
   };
   return Effect.provide(

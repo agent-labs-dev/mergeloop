@@ -5,10 +5,26 @@
 import { describe, expect, it } from "@effect/vitest";
 import { Workspaces } from "@mergeloop/workspace";
 import * as Effect from "effect/Effect";
+import { FakeGitHub } from "./fakeGitHub.ts";
+import { headersOf, OLD_CONFIG } from "./routes.ts";
 import { exitRow, known, project, REPOS, summaryOf } from "./seed.ts";
 import { app, github, HOUR, req, session, T0 } from "./support.ts";
+import { seed } from "./walk.ts";
 
 const ID = REPOS.readable.repoId;
+
+/** The settings `propose_repo_config` writes. */
+const SETTINGS = {
+  label: "mergeloop",
+  batch_size: 4,
+  provider: "anthropic",
+  model: "claude-opus-5-5",
+  effort: "high",
+  fix_ci: true,
+  fix_ci_attempts: 2,
+  verify: [],
+  branches: [],
+};
 const COOKIE = { cookie: "mp_session=tok" };
 const get = (path: string, headers: Record<string, string> = COOKIE) =>
   req("GET", path, { headers });
@@ -146,5 +162,42 @@ describe("the repo a read is about (differs from the Rust on purpose)", () => {
         }),
       );
     },
+  );
+
+  it.effect.each([
+    ["propose_repo_config", "PUT", "/api/w/1/repos/o/r/config"],
+    ["update_repo_skill", "POST", "/api/w/1/repos/o/r/skill"],
+  ] as const)(
+    "%s queues its PR only where our row of the id GitHub names runs a queue",
+    ([, method, path]) =>
+      Effect.gen(function* () {
+        // Our rows: repo 501 at `o/r`, its queue on. GitHub lists `o/r` to the user as `repoId`.
+        const queuedFor = (repoId: number) => {
+          const a = app({
+            repo: new FakeGitHub({
+              repoId,
+              listing: [{ id: repoId, full_name: "o/r", private: false }],
+              files: { ".mergeloop/mergeloop.yml": { text: OLD_CONFIG } },
+            }),
+          });
+          return a.run(
+            Effect.gen(function* () {
+              yield* seed;
+              yield* known(1, ID, "o/r");
+              const res = yield* a.fetch(
+                req(method, path, {
+                  headers: { ...headersOf("user"), "content-type": "application/json" },
+                  body: JSON.stringify(SETTINGS),
+                }),
+              );
+              const view = JSON.parse(res.text) as { queued?: boolean; note?: string | null };
+              return [res.status, view.queued, view.note];
+            }),
+          );
+        };
+        expect(yield* queuedFor(ID)).toEqual([200, true, null]);
+        // Another repo at the name: ours of 501 is not asked, and nothing queues the PR.
+        expect(yield* queuedFor(1501)).toEqual([200, false, "This repo does not queue yet."]);
+      }),
   );
 });

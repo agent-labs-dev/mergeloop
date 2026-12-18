@@ -1173,3 +1173,27 @@ describe("a read GitHub forbids (an organization that wants SSO), as the Rust an
     );
   });
 });
+
+describe("repoIdIn", () => {
+  it.effect("a user's: the id GitHub listed the repo with, GitHub not asked again", () => {
+    const w = world({
+      github: (call) =>
+        call.path === "/rate_limit"
+          ? ok({})
+          : call.path.startsWith("/user/installations/1/repositories")
+            ? ok({ repositories: [{ id: 501, full_name: "o/r" }] })
+            : [404, "", "{}"],
+    });
+    return w.run(
+      Effect.gen(function* () {
+        yield* session("ses");
+        const user = yield* caller(withCookies("mp_session=ses"));
+        expect(yield* user.repo(1, repo("o/r"))).toBe(1);
+        const before = w.calls.length;
+        // As GitHub's names are, whatever the ASCII case.
+        expect(yield* user.repoIdIn(1, repo("O/R"))).toBe(501);
+        expect(w.calls.slice(before)).toEqual([]);
+      }),
+    );
+  });
+});

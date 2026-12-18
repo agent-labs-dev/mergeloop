@@ -451,6 +451,9 @@ describe("History", () => {
         history.exits({ ...query, days: Option.some(1.5) }, T0),
         history.mergedByDay(1, everything, -1, T0),
         history.stepStats(1, everything, 30, T0 + 0.5),
+        // A repo id is GitHub's: a natural number, each one asked.
+        history.repos(1, [-1]),
+        history.repos(1, [501, 1.5]),
       ];
       for (const refused of calls) {
         const e = yield* Effect.flip(refused);

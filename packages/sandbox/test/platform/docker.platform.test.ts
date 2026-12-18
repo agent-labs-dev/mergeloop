@@ -5,20 +5,19 @@
 // once it is stopped or its attempt destroyed; nothing left behind by a start that fails or a run
 // stopped by a signal.
 //
-// Docker: one image built (the JobBox's stub, cached while its files are unchanged), boxes at two
-// CPUs. Run alone: `pnpm --filter @mergeloop/sandbox test:platform`. Skipped, with its reason, on a
+// Docker: the JobBox built (cached while its files are unchanged) with the stub over its program,
+// boxes at two CPUs. Run alone: `pnpm --filter @mergeloop/sandbox test:platform`. Skipped, with its reason, on a
 // machine with no Docker.
 
 import { spawn } from "node:child_process";
 import { createServer, type IncomingMessage } from "node:http";
 import type { AddressInfo } from "node:net";
-import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { build, CONTEXT, testCa } from "../../../images/test/support/docker.ts";
+import { testCa } from "../../../images/test/support/docker.ts";
+import { JOBBOX_STUB as JOBBOX, jobbox } from "./images.ts";
 import * as P from "./platform.ts";
 
-const JOBBOX = "mergeloop-images/jobbox:test";
 const absent = P.dockerAbsent();
 
 /** What the fake gate was handed: the props and URL the router named, the headers it passed. */
@@ -108,9 +107,7 @@ else
     let ca: ReturnType<typeof testCa>;
 
     beforeAll(async () => {
-      const b = build(join(CONTEXT, "jobbox/Dockerfile"), JOBBOX);
-      if (b.status !== 0) throw new Error(`the JobBox's build failed:\n${b.stderr.slice(-4000)}`);
-      console.log(`the JobBox's stub image built in ${b.seconds} s`);
+      console.log(`the JobBox and its stub's layer built in ${await jobbox()} s`);
       ca = testCa();
       await new Promise<void>((up) => gate.listen(0, "127.0.0.1", () => up()));
       const port = (gate.address() as AddressInfo).port;

@@ -12,7 +12,9 @@ Run it on its own command, alone, with nothing else heavy on the machine:
 pnpm --filter @mergeloop/sandbox test:platform
 ```
 
-It builds the JobBox's stub image from `packages/images` (cached while its files are unchanged), runs
+It builds the JobBox from `packages/images` (its program bundled first, the image cached while its
+files are unchanged) and copies the stub over its program in a layer of its own (`images.ts`), so
+the boxes report what they saw from inside. It runs
 each box at two CPUs and 2 GiB, and removes every container and network it made when it ends, when
 a start fails half-way, and when its run is stopped by SIGINT or SIGTERM. Every name it makes is
 unique to one start. `pnpm --filter @mergeloop/images images:clean` removes the image and the
@@ -21,10 +23,10 @@ Docker Engine the relay is told where `host.docker.internal` is; that path has n
 
 ## The pieces
 
-| Piece       | Where                       | What it does                                                                                                                                          |
-| ----------- | --------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
-| The control | `platform.ts`, on the host  | starts, checks, stops and removes containers on Docker, each on an internal network of its own, and keeps each box's props by that network |
-| The relay   | `relay.mjs`, in a container | the one peer on each box's network: named there as the hosts that box's role has, it hands each request to the router with the address it came from |
+| Piece       | Where                       | What it does                                                                                                                                              |
+| ----------- | --------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| The control | `platform.ts`, on the host  | starts, checks, stops and removes containers on Docker, each on an internal network of its own, and keeps each box's props by that network                |
+| The relay   | `relay.mjs`, in a container | the one peer on each box's network: named there as the hosts that box's role has, it hands each request to the router with the address it came from       |
 | The router  | `platform.ts`, on the host  | hands each request to the Worker's gate with the props bound to the box whose network it came over; it refuses only what the platform would never deliver |
 
 ## What it imitates

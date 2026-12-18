@@ -6,6 +6,7 @@
 import { type Metered, RepoName } from "@mergeloop/core";
 import {
   type BranchMove,
+  GitHubBudgetExceeded,
   GitHubFailed,
   GitHubNotFound,
   GitHubRateLimited,
@@ -64,7 +65,7 @@ export interface Options {
 }
 
 /** How GitHub answers the branches' update: refused while unmoved, or moved and its answer lost. */
-export type UpdateFault = "refused" | "lost" | "limited";
+export type UpdateFault = "refused" | "lost" | "limited" | "budget";
 
 export const world = (o: Options = {}) => {
   const runner = new FakeRunner();
@@ -83,6 +84,8 @@ export const world = (o: Options = {}) => {
     [ID, { spec: stack(), open: true }],
   ]);
   const ended: Array<[string, StackOutcome]> = [];
+  /** The titles set on PRs. */
+  const titles: Array<string> = [];
   /** What the queue was told, by its job's id. */
   const finished: Array<[string, JobResult]> = [];
   /** Each update of the branches GitHub took, all or none. */
@@ -158,6 +161,11 @@ export const world = (o: Options = {}) => {
     repoNodeId: Effect.succeed("R"),
     github: { branchSha: (_, name) => branchOf(name) },
     git: {
+      setTitle: (_, pr, title) =>
+        act(
+          `title #${pr}`,
+          Effect.sync(() => void titles.push(title)),
+        ),
       updateBranches: (_, moves) =>
         act(
           "update branches",
@@ -167,6 +175,7 @@ export const world = (o: Options = {}) => {
             if (fault === "refused") return failed;
             if (fault === "limited")
               return Effect.fail(new GitHubRateLimited({ until: DateTime.makeUnsafe(0) }));
+            if (fault === "budget") return Effect.fail(new GitHubBudgetExceeded(1));
             if (moves.some((m) => refs.get(`refs/heads/${m.branch}`) !== m.before)) return failed;
             for (const m of moves) refs.set(`refs/heads/${m.branch}`, m.after);
             updates.push(moves);
@@ -354,6 +363,7 @@ export const world = (o: Options = {}) => {
     records,
     jobs,
     ended,
+    titles,
     finished,
     updates,
     faults,

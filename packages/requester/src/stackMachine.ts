@@ -21,9 +21,10 @@
 //
 // A ref owed gone stays owed until GitHub says it is gone. A record is forgotten only with the
 // queue's own job row, never because it is settled: a replayed start finds it, and changes nothing.
+import type { JobResult } from "@mergeloop/queue";
 import type { Delivered } from "./contract.ts";
 import { FIRST, type Variant } from "./request.ts";
-import { advance, fromBottom, type StackProgress } from "./stack.ts";
+import { advance, fromBottom, restackAbove, type StackProgress } from "./stack.ts";
 
 /** The layer the run asks the runner for: its place, PR, how it is asked, its digest. */
 export interface InFlight {
@@ -51,6 +52,23 @@ export interface OwedRef {
   readonly made: boolean;
 }
 
+/**
+ * What the run is for: the stack's rebase (`beforeFix`: of the whole stack, as a fix of its
+ * bottom behind the trunk is), or a fix or a re-check of layer `index`, then the layers above it
+ * restacked onto what it created.
+ */
+export type StackTask =
+  | { readonly kind: "rebase"; readonly beforeFix: boolean }
+  | { readonly kind: "fix" | "recheck"; readonly index: number };
+
+export const REBASE: StackTask = { kind: "rebase", beforeFix: false };
+
+/** The commit a fix or a re-check created on layer `index`, held at its restack ref. */
+export interface Fixed {
+  readonly index: number;
+  readonly sha: string;
+}
+
 /** How a run ended, for the next step to move the branches or name the failure. */
 export type StackOutcome =
   | {
@@ -61,6 +79,8 @@ export type StackOutcome =
       readonly progress: StackProgress;
       /** The layers whose agent resolved a conflict: the Rust's `resolved`, for the approvals. */
       readonly resolved: ReadonlyArray<number>;
+      /** A fix's or a re-check's commit, which its layer's branch moves to: none for a rebase. */
+      readonly fixed: Fixed | null;
     }
   | {
       readonly kind: "failed";
@@ -69,13 +89,20 @@ export type StackOutcome =
       /** The failing layer's delivery, its report and request; none when there was none. */
       readonly delivery: Delivered | null;
       readonly reason: string;
-    };
+      /** A fix's or a re-check's commit, which a layer restacked above it failed on. */
+      readonly fixed: Fixed | null;
+    }
+  /** The queue's result, decided before any layer was asked, or of a re-check. */
+  | { readonly kind: "result"; readonly result: JobResult };
 
 export type Phase = "running" | "ending" | "done" | "cancelled";
 
 export interface StackRecord {
   /** Each write's own: under the run's lock, a write from another version is a defect. */
   readonly version: number;
+  readonly task: StackTask;
+  /** What the fix or the re-check created, once it did: the layers above go onto it. */
+  readonly fixed: Fixed | null;
   /** The layers' PRs, bottom to top; their heads and the trunk's as the run found them. */
   readonly layers: ReadonlyArray<number>;
   readonly heads: ReadonlyArray<string>;
@@ -96,13 +123,20 @@ export const begun = (
   heads: ReadonlyArray<string>,
   trunkSha: string,
   mayMerge: boolean,
+  task: StackTask = REBASE,
 ): StackRecord => ({
   version: 1,
+  task,
+  fixed: null,
   layers,
   heads,
   trunkSha,
   mayMerge,
-  progress: fromBottom,
+  // A fix's or a re-check's run: the layers below it as they are.
+  progress:
+    task.kind === "rebase"
+      ? fromBottom
+      : { rebased: heads.slice(0, task.index), moved: [], merged: [] },
   resolved: [],
   phase: "running",
   inFlight: null,
@@ -213,6 +247,7 @@ export const taken = (
         heads: r.heads,
         delivery: d,
         reason: d.ending._tag === "Failure" ? d.ending.reason : "",
+        fixed: r.fixed,
       },
     });
   return next(r, {
@@ -245,6 +280,32 @@ export const again = (
       })
     : undefined;
 
+/**
+ * The fix or the re-check created `sha` on layer `index`, held at its restack ref `ref` (owed, to
+ * be made), its branch where the run found it: the layers below as they are, the layers above to
+ * go onto it, each from the head it sits on (`restackAbove`). A fix's only while it is in flight.
+ */
+export const published = (r: StackRecord, sha: string, ref: string): StackRecord | undefined =>
+  r.phase === "running" &&
+  r.task.kind !== "rebase" &&
+  r.fixed === null &&
+  (r.task.kind === "fix"
+    ? r.inFlight !== null && r.inFlight.index === r.task.index
+    : r.inFlight === null)
+    ? next(r, {
+        inFlight: null,
+        fixed: { index: r.task.index, sha },
+        progress: restackAbove(r.heads, r.task.index, sha),
+        refs: { owed: [...r.refs.owed, { ref, sha, made: false }], gone: r.refs.gone },
+      })
+    : undefined;
+
+/** The run ends with the queue's `result`, with no layer in flight: every ref owed gone. */
+export const concluded = (r: StackRecord, result: JobResult): StackRecord | undefined =>
+  r.phase === "running" && r.inFlight === null
+    ? next(r, { phase: "ending", refs: allGone(r), outcome: { kind: "result", result } })
+    : undefined;
+
 /** Every layer is created: the run ends with what the next step moves. */
 export const finished = (r: StackRecord): StackRecord | undefined =>
   r.phase === "running" && r.inFlight === null && r.progress.rebased.length === r.layers.length
@@ -256,6 +317,7 @@ export const finished = (r: StackRecord): StackRecord | undefined =>
           heads: r.heads,
           progress: r.progress,
           resolved: r.resolved,
+          fixed: r.fixed,
         },
       })
     : undefined;
@@ -278,6 +340,7 @@ export const stopped = (r: StackRecord, layer: number, reason: string): StackRec
           heads: r.heads,
           delivery: null,
           reason,
+          fixed: r.fixed,
         },
       })
     : undefined;

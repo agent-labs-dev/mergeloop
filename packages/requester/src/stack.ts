@@ -5,11 +5,11 @@
 // Layer `i` goes onto the trunk's head, or onto layer `i - 1` as the rebase left it: rebased, or as
 // it was where it was already up to date. Its own commits start at the commit it sits on
 // (`upstream`): the layer below's head as it was on GitHub when the run began, which is that commit
-// only while the stack was consistent then. Above a fix or a recheck (`restackAbove`) it is the
-// fixed layer's head before the change, never after: the layer above sits on the old head. A stack
-// whose author pushed to a lower layer without restacking is not repaired here; the runner refuses
-// it, naming the layer. Unlike the Rust, on purpose: it read the fixed layer's branch again and
-// started the layer above at the fix, right only where the fix just added commits.
+// only while the stack was consistent then. Above a fix or a re-check (`restackAbove`) it is the
+// fixed layer's head, which its branch still holds: the fix is only created, held at its restack
+// ref, and moves with every layer. A stack whose author pushed to a lower layer without
+// restacking is not repaired here; the runner refuses it, naming the layer. Unlike the Rust, on
+// purpose: its fix moved the fixed layer's branch at once, and its restack read it again.
 // What it goes onto sits at `ontoRef`, the ref the requester makes at
 // the layer below as the rebase left it (`restackRef`): the commit its job created, or its own head
 // where it was already up to date. The runner fetches each ref once and pins it, so every layer
@@ -20,8 +20,9 @@
 // and no layer below was replayed: a merge would keep the commits that replay replaced.
 //
 // Each layer's job only creates its commits (`createOnly`): the layers' branches move together,
-// once every layer is up to date, as the Rust's `update_branches` moves them. A fix publishes on
-// its own layer (`fixRequest`), and the layers above it are rebased onto it the same way.
+// once every layer is up to date, as the Rust's `update_branches` moves them. A fix of a layer
+// only creates its commit too (`fixRequest`), and the layers above it are rebased onto it the same
+// way.
 import type { LayerSpec, SandboxJob } from "@mergeloop/queue";
 import type { Front } from "@mergeloop/sandbox";
 import { asked, type Place, requesterIdOf, settingsOf, type Variant } from "./request.ts";
@@ -56,18 +57,23 @@ export interface StackProgress {
 export const fromBottom: StackProgress = { rebased: [], moved: [], merged: [] };
 
 /**
- * A restack above layer `index`, which a fix or a recheck moved to `fixed`: the layers below it as
- * they are, `heads` as the run found them, before the change. The layer above goes onto `fixed`
- * and starts at `heads[index]`, the commit it sits on. `fixed` only adds to `heads[index]`: a fix's
- * result sits on the PR's head, and a recheck's commit on the head it had. So the layer above may
- * merge it in, as the Rust's restack did. A layer behind the trunk is never restacked above: its
- * fix rebases the whole stack first (`fromBottom`), every layer above a replay.
+ * A restack above layer `index`, whose fix or re-check created `fixed`: the layers below it as
+ * they are, `heads` as the run found them. Its branch stays at `heads[index]` until every layer
+ * moves together, so the layer above starts there (`upstream`, its branch pinned there) and goes
+ * onto `fixed` by its restack ref. `fixed` only adds to `heads[index]` (a fix's result sits on the
+ * PR's head, a re-check's commit on the head it had): it moves the branch as a merge of its base
+ * would, unforced, and the layer above may merge it in, as the Rust's restack did. A layer behind
+ * the trunk is never restacked above: its fix rebases the whole stack first (`fromBottom`).
  */
 export const restackAbove = (
   heads: ReadonlyArray<string>,
   index: number,
   fixed: string,
-): StackProgress => ({ rebased: [...heads.slice(0, index), fixed], moved: [], merged: [] });
+): StackProgress => ({
+  rebased: [...heads.slice(0, index), fixed],
+  moved: [index],
+  merged: [index],
+});
 
 /** How the next layer came up to date: already on its base, replayed, or by a merge of its base. */
 export type Came = "kept" | "replayed" | "merged";
@@ -94,8 +100,8 @@ export interface LayerAt {
   readonly onto: string;
   /**
    * The layer below's: its own branch; the commit this layer sits on (`upstream`), its head as the
-   * run found it; and the commit its branch holds now (`at`), which a fix or a recheck below moved.
-   * None at the bottom.
+   * run found it; and the commit its branch holds now (`at`), the same, as no branch moves before
+   * every layer does. None at the bottom.
    */
   readonly below: {
     readonly branch: string;
@@ -132,8 +138,8 @@ export const nextLayer = (
     below: {
       branch: lower.headRefName,
       upstream: heads[index - 1] as string,
-      // A layer a job moved waits at its restack ref; one kept, or fixed, is on its branch.
-      at: (p.moved.includes(index - 1) ? heads : p.rebased)[index - 1] as string,
+      // No branch moves before every layer does: the branch below holds its head as found.
+      at: heads[index - 1] as string,
     },
     ontoRef: restackRef(job.id, lower.number),
   };
@@ -177,8 +183,7 @@ export const withOntoRef = (ontoRef: string | null, request: Front.Asked): Front
 
 /**
  * Where the commit the layer below's branch holds now joins a layer's request: the one place. It is
- * the request's `baseSha`, which the runner pins `base` at, `upstream` an ancestor of it: so a
- * restack above a fix names the head before the fix as `upstream` and the fixed head here.
+ * the request's `baseSha`, which the runner pins `base` at, `upstream` an ancestor of it.
  */
 export const withBelowAt = (at: string | null, request: Front.Asked): Front.Asked =>
   request.task === "rebase" ? { ...request, baseSha: at } : request;

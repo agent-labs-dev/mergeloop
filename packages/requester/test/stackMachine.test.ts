@@ -18,6 +18,7 @@ import {
   kept,
   made,
   owed,
+  published,
   type StackRecord,
   settled,
   stopped,
@@ -124,6 +125,7 @@ describe("a stack's run, layer by layer, on its record", () => {
       heads: [H1, H2, H3],
       progress: { rebased: [C1, C2, C3], moved: [0, 1, 2], merged: [] },
       resolved: [0],
+      fixed: null,
     });
     // Told, the move known done: only then is every ref owed gone.
     r = must(told(r));
@@ -165,6 +167,7 @@ describe("a stack's run, layer by layer, on its record", () => {
       heads: [H1, H2, H3],
       delivery: d,
       reason: "out of turns",
+      fixed: null,
     });
     expect([f.phase, f.refs]).toEqual(["ending", { owed: [], gone: [ref(1)] }]);
   });
@@ -267,5 +270,29 @@ describe("a layer asked again as a merge of its base", () => {
     const a = must(again(r, delivery("d0"), 1, FIRST, retry));
     expect(a.inFlight).toEqual({ ...flight(0), variant: MERGE, digest: "m0", asked: false });
     expect(owed(a).action.kind).toBe("ask");
+  });
+});
+
+describe("a fix's or a re-check's commit, created on its layer", () => {
+  const F = sha("f");
+  const fixing = () => begun([1, 2, 3], [H1, H2, H3], T, true, { kind: "fix", index: 1 });
+
+  it("is held at its restack ref, its layer to move by it, unforced, the layers above onto it", () => {
+    const r = must(published(must(asked(must(asking(fixing(), flight(1), null)))), F, ref(2)));
+    expect([r.fixed, r.progress, r.refs, r.inFlight]).toEqual([
+      { index: 1, sha: F },
+      { rebased: [H1, F], moved: [1], merged: [1] },
+      { owed: [{ ref: ref(2), sha: F, made: false }], gone: [] },
+      null,
+    ]);
+    expect(owed(r)).toMatchObject({ make: [{ ref: ref(2), sha: F, made: false }] });
+  });
+
+  it("is a fix's only while the fix is in flight, a re-check's only with nothing in flight", () => {
+    expect(published(fixing(), F, ref(2))).toBeUndefined();
+    const recheck = begun([1, 2, 3], [H1, H2, H3], T, true, { kind: "recheck", index: 1 });
+    expect(published(recheck, F, ref(2))).toBeDefined();
+    expect(published(must(asking(recheck, flight(1), null)), F, ref(2))).toBeUndefined();
+    expect(published(fresh(), F, ref(2))).toBeUndefined();
   });
 });

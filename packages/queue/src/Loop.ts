@@ -2082,6 +2082,7 @@ const tickLane = (
     // has no fixes. `agent` is whether this job, not the prep, works on the PR's checks.
     const fixAttempts = isFork(unit) ? 0 : RepoConfig.fixCiAllowed(read.settings.fix_ci);
     const agent = !(yield* (yield* Prep).takesAgentWork(
+      p,
       number,
       top(unit).headRefOid,
       isFork(unit),
@@ -2147,6 +2148,8 @@ const syncLane = (
     const gate = read.gate;
     const us = us0.filter((u) => !running.includes(u.number));
     const prep = yield* Prep;
+    // Once for the sync, not once for each unit.
+    const prepRead = yield* prep.read(p);
     const review = yield* ReviewGate;
     const builders = yield* Builders;
 
@@ -2293,7 +2296,17 @@ const syncLane = (
       else {
         if (Lane.isActive(lane0, unit.number)) hold = Option.none();
         else {
-          const prepared = yield* Effect.result(prep.hold({ repo, trunk, unit, settings, p }));
+          const prepared = yield* Effect.result(
+            prep.hold({
+              repo,
+              trunk,
+              unit,
+              settings,
+              p,
+              read: prepRead,
+              gaveUp: Lane.gaveUp(lane0, unit.number),
+            }),
+          );
           if (Result.isFailure(prepared)) {
             if (prepared.failure._tag !== "NotPorted") return yield* prepared.failure;
             yield* refuse(unit, prepared.failure);
@@ -3125,7 +3138,9 @@ export const laneStep = (
         if (Option.isSome(record.result)) {
           const result = record.result.value as JobResult;
           const at = Option.getOrElse(record.finishedAt, () => p.now);
-          return yield* afterSandbox(c, result, at);
+          // The head the rebase judged: the job's own, which a push since may have left behind.
+          const judged = (record.spec as SandboxJob).layers.at(-1)?.headRefOid ?? "";
+          return yield* afterSandbox(c, result, at, judged);
         }
         if (p.now >= record.deadline) {
           return yield* new JobFailed({
@@ -3586,6 +3601,7 @@ const afterSandbox = (
   c: Ctx,
   result: JobResult,
   at: number,
+  judged: string,
 ): Effect.Effect<StepResult, LoopError, LoopEnv> =>
   Effect.gen(function* () {
     if (result.kind === "error") {
@@ -3613,10 +3629,7 @@ const afterSandbox = (
     }
     // Getting ready resolves it off the lane: GitHub may not show the conflict yet.
     if (event.kind === "RebaseConflict")
-      yield* (yield* Prep).conflicted(
-        c.run.unit.number,
-        c.run.unit.layers[c.run.unit.layers.length - 1]?.head ?? "",
-      );
+      yield* (yield* Prep).conflicted(c.p, c.run.unit.number, judged);
     c.run = { ...c.run, publishedAt: at };
     // What the rebase judged, before any publish: not the refs as they are now.
     if (event.kind === "RebaseFailed") c.run = { ...c.run, heads: event.heads };

@@ -316,6 +316,7 @@ describe("a stack's rules", () => {
   it.effect("aLayerJoiningAStackGettingReadyIsToldSo", () => {
     const run = Run.new(new Fake((s) => s.addStack(10, [1, 2], [1, 2])));
     run.prep = {
+      read: () => Effect.succeed({ held: new Map(), marks: new Map() }),
       hold: () => Effect.succeedSome({ kind: "prep_rebasing" }),
       takesAgentWork: () => Effect.succeed(false),
       conflicted: () => Effect.void,

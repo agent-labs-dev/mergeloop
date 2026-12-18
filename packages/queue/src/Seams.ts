@@ -10,7 +10,8 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import type * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-import type { PrepAsk } from "./Prep.ts";
+import type { PrepAsk, PrepRead } from "./Prep.ts";
+import type { Pending } from "./Step.ts";
 
 /**
  * A path of the Rust loop this slice has not ported: a step that reaches one fails with this,
@@ -305,31 +306,34 @@ export class ReviewGate extends Context.Service<
 export class Prep extends Context.Service<
   Prep,
   {
+    /** What getting ready holds and knows, read once for a lane's sync. */
+    readonly read: (p: Pending) => Effect.Effect<PrepRead, StoreError, QueueStore>;
     /** Why the unit waits off the lane, asking for what it needs. */
     readonly hold: (
       ask: PrepAsk,
-    ) => Effect.Effect<
-      Option.Option<Hold.Hold>,
-      GitHubError | StoreError | NotPorted,
-      GitHub | QueueStore
-    >;
+    ) => Effect.Effect<Option.Option<Hold.Hold>, GitHubError | NotPorted, GitHub>;
     /**
      * Whether the unit's agent work is for getting ready to do, not for its job in the lane: never
      * a fork's, nor one getting ready left to the lane at that head.
      */
     readonly takesAgentWork: (
+      p: Pending,
       number: PrNumber,
       head: string,
       fork: boolean,
-    ) => Effect.Effect<boolean>;
-    /** The lane's job found a conflict on the unit's `head`, which GitHub may not show yet. */
-    readonly conflicted: (number: PrNumber, head: string) => Effect.Effect<void>;
+    ) => Effect.Effect<boolean, StoreError, QueueStore>;
+    /**
+     * The lane's job found a conflict on the unit's `head`, the head its rebase judged, which
+     * GitHub may not show yet: kept with the step.
+     */
+    readonly conflicted: (p: Pending, number: PrNumber, head: string) => Effect.Effect<void>;
   }
 >()("@mergeloop/queue/Prep") {
   /** `config.prep = false`: nothing waits off the lane, and the lane's job runs the agent. */
   static readonly off = Layer.succeed(
     Prep,
     Prep.of({
+      read: () => Effect.succeed({ held: new Map(), marks: new Map() }),
       hold: () => Effect.succeedNone,
       takesAgentWork: () => Effect.succeed(false),
       conflicted: () => Effect.void,

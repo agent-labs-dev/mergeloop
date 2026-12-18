@@ -238,6 +238,7 @@ describe("what the gate writes", () => {
   it.effect("tellsTheGateNothingAfterARebaseButAsksOfThePublishedHead", () => {
     const run = Run.new(new Fake(behind));
     run.prep = {
+      read: () => Effect.succeed({ held: new Map(), marks: new Map() }),
       hold: () => Effect.succeedNone,
       takesAgentWork: () => Effect.succeed(true),
       conflicted: () => Effect.void,

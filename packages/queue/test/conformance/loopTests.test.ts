@@ -2585,6 +2585,21 @@ describe("loop_tests: getting a PR ready off the lane", () => {
         // A tick does not ask twice.
         yield* run.tick();
         expect(yield* run.prepAsked()).toHaveLength(1);
+
+        const spent = Run.new(
+          new Fake((s) => {
+            failingCi(s);
+            s.fixesUsed.set(1 as never, 3);
+          }),
+        );
+        yield* Effect.provide(
+          Effect.gen(function* () {
+            yield* spent.tick();
+            expect(yield* spent.prepAsked()).toEqual([]);
+            expect(spent.labels(1), "no fixes left: the lane ejects it").toEqual([FAILED]);
+          }),
+          spent.layer,
+        );
       }),
   );
 
@@ -2627,7 +2642,9 @@ describe("loop_tests: getting a PR ready off the lane", () => {
         yield* run.tick();
         expect(yield* run.lane()).toEqual([[1, "Held(PrepFixing)"]]);
         yield* run.prepStartOver();
-        expect(Option.isSome(yield* run.prepClaim(1)), "no job holds it").toBe(true);
+        // No job holds it: the next tick asks for one again.
+        yield* run.tick();
+        expect(yield* run.prepAsked(), "no job holds it").toEqual([[1, fix(0)]]);
       }),
   );
 
@@ -2641,8 +2658,7 @@ describe("loop_tests: getting a PR ready off the lane", () => {
       Effect.gen(function* () {
         yield* run.tick();
         expect(yield* run.prepAsked()).toHaveLength(1);
-        run.prepMemory = new GettingReady.PrepMemory();
-        run.prep = GettingReady.prepOn(run.prepMemory);
+        run.prep = GettingReady.prepOn();
         yield* run.tick();
         expect(yield* run.prepAsked(), "not asked twice").toHaveLength(1);
       }),
@@ -2665,6 +2681,9 @@ describe("loop_tests: getting a PR ready off the lane", () => {
         const lanes = yield* (yield* RepoStore).lanes;
         const entry = lanes[0]?.lane.entries[0];
         expect([entry?.summary.fixes, entry?.summary.fixBudget]).toEqual([2, 3]);
+        expect(Option.flatMap(Option.fromNullishOr(entry), (e) => Lane.stage(e.state))).toEqual(
+          Option.some("checks"),
+        );
       }),
   );
 
@@ -2715,7 +2734,7 @@ describe("loop_tests: getting a PR ready off the lane", () => {
     (run) =>
       Effect.gen(function* () {
         run.rebase.conflictsOn = [1];
-        run.prepLeave(1, run.gh.state.head(1 as never));
+        yield* run.prepLeave(1, run.gh.state.head(1 as never));
         yield* run.tick();
         expect(run.labels(1)).toEqual([FAILED]);
       }),
@@ -2786,7 +2805,7 @@ describe("loop_tests: getting a PR ready off the lane", () => {
     () => Run.new(new Fake(failingCi)),
     (run) =>
       Effect.gen(function* () {
-        run.prepLeave(1, run.gh.state.head(1 as never));
+        yield* run.prepLeave(1, run.gh.state.head(1 as never));
         yield* run.tick();
         expect(yield* run.prepAsked()).toEqual([]);
         expect(run.rebase.rebases, "the lane took it").toBe(1);
@@ -2825,7 +2844,7 @@ describe("loop_tests: getting a PR ready off the lane", () => {
       (run) =>
         Effect.gen(function* () {
           // What getting ready does when the agent sets a title: it leaves the head to the lane.
-          run.prepLeave(1, run.gh.state.head(1 as never));
+          yield* run.prepLeave(1, run.gh.state.head(1 as never));
           run.rebase.fixRetitles = true;
           run.rebase.recheckPasses = passes;
           yield* run.tick();

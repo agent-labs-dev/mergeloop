@@ -599,7 +599,13 @@ describe("the seams that gate nothing", () => {
       // Off, it reads nothing: what its type allows it to read is not provided here.
       const holds = prep.hold({} as never) as Effect.Effect<Option.Option<unknown>>;
       expect(yield* holds).toEqual(Option.none());
-      expect(yield* prep.takesAgentWork(1 as never, "h", false)).toBe(false);
+      const takes = prep.takesAgentWork(
+        {} as never,
+        1 as never,
+        "h",
+        false,
+      ) as Effect.Effect<boolean>;
+      expect(yield* takes).toBe(false);
       expect(yield* (yield* Flakes).notes(1 as never)).toEqual(Option.none());
       const summary = { title: "t" } as never;
       expect(yield* (yield* Builders).summary(1 as never, summary)).toBe(summary);

@@ -160,22 +160,24 @@ export class Run {
    */
   static new(gh: Fake): Run {
     const run = new Run(gh);
-    run.prepMemory = new GettingReady.PrepMemory();
-    run.prep = GettingReady.prepOn(run.prepMemory);
+    run.prep = GettingReady.prepOn();
     return run;
   }
 
-  /** Getting ready's memory, where it is on. */
-  prepMemory: GettingReady.PrepMemory | undefined;
+  /** The rows of the jobs getting ready asked for, or runs, on `trunk`. */
+  private prepRows(trunk: string) {
+    return Effect.map(
+      Effect.flatMap(QueueStore, (q) => q.jobsUnder(GettingReady.PREP_KEY)),
+      (rows) => rows.filter((r) => GettingReady.askedOf(r.spec)?.trunk === trunk),
+    );
+  }
 
   /** The jobs getting ready asked for on `trunk` and that have not started: Rust's `asked`. */
   prepAsked(trunk = "main") {
-    return Effect.map(
-      Effect.flatMap(QueueStore, (q) => q.jobsUnder(GettingReady.prepKey(trunk))),
-      (rows) =>
-        rows
-          .filter((r) => !r.started)
-          .map((r) => [r.pr, (r.spec as { asked: GettingReady.Asked }).asked.work] as const),
+    return Effect.map(this.prepRows(trunk), (rows) =>
+      rows
+        .filter((r) => !r.started)
+        .map((r) => [r.pr, (r.spec as { asked: GettingReady.Asked }).asked.work] as const),
     );
   }
 
@@ -183,7 +185,7 @@ export class Run {
   prepTake(trunk = "main") {
     return seed(
       Effect.flatMap(QueueStore, (q) =>
-        Effect.flatMap(q.jobsUnder(GettingReady.prepKey(trunk)), (rows) =>
+        Effect.flatMap(this.prepRows(trunk), (rows) =>
           Effect.forEach(rows, (r) => q.jobStarted(r.id), { discard: true }),
         ),
       ),
@@ -194,7 +196,7 @@ export class Run {
   prepEnd(n: number, trunk = "main") {
     return seed(
       Effect.flatMap(QueueStore, (q) =>
-        Effect.flatMap(q.jobsUnder(GettingReady.prepKey(trunk)), (rows) =>
+        Effect.flatMap(this.prepRows(trunk), (rows) =>
           Effect.forEach(
             rows.filter((r) => r.pr === n),
             (r) => q.deleteJob(r.id),
@@ -209,15 +211,17 @@ export class Run {
   prepClaim(n: number, trunk = "main") {
     return seed(
       Effect.flatMap(QueueStore, (q) =>
-        Effect.flatMap(q.jobsUnder(GettingReady.prepKey(trunk)), (rows) =>
+        Effect.flatMap(q.jobsUnder(GettingReady.PREP_KEY), (rows) =>
           rows.some((r) => r.pr === n)
             ? Effect.succeedNone
             : Effect.map(
                 q.addJob({
                   id: `claim/${n}/${rows.length}`,
-                  trunk: GettingReady.prepKey(trunk),
+                  trunk: GettingReady.PREP_KEY,
                   pr: n,
-                  spec: { asked: { hold: { kind: "prep_fixing" }, work: { kind: "rebase" } } },
+                  spec: {
+                    asked: { trunk, hold: { kind: "prep_fixing" }, work: { kind: "rebase" } },
+                  },
                   startedAt: 0,
                   deadline: Number.MAX_SAFE_INTEGER,
                 }),
@@ -232,7 +236,7 @@ export class Run {
   prepStartOver(trunk = "main") {
     return seed(
       Effect.flatMap(QueueStore, (q) =>
-        Effect.flatMap(q.jobsUnder(GettingReady.prepKey(trunk)), (rows) =>
+        Effect.flatMap(this.prepRows(trunk), (rows) =>
           Effect.forEach(
             rows.filter((r) => !r.started),
             (r) => q.deleteJob(r.id),
@@ -245,7 +249,13 @@ export class Run {
 
   /** Getting ready could not settle PR `n` at `head`: Rust's `leave_to_lane`. */
   prepLeave(n: number, head: string) {
-    this.prepMemory?.left.set(n as never, head);
+    return seed(
+      Effect.flatMap(Clock.currentTimeMillis, (at) =>
+        Effect.flatMap(QueueStore, (q) =>
+          q.setPrepMark({ pr: n, kind: "left", head, at, why: Option.none() }),
+        ),
+      ),
+    );
   }
 
   /** Rust's `Run::on_the_lane`: getting ready off, so the lane takes every PR. */

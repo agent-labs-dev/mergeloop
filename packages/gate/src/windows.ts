@@ -21,7 +21,7 @@
 //
 // Every window closes when the job ends.
 import type { Decision } from "./decide.ts";
-import type { Credential, Props } from "./rows.ts";
+import type { Credential, RunOf } from "./rows.ts";
 
 export const FETCH_WINDOW_MS = 20 * 60_000;
 export const FETCH_USES = 12;
@@ -45,7 +45,7 @@ export interface Window {
 }
 
 export interface Run {
-  readonly role: Props["role"];
+  readonly role: RunOf["role"];
   readonly windows: ReadonlyArray<Window>;
 }
 
@@ -61,7 +61,7 @@ const window = (
  * container starts as the runner enters `running`, so its read window opens there, as its fetch
  * window is meant to; it never outlives the job's deadline.
  */
-export const open = (props: Props, now: number, deadline: number): Run => {
+export const open = (props: RunOf, now: number, deadline: number): Run => {
   if (props.role === "job")
     return {
       role: "job",

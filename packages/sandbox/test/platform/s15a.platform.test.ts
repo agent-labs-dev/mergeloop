@@ -15,8 +15,7 @@ import * as HttpBody from "effect/http/HttpBody";
 import * as HttpClient from "effect/http/HttpClient";
 import { it } from "vitest";
 import { testCa } from "../../../images/test/support/docker.ts";
-import * as JR from "../../src/JobRunner.ts";
-import type * as J from "../../src/job.ts";
+import * as J from "../../src/job.ts";
 import type * as R from "../../src/runner.ts";
 import { requestOf } from "../../src/testing.ts";
 import { JOBBOX_STUB as JOBBOX, jobbox } from "./images.ts";
@@ -100,7 +99,7 @@ const run = (
 ) =>
   Effect.gen(function* () {
     yield* setUp;
-    const name = yield* JR.digestOf(request);
+    const name = yield* J.keyOf(request);
     yield* post(`/runner/${name}/configure`, [
       {
         control: platform.control,

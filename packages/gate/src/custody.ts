@@ -18,7 +18,7 @@
 // The Rust's job held its read token itself and revoked it once it had fetched, failing the job if
 // the revoke failed. Here the token stays in the runner; a failed revoke fails nothing, it is owed.
 import type { Decision } from "./decide.ts";
-import type { Credential, Props } from "./rows.ts";
+import type { Credential, RunOf } from "./rows.ts";
 import * as Windows from "./windows.ts";
 
 /**
@@ -45,7 +45,7 @@ export interface State {
 }
 
 /** The credentials a run's windows need: what the runner mints as the phase starts. */
-export const needs = (props: Props): ReadonlyArray<Credential> => [
+export const needs = (props: RunOf): ReadonlyArray<Credential> => [
   ...new Set(Windows.open(props, 0, 0).windows.map((w) => w.credential)),
 ];
 
@@ -54,7 +54,7 @@ export const needs = (props: Props): ReadonlyArray<Credential> => [
  * Throws for a credential with no token, or a token that would expire before its window closes.
  */
 export const start = (
-  props: Props,
+  props: RunOf,
   now: number,
   deadline: number,
   tokens: Partial<Readonly<Record<Credential, Token>>>,

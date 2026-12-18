@@ -114,6 +114,47 @@ export const build = (
   return { ...r, seconds: Math.round((Date.now() - start) / 1000) };
 };
 
+/**
+ * `base`, an image built here, with `files` (each a path in this context and where it goes)
+ * copied over it, as `tag`: a test's own layer, never one an image ships. Docker's own builder
+ * makes it, which sees the images built here; the layer only copies, so it has no network.
+ */
+export const layer = (
+  base: string,
+  files: ReadonlyArray<readonly [string, string]>,
+  tag: string,
+): Ran & { readonly seconds: number } => {
+  const s = scratch();
+  try {
+    const dockerfile = join(s.dir, "Dockerfile");
+    writeFileSync(
+      dockerfile,
+      [`FROM ${base}`, ...files.map(([from, to]) => `COPY --chmod=0755 ${from} ${to}`), ""].join(
+        "\n",
+      ),
+    );
+    const start = Date.now();
+    const r = sh([
+      "docker",
+      "build",
+      "--network",
+      "none",
+      "--platform",
+      PLATFORM,
+      "--progress",
+      "plain",
+      "-t",
+      tag,
+      "-f",
+      dockerfile,
+      CONTEXT,
+    ]);
+    return { ...r, seconds: Math.round((Date.now() - start) / 1000) };
+  } finally {
+    s.done();
+  }
+};
+
 /** A directory of its own under the system's temporary directory, removed by `done`. */
 export const scratch = () => {
   const dir = mkdtempSync(join(tmpdir(), "mergeloop-images-"));
@@ -162,9 +203,12 @@ const fresh = (what: string) => `mergeloop-images-${what}-${process.pid}-${++mad
  * Runs `f` with a network that reaches nothing outside it, and a fake mailbox on it at
  * `job.mergeloop.internal` serving `spec`. The mailbox runs from `image`, which has Node.
  */
+/** A spec the fake mailbox never answers: the program waits on it until it is stopped. */
+export const HELD = Symbol("the spec held");
+
 export const withMailbox = async <A>(
   image: Image,
-  spec: unknown,
+  spec: unknown | typeof HELD,
   f: (m: { readonly network: string; readonly taken: () => Array<Taken> }) => Promise<A> | A,
 ): Promise<A> => {
   const network = fresh("net");
@@ -188,7 +232,7 @@ export const withMailbox = async <A>(
       "--entrypoint",
       "node",
       "-e",
-      `SPEC=${JSON.stringify(spec)}`,
+      spec === HELD ? "SPEC_HELD=1" : `SPEC=${JSON.stringify(spec)}`,
       "-v",
       `${join(CONTEXT, "test/support/mailbox.mjs")}:/mailbox.mjs:ro`,
       image.tag,

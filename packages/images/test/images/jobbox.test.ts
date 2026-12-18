@@ -43,6 +43,32 @@ describeImage({
     [["/usr/bin/perl", "-e", "print $^V"], "v5.36.0"],
   ],
   says: [],
+  // A job it refuses before any checkout: one handed a token of its own, which only the gate adds.
+  own: {
+    spec: {
+      repo: "o/r",
+      clone_url: "https://github.com/o/r.git",
+      token: "fake-token-not-real",
+      head_ref: "refs/heads/pr",
+      head_sha: "1111111111111111111111111111111111111111",
+      trunk: "main",
+      trunk_sha: "2222222222222222222222222222222222222222",
+      base_ref: null,
+      upstream: null,
+      pr_title: "t",
+      pr_body: "",
+      verify: [],
+      resolver: { model: "m", effort: "medium", timeout_secs: 60, max_turns: 5, api: null },
+    },
+    sends: ["files/result.json"],
+    report: {
+      outcome: {
+        type: "failed",
+        reason: "the job was given a token: the gate adds the fetch's credential",
+      },
+      events: [],
+    },
+  },
   // Go's standard library ships its sources with their published test keys; GnuTLS compiles its
   // self-test keys in.
   fixtures: ["/usr/local/go/src/", "/usr/lib/x86_64-linux-gnu/libgnutls.so."],

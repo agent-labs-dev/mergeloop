@@ -17,6 +17,8 @@ export interface Spec {
   /** The program, as installed under `/usr/local/bin`, and its hard time limit. */
   readonly program: string;
   readonly limit: string;
+  /** The file the image copies in as its program: the stub, or one `bundle.ts` builds. */
+  readonly source: string;
 }
 
 /** Where the platform puts its CA, where the entrypoint installs it, and the store it joins. */
@@ -47,6 +49,7 @@ export const PUBLISHER: Spec = {
   ],
   program: "mergeloop-publisher",
   limit: "25m",
+  source: "stub/stub.mjs",
 };
 
 /** The job's own box: its program runs as the base image's `node`. */
@@ -81,6 +84,7 @@ export const JOBBOX: Spec = {
   ],
   program: "mergeloop-job",
   limit: "47m",
+  source: "jobbox/program/mergeloop-job.mjs",
 };
 
 export const SPECS: ReadonlyArray<Spec> = [PUBLISHER, JOBBOX];

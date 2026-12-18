@@ -149,7 +149,7 @@ describe("replayed done() after the job moved on does not invoke check() on a ne
           },
           credentials: CREDENTIALS,
           deliver: () => Effect.succeed(JR.Did()),
-          handed: () => Effect.succeed(null),
+          handed: () => null,
           specOf: (job) => `spec-${job.attempt}`,
           check: (job) =>
             Effect.sync(() => {
@@ -157,6 +157,7 @@ describe("replayed done() after the job moved on does not invoke check() on a ne
               return { _tag: "Output", output: "{}" };
             }),
           parts: {
+            read: () => Effect.succeed(undefined),
             put: () => Effect.succeed({ sha256: "abc" }),
             delete: () => Effect.void,
           },

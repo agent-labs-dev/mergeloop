@@ -148,7 +148,7 @@ describe("JobRunner.done() boundary and drain interactions", () => {
           },
           credentials: CREDENTIALS,
           deliver: () => Effect.succeed(JR.Did()),
-          handed: () => Effect.succeed(null),
+          handed: () => null,
           specOf: (job) => `spec-${job.attempt}`,
           check: () =>
             Effect.andThen(
@@ -156,6 +156,7 @@ describe("JobRunner.done() boundary and drain interactions", () => {
               Effect.succeed({ _tag: "Output", output: "{}" } as const),
             ),
           parts: {
+            read: () => Effect.succeed(undefined),
             put: () => Effect.succeed({ sha256: "abc" }),
             delete: () => Effect.void,
           },

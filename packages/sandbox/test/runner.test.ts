@@ -1175,6 +1175,13 @@ const IN: Record<R.State, () => ReturnType<typeof drive>> = {
       [R.MOVE_MS, ev.alarm],
     ),
   Stopping: () => drive({}, ...accepted, ev.cancel),
+  // Stopped with a call in flight, by the facts its step read.
+  Settling: () => {
+    const d = drive({}, ...accepted, ev.cancel);
+    const job = d.job as R.Job;
+    const s = R.step(job, ev.status(false)(job), d.now, { attempt: job.attempt, inFlight: 1 });
+    return { ...d, job: s.job, effects: [...d.effects, ...s.effects], last: s.effects };
+  },
   Notifying: () => drive({}, ...accepted, ev.cancel, ev.status(false)),
   Delivered: () => drive({}, ...accepted, ev.cancel, ev.status(false), ev.ack),
   Undeliverable: () =>
@@ -1310,6 +1317,8 @@ const EXPECTED: Record<R.State, Partial<Record<keyof typeof EVENTS, string>>> = 
     ContainerStatus: TOLD,
     Alarm: STOP,
   },
+  // Its tick, by no facts: none in flight, told.
+  Settling: { Alarm: TOLD },
   Notifying: { Ack: "Delivered []", DeliveryFailed: "Notifying []", Alarm: "Notifying []" },
   Delivered: { Alarm: "Delivered []" },
   Undeliverable: { Alarm: "Undeliverable []" },
@@ -1373,9 +1382,10 @@ const RANK: Record<R.Phase["_tag"], number> = {
   Publishing: 3,
   Moving: 4,
   Stopping: 5,
-  Notifying: 6,
-  Delivered: 7,
-  Undeliverable: 7,
+  Settling: 6,
+  Notifying: 7,
+  Delivered: 8,
+  Undeliverable: 8,
 };
 
 describe("the runner over interleavings", () => {

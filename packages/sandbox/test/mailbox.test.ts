@@ -107,6 +107,7 @@ const partStore = () => {
   let deletesFail = false;
   /** The store as one instance reaches it: nothing more of it once that instance is evicted. */
   const port = (alive: () => boolean): M.Parts => ({
+    read: () => Effect.succeed(undefined),
     put: (key, b, length) =>
       Effect.gen(function* () {
         handed.push(b);

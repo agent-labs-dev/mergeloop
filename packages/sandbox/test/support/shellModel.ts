@@ -754,7 +754,7 @@ export const run = (seed: number) =>
                 (): JR.Answer<undefined, undefined> => (chance(0.2) ? JR.DidNot() : JR.Did()),
                 JR.Unknown,
               ),
-        handed: () => Effect.succeed(null),
+        handed: () => null,
         specOf: (job) => `spec of ${job.attempt}`,
         // The files' check takes its time: a deadline or a cancel can come meanwhile.
         check: (job) =>
@@ -764,7 +764,11 @@ export const run = (seed: number) =>
             const out = { _tag: "Output", output: "out" } as const;
             return inflight(x, gen, Effect.succeed(out), out, false);
           }),
-        parts: { put: () => Effect.succeed({ sha256: "s" }), delete: () => Effect.void },
+        parts: {
+          read: () => Effect.succeed(undefined),
+          put: () => Effect.succeed({ sha256: "s" }),
+          delete: () => Effect.void,
+        },
       };
     };
 

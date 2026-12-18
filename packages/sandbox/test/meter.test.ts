@@ -395,7 +395,7 @@ describe("what the job's result carries of the record", () => {
       yield* runner.done(caller);
       yield* runner.settled;
       // Its container stopped with calls in flight: the result waits on them, up to the bound.
-      expect(h.s.job?.phase).toMatchObject({ _tag: "Stopping", settleBy: R.SETTLE_MS });
+      expect(h.s.job?.phase).toMatchObject({ _tag: "Settling", settleBy: R.SETTLE_MS });
       expect(Meter.ended(h.s.job as R.Job)).toBe(false);
       yield* TestClock.adjust(R.SETTLE_MS);
       yield* runner.alarm;
@@ -479,7 +479,7 @@ describe("what the job's result carries of the record", () => {
       yield* runner.done(caller);
       yield* runner.settled;
       // Stopping holds the result while the call may still settle: as the machine leaves it.
-      expect(h.s.job?.phase._tag).toBe("Stopping");
+      expect(h.s.job?.phase._tag).toBe("Settling");
       const row = yield* h.storage.meter;
       expect(yield* runner.metered(1)).toBeUndefined();
       expect(yield* runner.metering(1)).toBe(1);

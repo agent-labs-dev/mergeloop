@@ -63,6 +63,9 @@ export interface Delivered {
   readonly metered: Metered.Summary | null;
 }
 
+/** The JobBox's files at done, each whole by name; the bundle only as there (`true`). */
+export type Files = Readonly<Record<string, Uint8Array | true>>;
+
 /** What the job's program handed back, as the done check decoded it. */
 export interface Handed {
   readonly result: JobResult;

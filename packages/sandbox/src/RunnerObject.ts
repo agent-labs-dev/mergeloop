@@ -90,6 +90,11 @@ export interface World {
     job: R.Job | undefined,
     commit: Commit,
   ) => Effect.Effect<R.Event | undefined, unknown>;
+  /**
+   * What the machine judges a step of `job` by (`R.Facts`), read in that step's transaction at
+   * the time it reads: none given, no calls are in flight.
+   */
+  readonly facts?: (job: R.Job, now: number) => Effect.Effect<R.Facts>;
   /** What the world keeps true of its own rows, in every transaction, before its alarm is set. */
   readonly keep?: (now: number) => Effect.Effect<void>;
   /**
@@ -201,7 +206,8 @@ export const serve = (storage: Storage, alarm: Alarm, world: World, machine = MA
     const stepIn = (e: R.Event, now: number) =>
       Effect.gen(function* () {
         const job = yield* storage.job;
-        const next = machine.step(job, e, now);
+        const facts = job === undefined ? undefined : yield* world.facts?.(job, now) ?? Effect.void;
+        const next = machine.step(job, e, now, facts ?? R.SETTLED);
         // The machine's next tick, fixed as the record enters a state, or takes its tick: only
         // then, so no step that only counts, as a send recorded, puts it back.
         const moved =

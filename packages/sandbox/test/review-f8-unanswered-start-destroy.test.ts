@@ -157,10 +157,11 @@ describe("unanswered start/destroy cannot be represented on Containers port with
           },
           credentials: CREDENTIALS,
           deliver: () => Effect.succeed(JR.Did()),
-          handed: () => Effect.succeed(null),
+          handed: () => null,
           specOf: (job) => `spec-${job.attempt}`,
           check: () => Effect.succeed({ _tag: "Output", output: "{}" }),
           parts: {
+            read: () => Effect.succeed(undefined),
             put: () => Effect.succeed({ sha256: "abc" }),
             delete: () => Effect.void,
           },

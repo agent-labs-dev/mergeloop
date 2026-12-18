@@ -208,7 +208,7 @@ const world = (fault: Fault, at: number) => {
     },
     credentials: CREDENTIALS,
     deliver: () => Effect.succeed(JR.Did()),
-    handed: () => Effect.succeed(null),
+    handed: () => null,
     specOf: () => "spec",
     check: () =>
       Effect.andThen(
@@ -219,6 +219,7 @@ const world = (fault: Fault, at: number) => {
         }),
       ),
     parts: {
+      read: () => Effect.succeed(undefined),
       put: () => Effect.as(gate("a part stored"), { sha256: "s" }),
       delete: () => Effect.void,
     },

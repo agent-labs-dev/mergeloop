@@ -172,10 +172,11 @@ describe("DestroyRuns in an earlier phase does not fence later runs of the same 
           },
           credentials: CREDENTIALS,
           deliver: () => Effect.succeed(JR.Did()),
-          handed: () => Effect.succeed(null),
+          handed: () => null,
           specOf: (job) => `spec-${job.attempt}`,
           check: () => Effect.succeed({ _tag: "Output", output: "bundle-ok" }),
           parts: {
+            read: () => Effect.succeed(undefined),
             put: () => Effect.succeed({ sha256: "abc" }),
             delete: () => Effect.void,
           },

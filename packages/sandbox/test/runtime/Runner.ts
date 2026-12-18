@@ -325,7 +325,7 @@ export default class TestRunner extends Cloudflare.DurableObject<TestRunner>()(
             ),
             JR.Did(),
           ),
-        handed: () => Effect.succeed(null),
+        handed: () => null,
         specOf: (job, token) => `spec of ${job.attempt}${token === null ? "" : ` with ${token}`}`,
         check: (_job, parts) =>
           Effect.succeed({ _tag: "Output", output: parts.map((p) => p.sha256).join(",") }),

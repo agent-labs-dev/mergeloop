@@ -217,14 +217,18 @@ describe("what a job is asked", () => {
               },
               credentials: CREDENTIALS,
               deliver: () => Effect.succeed(JR.Did()),
-              handed: () => Effect.succeed(null),
+              handed: () => null,
               specOf: (job) => {
                 made.push(job.request);
                 evicted = first;
                 return "spec";
               },
               check: () => Effect.succeed({ _tag: "Output", output: "o" }),
-              parts: { put: () => Effect.succeed({ sha256: "s" }), delete: () => Effect.void },
+              parts: {
+                read: () => Effect.succeed(undefined),
+                put: () => Effect.succeed({ sha256: "s" }),
+                delete: () => Effect.void,
+              },
             });
             const one = yield* JR.make(storage, alarm, ports(true));
             yield* Effect.exit(one.start(request));

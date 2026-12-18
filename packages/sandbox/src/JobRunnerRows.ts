@@ -258,11 +258,6 @@ export const make = Effect.gen(function* () {
       return { sha256: [...hash].map((b) => b.toString(16).padStart(2, "0")).join("") };
     });
 
-  const parts: Mailbox.Parts<StreamBody> = {
-    put,
-    delete: (key) => deletePart(keyOf(key)),
-  };
-
   /** A part's bytes, whole, or nothing when none are stored. */
   const read = (key: Mailbox.PartKey) =>
     Effect.map(
@@ -283,6 +278,12 @@ export const make = Effect.gen(function* () {
         return out;
       },
     );
+
+  const parts: Mailbox.Parts<StreamBody> = {
+    put,
+    delete: (key) => deletePart(keyOf(key)),
+    read,
+  };
 
   /**
    * A part's bytes as a stream, one chunk read from its rows at a time as the reader asks for it,

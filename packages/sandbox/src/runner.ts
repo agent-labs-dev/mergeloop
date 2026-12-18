@@ -53,9 +53,9 @@ export const STALE_MS = 60_000;
 export const TICK_MS = 30_000;
 export const STOP_TICK_MS = 5_000;
 /**
- * From the stop confirmed: by then the attempt's model calls have settled, or the result goes
- * without them. A call loses its client when its container stops, and the proxy ends it then,
- * asking its end write at most twice; one still counted after this has lost its end, and the
+ * From the last container's stop: by then the attempt's model calls have settled, or the result is
+ * told without them. A call loses its client when its container stops, and the proxy ends it then,
+ * or at its next poll of the record; one still counted after this has lost its end, and the
  * proxy's record cuts it at what it reserved, as `metered` reads it.
  */
 export const SETTLE_MS = 60_000;
@@ -168,8 +168,15 @@ export type Phase =
       readonly aliveAt: number;
       readonly starts: number;
       readonly destroyedAt?: number;
-      /** The stop is confirmed: the result waits, until then, on the calls still in flight. */
-      readonly settleBy?: number;
+    }
+  /**
+   * Ended, its containers stopped: the result waits for the attempt's model calls to settle, or
+   * for `settleBy`, before it is told. Nothing runs, and nothing is asked of the world.
+   */
+  | {
+      readonly _tag: "Settling";
+      readonly result: Result;
+      readonly settleBy: number;
     }
   | {
       readonly _tag: "Notifying";
@@ -198,6 +205,8 @@ export interface Job {
   readonly runs: number;
   /** Container checks this attempt has issued: the last is check `checks`. Only grows. */
   readonly checks: number;
+  /** When the attempt's last container was confirmed stopped; none before any was. */
+  readonly stoppedAt?: number;
   readonly phase: Phase;
   /**
    * When the machine's alarm is next due: `nextAlarm` as of the step that stored this record or
@@ -286,8 +295,6 @@ export type Event =
       readonly _tag: "ContainerStatus";
       readonly check: number;
       readonly running: boolean;
-      /** Stopped: the attempt's model calls in flight as the answer was heard; none is none. */
-      readonly inFlight?: number;
     } & OfRun);
 
 export type State =
@@ -297,6 +304,7 @@ export type State =
   | "Preparing:conflict"
   | `Moving:${"updating" | "waiting" | "reading" | "confirming"}`
   | "Stopping"
+  | "Settling"
   | "Notifying"
   | "Delivered"
   | "Undeliverable";
@@ -373,6 +381,7 @@ export const ACCEPTS: Record<State, ReadonlyArray<Tag>> = {
   "Moving:reading": ["BranchUpdated", "BranchUpdateFailed", "BranchRead", "Alarm"],
   "Moving:confirming": ["BranchUpdated", "BranchUpdateFailed", "BranchRead", "Alarm"],
   Stopping: ["ContainerStarted", "NotStarted", "RunsDestroyed", "ContainerStatus", "Alarm"],
+  Settling: ["Alarm"],
   Notifying: ["Ack", "DeliveryFailed", "Alarm"],
   Delivered: ["Alarm"],
   Undeliverable: ["Alarm"],
@@ -603,10 +612,21 @@ const notify = (job: Job, result: Result, now: number): Out =>
     { _tag: "Deliver", attempt: job.attempt, result, delivery: 1 },
   );
 
+/**
+ * Ended with `result`, its containers stopped: waits in `Settling` for the attempt's calls, its
+ * bound from the last container's stop (`stoppedAt`), or from now when none ever ran. Only `step`'s
+ * gate leaves it, for `Notifying`.
+ */
+const settling = (job: Job, result: Result, now: number): Out =>
+  out({
+    ...job,
+    phase: { _tag: "Settling", result, settleBy: (job.stoppedAt ?? now) + SETTLE_MS },
+  });
+
 /** Ends with `result`: once the box's container is confirmed stopped, or at once with none. */
 const finish = (job: Job, result: Result, now: number, b?: Box): Out =>
   b === undefined
-    ? notify(job, result, now)
+    ? settling(job, result, now)
     : stopping({
         ...job,
         phase: {
@@ -706,30 +726,9 @@ const CEILING = "past the job's ceiling";
 export const containersMay = (job: Job): boolean =>
   job.phase._tag === "Accepting" || job.phase._tag === "Stopping" || boxOf(job.phase) !== undefined;
 
-/**
- * Ends with `result`, the box's container confirmed stopped: at once with none of the attempt's
- * calls in flight; else in `Stopping`, its stop already confirmed, until they settle.
- */
-const stoppedWith = (job: Job, result: Result, now: number, b: Box, inFlight: number): Out =>
-  inFlight === 0
-    ? notify(job, result, now)
-    : out({
-        ...job,
-        phase: {
-          _tag: "Stopping",
-          result,
-          run: b.run,
-          aliveAt: job.checks,
-          starts: b.starts,
-          ...(b.destroyedAt === undefined ? {} : { destroyedAt: b.destroyedAt }),
-          settleBy: now + SETTLE_MS,
-        },
-      });
-
 /** Where a container phase goes once its container is confirmed stopped. */
-const leave = (job: Job, tag: BoxTag, b: Box, now: number, inFlight: number): Out => {
+const leave = (job: Job, tag: BoxTag, b: Box, now: number): Out => {
   const end = b.ending;
-  const finish = (j: Job, result: Result, at: number) => stoppedWith(j, result, at, b, inFlight);
   const next = (to: BoxTag) =>
     pastCeiling(job, now)
       ? finish(job, fail("DeadlineExceeded", CEILING), now)
@@ -786,7 +785,36 @@ const startEvent = (
   return reply({ _tag: "Accepted", acceptedAt: job.acceptedAt });
 };
 
-export const step = (job: Job | undefined, e: Event, now: number): Out => {
+/**
+ * What the object reads as it steps, in the step's own transaction, for the machine to judge by:
+ * how many of `attempt`'s model calls are in flight then.
+ */
+export interface Facts {
+  readonly attempt: number;
+  readonly inFlight: number;
+}
+
+/** No calls in flight: what a step is judged by when the object gives no facts. */
+export const SETTLED: Facts = { attempt: 0, inFlight: 0 };
+
+/**
+ * The machine's step: the event taken, then the one gate to `Notifying`. A job that ends goes to
+ * `Settling`, from any path; the result is told from there only once none of the attempt's calls
+ * is in flight, by the facts read in this step's transaction, or once its bound has passed.
+ */
+export const step = (job: Job | undefined, e: Event, now: number, facts = SETTLED): Out => {
+  const next = transition(job, e, now);
+  const p = next.job?.phase;
+  // An event the state does not take changes nothing, the gate included.
+  const taken = job === undefined || ACCEPTS[stateOf(job)].includes(e._tag);
+  if (!taken || next.job === undefined || p?._tag !== "Settling") return next;
+  const inFlight = facts.attempt === next.job.attempt ? facts.inFlight : 0;
+  if (inFlight > 0 && !reached(p.settleBy, now)) return next;
+  const told = notify(next.job, p.result, now);
+  return out(told.job, ...next.effects, ...told.effects);
+};
+
+const transition = (job: Job | undefined, e: Event, now: number): Out => {
   if (e._tag === "Start") return startEvent(job, e, now);
   if (job === undefined || !ACCEPTS[stateOf(job)].includes(e._tag) || !about(job, e))
     return out(job);
@@ -881,7 +909,9 @@ export const step = (job: Job | undefined, e: Event, now: number): Out => {
         return p.destroyedAt === undefined ? at({ destroyedAt: job.checks }) : same;
       // While a start is unanswered, it may still bring the container up: not stopped.
       if (e._tag === "ContainerStatus")
-        return stoppedBy(e, since(job, p), p) ? leave(job, p._tag, p, now, e.inFlight ?? 0) : same;
+        return stoppedBy(e, since(job, p), p)
+          ? leave({ ...job, stoppedAt: now }, p._tag, p, now)
+          : same;
       // The alarm.
       return p.ending !== undefined ? stopRun(job, p.run, p) : check(job, p.run, false);
     }
@@ -953,16 +983,15 @@ export const step = (job: Job | undefined, e: Event, now: number): Out => {
         return p.destroyedAt === undefined
           ? out({ ...job, phase: { ...p, destroyedAt: job.checks } })
           : same;
-      if (e._tag === "ContainerStatus") {
-        if (!stoppedBy(e, p.aliveAt, p)) return same;
-        // Stopped: the result waits for its calls to settle, or for the bound.
-        const settleBy = p.settleBy ?? now + SETTLE_MS;
-        if ((e.inFlight ?? 0) === 0 || reached(settleBy, now)) return notify(job, p.result, now);
-        return p.settleBy === undefined ? out({ ...job, phase: { ...p, settleBy } }) : same;
-      }
-      if (p.settleBy !== undefined && reached(p.settleBy, now)) return notify(job, p.result, now);
+      if (e._tag === "ContainerStatus")
+        return stoppedBy(e, p.aliveAt, p)
+          ? settling({ ...job, stoppedAt: now }, p.result, now)
+          : same;
       return stopping(job);
     }
+    // Only the tick: `step`'s gate tells the result once the calls have settled, or at the bound.
+    case "Settling":
+      return same;
     case "Notifying": {
       const giveUp = reached(notifyEndsAt(p), now);
       if (e._tag === "Ack")
@@ -1014,7 +1043,9 @@ export const nextAlarm = (job: Job, now: number): number => {
       case "Moving":
         return Math.min(p.deadline, now + TICK_MS);
       case "Stopping":
-        return Math.min(now + STOP_TICK_MS, p.settleBy ?? Number.POSITIVE_INFINITY);
+        return now + STOP_TICK_MS;
+      case "Settling":
+        return Math.min(now + STOP_TICK_MS, p.settleBy);
       case "Notifying":
         return Math.min(p.nextNotifyAt, notifyEndsAt(p));
       case "Delivered":

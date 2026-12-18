@@ -11,6 +11,7 @@
 
 import type { Price } from "@mergeloop/core";
 import type { Custody, Gate, Rows } from "@mergeloop/gate";
+import { BUNDLE_FILE } from "@mergeloop/protocol";
 import {
   type Admission,
   type Kept,
@@ -129,13 +130,12 @@ export interface Ports<B extends Mailbox.Body = Mailbox.Body> {
   /** The job's files at done, checked: its output, or why they are refused. */
   readonly check: (job: R.Job, parts: ReadonlyArray<Mailbox.Part>) => Effect.Effect<R.Result>;
   /**
-   * The same files read again and decoded by the same check, for the delivery: what the program
-   * handed back; none when they do not read as accepted, or are no longer stored.
+   * The JobBox's files at done, as stored, decoded by the same check, for the delivery: what the
+   * program handed back; none when they do not read as accepted. Each file whole, its parts in
+   * order; the bundle only as there, as the check reads it. Pure: it runs in the delivery's
+   * transaction.
    */
-  readonly handed: (
-    job: R.Job,
-    parts: ReadonlyArray<Mailbox.Part>,
-  ) => Effect.Effect<D.Handed | null>;
+  readonly handed: (job: R.Job, files: D.Files) => D.Handed | null;
   readonly parts: Mailbox.Parts<B>;
 }
 
@@ -209,6 +209,22 @@ const asked = <D, N>(call: Effect.Effect<Answer<D, N>>): Effect.Effect<Answer<D,
   Effect.map(Effect.timeoutOption(call, PORT_MS), (a) => (a._tag === "Some" ? a.value : Unknown));
 
 /** A port's call whose answer is not known: the command stays owed, to be tried again. */
+/**
+ * A part the JobBox's done names is not stored, while its record is: the rows are not as they were
+ * written. Never a delivery with a file left out, nor none, which would read as not yet told: the
+ * caller is told it failed, and may ask again.
+ */
+export class DeliveryUnreadable extends Data.TaggedError("DeliveryUnreadable")<{
+  readonly part: string;
+}> {}
+
+const concat = (a: Uint8Array, b: Uint8Array) => {
+  const out = new Uint8Array(a.length + b.length);
+  out.set(a);
+  out.set(b, a.length);
+  return out;
+};
+
 export class Unanswered extends Data.TaggedError("Unanswered")<{ readonly command: string }> {}
 
 /**
@@ -401,16 +417,19 @@ export const bundleParts = (box: Mailbox.Box | undefined, attempt: number) => {
  * How many of the attempt's model calls are in flight now as the proxy's rules count them (a call
  * past its lease is not), read and changing nothing; none for a job never granted the proxy.
  */
-const inFlight = (storage: Storage, attempt: number) =>
-  Effect.gen(function* () {
-    const at = yield* Effect.clockWith((c) => c.currentTimeMillis);
-    const kept = Meter.keptFor(yield* storage.meter, attempt);
-    return [...kept.leases.values()].filter((until) => at < until).length;
-  });
+const inFlight = (storage: Storage, attempt: number, at: number) =>
+  Effect.map(
+    storage.meter,
+    (row) => [...Meter.keptFor(row, attempt).leases.values()].filter((until) => at < until).length,
+  );
 
 /** Runs each command on its port; what it learned, as the machine's event. */
 export const world = <B extends Mailbox.Body>(ports: Ports<B>, storage: Storage): O.World => ({
   keep: (now) => keep(storage, now),
+  // The calls in flight as the step reads, in its transaction: one admitted before it is counted,
+  // and none after it, once the step has left the run (`P.accessOf`).
+  facts: (job, now) =>
+    Effect.map(inFlight(storage, job.attempt, now), (n) => ({ attempt: job.attempt, inFlight: n })),
   run: (c, record, commit) =>
     Effect.gen(function* (): Effect.fn.Return<R.Event | undefined, Unanswered> {
       const { attempt } = c;
@@ -452,8 +471,8 @@ export const world = <B extends Mailbox.Body>(ports: Ports<B>, storage: Storage)
           return yield* heard(c, yield* asked(ports.containers.stop(attempt, c.run)), {
             did: none,
           });
-        case "CheckContainer": {
-          const status = yield* heard(
+        case "CheckContainer":
+          return yield* heard(
             c,
             yield* asked(ports.containers.status(attempt, c.run, c.inactivityTimeoutMs)),
             {
@@ -466,10 +485,6 @@ export const world = <B extends Mailbox.Body>(ports: Ports<B>, storage: Storage)
               }),
             },
           );
-          // Stopped: with the calls still in flight, which the result waits on (`R.SETTLE_MS`).
-          if (status?._tag !== "ContainerStatus" || status.running) return status;
-          return { ...status, inFlight: yield* storage.transaction(inFlight(storage, attempt)) };
-        }
         case "UpdateBranch":
           return yield* heard(c, yield* asked(ports.github.updateBranch(c.intent)), {
             did: () => ({ _tag: "BranchUpdated", attempt, update: c.update }),
@@ -813,27 +828,34 @@ export const make = <B extends Mailbox.Body = Mailbox.Body>(
        * then, or for another attempt than the record's.
        */
       delivery: (attempt: number) =>
-        Effect.gen(function* () {
-          const read = yield* storage.transaction(
-            Effect.gen(function* () {
-              const job = yield* storage.job;
-              if (job?.attempt !== attempt || !Meter.ended(job) || !("result" in job.phase))
-                return undefined;
-              const box = yield* storage.box;
-              const done = box?.attempt === attempt ? Mailbox.storedAnswer(box, box) : undefined;
-              return {
-                job,
-                result: job.phase.result,
-                parts: done?._tag === "Done" ? done.parts : undefined,
-                metered: yield* meteredIn(job, attempt),
-              };
-            }),
-          );
-          if (read === undefined) return undefined;
-          const handed =
-            read.parts === undefined ? null : yield* ports.handed(read.job, read.parts);
-          return D.deliveredOf(read.job, read.result, handed, read.metered);
-        }),
+        storage.transaction(
+          Effect.gen(function* () {
+            const job = yield* storage.job;
+            if (job?.attempt !== attempt || !Meter.ended(job) || !("result" in job.phase))
+              return undefined;
+            // The JobBox's done, by the run that said it: its parts' keys are that run's.
+            const box = yield* storage.box;
+            const done = box?.attempt === attempt ? Mailbox.storedAnswer(box, box) : undefined;
+            let handed: D.Handed | null = null;
+            if (box !== undefined && done?._tag === "Done") {
+              const files: Record<string, Uint8Array | true> = {};
+              for (const p of done.parts.toSorted((a, b) => a.seq - b.seq)) {
+                if (p.name === BUNDLE_FILE) {
+                  files[p.name] = true;
+                  continue;
+                }
+                const key = { attempt, run: box.run, name: p.name, seq: p.seq };
+                const bytes = yield* ports.parts.read(key);
+                if (bytes === undefined)
+                  return yield* new DeliveryUnreadable({ part: Mailbox.partKey(key) });
+                const had = files[p.name];
+                files[p.name] = had instanceof Uint8Array ? concat(had, bytes) : bytes;
+              }
+              handed = ports.handed(job, files);
+            }
+            return D.deliveredOf(job, job.phase.result, handed, yield* meteredIn(job, attempt));
+          }),
+        ),
       /**
        * How many of the attempt's calls are in flight now as the rules count them (a call past its
        * lease is not), read and changing nothing: what a wait for them to settle reads before the
@@ -844,7 +866,7 @@ export const make = <B extends Mailbox.Body = Mailbox.Body>(
           Effect.gen(function* () {
             const job = yield* storage.job;
             if (job?.attempt !== attempt) return undefined;
-            return yield* inFlight(storage, attempt);
+            return yield* inFlight(storage, attempt, yield* now);
           }),
         ),
       /**

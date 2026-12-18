@@ -37,6 +37,11 @@ const countingApp = (gone: ReadonlySet<number> = new Set()) => {
         return Effect.succeed({
           token: Redacted.make(`ghs_${id}_${n}`),
           expiresAt: "2099-01-01T00:00:00Z",
+          granted: {
+            repositorySelection: undefined,
+            repositoryIds: undefined,
+            permissions: undefined,
+          },
         });
       }),
     get: () => Effect.die("unused"),

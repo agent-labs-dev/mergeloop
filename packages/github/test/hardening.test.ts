@@ -150,7 +150,7 @@ describe("hardening", () => {
       const { http } = scripted([[201, "", '{"token":"ghs_scoped"}']]);
       const e = yield* Effect.flip(
         App.use((app) =>
-          app.mint(9, { repositories: ["r"], permissions: { contents: "read" } }),
+          app.mint(9, { repository_ids: [501], permissions: { contents: "read" } }),
         ).pipe(Effect.provide(appLayer(http))),
       );
       expect(e._tag === "GitHubFailed" && e.reason).toContain("expires_at");

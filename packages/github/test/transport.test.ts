@@ -508,6 +508,38 @@ describe("transport", () => {
     }),
   );
 
+  it.effect("a revoke answered only by 5xx fails", () =>
+    Effect.gen(function* () {
+      const { http, calls } = answeredBy(() => [502, "", "{}"]);
+      const fiber = yield* Effect.forkChild(
+        Effect.exit(revokeToken(Redacted.make("t")).pipe(Effect.provide(http))),
+      );
+      for (let i = 0; i < 80; i++) {
+        yield* Effect.promise(() => new Promise<void>((resolve) => setTimeout(resolve, 1)));
+        yield* TestClock.adjust("1 second");
+      }
+      const exit = yield* Fiber.join(fiber);
+      expect(exit._tag).toBe("Failure");
+      expect(String(exit)).toContain("GitHubFailed");
+      expect(calls.length).toBeGreaterThan(1);
+    }),
+  );
+
+  it.effect("a revoke follows no redirect: only its own answer says the token is revoked", () =>
+    Effect.gen(function* () {
+      for (const status of [301, 302, 303, 307, 308]) {
+        const { http, calls } = answeredBy((call) =>
+          call.path === "/installation/token"
+            ? [status, "location: https://api.github.com/elsewhere\r\n", ""]
+            : [204, "", ""],
+        );
+        const e = yield* Effect.flip(revokeToken(Redacted.make("t")).pipe(Effect.provide(http)));
+        expect(e._tag, `${status}`).toBe("GitHubFailed");
+        expect(calls.map((c) => `${c.method} ${c.path}`)).toEqual(["DELETE /installation/token"]);
+      }
+    }),
+  );
+
   it.effect("aRefusedRevokeFails", () =>
     Effect.gen(function* () {
       const { http } = scripted([[403, "", '{"message":"Forbidden"}']]);

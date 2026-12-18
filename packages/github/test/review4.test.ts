@@ -319,7 +319,7 @@ describe("review 4", () => {
           }
           const app = appLayer(fake.http);
           for (const call of [
-            scopedToken(1, repo(), { contents: "read" }).pipe(Effect.provide(app)),
+            scopedToken(1, 501, { contents: "read" }).pipe(Effect.provide(app)),
             revokeToken(Redacted.make(INSTALLATION_TOKEN)).pipe(Effect.provide(fake.http)),
           ] as ReadonlyArray<Effect.Effect<unknown, unknown>>) {
             const exit = yield* passing(call);

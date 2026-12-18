@@ -19,9 +19,13 @@
 // layer and delivers each as the script's rebase of the whole stack would have it (`layerRuns`),
 // and a fake of GitHub's refs holds the restack refs and moves the branches together, leased.
 //
-// Run through the script itself, as the adapter does not take them: a stack's fix and re-check, a
-// fork's job (the runner's fork push is yet to come), a test's own sandbox for a stack, and every
-// job of a sandbox that a test refuses outright (`notPorted`).
+// A stack's fix and re-check go the same way: the fix's request is delivered as the script's fix
+// of its layer, the re-check's commit created through the adapter, the layers above restacked,
+// and every branch moved by the run's one update.
+//
+// Run through the script itself, as the adapter does not take them: a fork's job (the runner's
+// fork push is yet to come), a test's own sandbox for a stack, and every job of a sandbox that a
+// test refuses outright (`notPorted`).
 import { Trailers } from "@mergeloop/core";
 import { Checks, GitHubFailed } from "@mergeloop/github";
 import type { JobResult as Ran } from "@mergeloop/protocol";
@@ -110,6 +114,12 @@ const holdsTo = (
   if (named.layer !== undefined) {
     const index = job.layers.findIndex((l) => l.number === named.layer);
     if (!job.stacked || index < 0 || request.prNumber !== named.layer) wrong("layer");
+    // A fix of its layer only creates its commit, from the head the queue read.
+    if (request.task === "fix") {
+      if (job.task !== "fix" || index !== job.layer) return wrong("task");
+      if (request.publishMode !== "createOnly" || request.expectedHead !== job.head) wrong("fix");
+      return;
+    }
     if (request.task !== "rebase" || request.publishMode !== "createOnly") wrong("task");
     if (request.trunk !== job.trunk) wrong("trunk");
     if ((request.base === null) !== (index === 0)) wrong("layer below");
@@ -182,6 +192,8 @@ export interface Control {
   hold: (ends: "goesThrough" | "rollsBack", count?: number, merges?: boolean) => void;
   /** The first request of each rebase that may merge ends at its deadline. */
   timesOut: boolean;
+  /** A layer restacked above a fix or a re-check fails, saying this. */
+  restackFails: string | undefined;
   /** How many runner jobs began: each new record and each fresh attempt. */
   readonly began: () => number;
 }
@@ -237,6 +249,7 @@ const through = (run: Run) => {
       holding.merges = merges;
     },
     timesOut: false,
+    restackFails: undefined,
     began: () => began,
   };
   let began = 0;
@@ -255,6 +268,8 @@ const through = (run: Run) => {
       result: { kind: "error", reason: "", agentUnavailable: null },
     });
   };
+  /** The script's fix count of each stack's fix job, which its restack names its layers by. */
+  const stackFixes = new Map<string, number>();
   /** The heads of the stacks' layers as their jobs found them. */
   const stackHeads = new Set<string>();
   /** The restack refs GitHub holds, and each move of a stack's branches it made. */
@@ -287,14 +302,6 @@ const through = (run: Run) => {
           { _tag: "Failure", failure: "DeadlineExceeded", reason: "past 42 min" },
           null,
         );
-      let n = stackRebases.get(job.id);
-      if (n === undefined) {
-        script.rebasedAlready();
-        n = script.rebases;
-        if (n > script.maxRebases)
-          throw new Error(`rebased #${job.number} ${n} times: the job is looping`);
-        stackRebases.set(job.id, n);
-      }
       const at = now + Duration.toMillis(script.delay);
       const failed = (type: "failed" | "unavailable", reason: string) =>
         owe(
@@ -306,6 +313,37 @@ const through = (run: Run) => {
             events: [],
           },
         );
+      // A stack layer's fix, as the script's: its failure, its title, or its commit, which the
+      // runner only creates (`createOnly`): every branch moves with the run's one update.
+      if (h.request.task === "fix") {
+        script.fixes.push(job.task === "fix" ? job.failures.map((f) => f.name) : []);
+        const n = script.fixes.length;
+        stackFixes.set(job.id, n);
+        if (script.fixFails !== undefined) return failed("failed", script.fixFails);
+        if (script.fixGivesUp !== undefined) return failed("failed", script.fixGivesUp);
+        if (script.fixRetitles) return failed("failed", `${RETITLED}a title the agent proposes`);
+        const fixed = `${h.request.expectedHead}-f${n}`;
+        s.made.set(fixed, { parents: [h.request.expectedHead], message: "fixed" });
+        if (script.fixWorks) s.checksOn.set(fixed, new Map([["ci", "Passed"]]));
+        return owe(k, at, { _tag: "Output", output: fixed }, null);
+      }
+      // A layer above a fix or a re-check goes onto it: named as the script's restack names it.
+      // The run restacks above a re-check too, as the Rust's does; the script's re-check did not.
+      if (job.task !== "rebase" && !named.variant.beforeFix) {
+        if (control.restackFails !== undefined) return failed("failed", control.restackFails);
+        const n = stackFixes.get(job.id) ?? script.fixes.length;
+        const head = `${h.request.expectedHead}-s${n}`;
+        s.made.set(head, { parents: [h.request.trunkSha], message: "restacked" });
+        return owe(k, at, { _tag: "Output", output: head }, null);
+      }
+      let n = stackRebases.get(job.id);
+      if (n === undefined) {
+        script.rebasedAlready();
+        n = script.rebases;
+        if (n > script.maxRebases)
+          throw new Error(`rebased #${job.number} ${n} times: the job is looping`);
+        stackRebases.set(job.id, n);
+      }
       if (script.fail !== undefined) return failed("failed", script.fail);
       if (script.unavailable !== undefined) return failed("unavailable", script.unavailable);
       if (script.conflictsOn.includes(job.number))
@@ -514,6 +552,11 @@ const through = (run: Run) => {
             const pr = s.sortedPrs().find((p) => p.headRefName === m.branch);
             if (pr === undefined) throw new Error(`no PR on ${m.branch}`);
             s.push(pr.number, m.after);
+            // A layer's re-check commit, as the script's: its checks as the script says.
+            if (recheckOf.get(m.after) === m.before) {
+              if (run.rebase.recheckPasses) s.checksOn.set(m.after, new Map([["ci", "Passed"]]));
+              else if (run.rebase.recheckSkipped) s.checksOn.set(m.after, new Map());
+            }
           }
           stackMoves.push(moves.map((m) => [m.branch, m.after, m.force] as const));
           return Effect.void;
@@ -545,7 +588,7 @@ const through = (run: Run) => {
   // A stack's rebase runs through the adapter and its run, a layer at a time (`layerRuns`); its
   // fix and re-check, and a test's own sandbox, are the script's.
   const scripted = (job: SandboxJob) =>
-    (job.stacked && (job.task !== "rebase" || run.rebase.custom !== undefined)) ||
+    (job.stacked && run.rebase.custom !== undefined) ||
     (!job.stacked && job.layers.length !== 1) ||
     job.layers.some((l) => l.isCrossRepository) ||
     run.rebase.refuse === "notPorted";
@@ -609,7 +652,10 @@ const through = (run: Run) => {
           return run.rebase.start(job, counted);
         }
         if (!jobs.has(job.id)) jobs.set(job.id, { spec: job, open: true });
-        if (job.stacked) for (const l of job.layers) stackHeads.add(l.headRefOid);
+        // A stack's layers the run rebases: all of a rebase's, those above a fix's or re-check's.
+        if (job.stacked)
+          for (const l of job.layers.slice(job.task === "rebase" ? 0 : job.layer + 1))
+            stackHeads.add(l.headRefOid);
         // The script logs each start; a job the adapter answers itself is one too.
         return Effect.map(adapter.sandbox.start(job, counted), (answered) => {
           if (answered !== undefined) {

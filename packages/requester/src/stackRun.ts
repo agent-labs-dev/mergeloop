@@ -13,11 +13,25 @@
 // layer stopped or never ran. A ref is only deleted because the record owes it gone, and stays
 // owed until GitHub says it is gone.
 //
-// The queue's adapter (`adapter.ts`) starts a stack's rebase here, hands it each layer's delivery
-// and its cancel, and offers its sweep. Its `ended` is `stackEnd.ts`'s.
-import { RepoConfig, type RepoName, Spend } from "@mergeloop/core";
+// A fix or a re-check of a layer runs here too, as the Rust's `fix` and `recheck` with their
+// `restack`: what it is for is decided from the layers' heads and written first (`taskOf`), the
+// fix asked of its layer, or the re-check's commit created on it, each only created and held at
+// the layer's restack ref; then the layers above restacked onto it, each from the head it sits on;
+// then every branch moved together, the fixed layer's too. Unlike the Rust, which moved the fixed
+// layer's branch first, no branch moves before every layer is ready: an ending short of that moves
+// nothing, a fix's work included.
+//
+// The queue's adapter (`adapter.ts`) starts a stack's job here, hands it each layer's delivery and
+// its cancel, and offers its sweep. Its `ended` is `stackEnd.ts`'s.
+import {
+  type Provider as Providers,
+  RepoConfig,
+  type RepoName,
+  Spend,
+  Trailers,
+} from "@mergeloop/core";
 import type { GitData, GitHub } from "@mergeloop/github";
-import type { SandboxJob } from "@mergeloop/queue";
+import type { JobResult, SandboxJob } from "@mergeloop/queue";
 import { Front } from "@mergeloop/sandbox";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -29,6 +43,7 @@ import type { JobLock } from "./jobLock.ts";
 import { digestOf, type History, JOB_WAIT_MS, type QueueJob } from "./queueJob.ts";
 import {
   FIRST,
+  fixRequest,
   fromRequesterId,
   layerRowAttempt,
   type Named,
@@ -36,8 +51,9 @@ import {
   partsOf,
   REQUESTER_TAG,
   requesterIdOf,
+  settingsUrlOf,
 } from "./request.ts";
-import { nextOf } from "./result.ts";
+import { nextOf, noKey } from "./result.ts";
 import { type LayerAt, layerRebaseRequest, mayMergeAt, nextLayer, restackRef } from "./stack.ts";
 import {
   again,
@@ -45,6 +61,7 @@ import {
   asking,
   begun,
   cancelled,
+  concluded,
   finished,
   gone,
   halted,
@@ -54,8 +71,11 @@ import {
   LAYER_VARIANT,
   made,
   owed,
+  published,
+  REBASE,
   type StackOutcome,
   type StackRecord,
+  type StackTask,
   type Stop,
   settled,
   stopped,
@@ -117,9 +137,14 @@ export interface StackDeps {
   readonly repoNodeId: Effect.Effect<string, unknown>;
   /** The queue's front. */
   readonly runner: RunnerPort;
-  readonly github: Pick<GitHub["Service"], "behind" | "branchRules" | "branchSha" | "commit">;
-  /** The restack refs, made and deleted with the App's token. */
-  readonly refs: Pick<GitData["Service"], "createRef" | "deleteRef">;
+  readonly github: Pick<
+    GitHub["Service"],
+    "behind" | "branchRules" | "branchSha" | "commit" | "commitTree"
+  >;
+  /** The restack refs, made and deleted, and a re-check's commit, with the App's token. */
+  readonly gitData: Pick<GitData["Service"], "createRef" | "deleteRef" | "createCommit">;
+  /** Whether the workspace has a key, or a plan, for `provider`'s models: a fix asks first. */
+  readonly hasKey: (provider: Providers.Provider) => Effect.Effect<boolean, unknown>;
   readonly onPlan: (
     provider: RepoConfig.AgentSettings["provider"],
   ) => Effect.Effect<boolean, unknown>;
@@ -153,8 +178,17 @@ const RESOLVED = Spend.eventKind("rebase", true);
 
 export class StackDefect extends Error {}
 
+type FixJob = Extract<SandboxJob, { readonly task: "fix" }>;
+
+/** How a rebase of the whole stack before a fix of its bottom is asked, as one PR's. */
+const BEFORE_FIX = { beforeFix: true, merge: false };
+
+/** Whether the run's fix is yet to create its commit: its layer is asked as a fix, not a rebase. */
+const fixing = (r: StackRecord) => r.task.kind === "fix" && r.fixed === null;
+
 export const make = (deps: StackDeps) => {
-  const { place, repo, runner, github, refs, records } = deps;
+  const { place, repo, runner, github, gitData, records } = deps;
+  const refs = gitData;
   if (runner.tag !== REQUESTER_TAG) throw new Error("a stack's run is the queue's");
   const jobOf = (id: string, s: Stop): Front.JobOf => ({
     installationId: place.installationId,
@@ -232,7 +266,9 @@ export const make = (deps: StackDeps) => {
             if (at === undefined || at.index !== f.index)
               return yield* Effect.die(new StackDefect("the record asks another layer"));
             const mayMerge = mayMergeAt(r.mayMerge, r.progress);
-            const request = layerRebaseRequest(place, job, at, f.variant, mayMerge, f.onPlan);
+            const request = fixing(r)
+              ? fixRequest(place, job as FixJob, f.onPlan)
+              : layerRebaseRequest(place, job, at, f.variant, mayMerge, f.onPlan);
             // Refused for now, or not yet taken: the step fails, and the next asks again.
             const refused = yield* ask(runner, request).pipe(
               Effect.as(null),
@@ -266,6 +302,36 @@ export const make = (deps: StackDeps) => {
           case "next": {
             if (job === undefined) return;
             const at = nextLayer(job, r.heads, r.progress, r.trunkSha);
+            // A re-check's commit, created on its layer's head and held at its restack ref: no
+            // branch moves until every layer does. GitHub chooses its sha, so the record follows
+            // this one call; a step that dies before the write makes another, which nothing holds.
+            if (r.task.kind === "recheck" && r.fixed === null && job.task === "recheck") {
+              const layer = job.layers[r.task.index];
+              if (layer === undefined) return yield* Effect.die(new StackDefect("no layer"));
+              const tree = yield* github.commitTree(repo, job.head);
+              const sha = yield* gitData.createCommit(repo, Trailers.RECHECK_MESSAGE, tree, [
+                job.head,
+              ]);
+              yield* write(id, r, published(r, sha, restackRef(id, layer.number)));
+              continue;
+            }
+            // A fix, asked of its layer before the layers above go onto what it creates.
+            if (fixing(r) && at !== undefined && job.task === "fix") {
+              const [provider] = RepoConfig.agentModel(decodeSettings(job.settings).agent, "fix");
+              const onPlan = yield* deps.onPlan(provider);
+              const request = fixRequest(place, job, onPlan);
+              const digest = yield* digestOf({ ...request, requesterTag: REQUESTER_TAG });
+              yield* write(
+                id,
+                r,
+                asking(
+                  r,
+                  { index: at.index, layer: at.pr.number, variant: FIRST, digest, onPlan },
+                  null,
+                ),
+              );
+              continue;
+            }
             if (at === undefined) {
               yield* write(id, r, finished(r));
               continue;
@@ -281,7 +347,9 @@ export const make = (deps: StackDeps) => {
             }
             const [provider] = RepoConfig.agentModel(decodeSettings(job.settings).agent, "rebase");
             const onPlan = yield* deps.onPlan(provider);
-            const variant = LAYER_VARIANT;
+            // A rebase of the whole stack before a fix of its bottom asks as that, as one PR's.
+            const variant =
+              r.task.kind === "rebase" && r.task.beforeFix ? BEFORE_FIX : LAYER_VARIANT;
             const mayMerge = mayMergeAt(r.mayMerge, r.progress);
             const request = layerRebaseRequest(place, job, at, variant, mayMerge, onPlan);
             const digest = yield* digestOf({ ...request, requesterTag: REQUESTER_TAG });
@@ -323,23 +391,70 @@ export const make = (deps: StackDeps) => {
       return undefined;
     });
 
+  /**
+   * What stack job `job`'s run is for, from its layers' heads as the run found them, or the
+   * queue's result at once. As the Rust's `fix_and_publish`: a fix's head first, and the layer
+   * below's for a layer above the bottom, then a bottom behind the trunk (the whole stack rebased
+   * first, its result the queue's), then the key. A re-check's head first.
+   */
+  const taskOf = (
+    job: SandboxJob,
+    heads: ReadonlyArray<string>,
+  ): Effect.Effect<{ readonly task: StackTask } | { readonly result: JobResult }, unknown> =>
+    Effect.gen(function* () {
+      if (job.task === "rebase") return { task: REBASE } as const;
+      const index = job.layer;
+      const moved = { result: { kind: "event", event: { kind: "HeadMoved" } } } as const;
+      if (heads[index] !== job.head) return moved;
+      if (job.task === "recheck") return { task: { kind: "recheck", index } } as const;
+      // The fix starts at the layer below as the queue read it: moved since, it is not the base.
+      if (index > 0 && heads[index - 1] !== job.base) return moved;
+      // CI ran the stack merged into the trunk, so a failure may be the trunk's: a bottom behind
+      // it is brought up to it first, with every layer above, whose new heads run the checks.
+      // Unrelated histories: GitHub's compare finds no base, which the Rust's ancestry read as
+      // not on it.
+      if (
+        index === 0 &&
+        (yield* github
+          .behind(repo, job.base, job.head)
+          .pipe(Effect.catchTag("GitHubNotFound", () => Effect.succeed(true))))
+      )
+        return { task: { kind: "rebase", beforeFix: true } } as const;
+      const [provider] = RepoConfig.agentModel(decodeSettings(job.settings).agent, "fix");
+      if (!(yield* deps.hasKey(provider))) {
+        const reason = noKey(provider, settingsUrlOf(place, job, false));
+        return { result: { kind: "event", event: { kind: "FixFailed", reason } } } as const;
+      }
+      return { task: { kind: "fix", index } } as const;
+    });
+
   /** Begins the run of stack job `job` while the queue has the job open, else cancels it. */
   const begin = (job: SandboxJob): Effect.Effect<void, unknown> =>
     deps.lock.exclusively(
       job.id,
       Effect.gen(function* () {
-        if (!job.stacked || job.task !== "rebase") throw new Error("not a stack's rebase");
+        if (!job.stacked) throw new Error("not a stack's job");
         if ((yield* stillQueued(job.id, yield* queued(job.id))) === undefined) return;
         if ((yield* records.read(job.id)) === undefined) {
           const heads = yield* Effect.forEach(job.layers, (l) =>
             github.branchSha(repo, l.headRefName),
           );
-          const fresh = begun(
-            job.layers.map((l) => l.number as number),
-            heads,
-            yield* github.branchSha(repo, job.trunk),
-            yield* mayMergeOf(github, repo, job),
-          );
+          const decided = yield* taskOf(job, heads);
+          const layers = job.layers.map((l) => l.number as number);
+          // Decided before any layer is asked: the run's ending, written as its first record.
+          const fresh =
+            "result" in decided
+              ? (concluded(
+                  { ...begun(layers, heads, "", false), version: 0 },
+                  decided.result,
+                ) as StackRecord)
+              : begun(
+                  layers,
+                  heads,
+                  yield* github.branchSha(repo, job.trunk),
+                  yield* mayMergeOf(github, repo, job),
+                  decided.task,
+                );
           yield* write(job.id, { ...fresh, version: 0 }, fresh);
         }
         yield* settle(job.id, job);
@@ -363,7 +478,7 @@ export const make = (deps: StackDeps) => {
         named === undefined ||
         layer === undefined ||
         !started(d.who) ||
-        d.request.task !== "rebase"
+        (d.request.task !== "rebase" && d.request.task !== "fix")
       )
         return "leave" as const;
       // The queue job's id, from the delivery: the lock's key, whether or not the row is kept.
@@ -380,21 +495,37 @@ export const make = (deps: StackDeps) => {
               jobKey: q?.id ?? id,
               attempt: layerRowAttempt(layer, named.variant, d.attempt),
               pr: layer,
-              task: "rebase",
+              task: d.request.task === "fix" ? "fix" : "rebase",
               effort: d.request.settings.effort,
               metered: d.metered,
               events,
             });
           const spec = yield* stillQueued(id, q);
           if (spec === undefined) return yield* dropped(d, "its stack's job has ended");
-          if (!spec.stacked || spec.task !== "rebase")
-            return yield* dropped(d, "its queue job is not a stack's rebase");
+          if (!spec.stacked) return yield* dropped(d, "its queue job is not a stack's");
           const r = yield* records.read(id);
           if (r === undefined) return "leave" as const;
           const now = yield* runner.status(Front.jobOf(d.who));
-          if (!isAwaited(r, layer, named.variant, d.digest) || now?.attempt !== d.attempt) {
+          if (
+            !isAwaited(r, layer, named.variant, d.digest) ||
+            now?.attempt !== d.attempt ||
+            (d.request.task === "fix") !== fixing(r)
+          ) {
             yield* settle(id, spec);
             return yield* dropped(d, "not the layer its stack waits on");
+          }
+          // The fix created its commit, held at its layer's ref: the layers above go onto it.
+          // Failed, the run ends with its delivery, as one PR's fix.
+          if (d.request.task === "fix") {
+            yield* write(
+              id,
+              r,
+              d.ending._tag === "Output"
+                ? published(r, d.ending.output, restackRef(id, layer))
+                : taken(r, d, layer, named.variant, null, restackRef(id, layer)),
+            );
+            yield* settle(id, spec);
+            return "ack" as const;
           }
           // Merge or replay, from what GitHub holds, never from what the job says it made.
           let created: { sha: string; merged: boolean; resolved: boolean } | null = null;

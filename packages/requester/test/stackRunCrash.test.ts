@@ -7,11 +7,12 @@
 // the sweep settles. Whichever it dies after, the run ends with every ref gone, no layer running,
 // and its ending told, or, cancelled, its stop confirmed.
 import { describe, expect, it } from "@effect/vitest";
+import type { SandboxJob } from "@mergeloop/queue";
 import type { Runner } from "@mergeloop/sandbox";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import { requesterIdOf } from "../src/request.ts";
-import { C1, C2, C3, H1, ID, out, rid, stack, world } from "./stackWorld.ts";
+import { C1, C2, C3, H1, H2, ID, out, rid, stack, world } from "./stackWorld.ts";
 import { failure, TRUNK_SHA } from "./support.ts";
 
 type World = ReturnType<typeof world>;
@@ -38,7 +39,46 @@ interface Path {
   readonly outcome?: "created" | "failed";
 }
 
+/** A fix of the bottom, or a re-check of the middle layer, the queue's job open. */
+const fixWorld = () => {
+  const w = world({ upToDate: [`${TRUNK_SHA}..${H1}`] });
+  const job = { ...stack(), task: "fix", layer: 0, head: H1, base: TRUNK_SHA, failures: [] };
+  w.jobs.set(ID, { spec: job as SandboxJob, open: true });
+  return [w, job as SandboxJob] as const;
+};
+const recheckWorld = () => {
+  const w = world();
+  const job = { ...stack(), task: "recheck", layer: 1, head: H2 };
+  w.jobs.set(ID, { spec: job as SandboxJob, open: true });
+  return [w, job as SandboxJob] as const;
+};
+const FIXED = "f".repeat(40);
+
 const PATHS: ReadonlyArray<Path> = [
+  {
+    name: "a fix of the bottom, the layers above restacked onto it",
+    world: () => Effect.sync(() => fixWorld()[0]),
+    run: (w) =>
+      Effect.gen(function* () {
+        yield* replayed(() => w.run.begin(fixWorld()[1]));
+        yield* told(w, 1, out(FIXED));
+        yield* told(w, 2, out(C2));
+        yield* told(w, 3, out(C3));
+      }),
+    ends: "done",
+    outcome: "created",
+  },
+  {
+    name: "a re-check of the middle layer, the layer above restacked onto it",
+    world: () => Effect.sync(() => recheckWorld()[0]),
+    run: (w) =>
+      Effect.gen(function* () {
+        yield* replayed(() => w.run.begin(recheckWorld()[1]));
+        yield* told(w, 3, out(C3));
+      }),
+    ends: "done",
+    outcome: "created",
+  },
   {
     name: "a layer's replay out of time, asked again as a merge",
     world: () => Effect.sync(() => world({ merges: [C1] })),

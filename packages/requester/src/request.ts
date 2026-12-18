@@ -246,6 +246,9 @@ export const fixRequest = (
   const { pr, requesterId, base, upstream } = fixedLayer(job);
   const build = (details: number): Front.Asked => ({
     ...asked(place, job, requesterId, pr.number),
+    // A stack layer's fix only creates its commit: every layer's branch moves together, at the
+    // end of its stack's run.
+    publishMode: job.stacked ? "createOnly" : "move",
     base,
     upstream,
     task: "fix",

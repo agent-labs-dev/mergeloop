@@ -6,7 +6,7 @@
 // branch move whose outcome could not be told, the runner refusing for a reason not the PR's) is
 // an error the queue runs again, as any failure outside the PR, never the PR's own failure. The
 // Rust's executor failed such a job, which then failed its rebase or fix.
-import type { Job as Events } from "@mergeloop/core";
+import { type Job as Events, Provider as Providers } from "@mergeloop/core";
 import type { JobResult } from "@mergeloop/queue";
 import type { Delivered } from "./contract.ts";
 import type { Variant } from "./request.ts";
@@ -157,3 +157,9 @@ export const MAX_TITLE = 256;
 /** Whether a title from a job, which is not to be trusted, can go on a PR: `valid_title`. */
 export const validTitle = (title: string): boolean =>
   title.trim() !== "" && [...title].length <= MAX_TITLE && !/\p{Cc}/u.test(title);
+
+/** The Rust's sentence for a fix whose workspace has no key for its agent. */
+export const noKey = (provider: Providers.Provider, settingsUrl: string | null): string => {
+  const why = `the workspace has no ${Providers.name(provider)} API key for the agent`;
+  return settingsUrl === null ? why : `${why}: add one in the dashboard's settings, ${settingsUrl}`;
+};

@@ -541,7 +541,7 @@ describe("response bytes asked for at once", () => {
   });
 
   /** Two responses of one run, each lease answered as the test says, by the call that asked. */
-  const two = () => {
+  const two = (body = "ok") => {
     const npm = props({ host: "registry.npmjs.org" });
     const asked: Array<{
       readonly call: string;
@@ -555,16 +555,23 @@ describe("response bytes asked for at once", () => {
           new Promise<boolean>((answer, fail) => asked.push({ call, answer, fail })),
         denied: async () => true,
       },
-      fetch: async () => new Response("ok"),
+      fetch: async () => new Response(body),
       lease: 10,
     });
     const ask = (call: string) =>
       send(npm, new Request(`https://registry.npmjs.org/${call}`), call);
-    /** Lets the streams' pulls run until `done`. */
+    /** Lets the streams' pulls run until `done`; fails if it never holds. */
     const until = async (done: () => boolean) => {
       for (let i = 0; i < 100 && !done(); i++) await new Promise((r) => setTimeout(r, 0));
+      if (!done()) throw new Error("the condition never held");
     };
-    return { asked, ask, until };
+    /** The `i`th lease asked for; fails if it was not. */
+    const lease = (i: number) => {
+      const asked_ = asked[i];
+      if (asked_ === undefined) throw new Error(`no lease ${i} was asked for`);
+      return asked_;
+    };
+    return { asked, ask, until, lease };
   };
 
   it("by two responses, each asks with its own call: the first's failing leaves the second's", async () => {
@@ -574,9 +581,9 @@ describe("response bytes asked for at once", () => {
     const bodies = [a.text(), b.text()];
     await t.until(() => t.asked.length === 2);
     expect(t.asked.map((x) => x.call)).toEqual(["A", "B"]);
-    t.asked[0]?.fail(new Error("A hung up"));
+    t.lease(0).fail(new Error("A hung up"));
     await expect(bodies[0]).rejects.toThrow("A hung up");
-    t.asked[1]?.answer(true);
+    t.lease(1).answer(true);
     expect(await bodies[1]).toBe("ok");
   });
 
@@ -584,10 +591,27 @@ describe("response bytes asked for at once", () => {
     const t = two();
     const bodies = [(await t.ask("A")).text(), (await t.ask("B")).text()];
     await t.until(() => t.asked.length === 2);
-    t.asked[0]?.answer(true);
+    t.lease(0).answer(true);
     expect(await bodies[0]).toBe("ok");
-    t.asked[1]?.answer(false);
+    t.lease(1).answer(false);
     expect(await bodies[1]).toBe("ok");
+  });
+
+  it("by two responses, both granted: the two leases add up in the pool", async () => {
+    const t = two("x".repeat(6));
+    const bodies = [(await t.ask("A")).text(), (await t.ask("B")).text()];
+    await t.until(() => t.asked.length === 2);
+    // Each takes 6 of its 10: the pool keeps 8, enough for a third without a lease.
+    t.lease(0).answer(true);
+    expect(await bodies[0]).toBe("x".repeat(6));
+    t.lease(1).answer(true);
+    expect(await bodies[1]).toBe("x".repeat(6));
+    let third: string | undefined;
+    void (await t.ask("C")).text().then((x) => {
+      third = x;
+    });
+    await t.until(() => third !== undefined || t.asked.length > 2);
+    expect([third, t.asked.length]).toEqual(["x".repeat(6), 2]);
   });
 });
 
@@ -671,6 +695,7 @@ describe("each request's call", () => {
       grant: async (_decision, _external, call) => {
         seen.push(`grant ${call}`);
         // The run's custody refuses the third request's window.
+        if (call === "fifth") return { _tag: "OverBudget" };
         return call === "third" ? { _tag: "Refused" } : { _tag: "Pass" };
       },
       budgets: {
@@ -700,6 +725,9 @@ describe("each request's call", () => {
     // A later response asks its own leases.
     const later = new Request("https://registry.npmjs.org/left-pad");
     expect(await (await send(npm, later, "fourth")).text()).toBe("ok");
+    // Past the budget of requests by custody's answer.
+    const over = new Request("https://registry.npmjs.org/left-pad");
+    expect((await send(npm, over, "fifth")).status).toBe(429);
     expect(seen).toEqual([
       "grant first",
       "fetch first",
@@ -713,6 +741,8 @@ describe("each request's call", () => {
       "fetch fourth",
       "responseBytes fourth",
       "responseBytes fourth",
+      "grant fifth",
+      "denied fifth",
     ]);
     expect(signals[0]?.aborted).toBe(false);
     hangUp.abort();

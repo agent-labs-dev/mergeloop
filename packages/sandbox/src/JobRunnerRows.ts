@@ -161,6 +161,9 @@ export const make = Effect.gen(function* () {
   const proxy = one<P.Held>("proxy");
   const budget = one<G.Spent>("budget");
   const meter = one<Meter.Row>("meter");
+  // The object's key, as its slots port names its lease: kept through a purge, as a release owed
+  // after one still names it.
+  const slotsKey = one<string>("slotsKey");
 
   const storage: JR.Storage = {
     job: job.get,
@@ -389,5 +392,15 @@ export const make = Effect.gen(function* () {
       },
     );
 
-  return { storage, parts, readStream };
+  return {
+    storage,
+    parts,
+    readStream,
+    // Under the lock, as every access outside a transaction: never inside one, nor in the gap
+    // after one rolled back.
+    slotsKey: {
+      get: lock.withPermit(slotsKey.get),
+      put: (key: string) => lock.withPermit(slotsKey.put(key)),
+    },
+  };
 });

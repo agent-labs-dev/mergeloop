@@ -3,6 +3,7 @@
 // branch changes land as it starts; its result comes back `delay` later, through the driver.
 import type { Job } from "@mergeloop/core";
 import {
+  type BillingUnavailable,
   type JobResult,
   NotPorted,
   SandboxError,
@@ -82,13 +83,21 @@ export class Scripted {
 
   start(
     job: SandboxJob,
-  ): Effect.Effect<JobResult | undefined, SandboxError | SandboxNotYet | NotPorted> {
+    counted: Effect.Effect<void, BillingUnavailable> = Effect.void,
+  ): Effect.Effect<
+    JobResult | undefined,
+    SandboxError | SandboxNotYet | NotPorted | BillingUnavailable
+  > {
     const self = this;
     return Effect.gen(function* () {
       if (self.refuse === "notPorted") {
         self.gh.log.push(["sandbox.start", job.number, job.id]);
         return yield* new NotPorted({ feature: "sandbox", where: "a job's start" });
       }
+      // As the adapter: counted as a run is first asked of the runner, never for a re-check
+      // that is only its commit (one PR's, or a stack's top layer's).
+      const commitOnly = job.task === "recheck" && job.layer === job.layers.length - 1;
+      if (!commitOnly && !self.started.includes(job.id)) yield* counted;
       if (self.refuse === "transient") {
         self.gh.log.push(["sandbox.start", job.number, job.id]);
         return yield* new SandboxError({ reason: "the sandbox is at capacity" });

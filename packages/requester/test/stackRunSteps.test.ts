@@ -35,7 +35,7 @@ describe("a step of the run, alone", () => {
   it.effect("two steps of one run made at once run one after the other", () =>
     Effect.gen(function* () {
       const w = world();
-      yield* w.run.begin(stack());
+      yield* w.run.begin(stack(), Effect.void);
       const d = w.runner.delivery(rid(1), out(C1), null, null);
       // Two copies at once: the second waits, then finds the layer taken and changes nothing.
       const both = yield* Effect.all([w.take(d), w.take(d)], { concurrency: 2 });
@@ -48,7 +48,7 @@ describe("a step of the run, alone", () => {
   it.effect("a delivery not awaited is dropped with its spend kept, and GitHub is not read", () =>
     Effect.gen(function* () {
       const w = world();
-      yield* w.run.begin(stack());
+      yield* w.run.begin(stack(), Effect.void);
       const d = w.runner.delivery(rid(1), out(C1), null, METERED);
       yield* w.take(d);
       const reads = w.reads.length;
@@ -72,7 +72,7 @@ describe("a step of the run, alone", () => {
     () =>
       Effect.gen(function* () {
         const w = world({ unreadable: true });
-        yield* w.run.begin(stack());
+        yield* w.run.begin(stack(), Effect.void);
         expect(yield* w.deliver(1, out(C1))).toBe("left");
         expect(w.records.get(ID)?.inFlight?.layer).toBe(1);
       }),
@@ -95,7 +95,7 @@ describe("a step of the run, alone", () => {
   it.effect("a fix's delivery to a rebase's run is not the layer it waits on: dropped", () =>
     Effect.gen(function* () {
       const w = world();
-      yield* w.run.begin(stack());
+      yield* w.run.begin(stack(), Effect.void);
       const d = w.runner.delivery(rid(1), out(C1), null, null);
       const asFix = { ...d, request: { ...d.request, task: "fix" } } as typeof d;
       w.runner.told.set(`${w.runner.find(rid(1)).key}#1`, asFix);
@@ -112,10 +112,10 @@ describe("a run's record outlives the run", () => {
       Effect.gen(function* () {
         const w = world();
         w.jobs.set(ID, { spec: stack(), open: false });
-        yield* w.run.begin(stack());
+        yield* w.run.begin(stack(), Effect.void);
         expect([w.records.get(ID), w.starts()]).toEqual([undefined, []]);
         w.jobs.set(ID, { spec: stack(), open: true });
-        yield* w.run.begin(stack());
+        yield* w.run.begin(stack(), Effect.void);
         for (const [pr, c] of [
           [1, C1],
           [2, C2],
@@ -123,7 +123,7 @@ describe("a run's record outlives the run", () => {
         ] as const)
           yield* w.deliver(pr, out(c));
         const starts = w.starts().length;
-        yield* w.run.begin(stack());
+        yield* w.run.begin(stack(), Effect.void);
         expect([w.ended.length, w.starts().length, w.records.get(ID)?.phase]).toEqual([
           1,
           starts,
@@ -135,7 +135,7 @@ describe("a run's record outlives the run", () => {
   it.effect("an ending whose telling fails is told again by the run's next step", () =>
     Effect.gen(function* () {
       const w = world();
-      yield* w.run.begin(stack());
+      yield* w.run.begin(stack(), Effect.void);
       yield* w.deliver(1, out(C1));
       yield* w.deliver(2, out(C2));
       // The queue's store fails the telling: the branches moved, the queue not told.
@@ -159,7 +159,7 @@ describe("a run's record outlives the run", () => {
   it.effect("an ending told, its step dying before it is written, is told no more", () =>
     Effect.gen(function* () {
       const w = world();
-      yield* w.run.begin(stack());
+      yield* w.run.begin(stack(), Effect.void);
       yield* w.deliver(1, out(C1));
       yield* w.deliver(2, out(C2));
       w.killWhen((what) => what === `ended ${ID}`);
@@ -177,7 +177,7 @@ describe("a run's record outlives the run", () => {
   it.effect("a layer that fails ends the run with its delivery, every ref deleted", () =>
     Effect.gen(function* () {
       const w = world();
-      yield* w.run.begin(stack());
+      yield* w.run.begin(stack(), Effect.void);
       yield* w.deliver(1, out(C1));
       yield* w.deliver(2, failure("Unfinished", "the agent ran out of turns"));
       const [[, o]] = w.ended as [[string, StackOutcome]];
@@ -197,7 +197,7 @@ describe("a layer is stopped, or the run still owes its stop", () => {
     () =>
       Effect.gen(function* () {
         const w = world();
-        yield* w.run.begin(stack());
+        yield* w.run.begin(stack(), Effect.void);
         yield* w.deliver(1, out(C1));
         const status = w.runner.port.status;
         Object.assign(w.front, { status: () => Effect.fail("the runner is down") });
@@ -222,10 +222,10 @@ describe("a layer is stopped, or the run still owes its stop", () => {
     () =>
       Effect.gen(function* () {
         const w = world();
-        yield* w.run.begin(stack());
+        yield* w.run.begin(stack(), Effect.void);
         Object.assign(w.runner.find(rid(1)), { digest: "f".repeat(64) });
         w.records.delete(ID);
-        yield* w.run.begin(stack());
+        yield* w.run.begin(stack(), Effect.void);
         // Its stop not yet confirmed: the ending waits.
         expect([w.ended, w.records.get(ID)?.stop?.layer]).toEqual([[], 1]);
         w.runner.delivery(rid(1), failure("Cancelled"));
@@ -241,7 +241,7 @@ describe("a layer is stopped, or the run still owes its stop", () => {
     () =>
       Effect.gen(function* () {
         const w = world();
-        yield* w.run.begin(stack());
+        yield* w.run.begin(stack(), Effect.void);
         yield* w.deliver(1, out(C1));
         w.jobs.set(ID, { spec: stack(), open: false });
         expect(yield* w.deliver(2, out(C2))).toBe("acked");
@@ -256,7 +256,7 @@ describe("a layer is stopped, or the run still owes its stop", () => {
   it.effect("a delete GitHub refuses stays owed, listed, and is done when it can be", () =>
     Effect.gen(function* () {
       const w = world();
-      yield* w.run.begin(stack());
+      yield* w.run.begin(stack(), Effect.void);
       yield* w.deliver(1, out(C1));
       w.refusing.set(ref(1), 100);
       yield* w.run.cancel(ID);
@@ -273,7 +273,7 @@ describe("a layer is stopped, or the run still owes its stop", () => {
       const w = world();
       w.refs.set("refs/heads/mergeloop/restack-1", sha("f"));
       w.refs.set(restackRef("R/main/1/2/0", 1), sha("f"));
-      yield* w.run.begin(stack());
+      yield* w.run.begin(stack(), Effect.void);
       yield* w.deliver(1, out(C1));
       yield* w.run.cancel(ID);
       expect([
@@ -287,7 +287,7 @@ describe("a layer is stopped, or the run still owes its stop", () => {
     Effect.gen(function* () {
       const w = world();
       w.outside(1);
-      const exit = yield* Effect.exit(w.run.begin(stack()));
+      const exit = yield* Effect.exit(w.run.begin(stack(), Effect.void));
       expect(Exit.isFailure(exit) && String(exit.cause).includes("moved under its lock")).toBe(
         true,
       );
@@ -297,7 +297,7 @@ describe("a layer is stopped, or the run still owes its stop", () => {
   it.effect("a delete GitHub refuses does not keep the ending from being told", () =>
     Effect.gen(function* () {
       const w = world();
-      yield* w.run.begin(stack());
+      yield* w.run.begin(stack(), Effect.void);
       yield* w.deliver(1, out(C1));
       yield* w.deliver(2, out(C2));
       w.refusing.set(ref(2), 100);
@@ -317,7 +317,7 @@ describe("a layer is stopped, or the run still owes its stop", () => {
     () =>
       Effect.gen(function* () {
         const w = world();
-        yield* w.run.begin(stack());
+        yield* w.run.begin(stack(), Effect.void);
         yield* w.deliver(1, out(C1));
         w.jobs.delete(ID);
         expect(yield* w.deliver(2, out(C2))).toBe("acked");
@@ -330,7 +330,7 @@ describe("a layer is stopped, or the run still owes its stop", () => {
     () =>
       Effect.gen(function* () {
         const w = world();
-        yield* w.run.begin(stack());
+        yield* w.run.begin(stack(), Effect.void);
         const d = w.runner.delivery(rid(1), out(C1), null, null);
         // The step that takes layer 1 dies once ref 1 is made, before layer 2 is asked.
         w.killAt(w.actions() + 1);
@@ -351,7 +351,7 @@ describe("a layer is stopped, or the run still owes its stop", () => {
         const job = { ...stack(), settings: settings({ provider: "openai", model: "gpt-x" }) };
         w.jobs.set(ID, { spec: job, open: true });
         w.onPlan(true);
-        yield* w.run.begin(job);
+        yield* w.run.begin(job, Effect.void);
         w.onPlan(false);
         // As if its step died between writing the asking and the runner taking it: the runner
         // holds nothing under the name, and the sweep asks again.
@@ -369,7 +369,7 @@ describe("a layer is stopped, or the run still owes its stop", () => {
   it.effect("a delivery of another repository's or installation's layer is not the run's", () =>
     Effect.gen(function* () {
       const w = world();
-      yield* w.run.begin(stack());
+      yield* w.run.begin(stack(), Effect.void);
       const d = w.runner.delivery(rid(1), out(C1), null, null);
       for (const who of [{ installationId: 8 }, { repoId: 71 }])
         expect(yield* w.run.delivered({ ...d, who: { ...d.who, ...who } })).toBe("leave");

@@ -279,11 +279,11 @@ export class Run {
     const sandbox = Layer.succeed(
       Sandbox,
       Sandbox.of({
-        start: (job) =>
+        start: (job, counted) =>
           this.intercept(
             "sandbox.start",
             ["sandbox", job.number, job.id],
-            through === undefined ? this.rebase.start(job) : through.start(job),
+            through === undefined ? this.rebase.start(job, counted) : through.start(job, counted),
           ),
         // Not a call a fault is placed at: a cancel is best effort, and changes nothing here.
         cancel: (id) => (through === undefined ? this.rebase.cancel(id) : through.cancel(id)),

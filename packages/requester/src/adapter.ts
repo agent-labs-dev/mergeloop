@@ -23,6 +23,7 @@
 import { type Provider as Providers, RepoConfig, type RepoName } from "@mergeloop/core";
 import type { GitData, GitHub } from "@mergeloop/github";
 import {
+  BillingUnavailable,
   type JobResult,
   NotPorted,
   type Sandbox,
@@ -34,7 +35,7 @@ import { Front } from "@mergeloop/sandbox";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-import { ask, mayMergeOf, notYet } from "./ask.ts";
+import { ask, type Counted, mayMergeOf, notYet } from "./ask.ts";
 import { dropped } from "./consumer.ts";
 import {
   ACCEPTING,
@@ -132,8 +133,10 @@ const transient = (what: string) => (e: unknown) =>
 /** `e` as the queue takes it: the adapter's own answers as they are, anything else transient. */
 const kept =
   (what: string) =>
-  (e: unknown): SandboxError | SandboxNotYet =>
-    e instanceof SandboxError || e instanceof SandboxNotYet ? e : transient(what)(e);
+  (e: unknown): SandboxError | SandboxNotYet | BillingUnavailable =>
+    e instanceof SandboxError || e instanceof SandboxNotYet || e instanceof BillingUnavailable
+      ? e
+      : transient(what)(e);
 
 const event = (e: Extract<JobResult, { kind: "event" }>["event"]): JobResult => ({
   kind: "event",
@@ -197,10 +200,11 @@ export const make = (deps: Deps) => {
   const planOf = (job: SandboxJob, task: "rebase" | "fix") =>
     deps.onPlan(RepoConfig.agentModel(decodeSettings(job.settings).agent, task)[0]);
 
-  const rebase = (job: SandboxJob, variant: Variant) =>
+  const rebase = (job: SandboxJob, variant: Variant, counted: Counted) =>
     Effect.gen(function* () {
       const onto = yield* deps.github.branchSha(repo, job.trunk);
       const plan = yield* planOf(job, "rebase");
+      yield* counted;
       yield* ask(
         runner,
         rebaseRequest(place, job, variant, yield* mayMergeOf(deps.github, repo, job), onto, plan),
@@ -222,7 +226,11 @@ export const make = (deps: Deps) => {
 
   const start = (
     job: SandboxJob,
-  ): Effect.Effect<JobResult | undefined, SandboxError | SandboxNotYet | NotPorted> =>
+    counted: Counted,
+  ): Effect.Effect<
+    JobResult | undefined,
+    SandboxError | SandboxNotYet | NotPorted | BillingUnavailable
+  > =>
     Effect.gen(function* () {
       if (job.stacked) {
         if (job.layers.length === 0)
@@ -230,7 +238,7 @@ export const make = (deps: Deps) => {
         // The queue ejects a stack with a fork's PR before it asks.
         if (job.layers.some((l) => l.isCrossRepository))
           return yield* new NotPorted({ feature: "sandbox", where: "a stack with a fork's PR" });
-        yield* stack.begin(job).pipe(Effect.mapError(kept("the stack's start")));
+        yield* stack.begin(job, counted).pipe(Effect.mapError(kept("the stack's start")));
         return undefined;
       }
       if (job.layers.length !== 1)
@@ -243,7 +251,7 @@ export const make = (deps: Deps) => {
       if (yield* held(job.id).pipe(Effect.mapError(kept("the runner could not be asked"))))
         return undefined;
       if (job.task === "rebase")
-        return yield* rebase(job, FIRST).pipe(Effect.mapError(kept("the rebase's start")));
+        return yield* rebase(job, FIRST, counted).pipe(Effect.mapError(kept("the rebase's start")));
       // As the Rust's `fix_and_publish`: the head first, then the trunk, then the key.
       if (
         (yield* deps.github
@@ -260,7 +268,7 @@ export const make = (deps: Deps) => {
         .pipe(Effect.catchTag("GitHubNotFound", () => Effect.succeed(true)))
         .pipe(Effect.mapError(transient("the fix's start")));
       if (behind)
-        return yield* rebase(job, { beforeFix: true, merge: false }).pipe(
+        return yield* rebase(job, { beforeFix: true, merge: false }, counted).pipe(
           Effect.mapError(kept("the fix's start")),
         );
       const settings = decodeSettings(job.settings);
@@ -272,6 +280,7 @@ export const make = (deps: Deps) => {
           reason: noKey(provider, settingsUrlOf(place, job, pr.isCrossRepository)),
         });
       const plan = yield* planOf(job, "fix").pipe(Effect.mapError(transient("the key")));
+      yield* counted;
       yield* ask(runner, fixRequest(place, job, plan)).pipe(
         Effect.mapError(kept("the fix's start")),
       );

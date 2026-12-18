@@ -9,7 +9,7 @@ import {
   GitHubRateLimited,
 } from "@mergeloop/github";
 import type { JobEvent } from "@mergeloop/protocol";
-import type { JobResult, SandboxJob } from "@mergeloop/queue";
+import { BillingUnavailable, type JobResult, type SandboxJob } from "@mergeloop/queue";
 import { Job, Runner } from "@mergeloop/sandbox";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -96,6 +96,8 @@ const world = (
     place?: Place;
     /** The tag of the front the adapter is built over: the queue's unless a test says. */
     tag?: string;
+    /** The plan's store is down: a job's fair-use count fails. */
+    countFails?: boolean;
   } = {},
 ) => {
   const log: Array<string> = [];
@@ -226,7 +228,17 @@ const world = (
     },
   };
   const adapter = make(deps);
+  /** Each fair-use count of a job: its id, and how many runner calls came before it. */
+  const counted: Array<[string, number]> = [];
+  const count = (job: SandboxJob) =>
+    Effect.suspend(() =>
+      o.countFails === true
+        ? Effect.fail(new BillingUnavailable({ reason: "the plan's store is down" }))
+        : Effect.sync(() => void counted.push([job.id, runner.calls.length])),
+    );
   return {
+    counted,
+    count,
     runner,
     adapter,
     jobs,
@@ -240,7 +252,7 @@ const world = (
       Effect.runPromise(
         Effect.andThen(
           Effect.sync(() => jobs.set(job.id, { spec: job, open: true })),
-          adapter.sandbox.start(job),
+          adapter.sandbox.start(job, count(job)),
         ),
       ),
     /** Another's commit, of a tree of its own, on the branch. */
@@ -289,7 +301,7 @@ describe("a job's start", () => {
     const w = world();
     const job = rebaseJob();
     expect(await w.open(job)).toBeUndefined();
-    expect(await run(w.adapter.sandbox.start(job))).toBeUndefined();
+    expect(await run(w.adapter.sandbox.start(job, Effect.void))).toBeUndefined();
     expect(w.runner.calls).toEqual([`start ${RID}`]);
     expect(w.runner.request(RID)).toMatchObject({
       task: "rebase",
@@ -325,12 +337,12 @@ describe("a job's start", () => {
     for (const state of ["Accepting", "Leased"] as const) {
       w.runner.find(RID).state = state;
       // Its status says so, as after an eviction lost the start's answer: never a second start.
-      expect(await notYetOf(run(w.adapter.sandbox.start(rebaseJob())))).toBe(
+      expect(await notYetOf(run(w.adapter.sandbox.start(rebaseJob(), Effect.void)))).toBe(
         "the sandbox is still taking the job",
       );
     }
     w.runner.goesThrough(RID);
-    expect(await run(w.adapter.sandbox.start(rebaseJob()))).toBeUndefined();
+    expect(await run(w.adapter.sandbox.start(rebaseJob(), Effect.void))).toBeUndefined();
     expect(w.runner.calls).toEqual([`start ${RID}`]);
     expect(w.runner.began).toBe(1);
   });
@@ -341,7 +353,7 @@ describe("a job's start", () => {
     await notYetOf(w.open(rebaseJob()));
     w.runner.rollsBack(RID);
     w.runner.startsIn = "Running:working";
-    expect(await run(w.adapter.sandbox.start(rebaseJob()))).toBeUndefined();
+    expect(await run(w.adapter.sandbox.start(rebaseJob(), Effect.void))).toBeUndefined();
     expect(w.runner.calls).toEqual([`start ${RID}`, `start ${RID}`]);
     // One job at a time: the first never was, the second runs.
     expect(w.runner.began).toBe(2);
@@ -422,7 +434,7 @@ describe("a job's start", () => {
   it("whose read of the plan fails is asked again, as a failed read of the key is", async () => {
     for (const job of [rebaseJob(), fixJob()]) {
       const w = world({ planFails: true, behind: [ON_TRUNK] });
-      const exit = await exitOf(w.adapter.sandbox.start(job));
+      const exit = await exitOf(w.adapter.sandbox.start(job, Effect.void));
       expect(Exit.isFailure(exit) && JSON.stringify(exit.cause)).toContain("SandboxError");
       expect(w.runner.calls).toEqual([]);
     }
@@ -451,7 +463,7 @@ describe("a job's start", () => {
   it("of a re-check replayed after its move finds its own commit: no second commit, never head moved", async () => {
     const w = world();
     await w.open(recheckJob());
-    expect(await run(w.adapter.sandbox.start(recheckJob()))).toEqual({
+    expect(await run(w.adapter.sandbox.start(recheckJob(), Effect.void))).toEqual({
       kind: "event",
       event: { kind: "Fixed", head: RECHECK_COMMIT },
     });
@@ -519,7 +531,7 @@ describe("a job's start", () => {
   it("of a re-check whose move meets the rate limit, or its budget spent, fails the start for now", async () => {
     for (const limited of ["rate", "budget"] as const) {
       const w = world({ moveLimited: limited });
-      const exit = await exitOf(w.adapter.sandbox.start(recheckJob()));
+      const exit = await exitOf(w.adapter.sandbox.start(recheckJob(), Effect.void));
       expect(Exit.isFailure(exit) && JSON.stringify(exit.cause)).toContain("SandboxError");
       expect([w.finished, w.log.filter((l) => l.startsWith("move"))]).toEqual([[], []]);
     }
@@ -554,7 +566,7 @@ describe("a job's start", () => {
       rebaseJob({ fork: true }),
       fixJob({ fork: true }),
     ]) {
-      const exit = await exitOf(w.adapter.sandbox.start(job));
+      const exit = await exitOf(w.adapter.sandbox.start(job, Effect.void));
       expect(Exit.isFailure(exit) && JSON.stringify(exit.cause)).toContain("NotPorted");
     }
     // A fork's job asks nothing of its credential.
@@ -564,7 +576,7 @@ describe("a job's start", () => {
   it("the runner refuses for now: the queue starts it again", async () => {
     const w = world();
     w.runner.refusing = "AtCapacity";
-    const exit = await exitOf(w.adapter.sandbox.start(rebaseJob()));
+    const exit = await exitOf(w.adapter.sandbox.start(rebaseJob(), Effect.void));
     expect(Exit.isFailure(exit) && JSON.stringify(exit.cause)).toContain("SandboxError");
   });
 
@@ -576,6 +588,62 @@ describe("a job's start", () => {
     expect(Runner.JOB_CEILING_MS).toBeGreaterThanOrEqual(
       Runner.BOOT_MS + Runner.RUN_MS + Runner.PUBLISH_MS + Runner.MOVE_MS,
     );
+  });
+});
+
+describe("a job's fair-use count", () => {
+  it("is taken just before the runner is asked for a rebase, a fix or a rebase before a fix, once however often it is started", async () => {
+    for (const [job, behind, asked] of [
+      [rebaseJob(), [ON_TRUNK], RID],
+      [fixJob(), [ON_TRUNK], RID],
+      [fixJob({ prHead: "e".repeat(40) }), [`${BASE}..${HEAD}`, ON_TRUNK], BEFORE_FIX],
+    ] as const) {
+      const w = world({ behind });
+      expect(await w.open(job)).toBeUndefined();
+      expect(w.counted).toEqual([[job.id, 0]]);
+      expect(w.runner.calls).toEqual([`start ${asked}`]);
+      // A replayed start attaches to the run asked: no second count.
+      await w.open(job);
+      expect(w.counted).toHaveLength(1);
+    }
+  });
+
+  it("is never taken for a re-check, a fix with no key or a fix whose head moved: the runner is asked for no run", async () => {
+    const recheck = world();
+    await recheck.open(recheckJob());
+    const noKey = world({ keyed: false, behind: [] });
+    await noKey.open(fixJob());
+    const moved = world({ behind: [] });
+    moved.setBranch("f".repeat(40));
+    expect(await moved.open(fixJob())).toEqual({ kind: "event", event: { kind: "HeadMoved" } });
+    for (const w of [recheck, noKey, moved]) {
+      expect(w.counted).toEqual([]);
+      expect(w.runner.calls).toEqual([]);
+    }
+  });
+
+  it("is never taken for a start that is not ported", async () => {
+    const w = world();
+    const job = rebaseJob();
+    const fork = { ...job, layers: job.layers.map((l) => ({ ...l, isCrossRepository: true })) };
+    const exit = await exitOf(w.adapter.sandbox.start(fork, w.count(fork)));
+    expect(Exit.isFailure(exit) && JSON.stringify(exit.cause)).toContain("NotPorted");
+    expect(w.counted).toEqual([]);
+  });
+
+  it("that fails asks the runner for nothing, and fails the start with the plan's own error", async () => {
+    for (const job of [rebaseJob(), fixJob()]) {
+      const w = world({ countFails: true, behind: [ON_TRUNK] });
+      const exit = await exitOf(w.adapter.sandbox.start(job, w.count(job)));
+      expect(Exit.isFailure(exit) && JSON.stringify(exit.cause)).toContain("BillingUnavailable");
+      expect(w.runner.calls).toEqual([]);
+    }
+    // A re-check asks the plan nothing: its commit is pushed with the plan's store down.
+    const w = world({ countFails: true });
+    expect(await w.open(recheckJob())).toEqual({
+      kind: "event",
+      event: { kind: "Fixed", head: RECHECK_COMMIT },
+    });
   });
 });
 
@@ -720,7 +788,7 @@ describe("a delivered attempt", () => {
 
   it("of a job whose row the queue has pruned keeps what it told and spent, then is acked", async () => {
     const w = world();
-    await run(w.adapter.sandbox.start(rebaseJob()));
+    await run(w.adapter.sandbox.start(rebaseJob(), Effect.void));
     const events = [{ kind: "agent-step", message: "rebased" }];
     const d = w.runner.delivery(RID, output(), { outcome: { type: "done" }, events }, METERED);
     expect(await run(take(w, d))).toBe("acked");

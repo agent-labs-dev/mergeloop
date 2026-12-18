@@ -148,11 +148,12 @@ export class Billing extends Context.Service<
     ) => Effect.Effect<void, BillingUnavailable>;
     /**
      * A sandbox job is starting, by its id (`<repo node id>/<trunk>/<pr>/<run>/<n>`, fixed as its
-     * run starts: one job in the whole deployment). Told as the sandbox is asked to take it, after
-     * the step checked its PR again, as the Rust's `counted` counts a job just before it runs: a job
-     * the queue ends before then is never told. Told again with the same id when a replay or a
-     * failure repeats the step, never for another job. `BillingUnavailable` fails the job, as the
-     * Rust's `counted` does.
+     * run starts: one job in the whole deployment). Told by the sandbox just before it asks the
+     * runner for the job's run (`Sandbox.start`'s `counted`), as the Rust's `counted` counts a job
+     * just before its executor runs it: a job the queue ends before then, or one the sandbox
+     * answers without a run (a re-check's commit alone, a fix with no key, a head that moved), is
+     * never told. Told again with the same id when a replay or a failure repeats the start, never
+     * for another job. `BillingUnavailable` fails the job, as the Rust's `counted` does.
      */
     readonly jobStarted: (
       isPrivate: boolean,

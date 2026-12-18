@@ -36,7 +36,7 @@ import { Front } from "@mergeloop/sandbox";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-import { ask, mayMergeOf, RequestRefused } from "./ask.ts";
+import { ask, type Counted, mayMergeOf, RequestRefused } from "./ask.ts";
 import { dropped } from "./consumer.ts";
 import { type Delivered, ownedBy, type RunnerPort, type Taken, type Who } from "./contract.ts";
 import type { JobLock } from "./jobLock.ts";
@@ -429,7 +429,7 @@ export const make = (deps: StackDeps) => {
     });
 
   /** Begins the run of stack job `job` while the queue has the job open, else cancels it. */
-  const begin = (job: SandboxJob): Effect.Effect<void, unknown> =>
+  const begin = (job: SandboxJob, counted: Counted): Effect.Effect<void, unknown> =>
     deps.lock.exclusively(
       job.id,
       Effect.gen(function* () {
@@ -455,6 +455,13 @@ export const make = (deps: StackDeps) => {
                   yield* mayMergeOf(github, repo, job),
                   decided.task,
                 );
+          // Counted as the run begins, where it asks the runner for a run: never for a result
+          // decided at once, nor for a top layer's re-check, which is only its commit.
+          const commitOnly =
+            "task" in decided &&
+            decided.task.kind === "recheck" &&
+            decided.task.index === job.layers.length - 1;
+          if ("task" in decided && !commitOnly) yield* counted;
           yield* write(job.id, { ...fresh, version: 0 }, fresh);
         }
         yield* settle(job.id, job);

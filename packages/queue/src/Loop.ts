@@ -223,7 +223,7 @@ import {
 import {
   type Analytics,
   Billing,
-  type BillingUnavailable,
+  BillingUnavailable,
   Builders,
   Flakes,
   NotPorted,
@@ -3137,11 +3137,15 @@ export const laneStep = (
         // again first: a PR that left meanwhile gets no job.
         const screened = yield* screen(c);
         if (Result.isFailure(screened)) return screened.failure;
-        // Counted as the sandbox is asked to take it, as the Rust's `counted` counts a job just
-        // before its executor runs it: a job the queue ends before this is never counted. A step
-        // that repeats tells it again by the same id.
-        yield* counting((yield* Billing).jobStarted(isPrivate, w.id));
-        const answered = yield* (yield* Sandbox).start(record.spec as SandboxJob);
+        // Counted by the sandbox just before it asks the runner for a run, as the Rust's
+        // `counted` counts a job just before its executor runs it: a job answered without a run
+        // is never counted. A step that repeats tells it again by the same id.
+        const answered = yield* counting(
+          (yield* Sandbox).start(
+            record.spec as SandboxJob,
+            (yield* Billing).jobStarted(isPrivate, w.id),
+          ),
+        );
         p.jobStarted(w.id);
         // Answered at its start: its result, read by the next step, as any job's.
         if (answered !== undefined) {
@@ -3511,11 +3515,11 @@ const afterFix = (
  * A job's count told to billing: the plan unread fails the job, as the Rust's `counted` fails it,
  * on the PR's clock of failures (`JOB_ERRORS_FOR`).
  */
-const counting = (told: Effect.Effect<void, BillingUnavailable>) =>
-  Effect.mapError(
-    told,
-    (e) =>
-      new JobFailed({ reason: `the plan could not be read: ${e.reason}`, agentUnavailable: null }),
+const counting = <A, E, R>(told: Effect.Effect<A, E | BillingUnavailable, R>) =>
+  Effect.mapError(told, (e) =>
+    e instanceof BillingUnavailable
+      ? new JobFailed({ reason: `the plan could not be read: ${e.reason}`, agentUnavailable: null })
+      : (e as Exclude<E, BillingUnavailable>),
   );
 
 /** Records a sandbox job under an id fixed now, committed with the step; the next step starts it. */

@@ -84,7 +84,7 @@ const PATHS: ReadonlyArray<Path> = [
     world: () => Effect.sync(() => world({ merges: [C1] })),
     run: (w) =>
       Effect.gen(function* () {
-        yield* replayed(() => w.run.begin(stack()));
+        yield* replayed(() => w.run.begin(stack(), Effect.void));
         yield* told(w, 1, failure("DeadlineExceeded", "the job ran out of time"));
         yield* told(w, 1, out(C1), requesterIdOf(ID, { beforeFix: false, merge: true }, 1));
         yield* told(w, 2, out(C2));
@@ -98,7 +98,7 @@ const PATHS: ReadonlyArray<Path> = [
     world: () => Effect.sync(() => world()),
     run: (w) =>
       Effect.gen(function* () {
-        yield* replayed(() => w.run.begin(stack()));
+        yield* replayed(() => w.run.begin(stack(), Effect.void));
         yield* told(w, 1, out(C1));
         yield* told(w, 2, out(C2));
         yield* told(w, 3, out(C3));
@@ -111,7 +111,7 @@ const PATHS: ReadonlyArray<Path> = [
     world: () => Effect.sync(() => world({ upToDate: [`${TRUNK_SHA}..${H1}`] })),
     run: (w) =>
       Effect.gen(function* () {
-        yield* replayed(() => w.run.begin(stack()));
+        yield* replayed(() => w.run.begin(stack(), Effect.void));
         yield* told(w, 2, out(C2));
         yield* told(w, 3, out(C3));
       }),
@@ -123,7 +123,7 @@ const PATHS: ReadonlyArray<Path> = [
     world: () => Effect.sync(() => world()),
     run: (w) =>
       Effect.gen(function* () {
-        yield* replayed(() => w.run.begin(stack()));
+        yield* replayed(() => w.run.begin(stack(), Effect.void));
         yield* told(w, 1, out(C1));
         yield* told(w, 2, failure("Unfinished", "out of turns"));
       }),
@@ -136,14 +136,14 @@ const PATHS: ReadonlyArray<Path> = [
       Effect.gen(function* () {
         const w = world();
         // An earlier asking's request under layer 1's name, still running.
-        yield* w.run.begin(stack());
+        yield* w.run.begin(stack(), Effect.void);
         w.records.delete(ID);
         Object.assign(w.runner.find(rid(1)), { digest: "f".repeat(64) });
         return w;
       }),
     run: (w) =>
       Effect.gen(function* () {
-        yield* replayed(() => w.run.begin(stack()));
+        yield* replayed(() => w.run.begin(stack(), Effect.void));
         // The runner stops that job, and tells it: the sweep confirms, then tells the ending.
         if (w.runner.find(rid(1)).state === "Stopping")
           w.runner.delivery(rid(1), failure("Cancelled"));
@@ -160,7 +160,7 @@ const PATHS: ReadonlyArray<Path> = [
     world: () => Effect.sync(() => world()),
     run: (w) =>
       Effect.gen(function* () {
-        yield* replayed(() => w.run.begin(stack()));
+        yield* replayed(() => w.run.begin(stack(), Effect.void));
         yield* told(w, 1, out(C1));
         yield* w.run.cancel(ID);
         yield* replayed(() => w.run.sweep(ID));

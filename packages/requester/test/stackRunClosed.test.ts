@@ -23,7 +23,7 @@ describe("a step for a job the queue has closed becomes the cancel", () => {
   it.effect("a sweep: its ref deleted and its layer stopped, never left running", () =>
     Effect.gen(function* () {
       const w = world();
-      yield* w.run.begin(stack());
+      yield* w.run.begin(stack(), Effect.void);
       yield* w.deliver(1, out(C1));
       close(w);
       yield* w.run.sweep(ID);
@@ -41,7 +41,7 @@ describe("a step for a job the queue has closed becomes the cancel", () => {
   it.effect("a sweep after a step died before making its ref: no ref made for the closed job", () =>
     Effect.gen(function* () {
       const w = world();
-      yield* w.run.begin(stack());
+      yield* w.run.begin(stack(), Effect.void);
       // Layer 1's step dies once its taking is written, before ref 1 is made.
       w.killWhen((what) => what === "write v4");
       expect(Exit.isFailure(yield* Effect.exit(w.deliver(1, out(C1))))).toBe(true);
@@ -55,7 +55,7 @@ describe("a step for a job the queue has closed becomes the cancel", () => {
   it.effect("a sweep of an ending told once: not told again for the closed job", () =>
     Effect.gen(function* () {
       const w = world();
-      yield* w.run.begin(stack());
+      yield* w.run.begin(stack(), Effect.void);
       yield* w.deliver(1, out(C1));
       yield* w.deliver(2, out(C2));
       w.killWhen((what) => what === `ended ${ID}`);
@@ -69,12 +69,12 @@ describe("a step for a job the queue has closed becomes the cancel", () => {
   it.effect("a replayed start: no next layer started for the closed job", () =>
     Effect.gen(function* () {
       const w = world();
-      yield* w.run.begin(stack());
+      yield* w.run.begin(stack(), Effect.void);
       // Layer 1's step dies once ref 1 is made, before layer 2 is asked.
       w.killWhen((what) => what === `create ${ref(1)}`);
       expect(Exit.isFailure(yield* Effect.exit(w.deliver(1, out(C1))))).toBe(true);
       close(w);
-      yield* w.run.begin(stack());
+      yield* w.run.begin(stack(), Effect.void);
       expect(w.starts()).toEqual([`start ${rid(1)}`]);
       expect([w.records.get(ID)?.phase, w.restacks()]).toEqual(["cancelled", []]);
     }),
@@ -83,7 +83,7 @@ describe("a step for a job the queue has closed becomes the cancel", () => {
   it.effect("a delivery that waited on the lock while the job closed: it reads the job anew", () =>
     Effect.gen(function* () {
       const w = world();
-      yield* w.run.begin(stack());
+      yield* w.run.begin(stack(), Effect.void);
       const go = yield* Deferred.make<void>();
       const holding = yield* Effect.forkChild(w.exclusively(ID, Deferred.await(go)));
       const d = w.runner.delivery(rid(1), out(C1), null, METERED);
@@ -107,7 +107,7 @@ describe("a step for a job the queue has closed becomes the cancel", () => {
     () =>
       Effect.gen(function* () {
         const w = world();
-        yield* w.run.begin(stack());
+        yield* w.run.begin(stack(), Effect.void);
         w.records.delete(ID);
         w.jobs.delete(ID);
         expect(yield* w.deliver(1, out(C1))).toBe("acked");
@@ -118,7 +118,7 @@ describe("a step for a job the queue has closed becomes the cancel", () => {
   it.effect("a delivery for an open job whose run has no record yet is left", () =>
     Effect.gen(function* () {
       const w = world();
-      yield* w.run.begin(stack());
+      yield* w.run.begin(stack(), Effect.void);
       w.records.delete(ID);
       expect(yield* w.deliver(1, out(C1))).toBe("left");
     }),
@@ -139,7 +139,7 @@ describe("every entry of the run takes its lock", () => {
     Effect.gen(function* () {
       const w = world();
       const { release } = yield* held(w);
-      const starting = yield* Effect.forkChild(w.run.begin(stack()));
+      const starting = yield* Effect.forkChild(w.run.begin(stack(), Effect.void));
       for (let i = 0; i < 20; i++) yield* Effect.yieldNow;
       expect([w.records.get(ID), w.starts()]).toEqual([undefined, []]);
       yield* release;
@@ -151,7 +151,7 @@ describe("every entry of the run takes its lock", () => {
   it.effect("a cancel waits for the step that holds it", () =>
     Effect.gen(function* () {
       const w = world();
-      yield* w.run.begin(stack());
+      yield* w.run.begin(stack(), Effect.void);
       const { release } = yield* held(w);
       const cancelling = yield* Effect.forkChild(w.run.cancel(ID));
       for (let i = 0; i < 20; i++) yield* Effect.yieldNow;
@@ -167,7 +167,7 @@ describe("a stop, and the refs a run could make", () => {
   it.effect("a layer the runner never ran is a stop confirmed, with nothing to cancel", () =>
     Effect.gen(function* () {
       const w = world();
-      yield* w.run.begin(stack());
+      yield* w.run.begin(stack(), Effect.void);
       w.forget(1);
       yield* w.run.cancel(ID);
       expect([
@@ -180,7 +180,7 @@ describe("a stop, and the refs a run could make", () => {
   it.effect("a delete GitHub refuses is asked once a step, and stays owed", () =>
     Effect.gen(function* () {
       const w = world();
-      yield* w.run.begin(stack());
+      yield* w.run.begin(stack(), Effect.void);
       yield* w.deliver(1, out(C1));
       w.refusing.set(ref(1), 100);
       yield* w.run.cancel(ID);

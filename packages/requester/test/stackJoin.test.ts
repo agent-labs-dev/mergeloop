@@ -27,8 +27,8 @@ describe("a stack's rebase, through the queue's adapter", () => {
   it.effect("starts its run, attaches a replayed start, and takes each layer's delivery", () =>
     Effect.gen(function* () {
       const w = world();
-      expect(yield* w.adapter.sandbox.start(stack())).toBeUndefined();
-      expect(yield* w.adapter.sandbox.start(stack())).toBeUndefined();
+      expect(yield* w.adapter.sandbox.start(stack(), Effect.void)).toBeUndefined();
+      expect(yield* w.adapter.sandbox.start(stack(), Effect.void)).toBeUndefined();
       expect(w.starts()).toEqual([`start ${rid(1)}`]);
       expect(yield* told(w, 1, out(C1))).toBe("acked");
       expect(yield* told(w, 2, out(C2))).toBe("acked");
@@ -82,7 +82,7 @@ describe("a stack's rebase, through the queue's adapter", () => {
       const w = world();
       const one = { ...stack(), layers: stack().layers.slice(0, 1) };
       w.jobs.set(ID, { spec: one, open: true });
-      yield* w.adapter.sandbox.start(one);
+      yield* w.adapter.sandbox.start(one, Effect.void);
       expect(w.starts()).toEqual([`start ${rid(1)}`]);
       expect(w.records.get(ID)?.layers).toEqual([1]);
     }),
@@ -92,7 +92,7 @@ describe("a stack's rebase, through the queue's adapter", () => {
     Effect.gen(function* () {
       const w = world();
       w.runner.startsIn = "Accepting";
-      const exit = yield* Effect.exit(w.adapter.sandbox.start(stack()));
+      const exit = yield* Effect.exit(w.adapter.sandbox.start(stack(), Effect.void));
       expect(Exit.isFailure(exit) && JSON.stringify(exit.cause)).toContain("SandboxNotYet");
     }),
   );
@@ -100,7 +100,7 @@ describe("a stack's rebase, through the queue's adapter", () => {
   it.effect("a one-PR delivery for a stack's job is dropped and acked, its spend kept", () =>
     Effect.gen(function* () {
       const w = world();
-      yield* w.adapter.sandbox.start(stack());
+      yield* w.adapter.sandbox.start(stack(), Effect.void);
       // The runner holds a one-PR request under the stack job's name, and delivers it.
       yield* w.front.start(
         rebaseRequest(PLACE, { ...rebaseJob(), id: ID }, FIRST, false, TRUNK_SHA, false),
@@ -118,7 +118,7 @@ describe("a stack's rebase, through the queue's adapter", () => {
   it.effect("a layer's delivery for a one-PR job is dropped and acked, its spend kept", () =>
     Effect.gen(function* () {
       const w = world();
-      yield* w.adapter.sandbox.start(stack());
+      yield* w.adapter.sandbox.start(stack(), Effect.void);
       w.jobs.set(ID, { spec: rebaseJob(), open: true });
       const d = w.runner.delivery(rid(1), out(C1), null, METERED);
       expect(yield* w.adapter.delivered(d)).toBe("ack");
@@ -129,7 +129,7 @@ describe("a stack's rebase, through the queue's adapter", () => {
   it.effect("a cancel stops the layer in flight, and every ref goes", () =>
     Effect.gen(function* () {
       const w = world();
-      yield* w.adapter.sandbox.start(stack());
+      yield* w.adapter.sandbox.start(stack(), Effect.void);
       yield* told(w, 1, out(C1));
       yield* w.adapter.sandbox.cancel(ID);
       expect(w.log).toContain(`cancel ${rid(2)}`);
@@ -142,7 +142,7 @@ describe("a stack's rebase, through the queue's adapter", () => {
   it.effect("the sweep, through the adapter, cancels the run of a job the queue closed", () =>
     Effect.gen(function* () {
       const w = world();
-      yield* w.adapter.sandbox.start(stack());
+      yield* w.adapter.sandbox.start(stack(), Effect.void);
       const j = w.jobs.get(ID);
       if (j !== undefined) w.jobs.set(ID, { ...j, open: false });
       yield* w.adapter.sweep(ID);
@@ -156,7 +156,7 @@ describe("a stack's rebase, through the queue's adapter", () => {
   it.effect("a cancel waits for the step of the job that holds its lock", () =>
     Effect.gen(function* () {
       const w = world();
-      yield* w.adapter.sandbox.start(stack());
+      yield* w.adapter.sandbox.start(stack(), Effect.void);
       const go = yield* Deferred.make<void>();
       const holding = yield* Effect.forkChild(w.exclusively(ID, Deferred.await(go)));
       yield* Effect.yieldNow;
@@ -173,7 +173,7 @@ describe("a stack's rebase, through the queue's adapter", () => {
   it.effect("a layer's delivery waits for the step of the job that holds its lock", () =>
     Effect.gen(function* () {
       const w = world();
-      yield* w.adapter.sandbox.start(stack());
+      yield* w.adapter.sandbox.start(stack(), Effect.void);
       const go = yield* Deferred.make<void>();
       const holding = yield* Effect.forkChild(w.exclusively(ID, Deferred.await(go)));
       yield* Effect.yieldNow;

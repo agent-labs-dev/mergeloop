@@ -2,7 +2,12 @@
 // is read, and whether a rebase may merge its base in.
 import type { RepoName } from "@mergeloop/core";
 import { Checks, type GitHub } from "@mergeloop/github";
-import { SandboxError, type SandboxJob, SandboxNotYet } from "@mergeloop/queue";
+import {
+  type BillingUnavailable,
+  SandboxError,
+  type SandboxJob,
+  SandboxNotYet,
+} from "@mergeloop/queue";
 import type { Front } from "@mergeloop/sandbox";
 import * as Effect from "effect/Effect";
 import type { RunnerPort } from "./contract.ts";
@@ -13,6 +18,9 @@ export const REFUSED = {
   GitHubUnavailable: "the sandbox could not read the PR from GitHub",
   Accepting: "the sandbox is still taking the job",
 } as const;
+
+/** The job's fair-use count, the queue's: run just before a run of the job is asked of the runner. */
+export type Counted = Effect.Effect<void, BillingUnavailable>;
 
 export const notYet = () => new SandboxNotYet({ reason: REFUSED.Accepting });
 

@@ -40,8 +40,10 @@ it.effect("retryingJobEndedOutboxOpIsNotDeletedByEjectionComment", () => {
     Effect.gen(function* () {
       yield* run.webhook();
       yield* run.quiet();
-      expect(started).toHaveLength(1);
-      expect(ended).toEqual([]); // was: toEqual(started); a job the sandbox refused still counts
+      // A deployment with no sandbox asks the runner for no run: nothing is counted, nothing
+      // taken back.
+      expect(started).toEqual([]);
+      expect(ended).toEqual([]);
     }),
     run.layer,
   );

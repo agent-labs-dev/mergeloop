@@ -102,13 +102,20 @@ export const names = (named: Named, id: string): boolean => {
 export const rowAttempt = (variant: Variant, attempt: number): number =>
   4 * (attempt - 1) + Number(variant.beforeFix) + 2 * Number(variant.merge) + 1;
 
+/** The largest sum of a layer's PR and its attempt's number the pairing below keeps exact. */
+export const LAYER_KEY_MAX = 2 ** 27 - 1;
+
 /**
  * The attempt a stack layer's run row is written under, in its stack's queue job: the layer's PR
  * and `rowAttempt`'s number paired one to one (Cantor's pairing), so no two layers' attempts share
- * a key, however many layers or attempts there are, and the layer is known from its name alone.
+ * a key, and the layer is known from its name alone. Exact, and a safe integer, while the PR and
+ * the attempt's number sum to at most `LAYER_KEY_MAX` (a PR number is far below it): past it,
+ * refused.
  */
 export const layerRowAttempt = (layer: number, variant: Variant, attempt: number): number => {
   const k = rowAttempt(variant, attempt) - 1;
+  if (layer + k > LAYER_KEY_MAX)
+    throw new Error(`a layer's key past its exact range: ${layer}, ${k}`);
   return ((layer + k) * (layer + k + 1)) / 2 + k + 1;
 };
 

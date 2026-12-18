@@ -19,8 +19,9 @@
 //   it: 429, the call not made. The limiter failing: 503, nothing done. A write that calls nothing
 //   shared is not counted (`WRITES`).
 // - `/api/v1` (`v1.ts` of `@mergeloop/handlers`): each caller from `v1`, keyed by who they are, after the caller's check.
-//   Past it: 429. The limiter failing: the call is served. It fails open: a read for another app
-//   costs this deployment's own budget alone, and a limiter's hiccup should not stop it.
+//   Past it: 429. The limiter failing: the call is served, this count fails open: a read for
+//   another app costs this deployment's own budget alone. The App's lookup of a repo's
+//   installation a call may need takes from `lookups` first, which fails closed: 503.
 //
 // A key is who the server knows the caller to be: a signed-in user by the GitHub user id their
 // sign-in gave (a session made before sessions kept it: their login, in lower case, until its

@@ -9,7 +9,7 @@ import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
 import { TestClock } from "effect/testing";
 import { Auth } from "../src/Auth.ts";
-import { CHECK_HOLD, MAX_STALE, RECHECK } from "../src/constants.ts";
+import { CHECK_HOLD, MAX_STALE, NOT_INSTALLED_FOR, RECHECK } from "../src/constants.ts";
 import { hash } from "../src/crypto.ts";
 import type { Headers } from "../src/http.ts";
 import { Seen } from "../src/Seen.ts";
@@ -550,32 +550,38 @@ describe("lib.rs workspaces and repos", () => {
     );
   });
 
-  it.effect("aRepoJustInstalledIsReachedAtOnce", () => {
-    // The Rust keeps "not installed" for 5 minutes: whoever asked just before the install is
-    // refused that long after it. Differs on purpose: only an installation is kept.
-    let installed = false;
-    const w = world({
-      github: (call) =>
-        call.path === "/repos/o/new/installation"
-          ? installed
-            ? ok({ id: 1 })
-            : [404, "", "{}"]
-          : call.path === "/repos/o/new"
-            ? ok({ permissions: {} })
-            : github(call),
-    });
-    return w.run(
-      Effect.gen(function* () {
-        const y = yield* caller(bearer("ghp_y"));
-        expect(yield* refusal(y.workspaceOf(repo("o/new")))).toEqual({
-          status: 404,
-          message: "MergeLoop is not installed on o/new.",
-        });
-        installed = true;
-        expect(yield* y.workspaceOf(repo("o/new"))).toBe(1);
-      }),
-    );
-  });
+  it.effect(
+    "aRepoJustInstalledIsReachedWithinAMinute (differs from the Rust on purpose, whose is 5 minutes)",
+    () => {
+      // The Rust keeps "not installed" for 5 minutes: whoever asked just before the install is
+      // refused that long after it. Here, `NOT_INSTALLED_FOR`, a minute.
+      let installed = false;
+      const w = world({
+        github: (call) =>
+          call.path === "/repos/o/new/installation"
+            ? installed
+              ? ok({ id: 1 })
+              : [404, "", "{}"]
+            : call.path === "/repos/o/new"
+              ? ok({ permissions: {} })
+              : github(call),
+      });
+      return w.run(
+        Effect.gen(function* () {
+          const y = yield* caller(bearer("ghp_y"));
+          expect(yield* refusal(y.workspaceOf(repo("o/new")))).toEqual({
+            status: 404,
+            message: "MergeLoop is not installed on o/new.",
+          });
+          installed = true;
+          // Kept a minute: asked again at once, still not installed, and the App not asked.
+          expect((yield* refusal(y.workspaceOf(repo("o/new")))).status).toBe(404);
+          yield* TestClock.adjust(NOT_INSTALLED_FOR);
+          expect(yield* y.workspaceOf(repo("o/new"))).toBe(1);
+        }),
+      );
+    },
+  );
 
   it.effect("aGitHubTokenThatCannotSeeTheRepoItNamesReachesNothing", () => {
     const w = world({ github });

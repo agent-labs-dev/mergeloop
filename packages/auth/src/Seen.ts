@@ -1,12 +1,14 @@
 // What GitHub said lately, so a call with a GitHub token costs none of its rate limit before its
 // own: `Seen` and `Recent` of `crates/web/src/auth.rs`. Keys hold a token's SHA-256, never the
 // token. Each isolate keeps its own; an entry holds for `SEEN_FOR`.
+
+import type { RepoName } from "@mergeloop/core";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
-import { SEEN_FOR } from "./constants.ts";
+import { NOT_INSTALLED_FOR, SEEN_FOR } from "./constants.ts";
 import { fullNameKey } from "./names.ts";
 
 /** Entries a map keeps at most: the oldest goes first. Not in the Rust, whose maps grow for 5 minutes. */
@@ -39,11 +41,13 @@ export const recent = <V>(
   cap: number = SEEN_CAP,
   /** Counts the entries a put's sweep visits: for tests. */
   probe?: { visited: number },
+  /** How long an entry lives. */
+  life: number = SEEN_FOR,
 ): Recent<V> => {
   const map = new Map<string, { readonly at: number; readonly value: V }>();
   let last = Number.NEGATIVE_INFINITY;
-  // Live while younger than `SEEN_FOR`, and never stamped after now.
-  const live = (at: number, now: number) => now - at < SEEN_FOR && now >= at;
+  // Live while younger than `life`, and never stamped after now.
+  const live = (at: number, now: number) => now - at < life && now >= at;
   /** Now; if the clock went back since it was last read, nothing known is kept. */
   const observe = Effect.map(Clock.currentTimeMillis, (now) => {
     if (now < last) map.clear();
@@ -59,10 +63,10 @@ export const recent = <V>(
       }),
     put: (key, value) =>
       Effect.map(observe, (now) => {
-        // Expired is `now - at >= SEEN_FOR`, monotone in `at`: with stamps in order, a prefix.
+        // Expired is `now - at >= life`, monotone in `at`: with stamps in order, a prefix.
         for (const [k, e] of map) {
           if (probe !== undefined) probe.visited++;
-          if (now - e.at < SEEN_FOR) break;
+          if (now - e.at < life) break;
           map.delete(k);
         }
         map.delete(key);
@@ -102,8 +106,12 @@ export class Seen extends Context.Service<
     readonly reads: Recent<true>;
     /** The repos of each installation each signed-in user's token reads: `<hash> <id>`. */
     readonly repos: Recent<Readable>;
-    /** The App's installation on each repo: `<owner/name>`. Only an installation is kept. */
+    /** The App's installation on each repo: `<owner/name>`. */
     readonly installations: Recent<number>;
+    /** The repos the App is not installed on: `<owner/name>`, each for `NOT_INSTALLED_FOR`. */
+    readonly uninstalled: Recent<true>;
+    /** Each repo as GitHub named it to each token, its id and its name: `<hash> <owner/name>`. */
+    readonly seenAs: Recent<{ readonly repoId: number; readonly name: RepoName }>;
     /** Whether each token's user administers a repo: `<hash> <owner/name>`. */
     readonly admins: Recent<true>;
     /** The repos each token's user may push to: `<hash> <owner/name>`. */
@@ -119,6 +127,8 @@ export class Seen extends Context.Service<
         reads: recent(),
         repos: recent(),
         installations: recent(),
+        uninstalled: recent(SEEN_CAP, undefined, NOT_INSTALLED_FOR),
+        seenAs: recent(),
         admins: recent(),
         writers: recent(),
       }),

@@ -40,7 +40,10 @@ export const numbersOf = (list: string): Effect.Effect<ReadonlyArray<number>, Ba
   return Effect.succeed(numbers);
 };
 
-/** `answer` of the Rust: the numbers, the repo, the installation the caller reads it through. */
+/**
+ * `answer` of the Rust: the numbers, then the repo GitHub names to the caller at `owner/name`, by
+ * its id, and the installation the App has on it (`Caller.repoOn`), then its PRs' state.
+ */
 const answer = (
   owner: string,
   name: string,
@@ -48,15 +51,15 @@ const answer = (
 ) =>
   Effect.gen(function* () {
     const asked = yield* numbers;
-    const repo = yield* Option.match(RepoName.parse(`${owner}/${name}`), {
-      onNone: () => Effect.fail(new BadRequest({ message: "The repo must be owner/name." })),
-      onSome: Effect.succeed,
-    });
+    // The path's segments are non-empty and hold no `/`: the name is always one. An encoded `/`
+    // is refused by the path's own check, in its own words, where the Rust said "The repo must
+    // be owner/name.".
+    const repo = Option.getOrThrow(RepoName.parse(`${owner}/${name}`));
     const caller = yield* CurrentCaller;
-    const installation = yield* Effect.catch(caller.installationOn(repo), authError);
+    const on = yield* Effect.catch(caller.repoOn(repo), authError);
     const status = yield* PullStatus;
     return yield* status
-      .of(repo, installation, asked)
+      .of({ repoId: on.repoId, name: repo }, on.installation, asked)
       .pipe(Effect.mapError(internal("a PR's status")));
   });
 

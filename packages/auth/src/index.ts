@@ -17,6 +17,7 @@ export {
   type Caller,
   type CallerOps,
   isGitHubToken,
+  type RepoOn,
   resolveCaller,
   type SignedIn,
   signedIn,

@@ -15,8 +15,11 @@
 //   rather than sent wrong. `Retry-After` is the window, 60 seconds.
 // - A call of the wrong shape (a path that does not parse, a missing query) is counted, and
 //   answered 400 with the header, as every answer is; the Rust's extractors refuse it uncounted.
-// - The limiter failing serves the call, logged: it fails open (`Limiter.ts`).
-// - `x-ratelimit-limit` goes on every answer, its refusals too, as the Rust's.
+// - The limiter failing to count a call serves it, logged: this count fails open. A call that
+//   needs the App's installation on a repo it does not know of lately asks the App, which takes
+//   one of the caller's `lookups` first; that count fails closed, 503 (`appBudget.ts`).
+// - `x-ratelimit-limit` goes on every answer, its own refusals too, as the Rust's: but on another
+//   limit's refusal, which says its own.
 import { isApiError, rejection, toResponse } from "@mergeloop/api/errors";
 import { V1Budget } from "@mergeloop/api/routes";
 import { AuthConfig, CurrentCaller, hash } from "@mergeloop/auth";
@@ -107,6 +110,9 @@ export const V1BudgetLive: Layer.Layer<V1Budget, never, Limiter | AuthConfig | V
             );
           });
           const tagged = yield* taggedAnswer(answer);
+          // A 429 here is another limit's, as the caller's `lookups` (`appBudget.ts`), whose text
+          // says which: this allowance's limit is not said on it.
+          if (tagged.status === 429) return tagged;
           return HttpServerResponse.setHeader(tagged, "x-ratelimit-limit", LIMIT);
         }),
       );

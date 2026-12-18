@@ -5,12 +5,14 @@
 // alone, 84 a minute (`v1.ts`), so `x-ratelimit-remaining` is not sent; and a PR number past 32
 // bits is refused.
 import { describe, expect, it } from "@effect/vitest";
+import { APP_LIMITER_DOWN, LOOKUPS_LIMITED } from "@mergeloop/auth";
 import { Lane, RepoName } from "@mergeloop/core";
 import { Workspaces } from "@mergeloop/workspace";
 import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-import { POLICIES } from "../src/index.ts";
+import { Limiter, LimiterDown, POLICIES } from "../src/index.ts";
 import { laneView } from "../src/laneViews.ts";
 import type { QueueRead } from "../src/pullStatus.ts";
 import { Stripe } from "../src/Stripe.ts";
@@ -286,4 +288,181 @@ describe("crates/web/src/v1.rs", () => {
       expect([res.status, res.text]).toEqual([400, "The PR number must be a PR's."]);
     }),
   );
+});
+
+/** GitHub as `world`'s, with `o/r` another repo's now, `o/old` renamed, and `o/x1`… uninstalled. */
+const moved = (call: Parameters<typeof github>[0]): ReturnType<typeof github> => {
+  const repo = (id: number, full: string) =>
+    [200, "", JSON.stringify({ id, full_name: full, private: false })] as ReturnType<typeof github>;
+  if (call.path === "/repos/o/r") return repo(1501, "o/r");
+  if (call.path === "/repos/o/old") return repo(ID, "o/new");
+  if (call.path === "/repos/o/old/installation") return [200, "", JSON.stringify({ id: 1 })];
+  const x = /^\/repos\/o\/x(\d+)(\/installation)?$/.exec(call.path);
+  if (x !== null)
+    return x[2] === undefined ? repo(2000 + Number(x[1]), `o/x${x[1]}`) : [404, "", "{}"];
+  return github(call);
+};
+
+describe("the repo a status is about", () => {
+  it.effect(
+    "is the one GitHub names by id: another repo our rows keep at that name tells nothing (differs from the Rust on purpose)",
+    () => {
+      const a = world({ github: moved, queueRead: () => read });
+      return a.run(
+        Effect.gen(function* () {
+          // Our rows hold repo 501 at `o/r`, with a queue; GitHub serves repo 1501 there now.
+          yield* known(1, ID, "o/r");
+          const res = yield* a.fetch(get("/api/v1/repos/o/r/pulls?numbers=6,8,9"));
+          expect(res.status).toBe(200);
+          const pulls = json(res.text).pulls as Array<Record<string, unknown>>;
+          for (const p of pulls) {
+            expect(p.mergeloop).toMatchObject({ state: "off", installed: true, has_config: false });
+            expect([p.queue, p.merged, p.ejected]).toEqual([null, null, null]);
+          }
+          expect(a.lanes).toEqual([]);
+        }),
+      );
+    },
+  );
+
+  it.effect("is the renamed repo, asked by its old name, which GitHub follows", () => {
+    const a = world({ github: moved, queueRead: () => read });
+    return a.run(
+      Effect.gen(function* () {
+        yield* known(1, ID, "o/new");
+        const res = yield* a.fetch(get("/api/v1/repos/o/old/pulls/4"));
+        const p = json(res.text);
+        expect([p.repo, (p.mergeloop as { state: string }).state]).toEqual(["o/old", "on"]);
+        expect(p.queue).toMatchObject({ state: "running" });
+      }),
+    );
+  });
+});
+
+describe("a caller within the budget", () => {
+  it.effect(
+    "polling one repo without the App is answered every time, as often as the budget says",
+    () => {
+      const a = world();
+      return a.run(
+        Effect.gen(function* () {
+          for (let i = 0; i < POLICIES.v1.limit; i++) {
+            const res = yield* a.fetch(get("/api/v1/repos/o/off/pulls/1"));
+            expect([i, res.status]).toEqual([i, 200]);
+          }
+        }),
+      );
+    },
+  );
+
+  it.effect(
+    "asking of more repos the App is not on than its lookups allow is refused, saying which limit",
+    () => {
+      const a = world({ github: moved });
+      return a.run(
+        Effect.gen(function* () {
+          for (let i = 1; i <= POLICIES.lookups.limit; i++)
+            expect((yield* a.fetch(get(`/api/v1/repos/o/x${i}/pulls/1`))).status).toBe(200);
+          const res = yield* a.fetch(get(`/api/v1/repos/o/x${POLICIES.lookups.limit + 1}/pulls/1`));
+          expect([res.status, res.text]).toEqual([429, LOOKUPS_LIMITED]);
+          // Not this allowance's limit: that is said only on its own answers.
+          expect(res.headers["x-ratelimit-limit"]).toBeUndefined();
+          expect(res.headers["retry-after"]).toBeDefined();
+        }),
+      );
+    },
+  );
+});
+
+/** A limiter that refuses `refused`'s counts, and fails `down`'s, the rest in memory. */
+const limiter = (o: { readonly refused?: string; readonly down?: string }) => {
+  const inner = Limiter.memory();
+  return Layer.effect(
+    Limiter,
+    Effect.map(Effect.provide(Limiter, inner), (real) =>
+      Limiter.of({
+        take: (p, k) =>
+          p === o.refused
+            ? Effect.succeed(false)
+            : p === o.down
+              ? Effect.fail(new LimiterDown({ reason: "the test's" }))
+              : real.take(p, k),
+      }),
+    ),
+  );
+};
+
+describe("/api/v1's answers to caches", () => {
+  it.effect("but a 200 and its 304, each is kept by none (differs from the Rust on purpose)", () =>
+    Effect.gen(function* () {
+      const cases: Array<[number, ReturnType<typeof world>, string, Record<string, string>]> = [
+        [400, world(), "/api/v1/repos/o/r/pulls?numbers=x", BEARER],
+        [401, world(), "/api/v1/repos/o/r/pulls/1", {}],
+        [404, world(), `/api/v1/repos/${REPOS.unread.name}/pulls/1`, BEARER],
+        [429, world({ limiter: limiter({ refused: "v1" }) }), "/api/v1/repos/o/r/pulls/1", BEARER],
+        [500, world({ lanesDown: [ID] }), "/api/v1/repos/o/r/pulls/1", BEARER],
+        [
+          503,
+          world({ limiter: limiter({ down: "lookups" }) }),
+          "/api/v1/repos/o/off/pulls/1",
+          BEARER,
+        ],
+      ];
+      for (const [status, a, path, headers] of cases) {
+        const res = yield* a.run(Effect.andThen(known(1, ID, "o/r"), a.fetch(get(path, headers))));
+        expect([path, res.status, res.headers["cache-control"]]).toEqual([
+          path,
+          status,
+          "no-store",
+        ]);
+      }
+    }),
+  );
+
+  it.effect("a 304 carries its 200's cache headers, and the ETag is the body's", () => {
+    const a = world({ queueRead: () => read });
+    return a.run(
+      Effect.gen(function* () {
+        yield* known(1, ID, "o/r");
+        const six = yield* a.fetch(get("/api/v1/repos/o/r/pulls/6"));
+        const four = yield* a.fetch(get("/api/v1/repos/o/r/pulls/4"));
+        expect(six.headers.etag).not.toBe(four.headers.etag);
+        const again = yield* a.fetch(
+          get("/api/v1/repos/o/r/pulls/6", { ...BEARER, "if-none-match": six.headers.etag ?? "" }),
+        );
+        expect(again.status).toBe(304);
+        expect([again.headers["cache-control"], again.headers.vary]).toEqual([
+          six.headers["cache-control"],
+          six.headers.vary,
+        ]);
+      }),
+    );
+  });
+
+  it.effect("the App's lookup failing to be counted is a 503, as it fails closed", () => {
+    const a = world({ limiter: limiter({ down: "lookups" }) });
+    return a.run(
+      Effect.gen(function* () {
+        const res = yield* a.fetch(get("/api/v1/repos/o/off/pulls/1"));
+        expect([res.status, res.text, res.headers["retry-after"]]).toEqual([
+          503,
+          APP_LIMITER_DOWN,
+          "10",
+        ]);
+      }),
+    );
+  });
+});
+
+describe("a PR number", () => {
+  it.effect("past what a number holds, or with a plus sign, is read as the Rust reads it", () => {
+    const a = world({ queueRead: () => read });
+    return a.run(
+      Effect.gen(function* () {
+        const big = yield* a.fetch(get("/api/v1/repos/o/r/pulls/18446744073709551615"));
+        expect(big.status).toBe(400);
+        expect(yield* numbersOf("+1")).toEqual([1]);
+      }),
+    );
+  });
 });

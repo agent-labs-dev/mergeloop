@@ -160,10 +160,23 @@ export interface CallerOps {
    * first: that MergeLoop is on a repo is the business of those who can read it.
    */
   readonly installationOn: (repo: RepoName) => Effect.Effect<Option.Option<number>, AuthError>;
+  /**
+   * `installationOn`, with which repo it is: the repo GitHub names to the caller at `repo` now, by
+   * its id and its name today, as GitHub answered the caller's own read of it. A status read is of
+   * that repo, whatever name a store keeps.
+   */
+  readonly repoOn: (repo: RepoName) => Effect.Effect<RepoOn, AuthError>;
   /** The GitHub token to act with, so GitHub checks what the caller may do. */
   readonly githubToken: Effect.Effect<Redacted.Redacted<string>, AuthError>;
   /** The caller's GitHub login. A token of no user, as an installation token, is refused. */
   readonly login: Effect.Effect<string, AuthError>;
+}
+
+/** A repo as GitHub names it to the caller, and the App's installation on it, if any. */
+export interface RepoOn {
+  readonly repoId: number;
+  readonly name: RepoName;
+  readonly installation: Option.Option<number>;
 }
 
 export type Caller =
@@ -185,7 +198,9 @@ const installationNow = (d: Deps, creds: User.AppCredentials, repo: RepoName) =>
 
 /**
  * The installation of the App on the repo, if it has one: as the App reads it, an installation
- * kept `SEEN_FOR`. Asking the App takes one of `who`'s `lookups` first (`appBudget.ts`).
+ * kept `SEEN_FOR` and none kept `NOT_INSTALLED_FOR`. Asking the App takes one of `who`'s `lookups`
+ * first (`appBudget.ts`), so a caller polling one repo asks the App, and spends a lookup, at most
+ * once a minute.
  */
 const installationOf = (
   d: Deps,
@@ -197,11 +212,13 @@ const installationOf = (
   Effect.gen(function* () {
     const seen = yield* d.seen.installations.get(key);
     if (Option.isSome(seen)) return seen;
+    if (Option.isSome(yield* d.seen.uninstalled.get(key))) return Option.none<number>();
     yield* spendApp(d.budget, who, "lookups");
     const id = yield* installationNow(d, creds, repo);
-    // Differs on purpose: the Rust keeps "not installed" too, so a repo whose App was just
-    // installed is refused for up to 5 minutes. Only an installation is kept.
+    // Differs on purpose: the Rust keeps "not installed" as long as an installation, 5 minutes,
+    // so a repo whose App was just installed is refused that long. Here, a minute.
     if (Option.isSome(id)) yield* d.seen.installations.put(key, id.value);
+    else yield* d.seen.uninstalled.put(key, true);
     return id;
   });
 
@@ -236,6 +253,28 @@ const makeCaller = (
         yield* d.seen.reads.put(key, true);
       }
       return yield* installationOf(d, who, creds.value, repo, name);
+    });
+
+  const repoOn = (repo: RepoName) =>
+    Effect.gen(function* () {
+      const name = yield* known(repo);
+      // Without the App, before GitHub hears of the token.
+      const creds = yield* appCredentials(d);
+      if (Option.isNone(creds)) return yield* refused(409, "No GitHub App yet.");
+      const token = yield* githubToken;
+      const key = `${yield* hash(Redacted.value(token))} ${name}`;
+      const kept = yield* d.seen.seenAs.get(key);
+      const seen = Option.isSome(kept)
+        ? kept.value
+        : yield* Effect.gen(function* () {
+            const asSeen = yield* User.seenAs(d.http, token, repo).pipe(userCall(tokenRefused));
+            if (Option.isNone(asSeen)) return yield* noRepo(repo);
+            const it = { repoId: asSeen.value.repoId, name: asSeen.value.name };
+            yield* d.seen.seenAs.put(key, it);
+            return it;
+          });
+      const installation = yield* installationOf(d, who, creds.value, repo, name);
+      return { repoId: seen.repoId, name: seen.name, installation } satisfies RepoOn;
     });
 
   const workspaceOf = (repo: RepoName) =>
@@ -303,6 +342,7 @@ const makeCaller = (
       }),
     workspaceOf,
     installationOn,
+    repoOn,
     githubToken,
     login:
       who._tag === "User"

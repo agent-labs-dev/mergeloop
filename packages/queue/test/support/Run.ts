@@ -7,8 +7,6 @@ import {
   Billing,
   Builders,
   defaultSettings,
-  Flakes,
-  FlakyJobs,
   GettingReady,
   Loop,
   Prep,
@@ -124,8 +122,6 @@ export class Run {
   builders: Builders["Service"] | undefined;
   /** Getting ready off the lane, off unless a test turns it on. */
   prep: Prep["Service"] | undefined;
-  /** The failed jobs run again, kept as the server's object keeps them: across its replays. */
-  readonly flakes = new FlakyJobs.FlakesMemory();
   /** The review gate, what a test sets of it: off otherwise. */
   review: Partial<ReviewGate["Service"]> | undefined;
   /** The queue store's calls as a test makes them, over the real ones. */
@@ -177,6 +173,11 @@ export class Run {
       Effect.flatMap(QueueStore, (q) => q.jobsUnder(GettingReady.PREP_KEY)),
       (rows) => rows.filter((r) => GettingReady.askedOf(r.spec)?.trunk === trunk),
     );
+  }
+
+  /** The failed jobs run again, their notes and refusals, as the store keeps them. */
+  flakes() {
+    return Effect.flatMap(QueueStore, (q) => q.flakes);
   }
 
   /**
@@ -463,7 +464,6 @@ export class Run {
         ? ReviewGate.off
         : Layer.succeed(ReviewGate, { hold: () => Effect.succeedNone, ...this.review }),
       this.prep === undefined ? Prep.off : Layer.succeed(Prep, this.prep),
-      Layer.succeed(Flakes, FlakyJobs.flakesOn(this.flakes)),
       this.builders === undefined ? Builders.off : Layer.succeed(Builders, this.builders),
     );
     // Fresh: a run built inside another's test shares none of its database.

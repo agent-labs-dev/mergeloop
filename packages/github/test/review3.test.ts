@@ -157,7 +157,9 @@ describe("review 3", () => {
         (gh) => gh.rerunFailedJobs(repo(), "s", 1),
       );
       const outcome = yield* effect;
-      const reason = outcome.kind === "refused" ? outcome.reason : "";
+      // Unread, the permission may be granted: in doubt, not refused.
+      expect(outcome.kind).toBe("inDoubt");
+      const reason = outcome.kind === "inDoubt" ? outcome.reason : "";
       expect(reason).toContain("Resource not accessible by integration");
       expect(reason).toContain("reading the installation's permissions failed");
       expect(reason).toContain("/app/installations/1");

@@ -76,8 +76,16 @@ export interface FailedJob {
  */
 export type RerunOutcome =
   | { readonly kind: "started" }
-  /** Why, for the user: a missing `actions: write` permission says whose to grant it. */
-  | { readonly kind: "refused"; readonly reason: string };
+  /**
+   * An answer that can only mean the App may not: no `actions: write` permission, or the run gone.
+   * Why, for the user: a missing permission says whose to grant it.
+   */
+  | { readonly kind: "refused"; readonly reason: string }
+  /**
+   * An answer GitHub also gives to a run already running again (403 with the permission granted,
+   * 409, 422): a refusal of a first ask, and no refusal of an ask that may repeat one GitHub took.
+   */
+  | { readonly kind: "inDoubt"; readonly reason: string };
 
 const byCodePoint = <A>(entries: Iterable<readonly [string, A]>): Array<readonly [string, A]> =>
   [...entries].sort(([a], [b]) => Str.compareCodePoints(a, b));

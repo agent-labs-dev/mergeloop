@@ -1,14 +1,19 @@
 // The failed jobs the queue ran again, the Rust's `Flakes` (`crates/mergepatrol/src/queue.rs`): by
-// the lane and commit they ran on, until its checks pass; then, by PR and commit, what passing
+// PR and the commit they ran on, until its checks are read; then, by PR and commit, what passing
 // showed, for the comment the PR merges with. A stack's PR keeps a note for each of its layers'
-// commits. With them, the heads on which GitHub refused to run a PR's failed jobs again, which the
-// Rust kept in getting ready's memory: here getting ready may be off, and the lane still reads them.
-// It all lives in memory, as the Rust's did: a restart forgets it.
+// commits. With them, the heads on which GitHub ran none again, which the Rust kept in getting
+// ready's memory: here getting ready may be off, and the lane still reads them.
+//
+// The Rust kept all of it in its process. Here it is in the store (`flakes`), written with the step
+// that decides it, so an object that sleeps between a rerun and its checks keeps it. Keyed by PR,
+// not by lane: a PR is in one lane at a time, and a refusal follows it to another.
 import type { PrNumber } from "@mergeloop/core";
 import { Checks } from "@mergeloop/github";
+import type { QueueStore, StoreError } from "@mergeloop/store";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
-import { Flakes } from "./Seams.ts";
+import * as Schema from "effect/Schema";
+import type { Pending } from "./Step.ts";
 
 /** What passing showed of the jobs that ran again on a commit: the PRs it notes, and each job. */
 export interface Passed {
@@ -17,88 +22,89 @@ export interface Passed {
   readonly each: string;
 }
 
-export class FlakesMemory {
-  /** By trunk and commit: the PRs on it, and the jobs that ran again. */
-  readonly reran = new Map<string, { prs: Array<PrNumber>; jobs: Array<Checks.FailedJob> }>();
-  /** By trunk and PR: what passing showed, by commit. */
-  readonly passed = new Map<string, Map<string, string>>();
-  /** By trunk and PR: the heads on which GitHub refused to run its failed jobs again. */
-  readonly refused = new Map<string, Set<string>>();
+const Jobs = Schema.Array(
+  Schema.Struct({
+    name: Schema.String,
+    url: Schema.String,
+    cause: Schema.Union([
+      Schema.Struct({ kind: Schema.Literal("step"), step: Schema.String }),
+      Schema.Struct({ kind: Schema.Literal("infrastructure"), conclusion: Schema.String }),
+    ]),
+  }),
+);
+const JobsJson = Schema.fromJsonString(Jobs);
+const encodeJobs = Schema.encodeSync(JobsJson);
+const decodeJobs = Schema.decodeUnknownSync(JobsJson);
 
-  ranAgain(
-    trunk: string,
-    prs: ReadonlyArray<PrNumber>,
-    sha: string,
-    jobs: ReadonlyArray<Checks.FailedJob>,
-  ): void {
-    const at = `${trunk}\n${sha}`;
-    const known = this.reran.get(at) ?? { prs: [], jobs: [] };
-    for (const n of prs) if (!known.prs.includes(n)) known.prs.push(n);
-    for (const job of jobs) if (!known.jobs.some((k) => k.url === job.url)) known.jobs.push(job);
-    this.reran.set(at, known);
-  }
+type R<A> = Effect.Effect<A, StoreError, QueueStore>;
 
-  /**
-   * The Rust's `report_rerun_passed`: the jobs that ran again on `sha` passed, so their failure was
-   * likely flaky. Noted on each of their PRs, for the comment they merge with; forgotten only once
-   * the report is kept (`reported`), so a step that fails to commit it reports it again.
-   */
-  reportPassed(trunk: string, sha: string): Option.Option<Passed> {
-    const at = `${trunk}\n${sha}`;
-    const known = this.reran.get(at);
-    if (known === undefined) return Option.none();
-    const each = known.jobs
+const reranOn = (p: Pending, n: PrNumber, sha: string): R<Option.Option<typeof Jobs.Type>> =>
+  Effect.map(p.flakesOf(n), (rows) =>
+    Option.map(Option.fromNullishOr(rows.find((r) => r.head === sha && r.kind === "reran")), (r) =>
+      decodeJobs(r.body),
+    ),
+  );
+
+/** GitHub Actions was asked to run `jobs` of the PRs `prs` again on `sha`: added to what was. */
+export const ranAgain = (
+  p: Pending,
+  prs: ReadonlyArray<PrNumber>,
+  sha: string,
+  jobs: ReadonlyArray<Checks.FailedJob>,
+): R<void> =>
+  Effect.gen(function* () {
+    for (const n of prs) {
+      const known = [...Option.getOrElse(yield* reranOn(p, n, sha), () => [])];
+      for (const job of jobs) if (!known.some((k) => k.url === job.url)) known.push(job);
+      p.setFlake({ pr: n, head: sha, kind: "reran", at: p.now, body: encodeJobs(known) });
+    }
+  });
+
+/**
+ * The Rust's `report_rerun_passed`: the jobs that ran again on `sha` passed, so their failure was
+ * likely flaky. Noted on each of `prs` they ran for, for the comment it merges with, in the step
+ * that reports it: one cut short reports it again.
+ */
+export const reportPassed = (
+  p: Pending,
+  prs: ReadonlyArray<PrNumber>,
+  sha: string,
+): R<Option.Option<Passed>> =>
+  Effect.gen(function* () {
+    const noted: Array<PrNumber> = [];
+    const jobs: Array<Checks.FailedJob> = [];
+    for (const n of prs) {
+      const known = yield* reranOn(p, n, sha);
+      if (Option.isNone(known)) continue;
+      noted.push(n);
+      for (const job of known.value) if (!jobs.some((k) => k.url === job.url)) jobs.push(job);
+    }
+    if (noted.length === 0) return Option.none();
+    const each = jobs
       .map(
         (job) =>
           `\`${job.name}\`, ${Checks.displayJobFailure(job.cause)} ([failed attempt](${job.url}))`,
       )
       .join("; ");
     const note = `Its failed jobs passed when they ran again, so their failure was likely flaky: ${each}.`;
-    for (const n of known.prs) {
-      const notes = this.passed.get(`${trunk}\n${n}`) ?? new Map<string, string>();
-      notes.set(sha, note);
-      this.passed.set(`${trunk}\n${n}`, notes);
+    for (const n of noted) {
+      p.dropFlake(n, sha, "reran");
+      p.setFlake({ pr: n, head: sha, kind: "passed", at: p.now, body: note });
     }
-    return Option.some({ prs: known.prs, each });
-  }
-
-  reported(trunk: string, sha: string): void {
-    this.reran.delete(`${trunk}\n${sha}`);
-  }
-
-  notes(trunk: string, n: PrNumber): Option.Option<string> {
-    const notes = this.passed.get(`${trunk}\n${n}`);
-    return notes === undefined ? Option.none() : Option.some([...notes.values()].join("\n\n"));
-  }
-
-  /** Forgets the PRs, which left the queue. */
-  forget(trunk: string, prs: ReadonlyArray<PrNumber>): void {
-    for (const [at, known] of this.reran)
-      if (at.startsWith(`${trunk}\n`) && known.prs.some((n) => prs.includes(n)))
-        this.reran.delete(at);
-    // A refusal is of a head, and stays: queued again at that head, it is not asked again.
-    for (const n of prs) this.passed.delete(`${trunk}\n${n}`);
-  }
-
-  refusedRerun(trunk: string, n: PrNumber, sha: string): void {
-    const heads = this.refused.get(`${trunk}\n${n}`) ?? new Set<string>();
-    heads.add(sha);
-    this.refused.set(`${trunk}\n${n}`, heads);
-  }
-
-  rerunRefused(trunk: string, n: PrNumber, sha: string): boolean {
-    return this.refused.get(`${trunk}\n${n}`)?.has(sha) ?? false;
-  }
-}
-
-/** The failed jobs the queue ran again, kept in `memory`, made with the queue's object. */
-export const flakesOn = (memory: FlakesMemory = new FlakesMemory()): Flakes["Service"] =>
-  Flakes.of({
-    notes: (trunk, n) => Effect.sync(() => memory.notes(trunk, n)),
-    ranAgain: (trunk, prs, sha, jobs) => Effect.sync(() => memory.ranAgain(trunk, prs, sha, jobs)),
-    reportPassed: (trunk, sha) => Effect.sync(() => memory.reportPassed(trunk, sha)),
-    reported: (trunk, sha) => Effect.sync(() => memory.reported(trunk, sha)),
-    forget: (trunk, prs) => Effect.sync(() => memory.forget(trunk, prs)),
-    refusedRerun: (trunk, n, sha) => Effect.sync(() => memory.refusedRerun(trunk, n, sha)),
-    rerunRefused: (trunk, n, sha) => Effect.sync(() => memory.rerunRefused(trunk, n, sha)),
+    return Option.some({ prs: noted, each });
   });
+
+/** What passing showed of PR `n`'s flaky jobs, by commit, for its merge comment. */
+export const notes = (p: Pending, n: PrNumber): R<Option.Option<string>> =>
+  Effect.map(p.flakesOf(n), (rows) => {
+    const passed = rows.filter((r) => r.kind === "passed").map((r) => r.body);
+    return passed.length === 0 ? Option.none() : Option.some(passed.join("\n\n"));
+  });
+
+/** GitHub ran none of PR `n`'s failed jobs again on `sha`: never asked there again. */
+export const refusedRerun = (p: Pending, n: PrNumber, sha: string): void =>
+  p.setFlake({ pr: n, head: sha, kind: "refused", at: p.now, body: "" });
+
+/** Whether GitHub ran none of PR `n`'s failed jobs again on `sha`. */
+export const rerunRefused = (p: Pending, n: PrNumber, sha: string): R<boolean> =>
+  Effect.map(p.flakesOf(n), (rows) => rows.some((r) => r.head === sha && r.kind === "refused"));

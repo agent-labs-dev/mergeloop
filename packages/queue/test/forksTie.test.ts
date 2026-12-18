@@ -459,6 +459,11 @@ describe("no fork PR loops past a bound without counting as failing", () => {
         yield* run.tryTick();
         const lane = yield* run.lane();
         expect(lane.some(([, st]) => st.startsWith("Held(PrepChecks"))).toBe(false);
+        // Its failed jobs ran again once in the lane, then, with no fix for a fork, it was ejected.
+        expect(run.gh.state.reran).toEqual(["pr-1-r1"]);
+        expect(run.rebase.fixes).toEqual([]);
+        expect((yield* run.kinds(1)).slice(-3)).toEqual(["rerunning", "checks-read", "ejected"]);
+        expect(run.labels(1)).toContain(FAILED);
       }),
     );
   });

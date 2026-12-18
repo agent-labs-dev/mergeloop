@@ -7,6 +7,8 @@
 import { Lane, type PrNumber } from "@mergeloop/core";
 import type { GitHub, GitHubRateLimited } from "@mergeloop/github";
 import {
+  type Flake,
+  type FlakeKind,
   type JobRecord,
   type PrepMark,
   type PrepMarkKind,
@@ -98,6 +100,17 @@ export class Pending {
   private readonly spends: Array<readonly [PrNumber, Option.Option<number>, number]> = [];
   /** Getting ready's marks the step sets, or forgets (`None`), in order. */
   private readonly marks: Array<readonly [PrNumber, PrepMarkKind, Option.Option<PrepMark>]> = [];
+  /** The flakes the step sets, forgets (`drop`), or forgets of a PR (`forget`), in order. */
+  private readonly flakeWrites: Array<
+    | { readonly kind: "set"; readonly flake: Flake }
+    | {
+        readonly kind: "drop";
+        readonly pr: PrNumber;
+        readonly head: string;
+        readonly of: FlakeKind;
+      }
+    | { readonly kind: "forget"; readonly pr: PrNumber }
+  > = [];
   private readonly metas: Array<readonly [string, string]> = [];
   /** The meta key and value the wakeup is taken only at: none came since the step read it. */
   private consumeAt: Option.Option<readonly [string, number]> = Option.none();
@@ -112,8 +125,6 @@ export class Pending {
     readonly prs: ReadonlyArray<PrNumber>;
     readonly write: Effect.Effect<void, GitHubRateLimited, GitHub>;
   }> = [];
-  /** What memory outside the store forgets or keeps once the step has committed, in order. */
-  private readonly committed: Array<Effect.Effect<void>> = [];
   /** The review gate's decision each PR's writes are of, by its key. */
   private current = new Map<PrNumber, string>();
   /** The PRs the step refused: nothing it held for after its commit is said of them. */
@@ -157,11 +168,6 @@ export class Pending {
     readonly key: string,
     readonly now: number,
   ) {}
-
-  /** Runs `e` once the step has committed, and never for a step that did not. */
-  whenCommitted(e: Effect.Effect<void>): void {
-    this.committed.push(e);
-  }
 
   // Reads, through what the step wrote.
 
@@ -245,6 +251,32 @@ export class Pending {
         return by;
       },
     );
+
+  /** PR `pr`'s flakes, by head and kind: the store's, with the step's own writes over them. */
+  readonly flakesOf = (
+    pr: PrNumber,
+  ): Effect.Effect<ReadonlyArray<Flake>, StoreError, QueueStore> => {
+    const writes = this.flakeWrites;
+    return Effect.map(
+      Effect.flatMap(QueueStore, (q) => q.flakesOf(pr)),
+      (stored) => {
+        let rows = [...stored];
+        for (const w of writes) {
+          if (w.kind === "set" && w.flake.pr === pr) {
+            const f = w.flake;
+            rows = [...rows.filter((r) => !(r.head === f.head && r.kind === f.kind)), f];
+          } else if (w.kind === "drop" && w.pr === pr) {
+            rows = rows.filter((r) => !(r.head === w.head && r.kind === w.of));
+          } else if (w.kind === "forget" && w.pr === pr) {
+            rows = rows.filter((r) => r.kind === "refused");
+          }
+        }
+        return rows.sort((a, b) =>
+          a.head === b.head ? (a.kind < b.kind ? -1 : 1) : a.head < b.head ? -1 : 1,
+        );
+      },
+    );
+  };
 
   /** The job `id` as the store has it: the step's own job writes are not read back. */
   readonly job = (id: string): Effect.Effect<Option.Option<JobRecord>, StoreError, QueueStore> =>
@@ -447,6 +479,18 @@ export class Pending {
   dropPrepMark(pr: PrNumber, kind: PrepMarkKind): void {
     this.marks.push([pr, kind, Option.none()]);
   }
+  /** Sets PR `pr`'s flake of its head and kind, in place of the one it had. */
+  setFlake(flake: Flake): void {
+    this.flakeWrites.push({ kind: "set", flake });
+  }
+  /** Forgets PR `pr`'s flake of `head` and kind `of`. */
+  dropFlake(pr: PrNumber, head: string, of: FlakeKind): void {
+    this.flakeWrites.push({ kind: "drop", pr, head, of });
+  }
+  /** Forgets what ran again on PR `pr`, and its notes; its refusals stay, being of a head. */
+  forgetFlakes(pr: PrNumber): void {
+    this.flakeWrites.push({ kind: "forget", pr });
+  }
   /** Deletes finished jobs and failures older than `before`. */
   prune(before: number): void {
     this.pruneBefore = Option.some(before);
@@ -483,7 +527,7 @@ export class Pending {
     this.spends.push(...other.spends);
     this.metas.push(...other.metas);
     this.marks.push(...other.marks);
-    this.committed.push(...other.committed);
+    this.flakeWrites.push(...other.flakeWrites);
     for (const w of other.writes) if (!same.has(w.pr)) this.writes.push(w);
     for (const a of other.after) {
       this.after = [...this.after.filter((b) => !b.prs.some((pr) => a.prs.includes(pr))), a];
@@ -637,6 +681,14 @@ export class Pending {
             if (Option.isSome(mark)) yield* q.setPrepMark(mark.value);
             else yield* q.deletePrepMark(pr, kind);
           }
+          for (const w of self.flakeWrites) {
+            if (w.kind === "set") yield* q.setFlake(w.flake);
+            else if (w.kind === "drop") yield* q.deleteFlake(w.pr, w.head, w.of);
+            else yield* q.forgetFlakes(w.pr);
+          }
+          // A PR that leaves the queue, whichever way, takes what ran again on it and its notes
+          // with it: read, as a merge's comment reads them, before now.
+          for (const l of self.log) if (l.kind === "exit") yield* q.forgetFlakes(l.pr);
           if (Option.isSome(self.pruneBefore)) {
             yield* q.pruneJobs(self.pruneBefore.value);
             yield* q.pruneFailing(self.pruneBefore.value);
@@ -649,7 +701,6 @@ export class Pending {
       self.stood = stood;
       // Nothing of it was written: the lane's wakeup stays due, and its next step reads the job again.
       if (!stood) return Option.none();
-      for (const e of self.committed) yield* e;
       for (const l of self.log) {
         if (l.kind === "event") yield* analytics.queueEvent(l.pr, l.event);
         else yield* analytics.queueExit(l.pr, l.outcome, l.reason);

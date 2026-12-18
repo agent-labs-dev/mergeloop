@@ -305,8 +305,9 @@ describe("writes", () => {
             expect(reason).not.toContain("accepts");
             const unread = yield* passingTime(gh.rerunFailedJobs(repo(), "abc", 1));
             expect(unread._tag).toBe("Success");
+            // Unread, the permission may be granted: GitHub's answer may be to a run going again.
             const said =
-              unread._tag === "Success" && unread.value.kind === "refused"
+              unread._tag === "Success" && unread.value.kind === "inDoubt"
                 ? unread.value.reason
                 : "";
             expect(said).toContain("Resource not accessible by integration");
@@ -322,18 +323,36 @@ describe("writes", () => {
     }),
   );
 
-  // Not in the Rust suite: what a rerun's other answers are.
-  it.effect("aRerunIsRefusedOnA4xxAndFailsOnA5xx", () =>
+  // Not in the Rust suite, which refused on any of them: what a rerun's other answers are. A 404
+  // can only mean the run is gone; a 403 with the permission granted, a 409 and a 422 are also
+  // GitHub's answer to a run already running again.
+  it.effect("aRerunIsRefusedOnA404InDoubtOnA403WithThePermissionOrA409OrA422AndFailsOnA5xx", () =>
     Effect.gen(function* () {
-      for (const status of [404, 409, 422]) {
+      for (const [status, kind] of [
+        [404, "refused"],
+        [409, "inDoubt"],
+        [422, "inDoubt"],
+      ] as const) {
         const { effect } = withGitHub([[status, "", '{"message":"no"}']], (gh) =>
           gh.rerunFailedJobs(repo(), "abc", 1),
         );
         const outcome = yield* effect;
-        expect(outcome.kind === "refused" && outcome.reason).toContain(
+        expect(outcome.kind).toBe(kind);
+        expect(outcome.kind !== "started" && outcome.reason).toContain(
           `${status} {"message":"no"}`,
         );
       }
+      const granted = withGitHub(
+        [
+          [403, "", '{"message":"This workflow is already running"}'],
+          ok('{"permissions":{"actions":"write"}}'),
+          ok('{"permissions":{"actions":"write"}}'),
+        ],
+        (gh) => gh.rerunFailedJobs(repo(), "abc", 1),
+      );
+      const running = yield* granted.effect;
+      expect(running.kind).toBe("inDoubt");
+      expect(running.kind === "inDoubt" && running.reason).toContain("already running");
       const { effect, calls } = withGitHub([[502, "", ""]], (gh) =>
         gh.rerunFailedJobs(repo(), "abc", 1),
       );

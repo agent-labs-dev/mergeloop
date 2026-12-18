@@ -14,8 +14,6 @@ import {
   Billing,
   Builders,
   defaultSettings,
-  Flakes,
-  FlakyJobs,
   Prep,
   Queue,
   RepoStatus,
@@ -173,7 +171,6 @@ const env = (w: World = {}, billing: BillingSetup = "off", sandbox?: Sandbox["Se
     webhooks: false,
     billing,
     publicUrl: "https://mergeloop.test",
-    flakes: new FlakyJobs.FlakesMemory(),
     ...(sandbox === undefined ? {} : { sandbox }),
   }).pipe(Layer.provide(around(w)), Layer.provideMerge(objectStores));
 
@@ -247,7 +244,6 @@ describe("the queue's world in a repository's object", () => {
           webhooks: false,
           billing: "off",
           publicUrl: "https://mergeloop.test",
-          flakes: new FlakyJobs.FlakesMemory(),
           sandbox,
         }).pipe(Layer.provide(around()), Layer.provide(objectStores)),
       ),
@@ -611,8 +607,6 @@ describe("the seams that gate nothing", () => {
       expect(yield* takes).toBe(false);
       const runs = prep.beside({} as never) as Effect.Effect<boolean>;
       expect(yield* runs, "no job runs beside the lane").toBe(false);
-      // Kept in the object's memory, which starts empty.
-      expect(yield* (yield* Flakes).notes("main", 1 as never)).toEqual(Option.none());
       const summary = { title: "t" } as never;
       expect(yield* (yield* Builders).summary(1 as never, summary)).toBe(summary);
       yield* (yield* Analytics).queueEvent(1 as never, "k");
@@ -758,7 +752,6 @@ describe("an alarm's cap on requests to GitHub", () => {
               webhooks: false,
               billing: "off",
               publicUrl: "https://mergeloop.test",
-              flakes: new FlakyJobs.FlakesMemory(),
             }).pipe(Layer.provide(around())),
           ),
           Layer.provideMerge(

@@ -99,10 +99,11 @@ export interface JobRun {
    */
   readonly checkRefusals?: number;
   /**
-   * When the job asked GitHub Actions to run the failed jobs again, in the `Rerunning` phase: from
-   * then it waits, at most `RERUN_STARTS_WITHIN`, for their checks to show them running.
+   * The job's ask of GitHub Actions to run the failed jobs of `head` again, in the `Rerunning`
+   * phase, committed before GitHub hears it: when, and whether GitHub answered. From then it waits,
+   * at most `RERUN_STARTS_WITHIN`, for their checks to show them running.
    */
-  readonly rerunAskedAt?: number;
+  readonly rerunAsked?: { readonly at: number; readonly head: string; readonly answered: boolean };
   /** Whether the job counted the fixes its PRs used before, as the Rust's `run_job` does first. */
   readonly fixesCounted: boolean;
   /** When the lane last synced while the job ran: Rust's `SyncWhileRunning`. */

@@ -201,9 +201,11 @@ export class State {
   changeWorkflows: Array<PrNumber> = [];
   /** The checks are GitHub Actions jobs, in one workflow run per commit, which may run again. */
   actions = false;
-  /** The commits of those workflow runs, by run id from 1. */
+  /** The commits of those workflow runs, by run id from 1: a second workflow's as `<sha>#2`. */
   workflowRuns: Array<string> = [];
-  /** The commits whose failed jobs ran again. */
+  /** New: the checks a second workflow runs, in a run of its own on each commit. */
+  secondWorkflow: Array<string> = [];
+  /** The commits whose failed jobs ran again: a second workflow's as `<sha>#2`. */
   reran: Array<string> = [];
   /** A failed job run again passes. */
   flaky = false;
@@ -211,6 +213,17 @@ export class State {
   rerunRefused: Option.Option<string> = Option.none();
   /** GitHub takes a rerun's ask, and never starts it: the run stays one to run again. */
   rerunNeverStarts = false;
+  /**
+   * New: how many reads of a commit's checks still list a run GitHub took to run again, as its
+   * API lags; and asked again meanwhile, GitHub answers that it is already running.
+   */
+  rerunLag = 0;
+  /** The reads each commit's checks still lag by, with what they list meanwhile. */
+  private readonly lagging = new Map<string, { reads: number; listing: Map<string, number> }>();
+  /** New: the failed jobs run again keep running: their checks read pending from then. */
+  rerunPending = false;
+  /** New: how many times GitHub was asked to run again a run already running again. */
+  rerunsAlreadyRunning = 0;
   /** What ended the failed jobs: no step, as a lost runner does, or by default `test`. */
   lostRunner = false;
   /** The comments on the PRs, MergeLoop's status comments among them, by id. */
@@ -623,10 +636,11 @@ export class State {
   }
 
   /** The workflow run of the commit `sha`. */
-  workflowRun(sha: string): number {
-    let i = this.workflowRuns.indexOf(sha);
+  workflowRun(sha: string, check = ""): number {
+    const key = this.secondWorkflow.includes(check) ? `${sha}#2` : sha;
+    let i = this.workflowRuns.indexOf(key);
     if (i < 0) {
-      this.workflowRuns.push(sha);
+      this.workflowRuns.push(key);
       i = this.workflowRuns.length - 1;
     }
     return i + 1;
@@ -634,26 +648,48 @@ export class State {
 
   /** The failed checks on `sha` that may run again, by their workflow run. */
   reruns(sha: string): Map<string, number> {
-    if (!this.actions || this.reran.includes(sha)) return new Map();
+    const lag = this.lagging.get(sha);
+    if (lag !== undefined && lag.reads > 0) {
+      lag.reads -= 1;
+      return new Map(lag.listing);
+    }
+    if (!this.actions) return new Map();
     const failed = [...this.checksOf(sha)].filter(([, s]) => s === "Failed").map(([n]) => n);
-    const run = this.workflowRun(sha);
-    return new Map(failed.map((n) => [n, run]));
+    const rerunnable = failed
+      .map((n) => [n, this.workflowRun(sha, n)] as const)
+      .filter(([, run]) => !this.reran.includes(this.workflowRuns[run - 1] ?? ""));
+    return new Map(rerunnable);
   }
 
   /** GitHub Actions runs the failed jobs of `run` again: a flaky one passes now. */
-  rerun(run: number): Option.Option<string> {
-    if (Option.isSome(this.rerunRefused)) return this.rerunRefused;
-    if (this.rerunNeverStarts) return Option.none();
-    const sha = this.workflowRuns[run - 1];
-    if (sha === undefined) throw new Error(`no workflow run ${run}`);
-    if (this.reran.includes(sha)) throw new Error(`${sha} ran again twice`);
-    this.reran.push(sha);
-    if (this.flaky) {
+  rerun(run: number): Checks.RerunOutcome {
+    if (Option.isSome(this.rerunRefused))
+      return { kind: "refused", reason: this.rerunRefused.value };
+    if (this.rerunNeverStarts) return { kind: "started" };
+    const key = this.workflowRuns[run - 1];
+    if (key === undefined) throw new Error(`no workflow run ${run}`);
+    const sha = key.replace(/#2$/, "");
+    if (this.reran.includes(key)) {
+      // Asked twice only past a lag GitHub's API shows: otherwise the loop asked twice for nothing.
+      if (this.rerunLag === 0) throw new Error(`${sha} ran again twice`);
+      this.rerunsAlreadyRunning += 1;
+      return { kind: "inDoubt", reason: "403 This workflow is already running" };
+    }
+    if (this.rerunLag > 0)
+      this.lagging.set(sha, { reads: this.rerunLag, listing: this.reruns(sha) });
+    this.reran.push(key);
+    if (this.rerunPending) {
       const checks = this.checksOf(sha);
-      for (const [n, s] of checks) if (s === "Failed") checks.set(n, "Passed");
+      for (const [n, s] of checks)
+        if (s === "Failed" && this.workflowRun(sha, n) === run) checks.set(n, "Pending");
+      this.checksOn.set(sha, checks);
+    } else if (this.flaky) {
+      const checks = this.checksOf(sha);
+      for (const [n, s] of checks)
+        if (s === "Failed" && this.workflowRun(sha, n) === run) checks.set(n, "Passed");
       this.checksOn.set(sha, checks);
     }
-    return Option.none();
+    return { kind: "started" };
   }
 
   checksOf(sha: string): CheckMap {
@@ -1141,13 +1177,7 @@ export class Fake {
           })),
         ),
       // The TypeScript contract answers a refusal as a value; the Rust failed with it.
-      rerunFailedJobs: (_, _sha, run) =>
-        ok(() =>
-          Option.match(s.rerun(run), {
-            onNone: () => ({ kind: "started" }) as const,
-            onSome: (reason) => ({ kind: "refused", reason }) as const,
-          }),
-        ),
+      rerunFailedJobs: (_, _sha, run) => ok(() => s.rerun(run)),
       merge: (_, number, sha, method) =>
         Effect.suspend((): Effect.Effect<PullRequest.MergeOutcome, GitHubError> => {
           s.mergeAsks += 1;

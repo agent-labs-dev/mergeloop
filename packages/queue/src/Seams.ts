@@ -2,13 +2,7 @@
 // and the sandbox. The settings it inherits and the status it reports are real. The rest are the
 // smallest seam the loop calls, with a layer that does what the Rust does with the feature off.
 import { type Hold, type Lane, type PrNumber, RepoConfig, ReviewSettings } from "@mergeloop/core";
-import type {
-  Checks,
-  GitHub,
-  GitHubError,
-  GitHubRateLimited,
-  PullRequest,
-} from "@mergeloop/github";
+import type { GitHub, GitHubError, GitHubRateLimited, PullRequest } from "@mergeloop/github";
 import type { QueueStore, RepoStore, StoreError } from "@mergeloop/store";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
@@ -16,7 +10,6 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import type * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-import type { Passed } from "./Flakes.ts";
 import type { Beside, PrepAsk, PrepRead } from "./Prep.ts";
 import type { Sandbox } from "./Sandbox.ts";
 import type { Pending } from "./Step.ts";
@@ -361,46 +354,6 @@ export class Prep extends Context.Service<
   );
 }
 
-/** The failed jobs the queue ran again, for the comment a PR merges with: Rust's `ctx.flakes`. */
-export class Flakes extends Context.Service<
-  Flakes,
-  {
-    /** What passing showed of the PR's flaky jobs, for its merge comment. */
-    readonly notes: (trunk: string, number: PrNumber) => Effect.Effect<Option.Option<string>>;
-    /** GitHub Actions ran `jobs` of the PRs `prs` again on `sha`. */
-    readonly ranAgain: (
-      trunk: string,
-      prs: ReadonlyArray<PrNumber>,
-      sha: string,
-      jobs: ReadonlyArray<Checks.FailedJob>,
-    ) => Effect.Effect<void>;
-    /** `sha`'s checks passed: what ran again on it, noted on its PRs. Kept until `reported`. */
-    readonly reportPassed: (trunk: string, sha: string) => Effect.Effect<Option.Option<Passed>>;
-    /** What ran again on `sha` was reported, its history kept: forgotten. */
-    readonly reported: (trunk: string, sha: string) => Effect.Effect<void>;
-    /** The PRs left the queue. */
-    readonly forget: (trunk: string, prs: ReadonlyArray<PrNumber>) => Effect.Effect<void>;
-    /** GitHub refused to run PR `number`'s failed jobs again on `sha`. */
-    readonly refusedRerun: (trunk: string, number: PrNumber, sha: string) => Effect.Effect<void>;
-    /** Whether GitHub refused to run PR `number`'s failed jobs again on `sha`: not asked again. */
-    readonly rerunRefused: (trunk: string, number: PrNumber, sha: string) => Effect.Effect<boolean>;
-  }
->()("@mergeloop/queue/Flakes") {
-  /** Nothing kept: no notes, and no refusal remembered. */
-  static readonly off = Layer.succeed(
-    Flakes,
-    Flakes.of({
-      notes: () => Effect.succeedNone,
-      ranAgain: () => Effect.void,
-      reportPassed: () => Effect.succeedNone,
-      reported: () => Effect.void,
-      forget: () => Effect.void,
-      refusedRerun: () => Effect.void,
-      rerunRefused: () => Effect.succeed(false),
-    }),
-  );
-}
-
 /** The developer behind a PR the build lane opened: Rust's `Builders`. */
 export class Builders extends Context.Service<
   Builders,
@@ -423,7 +376,6 @@ export const FeaturesOff = Layer.mergeAll(
   Analytics.off,
   ReviewGate.off,
   Prep.off,
-  Flakes.off,
   Builders.off,
 );
 

@@ -13,7 +13,7 @@ import {
   repoLanes,
   reviewRead,
 } from "@mergeloop/handlers";
-import { FlakyJobs, type JobResult, Queue, type QueueEnv } from "@mergeloop/queue";
+import { type JobResult, Queue, type QueueEnv } from "@mergeloop/queue";
 import { retryForAuthor } from "@mergeloop/review";
 import * as Store from "@mergeloop/store";
 import { type ProbeReport, probe } from "@mergeloop/store/probe";
@@ -273,7 +273,6 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
       ).pipe(Layer.provideMerge(storesOn(sql)));
       // One alarm at a time, whichever runs it.
       const alarmLock = yield* Semaphore.make(1);
-      const flakes = new FlakyJobs.FlakesMemory();
 
       /** A queue over the object's store in `env`, for `use` alone: nothing of it is kept. */
       const withQueue = <A, E, R>(
@@ -373,7 +372,6 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
           webhooks: webhooksOn(app.success.webhookSecret, publicUrl, dev),
           billing: yield* billingSetup,
           publicUrl,
-          flakes,
           ...(fakes?.sandbox === undefined ? {} : { sandbox: fakes.sandbox }),
         };
         // The review gate reads and writes the object's own reviews, beside the queue's rows.

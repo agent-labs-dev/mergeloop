@@ -339,6 +339,21 @@ const PREP_DDL = [
   "CREATE INDEX prep_marks_at ON prep_marks (at)",
 ];
 
+// `flakes`: the failed jobs GitHub Actions ran again, by PR and the head they ran on, kept with the
+// step that decides it: `refused`, a head on which GitHub ran none again, never asked again;
+// `reran`, the jobs asked to run again there, as JSON, until its checks are read; `passed`, the
+// note its checks passing made, for the comment the PR merges with.
+const FLAKES_DDL = [
+  `CREATE TABLE flakes (
+    pr INTEGER NOT NULL,
+    head TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('refused', 'reran', 'passed')),
+    at INTEGER NOT NULL,
+    body TEXT NOT NULL,
+    PRIMARY KEY (pr, head, kind)
+  ) STRICT`,
+];
+
 /** By `<id>_<name>`, as `Migrator.fromRecord` reads them: no files, so a Durable Object can run them. */
 export const migrations = {
   "1_repo_store": statements(...REPO_STORE_DDL),
@@ -346,6 +361,7 @@ export const migrations = {
   "3_queue_steps": statements(...QUEUE_STEPS_DDL),
   "4_outbox_effects": statements(...OUTBOX_EFFECTS_DDL),
   "5_prep": statements(...PREP_DDL),
+  "6_flakes": statements(...FLAKES_DDL),
 };
 
 /**

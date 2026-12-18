@@ -1,6 +1,7 @@
-// The preparing phase's work up to its report: fetch the PR's head and the trunk through the read
-// row (`refs`), each of which must then be at the commit of the spec's it is named for, exactly
-// (a ref at a tag of it is not); say `fetched`, which closes the read window, before anything of
+// The preparing phase's work up to its report: fetch every ref the spec names through the read row
+// (`refs`: the PR's head, what it goes onto, and a stack layer's upstream), each of which must then
+// be at the commit of the spec's it is named for, exactly (`fetchPinned`; a ref at a tag of it is
+// not); say `fetched`, which closes the read window, before anything of
 // what was fetched is read; then the replay (`replay.ts`); then, for a clean one, its commits
 // created on GitHub by the publishing run's own creation (`Create.commits`), each with the message
 // and author the replay carried, and the report:
@@ -13,30 +14,19 @@
 // What fails otherwise (GitHub past its retries, the phase's deadline) ends the phase with no
 // report. Nothing it created moves any ref: objects made before it stopped point nowhere.
 //
-// A ref fetched at another commit (the trunk moved since the spec was written) is `Moved`, thrown
-// before `fetched`: the phase ends with no report. The runner reads a Publisher gone without its
+// A ref fetched at another commit (the trunk, or the layer below, moved since the spec was
+// written) is `Moved`, thrown before `fetched`: the phase ends with no report. The runner reads a Publisher gone without its
 // spec fetched as a boot that failed (`BootFailed`), which its requester runs again, with the
 // trunk read anew: the kind a moved trunk is.
 import { join } from "node:path";
 import type { Publisher } from "@mergeloop/protocol";
 import * as Create from "./create.ts";
 import * as Git from "./git.ts";
-import { cloneUrl, type Fetch, fetchRefs, rejection } from "./publishing.ts";
+import { type Fetch, fetchPinned, Moved, rejection } from "./publishing.ts";
 import type { Remote } from "./remote.ts";
 import { type Replayed, replay } from "./replay.ts";
 
-/** A ref fetched at another commit than the spec's. */
-export class Moved extends Error {
-  readonly ref: string;
-  readonly at: string;
-  readonly wanted: string;
-  constructor(ref: string, at: string, wanted: string) {
-    super(`${ref} was fetched at ${at}, not ${wanted}`);
-    this.ref = ref;
-    this.at = at;
-    this.wanted = wanted;
-  }
-}
+export { Moved };
 
 export interface World {
   /** A directory of the phase's own, for its repository. */
@@ -68,22 +58,8 @@ export const prepare = async (
 };
 
 const replayed = async (world: World, spec: Publisher.PreparingSpec) => {
-  // A preparing spec always names its trunk's ref; the decoder refuses one that does not.
-  if (spec.refs.onto === null) throw new Error("no ref for what it goes onto");
   const repo = await Git.init(join(world.work, "repo.git"));
-  const wanted: ReadonlyArray<readonly [string, string]> = [
-    [spec.refs.head, spec.head],
-    [spec.refs.onto, spec.onto],
-  ];
-  await (world.fetch ?? fetchRefs)(
-    repo,
-    cloneUrl(spec.repo),
-    wanted.map(([ref]) => ref),
-  );
-  for (const [ref, sha] of wanted) {
-    const at = await Git.text(repo, ["rev-parse", "--verify", "--end-of-options", ref]);
-    if (at !== sha) throw new Moved(ref, at, sha);
-  }
+  await fetchPinned(repo, world.fetch, spec);
   await world.fetched();
   const r = await replay(repo, {
     head: spec.head,

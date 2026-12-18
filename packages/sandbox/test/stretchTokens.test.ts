@@ -111,7 +111,9 @@ describe("a stretch's token", () => {
           m.calls.find((c) => c.call === "readPr")?.token,
         ]);
         expect(of(m.h.stretchMinted, "move")).toEqual([moves[0]?.token]);
-        expect(of(m.h.stretchMinted, "branch").length).toBeLessThanOrEqual(1);
+        // The branch read more than once, and minted for once.
+        expect(m.calls.filter((c) => c.call === "branchSha").length).toBeGreaterThan(1);
+        expect(of(m.h.stretchMinted, "branch")).toHaveLength(1);
         yield* m.rounds(m.cleared);
         expect([...m.h.stretchRevoked].sort()).toEqual([...m.h.stretchMinted].sort());
         expect(yield* m.cleared).toBe(true);
@@ -186,11 +188,13 @@ describe("no path leaves a stretch's token unrevoked", () => {
       Effect.gen(function* () {
         for (const at of ["held", "minting"] as const) {
           const gate = yield* Deferred.make<void>();
+          // Signalled once the read, or its mint, is under way.
+          const underway = yield* Deferred.make<void>();
           const h = harness({
             mintStretch: (stretch, n) =>
               at === "minting" && stretch === "pr"
                 ? Effect.andThen(
-                    Deferred.await(gate),
+                    Effect.andThen(Deferred.succeed(underway, undefined), Deferred.await(gate)),
                     Effect.map(Clock.currentTimeMillis, (now) =>
                       JR.Did<JR.Minted>({ token: `fake-pr-${n}`, expiresAt: now + 3_600_000 }),
                     ),
@@ -204,7 +208,10 @@ describe("no path leaves a stretch's token unrevoked", () => {
               ...h.ports.github,
               readPr: (_request, token) =>
                 Effect.andThen(
-                  Effect.sync(() => reads.push(token)),
+                  Effect.andThen(
+                    Effect.sync(() => reads.push(token)),
+                    Deferred.succeed(underway, undefined),
+                  ),
                   at === "held"
                     ? Effect.as(Deferred.await(gate), JR.Did(PR))
                     : Effect.succeed(JR.Did(PR)),
@@ -213,8 +220,7 @@ describe("no path leaves a stretch's token unrevoked", () => {
           });
           const start = yield* Effect.forkChild(runner.start(requestOf("rebase")));
           // Under way: the read waiting with its token held, or its mint waiting.
-          for (let i = 0; i < 50 && (at === "held" ? reads.length === 0 : i < 5); i++)
-            yield* settle;
+          yield* Deferred.await(underway);
           expect(h.s.job?.phase._tag, at).toBe("Accepting");
           if (at === "held") expect((yield* h.storage.custody)?.held?.length, at).toBe(1);
           yield* Effect.forkChild(runner.cancel(h.s.job?.digest ?? ""));
@@ -277,19 +283,24 @@ describe("no path leaves a stretch's token unrevoked", () => {
     () =>
       Effect.gen(function* () {
         for (const slow of [true, false]) {
+          const asked = yield* Deferred.make<void>();
           const h = harness({
             mintStretch: (stretch, n) =>
               stretch !== "pr"
                 ? undefined
                 : slow
                   ? Effect.as(
-                      Effect.sleep(JR.PORT_MS + 1),
+                      Effect.andThen(
+                        Deferred.succeed(asked, undefined),
+                        Effect.sleep(JR.PORT_MS + 1),
+                      ),
                       JR.Did<JR.Minted>({
                         token: `fake-pr-${n}`,
                         expiresAt: Number.MAX_SAFE_INTEGER,
                       }),
                     )
-                  : Effect.succeed(
+                  : Effect.as(
+                      Deferred.succeed(asked, undefined),
                       JR.Did<JR.Minted>({
                         token: `fake-pr-${n}`,
                         expiresAt: Number.MAX_SAFE_INTEGER,
@@ -310,7 +321,9 @@ describe("no path leaves a stretch's token unrevoked", () => {
             },
           });
           const start = yield* Effect.forkChild(runner.start(requestOf("rebase")));
-          // The clock moved while the drain waits on the mint, then the alarm's rounds.
+          // The mint asked (the start's digest, the platform's work, is past); then the clock moved
+          // while the drain waits on it, then the alarm's rounds.
+          yield* Deferred.await(asked);
           for (let i = 0; i < 40 && !h.stretchRevoked.includes("fake-pr-1"); i++) {
             yield* TestClock.adjust(R.TICK_MS);
             yield* settle;
@@ -486,5 +499,237 @@ describe("a call the record no longer owes", () => {
           expect(h.stretchMinted, what).toEqual([]);
         }
       }),
+  );
+});
+
+describe("a token owed", () => {
+  it.effect(
+    "is asked to be revoked across retries until an hour from when it was owed, then let go",
+    () =>
+      Effect.gen(function* () {
+        const asked: Array<number> = [];
+        const h = harness({
+          mintStretch: (stretch, n) =>
+            stretch === "pr"
+              ? Effect.succeed(
+                  JR.Did<JR.Minted>({ token: `fake-pr-${n}`, expiresAt: 0, refused: true }),
+                )
+              : undefined,
+          revoke: (token) =>
+            token === "fake-pr-1"
+              ? Effect.map(Clock.currentTimeMillis, (now) => {
+                  asked.push(now);
+                  return JR.Unknown;
+                })
+              : undefined,
+        });
+        const runner = yield* JR.make(h.storage, h.alarm, h.ports);
+        yield* runner.start(requestOf("rebase"));
+        yield* runner.settled;
+        for (let i = 0; i < 180; i++) {
+          yield* TestClock.adjust(R.TICK_MS);
+          yield* runner.alarm;
+          yield* runner.settled;
+        }
+        // Owed from its refusal at 0: asked again past half an hour, and never past the hour's end.
+        expect(asked.some((t) => t > 30 * 60_000)).toBe(true);
+        expect(asked.every((t) => t < C.TOKEN_LIFE_MS)).toBe(true);
+      }),
+  );
+
+  it("let go of, or ended with its stretch, already past its expiry, is owed all the same", () => {
+    const token = { token: "fake-move-1", expiresAt: 100 };
+    const held = C.hold(C.EMPTY, 1, "move", token, 0);
+    const gone = C.liveOf(undefined, 200);
+    expect(C.owed(C.ended(C.letGo(held, 1, "move", 200), gone, 200), 200)).toEqual(["fake-move-1"]);
+    expect(C.owed(C.ended(held, gone, 200), 200)).toEqual(["fake-move-1"]);
+  });
+});
+
+describe("a call while its stretch's token is minted", () => {
+  it.effect("superseded, or past its deadline, before the mint answers, is not made", () =>
+    Effect.gen(function* () {
+      for (const change of ["superseded", "past its deadline"] as const) {
+        const gate = yield* Deferred.make<void>();
+        const h = harness({
+          mintStretch: (stretch, n) =>
+            stretch === "move"
+              ? Effect.andThen(
+                  Deferred.await(gate),
+                  Effect.map(Clock.currentTimeMillis, (now) =>
+                    JR.Did<JR.Minted>({ token: `fake-move-${n}`, expiresAt: now + 3_600_000 }),
+                  ),
+                )
+              : undefined,
+        });
+        const moves: Array<string> = [];
+        const ports: JR.Ports = {
+          ...h.ports,
+          github: {
+            ...h.ports.github,
+            updateBranch: (_i, token) =>
+              Effect.sync(() => {
+                moves.push(token);
+                return JR.Did();
+              }),
+          },
+        };
+        const now = yield* Clock.currentTimeMillis;
+        const intent = { ref: "refs/heads/feat", expectedOld: PR.headSha, newSha: CREATED };
+        const phase = {
+          _tag: "Moving",
+          intent,
+          deadline: now + 1_000,
+          awaiting: "updating",
+          reads: 0,
+          updates: 1,
+          unanswered: [],
+        };
+        const job = {
+          request: requestOf("rebase"),
+          digest: "d",
+          attempt: 1,
+          acceptedAt: now,
+          phase,
+        } as unknown as R.Job;
+        h.s.job = job;
+        const call = yield* Effect.forkChild(
+          Effect.exit(
+            JR.world(ports, h.storage).run(
+              { _tag: "UpdateBranch", attempt: 1, intent, update: 1 },
+              job,
+              commitOf(h.storage),
+            ),
+          ),
+        );
+        yield* settle;
+        if (change === "superseded")
+          h.s.job = { ...job, phase: { ...phase, updates: 2 } } as unknown as R.Job;
+        else yield* TestClock.adjust(2_000);
+        yield* Deferred.succeed(gate, undefined);
+        yield* Fiber.join(call);
+        expect(moves, change).toEqual([]);
+        const l = (yield* h.storage.custody) ?? C.EMPTY;
+        expect(
+          l.loose.map((t) => t.token),
+          change,
+        ).toEqual(["fake-move-1"]);
+        expect(l.held ?? [], change).toEqual([]);
+      }
+    }),
+  );
+
+  it.effect("no longer owed, with nothing held, mints nothing", () =>
+    Effect.gen(function* () {
+      const h = harness();
+      const now = yield* Clock.currentTimeMillis;
+      const intent = { ref: "refs/heads/feat", expectedOld: PR.headSha, newSha: CREATED };
+      const job = {
+        request: requestOf("rebase"),
+        digest: "d",
+        attempt: 1,
+        acceptedAt: now,
+        phase: {
+          _tag: "Moving",
+          intent,
+          deadline: now + R.MOVE_MS,
+          awaiting: "updating",
+          reads: 0,
+          updates: 2,
+          unanswered: [],
+        },
+      } as unknown as R.Job;
+      h.s.job = job;
+      yield* Effect.exit(
+        JR.world(h.ports, h.storage).run(
+          { _tag: "UpdateBranch", attempt: 1, intent, update: 1 },
+          job,
+          commitOf(h.storage),
+        ),
+      );
+      expect(h.stretchMinted).toEqual([]);
+    }),
+  );
+});
+
+describe("a run's mint answered past its bound", () => {
+  it.effect("is owed as custody keeps a token, from when it lands: refused, or already past", () =>
+    Effect.gen(function* () {
+      for (const answer of [
+        { token: "fake-read-1", expiresAt: 3_600_000, refused: true as const },
+        { token: "fake-read-1", expiresAt: 0 },
+      ]) {
+        const asked = yield* Deferred.make<void>();
+        const h = harness({
+          mint: (credential) =>
+            credential === "read"
+              ? Effect.andThen(
+                  Deferred.succeed(asked, undefined),
+                  Effect.as(Effect.sleep(JR.PORT_MS + 1), JR.Did<JR.Minted>(answer)),
+                )
+              : undefined,
+          // Its revoke not answered: the entry stays as custody wrote it.
+          revoke: (token) => (token === "fake-read-1" ? Effect.succeed(JR.Unknown) : undefined),
+        });
+        const runner = yield* JR.make(h.storage, h.alarm, h.ports);
+        const start = yield* Effect.forkChild(runner.start(requestOf("review")));
+        // The mint asked: the start's digest, the platform's work, is past.
+        yield* Deferred.await(asked);
+        yield* TestClock.adjust(JR.PORT_MS);
+        yield* settle;
+        yield* TestClock.adjust(1);
+        yield* settle;
+        yield* Fiber.join(start);
+        const landed = yield* Clock.currentTimeMillis;
+        const l = (yield* h.storage.custody) ?? C.EMPTY;
+        const owed = l.loose.filter((t) => t.token === "fake-read-1");
+        expect(owed, JSON.stringify(answer)).toEqual([
+          { token: "fake-read-1", expiresAt: Math.max(answer.expiresAt, landed + C.TOKEN_LIFE_MS) },
+        ]);
+        expect(h.started).toEqual([]);
+      }
+    }),
+  );
+});
+
+describe("an earlier attempt's PR token, still held when the next attempt reads its PR", () => {
+  it.effect("is not used by the next attempt, and is revoked", () =>
+    Effect.gen(function* () {
+      const h = harness();
+      const now = yield* Clock.currentTimeMillis;
+      // As an object left it: attempt 1 refused as GitHub did not answer, its revoke owed and
+      // tried, to be tried again later, the object evicted before the ledger let the token go.
+      h.s.last = 1;
+      const old = { token: "fake-pr-old", expiresAt: now + C.TOKEN_LIFE_MS };
+      yield* h.storage.putCustody({ ...C.hold(C.EMPTY, 1, "pr", old, now), owing: true });
+      yield* h.storage.owe([{ _tag: "Revoke", attempt: 1 }], now);
+      const [revoke] = yield* h.storage.owed;
+      yield* h.storage.retry(revoke?.id ?? 0, now + 10 * 60_000);
+      const reads: Array<string> = [];
+      const runner = yield* JR.make(h.storage, h.alarm, {
+        ...h.ports,
+        github: {
+          ...h.ports.github,
+          readPr: (_request, token) =>
+            Effect.sync(() => {
+              reads.push(token);
+              return JR.Did(PR);
+            }),
+        },
+      });
+      yield* runner.start(requestOf("rebase"));
+      yield* runner.settled;
+      expect(h.s.job?.attempt).toBe(2);
+      // Read before attempt 1's revoke is tried again, with a token of its own.
+      expect(h.revoked).not.toContain("fake-pr-old");
+      expect(reads).toHaveLength(1);
+      expect(reads[0]).not.toBe("fake-pr-old");
+      for (let i = 0; i < 40 && !h.revoked.includes("fake-pr-old"); i++) {
+        yield* TestClock.adjust(R.TICK_MS);
+        yield* runner.alarm;
+        yield* runner.settled;
+      }
+      expect(h.revoked).toContain("fake-pr-old");
+    }),
   );
 });

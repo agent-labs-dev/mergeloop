@@ -358,7 +358,7 @@ export const makeWorld = async (options: Options = {}) => {
           secretKey: Redacted.make(KEY),
           limiter: Limiter.memory(),
         }),
-        RepoQueues.lanes.pipe(Layer.provideMerge(queues)),
+        Layer.merge(RepoQueues.lanes, RepoQueues.wake).pipe(Layer.provideMerge(queues)),
       ),
     ),
     Layer.provideMerge(d1),

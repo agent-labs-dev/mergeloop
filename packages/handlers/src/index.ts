@@ -152,8 +152,9 @@
 //   reads every page. It matches the store's rows by GitHub's id rather than the name, and shows
 //   a suspended installation's repos off, as the queue runs them (`repos.test.ts`,
 //   `countsUnreadable`).
-// - The queue is not woken after a route labels a PR (`QueueWake.notPorted`): it reads the PR at
-//   its webhook, which the Rust's wake only runs ahead of.
+// - After a route labels a PR, only a repo whose queue runs is woken (`RepoQueues.wake` in the
+//   server): the Rust marked the PRs changed in its store for any repo. Another repo's PRs are
+//   marked by their webhooks, and no object is made for it.
 // - `update_repo`'s 502, and its `failed`, say which step failed for which repo in fixed words;
 //   the Rust's show its `anyhow` chain, GitHub's answer in it. A push GitHub refuses is 409 in
 //   fixed words; the Rust's shows GitHub's (`repoFailureBody.test.ts`, `guards.test.ts` 2; walk
@@ -165,6 +166,7 @@ import { AuthLive } from "./auth.ts";
 import { BillingLive } from "./billing.ts";
 import { ChangelogLive } from "./changelogRoute.ts";
 import { OAuthLive } from "./oauth.ts";
+import { PullsLive } from "./pulls.ts";
 import { QueueLive } from "./queue.ts";
 import { ReposLive } from "./repos.ts";
 import { ReviewSettingsLive } from "./reviewSettings.ts";
@@ -280,6 +282,7 @@ export {
   queueEvents,
   queueRead,
 } from "./pullStatus.ts";
+export { PullsLive } from "./pulls.ts";
 export {
   HISTORY_PAGE,
   LANES_AT_ONCE,
@@ -325,6 +328,7 @@ export const GROUPS = [
   "webhooks",
   "changelog",
   "v1",
+  "pulls",
 ] as const;
 
 /** Every port of `GROUPS`, real. */
@@ -340,4 +344,5 @@ export const HandlersLive = Layer.mergeAll(
   WebhooksLive,
   ChangelogLive,
   V1Live,
+  PullsLive,
 );

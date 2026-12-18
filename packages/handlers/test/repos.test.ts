@@ -416,7 +416,7 @@ describe("what each write sends GitHub, in order, as whom", () => {
           expect(pr?.by).toBe(BOT.login);
           expect(pr?.title).toBe("Update the MergeLoop settings");
           expect(pr?.labels).toEqual(["mergeloop"]);
-          expect(a.woken).toEqual(["1 o/r #100"]);
+          expect(a.woken).toEqual(["1 o/r (501) #100"]);
           const body = (c: Call) => JSON.parse(c.body) as Record<string, unknown>;
           const posted = repo.calls.find(
             (c) => c.path === "/repos/o/r/pulls" && c.method === "POST",

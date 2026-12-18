@@ -96,7 +96,9 @@ const serve = (fetcher: AssetFetcher | undefined) => {
           limiter: Limiter.memory(),
         }),
         Workspaces.layerMemory(1),
-        RepoQueues.lanes.pipe(Layer.provideMerge(RepoQueues.layerMemory)),
+        Layer.merge(RepoQueues.lanes, RepoQueues.wake).pipe(
+          Layer.provideMerge(RepoQueues.layerMemory),
+        ),
       ),
     ),
     Layer.provideMerge(stores),

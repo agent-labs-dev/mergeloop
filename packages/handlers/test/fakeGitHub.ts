@@ -40,6 +40,8 @@ export interface Pull {
   open: boolean;
   /** From a fork: its head is another repo's branch of the same name. */
   readonly cross?: boolean;
+  /** The stack it is a layer of, by the stack's number: none by default. */
+  readonly stack?: number;
   readonly labels: Set<string>;
 }
 
@@ -376,7 +378,7 @@ export class FakeGitHub {
             headRefOid: this.refs.get(p.head) ?? "h",
             labels: { nodes: [...p.labels].map((name) => ({ name })) },
             files: { nodes: [] },
-            stack: null,
+            stack: p.stack === undefined ? null : { number: p.stack, baseRefName: p.base },
             url: `https://github.com/o/r/pull/${n}`,
             createdAt: "2026-12-01T00:00:00Z",
             additions: 0,
@@ -462,6 +464,15 @@ export class FakeGitHub {
           .reverse()
           .map((p) => this.pullJson(p)),
       );
+    }
+    // A stack's layers, bottom to top, open or not: the open ones are what the client keeps.
+    const stackPath = /^\/stacks\/(\d+)$/.exec(rest);
+    if (method === "GET" && stackPath !== null) {
+      const layers = this.pulls.filter((p) => p.stack === Number(stackPath[1]));
+      if (layers.length === 0) return json(404, { message: "Not Found" });
+      return json(200, {
+        pull_requests: layers.map((p) => ({ number: p.number, state: p.open ? "open" : "closed" })),
+      });
     }
     if (method === "GET" && rest.startsWith("/branches/")) {
       const raw = rest.slice("/branches/".length);

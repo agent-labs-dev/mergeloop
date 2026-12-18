@@ -85,7 +85,9 @@ const serve = (
           limiter: Limiter.memory(),
         }),
         options.workspaces ?? Workspaces.layerMemory(3),
-        RepoQueues.lanes.pipe(Layer.provideMerge(options.queues ?? RepoQueues.layerMemory)),
+        Layer.merge(RepoQueues.lanes, RepoQueues.wake).pipe(
+          Layer.provideMerge(options.queues ?? RepoQueues.layerMemory),
+        ),
       ),
     ),
     Layer.provideMerge(Layer.fresh(stores)),

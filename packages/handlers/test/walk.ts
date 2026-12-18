@@ -84,6 +84,11 @@ interface Rule {
    * changes: a ChatGPT sign-in that OpenAI ended, kept as expired. The Rust's removes it.
    */
   readonly refusalEnds?: string;
+  /**
+   * Why the route may change the labels of a PR that is not MergeLoop's, with the caller's own
+   * token (as the label check holds), and nothing else of it.
+   */
+  readonly labelsAsCaller?: string;
 }
 
 const all = (status: number): Record<Kind, number> => ({
@@ -362,7 +367,19 @@ const asStripeHasIt = (step: Step) => {
 /** The changelog's newest entry, which `/api/changelog` answers first. */
 const newest = entries[0]?.slug;
 
+/** `queue_pull` and `dequeue_pull`: the caller's own labels on a person's PR are the route. */
+const pullsRule = (ok: number, view?: (json: unknown) => string | undefined): Rule => ({
+  ...repoRule(false, ok, view),
+  rust: "Caller, then caller.repo(id, repo), then caller.github_token; then GitHub",
+  labelsAsCaller: "queueing is the PR's labels, put on and off as the caller",
+});
 export const RULES: Readonly<Record<string, Rule>> = {
+  "pulls.queuePull": pullsRule(200, (j) =>
+    typeof v(j).message === "string" && v(j).mergeloop?.state !== undefined
+      ? undefined
+      : "not a QueuedView",
+  ),
+  "pulls.dequeuePull": pullsRule(204),
   "v1.pull": v1Rule(true, (j) => pullState(j, 1)),
   "v1.pulls": v1Rule(true, (j) => {
     const pulls = (j as { pulls: Array<unknown> }).pulls;
@@ -1377,9 +1394,11 @@ export const breaches = (steps: ReadonlyArray<Step>): Array<string> =>
     if (answer.text.includes(GITHUB_BODY)) out.push(`${key} as ${kind}: shows GitHub's body`);
     out.push(...onProviders(step).map((b) => `${key} as ${kind}: ${b}`));
     out.push(
-      ...onGitHub(step, rule.refusedAfterWrites !== undefined).map(
-        (b) => `${key} as ${kind}: ${b}`,
-      ),
+      ...onGitHub(
+        step,
+        rule.refusedAfterWrites !== undefined,
+        rule.labelsAsCaller !== undefined,
+      ).map((b) => `${key} as ${kind}: ${b}`),
     );
     const most = MOST[key.split("/")[0] ?? key];
     if (most !== undefined) {
@@ -1434,7 +1453,11 @@ const OURS = ["mergeloop/config", "mergeloop/skill"];
  * a branch or PR that is not the bot's changed; a second open PR of MergeLoop's from a branch, or
  * one from a branch not MergeLoop's.
  */
-export const onGitHub = (step: Step, refusedAfterWrites = false): Array<string> => {
+export const onGitHub = (
+  step: Step,
+  refusedAfterWrites = false,
+  labelsAsCaller = false,
+): Array<string> => {
   const out: Array<string> = [];
   const own = CALLER_TOKEN[step.kind];
   const calls = step.github.calls;
@@ -1473,7 +1496,8 @@ export const onGitHub = (step: Step, refusedAfterWrites = false): Array<string> 
     if (JSON.stringify(now) !== JSON.stringify(b)) out.push(`changed ${b.branch}, not MergeLoop's`);
   }
   for (const p of before.pulls.filter((x) => x.by !== BOT.login)) {
-    const now = after.pulls.find((x) => x.number === p.number);
+    const found = after.pulls.find((x) => x.number === p.number);
+    const now = labelsAsCaller && found !== undefined ? { ...found, labels: p.labels } : found;
     if (JSON.stringify(now) !== JSON.stringify(p))
       out.push(`changed PR #${p.number}, not MergeLoop's`);
   }

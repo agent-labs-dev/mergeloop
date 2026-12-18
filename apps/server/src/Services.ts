@@ -18,7 +18,6 @@ import {
   Owners,
   PRICE_USD,
   PullStatus,
-  QueueWake,
   Stripe,
   TRIAL_DAYS,
 } from "@mergeloop/handlers";
@@ -85,7 +84,6 @@ export const handlerServices = (options: HandlerOptions) =>
     ModelProviders.layer,
     // Who may change a workspace: GitHub, asked at each write, through the App's access.
     Owners.layer.pipe(Layer.provideMerge(GitHubAccess.layer)),
-    QueueWake.notPorted,
     // Billing is on where Stripe's bindings are set, Stripe called over `fetch`; else off.
     Stripe.layerConfig,
   ).pipe(

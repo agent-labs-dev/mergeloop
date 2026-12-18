@@ -78,15 +78,29 @@ describe("a step of the run, alone", () => {
       }),
   );
 
-  it.effect("a layer's delivery of another task than a rebase is not the run's: left", () =>
+  it.effect(
+    "a layer's delivery of another task than a rebase or a fix is not the run's: left",
+    () =>
+      Effect.gen(function* () {
+        const w = world();
+        yield* w.run.begin(stack());
+        const d = w.runner.delivery(rid(1), out(C1), null, null);
+        const asReview = { ...d, request: { ...d.request, task: "review" } } as typeof d;
+        w.runner.told.set(`${w.runner.find(rid(1)).key}#1`, asReview);
+        expect(yield* w.take(asReview)).toBe("left");
+        expect([w.recorded, w.records.get(ID)?.progress.rebased]).toEqual([[], []]);
+      }),
+  );
+
+  it.effect("a fix's delivery to a rebase's run is not the layer it waits on: dropped", () =>
     Effect.gen(function* () {
       const w = world();
       yield* w.run.begin(stack());
       const d = w.runner.delivery(rid(1), out(C1), null, null);
       const asFix = { ...d, request: { ...d.request, task: "fix" } } as typeof d;
       w.runner.told.set(`${w.runner.find(rid(1)).key}#1`, asFix);
-      expect(yield* w.take(asFix)).toBe("left");
-      expect([w.recorded, w.records.get(ID)?.progress.rebased]).toEqual([[], []]);
+      expect(yield* w.take(asFix)).toBe("acked");
+      expect([w.records.get(ID)?.progress.rebased, w.records.get(ID)?.fixed]).toEqual([[], null]);
     }),
   );
 });

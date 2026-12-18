@@ -359,7 +359,9 @@ describe("crates/mergepatrol/src/queue.rs fix_and_publish: a fix on a stack's la
       false,
     );
 
-  it("starts at the layer below as it is, on its branch, and moves its own branch", () => {
+  // Unlike the Rust, on purpose: its fix published on its own branch; here every layer's branch
+  // moves together at the end of the stack's run.
+  it("starts at the layer below as it is, on its branch, and only creates its commit", () => {
     expect(onLayer(1)).toMatchObject({
       requesterId: "q/1/1/0/2",
       prNumber: 2,
@@ -367,7 +369,7 @@ describe("crates/mergepatrol/src/queue.rs fix_and_publish: a fix on a stack's la
       trunkSha: H1,
       base: "pr-1",
       upstream: H1,
-      publishMode: "move",
+      publishMode: "createOnly",
       task: "fix",
     });
     expect(onLayer(0)).toMatchObject({

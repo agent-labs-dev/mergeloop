@@ -20,7 +20,7 @@
 // failed: a start answers "not yet" (`SandboxNotYet`), which the queue asks again by the same id,
 // and a delivery whose meaning waits on it is left unacked ("leave"), which the runner tells
 // again.
-import { Provider as Providers, RepoConfig, type RepoName } from "@mergeloop/core";
+import { type Provider as Providers, RepoConfig, type RepoName } from "@mergeloop/core";
 import type { GitData, GitHub } from "@mergeloop/github";
 import {
   type JobResult,
@@ -63,7 +63,10 @@ import {
   settingsUrlOf,
   type Variant,
 } from "./request.ts";
-import { nextOf, validTitle } from "./result.ts";
+import { nextOf, noKey, validTitle } from "./result.ts";
+
+export { noKey } from "./result.ts";
+
 import { ending } from "./stackEnd.ts";
 import { make as makeStack, type StackRecords } from "./stackRun.ts";
 
@@ -137,12 +140,6 @@ const event = (e: Extract<JobResult, { kind: "event" }>["event"]): JobResult => 
   event: e,
 });
 
-/** The Rust's sentence for a fix whose workspace has no key for its agent. */
-export const noKey = (provider: Providers.Provider, settingsUrl: string | null): string => {
-  const why = `the workspace has no ${Providers.name(provider)} API key for the agent`;
-  return settingsUrl === null ? why : `${why}: add one in the dashboard's settings, ${settingsUrl}`;
-};
-
 export const make = (deps: Deps) => {
   const { place, repo, runner } = deps;
   if (runner.tag !== REQUESTER_TAG) throw new Error("the queue's adapter is built over its front");
@@ -152,7 +149,8 @@ export const make = (deps: Deps) => {
     repoNodeId: deps.repoNodeId,
     runner,
     github: deps.github,
-    refs: deps.gitData,
+    gitData: deps.gitData,
+    hasKey: deps.hasKey,
     onPlan: deps.onPlan,
     job: deps.job,
     history: deps.history,
@@ -227,7 +225,7 @@ export const make = (deps: Deps) => {
   ): Effect.Effect<JobResult | undefined, SandboxError | SandboxNotYet | NotPorted> =>
     Effect.gen(function* () {
       if (job.stacked) {
-        // A stack's fix and re-check restack the layers above: their own seam, not yet ported.
+        // A stack's fix and re-check: their run is the next step's to start.
         if (job.task !== "rebase")
           return yield* new NotPorted({ feature: "sandbox", where: "a stack's fix or re-check" });
         if (job.layers.length === 0)

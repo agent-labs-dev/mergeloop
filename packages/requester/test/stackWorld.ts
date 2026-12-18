@@ -84,8 +84,10 @@ export const world = (o: Options = {}) => {
     [ID, { spec: stack(), open: true }],
   ]);
   const ended: Array<[string, StackOutcome]> = [];
-  /** The titles set on PRs. */
+  /** Commits made in this world, by sha, as GitHub reads them; titles set on PRs; a key held. */
+  const made = new Map<string, { parents: ReadonlyArray<string>; tree: string; message: string }>();
   const titles: Array<string> = [];
+  let keyed = true;
   /** What the queue was told, by its job's id. */
   const finished: Array<[string, JobResult]> = [];
   /** Each update of the branches GitHub took, all or none. */
@@ -228,6 +230,8 @@ export const world = (o: Options = {}) => {
       commit: (_, c) =>
         Effect.suspend(() => {
           reads.push(c);
+          const own = made.get(c);
+          if (own !== undefined) return Effect.succeed(own);
           return o.unreadable
             ? Effect.fail(new GitHubFailed({ reason: "GitHub would not answer" }))
             : Effect.succeed({
@@ -236,8 +240,20 @@ export const world = (o: Options = {}) => {
                 message: "m",
               });
         }),
+      commitTree: (_, c) => Effect.succeed(`tree of ${c}`),
     },
-    refs: {
+    hasKey: () => Effect.sync(() => keyed),
+    gitData: {
+      // A re-check's commit: `d` and its parent's digits, as GitHub would make one.
+      createCommit: (_, message, tree, parents) =>
+        act(
+          "create commit",
+          Effect.sync(() => {
+            const sha = `d${(parents[0] ?? "").slice(1)}`;
+            made.set(sha, { parents: [...parents], tree, message });
+            return sha;
+          }),
+        ),
       createRef: (_, ref, at) =>
         act(
           `create ${ref}`,
@@ -307,7 +323,6 @@ export const world = (o: Options = {}) => {
     extended: (id, ms) => act(`extended ${id} ${ms}`, Effect.void),
   };
   const run = make(runDeps);
-  const never = () => Effect.die("a stack's run never asks this");
   /** The queue's adapter over the same world: its lock and records the run's own. */
   const adapter = makeAdapter({
     place: PLACE,
@@ -316,15 +331,14 @@ export const world = (o: Options = {}) => {
     runner: front,
     lock,
     stacks: runDeps.records,
-    github: { ...runDeps.github, commitTree: never },
+    github: runDeps.github,
+    // A stack's run moves branches only by the one update (`endDeps.git`), never one alone.
     gitData: {
-      ...runDeps.refs,
-      updateBranches: endDeps.git.updateBranches,
-      createCommit: never,
-      forceUpdateBranch: never,
-      setTitle: never,
+      ...runDeps.gitData,
+      ...endDeps.git,
+      forceUpdateBranch: () => Effect.die("a stack's run moves no branch alone"),
     },
-    hasKey: never,
+    hasKey: runDeps.hasKey,
     onPlan: runDeps.onPlan,
     job: runDeps.job,
     finished: endDeps.finished,
@@ -364,6 +378,9 @@ export const world = (o: Options = {}) => {
     jobs,
     ended,
     titles,
+    noKey: () => {
+      keyed = false;
+    },
     finished,
     updates,
     faults,

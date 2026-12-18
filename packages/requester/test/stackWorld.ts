@@ -1,0 +1,265 @@
+// The world a stack's run is tested in (`stackRun.test.ts`, `stackRunCrash.test.ts`): the queue's
+// front over the requester's fake runner, a repository's refs, the run's records behind a lock per
+// run that the fake enforces (a second step of one run waits for the first), and what the run
+// tells. Every action on GitHub, the runner or the queue is counted, and the Nth can be made to
+// die just after it took effect, as a step killed part-way.
+import { type Metered, RepoName } from "@mergeloop/core";
+import { GitHubFailed, GitHubNotFound } from "@mergeloop/github";
+import type { SandboxJob } from "@mergeloop/queue";
+import type { Front, Job, Runner } from "@mergeloop/sandbox";
+import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
+import * as Semaphore from "effect/Semaphore";
+import type { Spent } from "../src/adapter.ts";
+import { consumer, dispatch } from "../src/consumer.ts";
+import type { Delivered, RunnerPort } from "../src/contract.ts";
+import { FIRST, names, requesterIdOf } from "../src/request.ts";
+import { jobHash } from "../src/stack.ts";
+import { type StackOutcome, type StackRecord, settled } from "../src/stackMachine.ts";
+import { make } from "../src/stackRun.ts";
+import { FakeRunner } from "./fakeRunner.ts";
+import { PLACE, rebaseJob, TRUNK_SHA } from "./support.ts";
+
+export const REPO = Option.getOrThrow(RepoName.parse("o/r"));
+export const ID = "R/main/1/1/0";
+export const ID2 = "R/main/1/2/0";
+export const sha = (c: string) => c.repeat(40);
+export const [H1, H2, H3] = [sha("1"), sha("2"), sha("3")];
+export const [C1, C2, C3] = [sha("a"), sha("c"), sha("e")];
+const layer = (n: number, head: string) => ({
+  number: n as never,
+  headRefName: `pr-${n}`,
+  headRefOid: head,
+  isCrossRepository: false,
+});
+export const stack = (id = ID): SandboxJob => ({
+  ...rebaseJob(),
+  id,
+  stacked: true,
+  layers: [layer(1, H1), layer(2, H2), layer(3, H3)],
+});
+export const rid = (pr: number, id = ID) => requesterIdOf(id, FIRST, pr);
+export const METERED = { amount: 0.1 } as unknown as Metered.Summary;
+export const out = (c: string): Runner.Result => ({ _tag: "Output", output: c });
+
+/** A step killed just after an action took effect. */
+export class Killed extends Error {}
+
+export interface Options {
+  readonly upToDate?: ReadonlyArray<string>;
+  readonly merges?: ReadonlyArray<string>;
+  /** `behind` answers GitHub's 404 for these `base..head`: unrelated histories. */
+  readonly unrelated?: ReadonlyArray<string>;
+  /** GitHub does not answer a commit's read. */
+  readonly unreadable?: boolean;
+}
+
+export const world = (o: Options = {}) => {
+  const runner = new FakeRunner();
+  const refs = new Map<string, string>([
+    ["refs/heads/pr-1", H1],
+    ["refs/heads/pr-2", H2],
+    ["refs/heads/pr-3", H3],
+    ["refs/heads/main", TRUNK_SHA],
+  ]);
+  const log: Array<string> = [];
+  /** Deletes GitHub refuses, by ref: how many times more. */
+  const refusing = new Map<string, number>();
+  const records = new Map<string, StackRecord>();
+  const locks = new Map<string, Semaphore.Semaphore>();
+  const jobs = new Map<string, { spec: SandboxJob; open: boolean }>([
+    [ID, { spec: stack(), open: true }],
+  ]);
+  const ended: Array<[string, StackOutcome]> = [];
+  const spent: Array<Spent> = [];
+  const recorded: Array<string> = [];
+  /** The commits read of GitHub. */
+  const reads: Array<string> = [];
+  /** The actions taken, counted; the one numbered `killAt` dies once it has taken effect. */
+  let actions = 0;
+  let killAt = 0;
+  /** The step dies after the next action this says yes to. */
+  let killWhen: ((what: string) => boolean) | undefined;
+  /** Whether the workspace's credential is a ChatGPT login, as read now. */
+  let plan = false;
+  /** How many writes more lose to a writer outside the lock. */
+  let outsider = 0;
+  /** The step dies here if this is the action it is killed after. */
+  const counted = (what: string) =>
+    Effect.suspend(() => {
+      actions += 1;
+      log.push(what);
+      const kill = actions === killAt || (killWhen?.(what) ?? false);
+      if (kill) killWhen = undefined;
+      return kill ? Effect.die(new Killed(`killed after ${what}`)) : Effect.void;
+    });
+  const act = <A, E>(what: string, e: Effect.Effect<A, E>) => Effect.tap(e, () => counted(what));
+  const front: RunnerPort = {
+    ...runner.port,
+    start: (r) => act(`start ${r.requesterId}`, runner.port.start(r)),
+    cancel: (j, digest) => act(`cancel ${j.requesterId}`, runner.port.cancel(j, digest)),
+  };
+  /** One step of a run at a time: a second for the same run waits for the first. */
+  const exclusively = <A, E>(id: string, step: Effect.Effect<A, E>) =>
+    Effect.suspend(() => {
+      let lock = locks.get(id);
+      if (lock === undefined) {
+        lock = Semaphore.makeUnsafe(1);
+        locks.set(id, lock);
+      }
+      return lock.withPermit(step);
+    });
+  const run = make({
+    place: PLACE,
+    repo: REPO,
+    repoNodeId: Effect.succeed("R"),
+    runner: front,
+    github: {
+      behind: (_, base, head) =>
+        (o.unrelated ?? []).includes(`${base}..${head}`)
+          ? Effect.fail(new GitHubNotFound({ what: "compare" }))
+          : Effect.sync(() => !(o.upToDate ?? []).includes(`${base}..${head}`)),
+      branchRules: () =>
+        Effect.succeed({
+          checks: [],
+          strict: false,
+          mergeMethods: ["squash", "merge", "rebase"],
+        } as never),
+      branchSha: (_, name) => Effect.sync(() => refs.get(`refs/heads/${name}`) ?? ""),
+      commit: (_, c) =>
+        Effect.suspend(() => {
+          reads.push(c);
+          return o.unreadable
+            ? Effect.fail(new GitHubFailed({ reason: "GitHub would not answer" }))
+            : Effect.succeed({
+                parents: (o.merges ?? []).includes(c) ? [H1, TRUNK_SHA] : [TRUNK_SHA],
+                tree: "t",
+                message: "m",
+              });
+        }),
+    },
+    refs: {
+      createRef: (_, ref, at) =>
+        act(
+          `create ${ref}`,
+          Effect.suspend(() => {
+            const had = refs.get(ref);
+            if (had !== undefined && had !== at) return Effect.die(new Error(`${ref} elsewhere`));
+            refs.set(ref, at);
+            return Effect.void;
+          }),
+        ),
+      deleteRef: (_, ref) =>
+        Effect.suspend(() => {
+          const left = refusing.get(ref) ?? 0;
+          if (left > 0) {
+            refusing.set(ref, left - 1);
+            return Effect.fail(new GitHubFailed({ reason: "Repository rule violations found" }));
+          }
+          return act(
+            `delete ${ref}`,
+            Effect.sync(() => void refs.delete(ref)),
+          );
+        }),
+    },
+    onPlan: () => Effect.sync(() => plan),
+    job: (named) =>
+      Effect.sync(() => {
+        for (const [id, j] of jobs) if (names(named, id)) return Option.some({ id, ...j });
+        return Option.none();
+      }),
+    history: {
+      record: (_, __, key) => Effect.sync(() => void recorded.push(key)),
+      spent: (s) => Effect.sync(() => void spent.push(s)),
+    },
+    records: {
+      exclusively,
+      read: (id) => Effect.sync(() => records.get(id)),
+      write: (id, version, next) =>
+        Effect.flatMap(
+          Effect.sync(() => {
+            // A writer that does not hold the run's lock: this write loses.
+            if (outsider > 0) {
+              outsider -= 1;
+              return false;
+            }
+            if ((records.get(id)?.version ?? 0) !== version) return false;
+            records.set(id, next);
+            return true;
+          }),
+          // A write is an action a step can die after, as any other.
+          (wrote) =>
+            wrote ? Effect.as(counted(`write v${next.version}`), true) : Effect.succeed(false),
+        ),
+      owing: Effect.suspend(() => owing),
+    },
+    ended: (id, outcome) =>
+      act(
+        `ended ${id}`,
+        Effect.sync(() => void ended.push([id, outcome])),
+      ),
+    extended: () => Effect.void,
+  });
+  /** The runs not settled, as the store's `owing` lists them. */
+  const owing = Effect.sync(() => [...records].filter(([, r]) => !settled(r)).map(([id]) => id));
+  const take = (d: Delivered) =>
+    dispatch([consumer({ runner: front, delivered: run.delivered, started: run.started })])(
+      runner.message(d),
+    );
+  /** Layer `pr`'s job, delivered as `ending`. */
+  const deliver = (pr: number, ending: Runner.Result, id = ID) =>
+    take(runner.delivery(rid(pr, id), ending, null, METERED));
+  const restacks = (id = ID) =>
+    [...refs.keys()].filter((r) => r.startsWith(`refs/mergeloop/restack/${jobHash(id)}/`));
+  const starts = () => runner.calls.filter((c) => c.startsWith("start"));
+  /** The layers' jobs the runner holds and still runs. */
+  /** The runner forgets layer `pr`'s job, as one it never ran. */
+  const forget = (pr: number, id = ID) => {
+    runner.held.delete(runner.find(rid(pr, id)).key);
+  };
+  const running = () =>
+    [...runner.held.values()]
+      .filter((h) => h.state === "Running:working")
+      .map((h) => h.request.requesterId);
+  return {
+    runner,
+    front,
+    refs,
+    log,
+    refusing,
+    records,
+    jobs,
+    ended,
+    spent,
+    recorded,
+    reads,
+    run,
+    exclusively,
+    take,
+    deliver,
+    restacks,
+    starts,
+    running,
+    forget,
+    owing,
+    actions: () => actions,
+    killAt: (n: number) => {
+      killAt = n;
+    },
+    killWhen: (f: (what: string) => boolean) => {
+      killWhen = f;
+    },
+    outside: (n: number) => {
+      outsider = n;
+    },
+    onPlan: (p: boolean) => {
+      plan = p;
+    },
+  };
+};
+
+/** A request the runner holds, as its requester asks it: its tag the front's. */
+export const untagged = (r: Job.Request): Front.Asked => {
+  const { requesterTag: _, ...asked } = r;
+  return asked as Front.Asked;
+};

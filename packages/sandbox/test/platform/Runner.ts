@@ -223,11 +223,13 @@ export default class PlatformRunner extends Cloudflare.DurableObject<PlatformRun
             ),
           revoke: () => Effect.succeed(JR.Did()),
         },
-        deliver: (attempt, result) =>
-          Effect.as(
-            note(`deliver ${attempt} ${result._tag === "Output" ? "output" : result.failure}`),
-            JR.Did(),
-          ),
+        // Logged with the result the record tells, as the message names it.
+        deliver: (m) =>
+          Effect.flatMap(job, (j) => {
+            const told = j !== undefined && "result" in j.phase ? j.phase.result : undefined;
+            const what = told?._tag === "Output" ? "output" : (told?.failure ?? "none");
+            return Effect.as(note(`deliver ${m.attempt} ${what}`), JR.Did());
+          }),
         // The job's real spec, the test's fields over it, and the stub's own commands beside it.
         handed: () => null,
         specOf: (record, token) => {

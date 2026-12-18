@@ -10,5 +10,6 @@ export * as RunnerObject from "./RunnerObject.ts";
 export * as Runner from "./runner.ts";
 export * as SlotRows from "./SlotRows.ts";
 export * as SlotsObject from "./SlotsObject.ts";
+export * as Sender from "./sender.ts";
 export * as Slots from "./slots.ts";
 export * as Spec from "./spec.ts";

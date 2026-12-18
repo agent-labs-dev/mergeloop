@@ -36,6 +36,7 @@ import * as PM from "./publisherMailbox.ts";
 import * as PS from "./publisherSpec.ts";
 import * as O from "./RunnerObject.ts";
 import * as R from "./runner.ts";
+import * as S from "./sender.ts";
 import { reached } from "./time.ts";
 
 /**
@@ -120,11 +121,11 @@ export interface Ports<B extends Mailbox.Body = Mailbox.Body> {
   readonly slots: Slots;
   readonly github: GitHub;
   readonly credentials: Credentials;
-  /** Hands the requester the result; did not: the requester did not take it. */
-  readonly deliver: (
-    attempt: number,
-    result: R.Result,
-  ) => Effect.Effect<Answer<undefined, undefined>>;
+  /**
+   * Sends the message that an attempt's result is told (`sender.ts`): did, it is sent; did not,
+   * the send failed. That the requester took the result is its ack alone.
+   */
+  readonly deliver: (message: S.Message) => Effect.Effect<Answer<undefined, undefined>>;
   /** The spec the JobBox run of `job` fetches, its agent calling the model proxy with `token`. */
   readonly specOf: (job: R.Job, token: string | null) => string;
   /** The job's files at done, checked: its output, or why they are refused. */
@@ -515,7 +516,7 @@ export const world = <B extends Mailbox.Body>(ports: Ports<B>, storage: Storage)
             return yield* Effect.fail(new Unanswered({ command: c._tag }));
           return undefined;
         case "Deliver":
-          return yield* heard(c, yield* asked(ports.deliver(attempt, c.result)), {
+          return yield* heard(c, yield* asked(ports.deliver(S.messageOf(yield* job))), {
             did: none,
             didNot: () => ({ _tag: "DeliveryFailed", attempt }),
           });

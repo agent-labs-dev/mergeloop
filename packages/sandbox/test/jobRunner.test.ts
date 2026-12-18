@@ -33,6 +33,15 @@ const pr: J.Pr = {
 };
 
 /** Storage in memory: the runner's record and outbox, the mailbox's box, and the spec. */
+/** The record of the last store made, for the fakes' log of what a delivery's message tells. */
+let current: { readonly job: R.Job | undefined } | undefined;
+const toldOf = (j: R.Job | undefined) =>
+  j !== undefined && "result" in j.phase
+    ? j.phase.result._tag === "Output"
+      ? j.phase.result.output
+      : j.phase.result.failure
+    : "none";
+
 const memory = () => {
   const s = {
     job: undefined as R.Job | undefined,
@@ -43,6 +52,7 @@ const memory = () => {
     box: undefined as M.Box | undefined,
     spec: undefined as string | undefined,
   };
+  current = s;
   const lock = Semaphore.makeUnsafe(1);
   const op = <A>(f: () => A) => Effect.andThen(Effect.yieldNow, Effect.sync(f));
   const storage: JR.Storage = {
@@ -167,11 +177,7 @@ const fakes = (more: Partial<JR.Ports> = {}) => {
       branchSha: () => note("branchSha", JR.Unknown),
     },
     credentials: CREDENTIALS,
-    deliver: (attempt, result) =>
-      note(
-        `deliver ${attempt} ${result._tag === "Output" ? result.output : result.failure}`,
-        JR.Did(),
-      ),
+    deliver: (m) => note(`deliver ${m.attempt} ${toldOf(current?.job)}`, JR.Did()),
     handed: () => null,
     specOf: (job) => `spec of ${job.attempt}`,
     check: (_job, parts) =>

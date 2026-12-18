@@ -5,6 +5,7 @@ import type { Delivered } from "../src/contract.ts";
 import { FIRST } from "../src/request.ts";
 import { layerFailure, restackRef } from "../src/stack.ts";
 import {
+  again,
   asked,
   asking,
   begun,
@@ -252,5 +253,19 @@ describe("a layer the runner refuses, as it is not on the layer below as it is n
     );
     expect(ended.outcome).toMatchObject({ kind: "failed", index: 1, reason: NOT_ON });
     expect(layerFailure(2, NOT_ON)).toBe(NOT_ON);
+  });
+});
+
+describe("a layer asked again as a merge of its base", () => {
+  const MERGE = { beforeFix: false, merge: true };
+
+  it("is the awaited layer only, the same layer under the merge's name, to be asked", () => {
+    const r = must(asked(must(asking(fresh(), flight(0)))));
+    const retry = { variant: MERGE, digest: "m0" };
+    expect(again(r, delivery("other"), 1, FIRST, retry)).toBeUndefined();
+    expect(again(r, delivery("d0"), 2, FIRST, retry)).toBeUndefined();
+    const a = must(again(r, delivery("d0"), 1, FIRST, retry));
+    expect(a.inFlight).toEqual({ ...flight(0), variant: MERGE, digest: "m0", asked: false });
+    expect(owed(a).action.kind).toBe("ask");
   });
 });

@@ -73,7 +73,7 @@ export const failedOf = (job: SandboxJob, o: Failed): JobResult => {
         ? event({ kind: "RebaseFailed", reason: layerFailure(pr, r.event.reason), heads: o.heads })
         : r;
     }
-    // Asked again as a merge of its base: the run's own rule, which the next step brings in.
+    // Never: the run asks such a layer again as a merge (`stackRun.ts`), and ends on that.
     case "again":
       return { kind: "error", reason: layerFailure(pr, next.why), agentUnavailable: null };
     case "retitle":

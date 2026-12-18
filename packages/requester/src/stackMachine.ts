@@ -223,6 +223,28 @@ export const taken = (
   });
 };
 
+/**
+ * The awaited layer ran out of time as a replay that may merge: it is asked again, the same layer
+ * onto the same commits, as `variant` (a merge of its base), its request's digest `digest`.
+ */
+export const again = (
+  r: StackRecord,
+  d: Delivered,
+  layer: number,
+  variant: Variant,
+  retry: { readonly variant: Variant; readonly digest: string },
+): StackRecord | undefined =>
+  isAwaited(r, layer, variant, d.digest)
+    ? next(r, {
+        inFlight: {
+          ...(r.inFlight as InFlight),
+          variant: retry.variant,
+          digest: retry.digest,
+          asked: false,
+        },
+      })
+    : undefined;
+
 /** Every layer is created: the run ends with what the next step moves. */
 export const finished = (r: StackRecord): StackRecord | undefined =>
   r.phase === "running" && r.inFlight === null && r.progress.rebased.length === r.layers.length

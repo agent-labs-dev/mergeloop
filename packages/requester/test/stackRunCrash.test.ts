@@ -10,6 +10,7 @@ import { describe, expect, it } from "@effect/vitest";
 import type { Runner } from "@mergeloop/sandbox";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import { requesterIdOf } from "../src/request.ts";
 import { C1, C2, C3, H1, ID, out, rid, stack, world } from "./stackWorld.ts";
 import { failure, TRUNK_SHA } from "./support.ts";
 
@@ -23,9 +24,9 @@ const replayed = <A, E>(step: () => Effect.Effect<A, E>) =>
   });
 
 /** Layer `pr`'s job told as `ending`, its message taken until it gets through. */
-const told = (w: World, pr: number, ending: Runner.Result) =>
+const told = (w: World, pr: number, ending: Runner.Result, requesterId = rid(pr)) =>
   Effect.gen(function* () {
-    const d = w.runner.delivery(rid(pr), ending, null, null);
+    const d = w.runner.delivery(requesterId, ending, null, null);
     yield* replayed(() => w.take(d));
   });
 
@@ -38,6 +39,20 @@ interface Path {
 }
 
 const PATHS: ReadonlyArray<Path> = [
+  {
+    name: "a layer's replay out of time, asked again as a merge",
+    world: () => Effect.sync(() => world({ merges: [C1] })),
+    run: (w) =>
+      Effect.gen(function* () {
+        yield* replayed(() => w.run.begin(stack()));
+        yield* told(w, 1, failure("DeadlineExceeded", "the job ran out of time"));
+        yield* told(w, 1, out(C1), requesterIdOf(ID, { beforeFix: false, merge: true }, 1));
+        yield* told(w, 2, out(C2));
+        yield* told(w, 3, out(C3));
+      }),
+    ends: "done",
+    outcome: "created",
+  },
   {
     name: "every layer created",
     world: () => Effect.sync(() => world()),
@@ -132,7 +147,10 @@ describe("a stack's run, its step killed after each action and each write in tur
           /** How many times each action on GitHub, the runner or the queue was taken. */
           const counts = (log: ReadonlyArray<string>) => {
             const c = new Map<string, number>();
-            for (const l of log) if (!l.startsWith("write")) c.set(l, (c.get(l) ?? 0) + 1);
+            // A write, and the queue's deadline set from now, are safe to take again.
+            for (const l of log)
+              if (!l.startsWith("write") && !l.startsWith("extended"))
+                c.set(l, (c.get(l) ?? 0) + 1);
             return c;
           };
           const once = counts(clean.log.slice(before));

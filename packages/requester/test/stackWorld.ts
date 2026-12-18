@@ -91,6 +91,8 @@ export const world = (o: Options = {}) => {
   let tellFails = 0;
   const spent: Array<Spent> = [];
   const recorded: Array<string> = [];
+  /** The events told on each PR's history: `#<pr> <kind>: <message>`. */
+  const told: Array<string> = [];
   /** The commits read of GitHub. */
   const reads: Array<string> = [];
   /** The actions taken, counted; the one numbered `killAt` dies once it has taken effect. */
@@ -164,7 +166,11 @@ export const world = (o: Options = {}) => {
         ),
     },
     history: {
-      record: (_, __, key) => Effect.sync(() => void recorded.push(key)),
+      record: (pr, events, key) =>
+        Effect.sync(() => {
+          recorded.push(key);
+          for (const e of events) told.push(`#${pr} ${e.kind}: ${e.message}`);
+        }),
       spent: () => Effect.void,
     },
     finished: (id, result) =>
@@ -243,7 +249,11 @@ export const world = (o: Options = {}) => {
         return Option.none();
       }),
     history: {
-      record: (_, __, key) => Effect.sync(() => void recorded.push(key)),
+      record: (pr, events, key) =>
+        Effect.sync(() => {
+          recorded.push(key);
+          for (const e of events) told.push(`#${pr} ${e.kind}: ${e.message}`);
+        }),
       spent: (s) => Effect.sync(() => void spent.push(s)),
     },
     records: {
@@ -275,7 +285,7 @@ export const world = (o: Options = {}) => {
           end(id, outcome, job),
         ),
       ),
-    extended: () => Effect.void,
+    extended: (id, ms) => act(`extended ${id} ${ms}`, Effect.void),
   });
   /** The runs not settled, as the store's `owing` lists them. */
   const owing = Effect.sync(() => [...records].filter(([, r]) => !settled(r)).map(([id]) => id));
@@ -315,6 +325,7 @@ export const world = (o: Options = {}) => {
     },
     spent,
     recorded,
+    told,
     reads,
     run,
     exclusively,

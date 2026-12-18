@@ -1,8 +1,9 @@
 // The job runner's Durable Object as the local platform test drives it (test only):
 // `JobRunnerObject.activate` with its containers on the local platform's Docker (`platform.ts`),
 // reached over HTTP; the gate's grant and budgets and the mailbox over HTTP served as the object
-// serves them; and the other ports faked, each call logged in the object's own SQLite, so the log
-// outlives an eviction.
+// serves them; done's files checked by the job program's own check when the test asks for it; and
+// the other ports faked, each call logged in the object's own SQLite, so the log outlives an
+// eviction.
 import * as Cloudflare from "@alchemy.run/cloudflare";
 import type * as cf from "@cloudflare/workers-types";
 import * as SqliteClient from "@effect/sql-sqlite-do/SqliteClient";
@@ -13,7 +14,11 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Scope from "effect/Scope";
 import * as SqlClient from "effect/sql/SqlClient";
+// The job program's own check of what it hands back, which needs nothing of Node: the runner's
+// check port runs it in the object, as the platform's will.
+import * as Handed from "../../../job/src/handed.ts";
 import * as C from "../../src/custody.ts";
+import * as Delivered from "../../src/delivered.ts";
 import * as JR from "../../src/JobRunner.ts";
 import * as JO from "../../src/JobRunnerObject.ts";
 import type * as J from "../../src/job.ts";
@@ -28,6 +33,10 @@ export interface Config {
   readonly control: string;
   /** Commands the stub runs and reports, added to its spec. */
   readonly run: ReadonlyArray<ReadonlyArray<string>>;
+  /** Fields over the runner's JobBox spec: where its repository is, inside the box. */
+  readonly spec?: Readonly<Record<string, unknown>>;
+  /** Whether done's files are checked by the job program's own check; else taken as they are. */
+  readonly checked?: boolean;
 }
 
 export const PR: J.Pr = {
@@ -70,6 +79,8 @@ export interface PlatformShape {
   ) => Effect.Effect<Answered>;
   /** A stored part's text, or null. */
   readonly part: (key: M.PartKey) => Effect.Effect<string | null>;
+  /** A stored part's bytes, as base64, or null. */
+  readonly partBytes: (key: M.PartKey) => Effect.Effect<string | null>;
   readonly evict: () => Effect.Effect<void>;
   /** This instance of the object: a new one after an eviction. */
   readonly instance: () => Effect.Effect<string>;
@@ -130,6 +141,21 @@ export default class PlatformRunner extends Cloudflare.DurableObject<PlatformRun
 
       // The record, for the containers port to bind each run's props as the platform binds them.
       let job: Effect.Effect<R.Job | undefined> = Effect.succeed(undefined);
+      // The object's stored parts, for the check to read.
+      let readStream: (
+        key: M.PartKey,
+      ) => Effect.Effect<{ readonly stream: ReadableStream<Uint8Array> } | undefined> = () =>
+        Effect.succeed(undefined);
+      const bytesOf = (key: M.PartKey) =>
+        Effect.flatMap(
+          Effect.suspend(() => readStream(key)),
+          (stored) =>
+            stored === undefined
+              ? Effect.succeed(undefined)
+              : Effect.promise(
+                  async () => new Uint8Array(await new Response(stored.stream).arrayBuffer()),
+                ),
+        );
 
       /** The record's key: the job each container call is about. */
       const key = Effect.map(
@@ -202,20 +228,55 @@ export default class PlatformRunner extends Cloudflare.DurableObject<PlatformRun
             note(`deliver ${attempt} ${result._tag === "Output" ? "output" : result.failure}`),
             JR.Did(),
           ),
-        // The job's real spec, with the stub's own commands beside it.
+        // The job's real spec, the test's fields over it, and the stub's own commands beside it.
         specOf: (record, token) => {
           const spec = JSON.parse(Spec.jobSpecOf(record, token)) as Record<string, unknown>;
-          return JSON.stringify({ ...spec, run: runCommands });
+          return JSON.stringify({ ...spec, ...current.spec, run: current.run });
         },
-        check: (_record, parts) =>
-          Effect.succeed({ _tag: "Output", output: parts.map((p) => p.sha256).join(",") }),
+        check: (record, parts) =>
+          Effect.gen(function* () {
+            if (current.checked !== true)
+              return { _tag: "Output", output: parts.map((p) => p.sha256).join(",") } as const;
+            const run = "run" in record.phase ? record.phase.run : 0;
+            // Each file's parts in order, whole; the bundle only as there, as the check reads it.
+            const files: Record<string, Uint8Array | true> = {};
+            for (const p of parts.toSorted((a, b) => a.seq - b.seq)) {
+              if (p.name === "result.bundle") {
+                files[p.name] = true;
+                continue;
+              }
+              const bytes = yield* bytesOf({
+                attempt: record.attempt,
+                run,
+                name: p.name,
+                seq: p.seq,
+              });
+              const had = files[p.name];
+              files[p.name] =
+                had instanceof Uint8Array && bytes !== undefined
+                  ? new Uint8Array([...had, ...bytes])
+                  : (bytes ?? new Uint8Array());
+            }
+            const task = (JSON.parse(Spec.jobSpecOf(record, null)) as { task: Handed.Task }).task;
+            const ending = Delivered.endingOf(
+              Handed.check(task, files as Handed.Files<true>) as Delivered.Checked,
+              parts,
+            );
+            yield* note(
+              ending._tag === "Output"
+                ? "check accepted"
+                : `check ${ending.failure}: ${ending.reason}`,
+            );
+            return ending;
+          }),
       };
-      let runCommands: ReadonlyArray<ReadonlyArray<string>> = (yield* config).run;
+      let current: Config = yield* config;
 
       const runner = yield* JO.activate(state, ports);
       // Made once for this instance: what tells a new one from the last.
       const instance = crypto.randomUUID();
       job = runner.job;
+      readStream = runner.readStream;
       const serve = MH.serve(runner);
 
       return {
@@ -230,7 +291,7 @@ export default class PlatformRunner extends Cloudflare.DurableObject<PlatformRun
               ),
             ),
             Effect.sync(() => {
-              runCommands = c.run;
+              current = c;
             }),
           ),
         start: (request: J.Request) => Effect.orDie(runner.start(request)),
@@ -285,6 +346,10 @@ export default class PlatformRunner extends Cloudflare.DurableObject<PlatformRun
                 (rows) => (rows[0] === undefined ? null : JSON.parse(rows[0].value)),
               ),
             ),
+          ),
+        partBytes: (key: M.PartKey) =>
+          Effect.map(bytesOf(key), (b) =>
+            b === undefined ? null : btoa(Array.from(b, (c) => String.fromCharCode(c)).join("")),
           ),
         evict: () =>
           Effect.sync(() => (native as unknown as { abort: (r: string) => void }).abort("evicted")),

@@ -17,12 +17,15 @@ import {
 } from "../src/request.ts";
 import {
   advance,
+  fromBottom,
   jobHash,
+  layerFailure,
   layerRebaseRequest,
   mayMergeAt,
   nextLayer,
+  restackAbove,
   restackRef,
-  startAt,
+  withBelowAt,
   withOntoRef,
 } from "../src/stack.ts";
 import { FakeRunner } from "./fakeRunner.ts";
@@ -54,7 +57,7 @@ const stack = (conflicts: "resolve" | "leave" = "resolve"): SandboxJob => ({
 
 /** The next layer of its rebase, the layers below up to date as `came` says. */
 const progressOf = (came: ReadonlyArray<"kept" | "replayed" | "merged">) => {
-  let p = startAt(HEADS, 0);
+  let p = fromBottom;
   came.forEach((c, i) => {
     p = advance(p, c === "kept" ? (HEADS[i] as string) : ([R1, R2][i] as string), c);
   });
@@ -152,17 +155,13 @@ describe("crates/mergepatrol/src/queue.rs rebase_layers: a stack's request of ea
   });
 
   it("is done once every layer is up to date", () => {
-    const p = advance(
-      advance(advance(startAt(HEADS, 0), R1, "replayed"), R2, "replayed"),
-      H3,
-      "kept",
-    );
+    const p = advance(advance(advance(fromBottom, R1, "replayed"), R2, "replayed"), H3, "kept");
     expect(p).toEqual({ rebased: [R1, R2, H3], moved: [0, 1], merged: [] });
     expect(nextLayer(stack(), HEADS, p, TRUNK_SHA)).toBeUndefined();
   });
 
   it("a job that leaves conflicts asks no agent; a merge after a time-out asks a merge", () => {
-    const at = nextLayer(stack("leave"), HEADS, startAt(HEADS, 0), TRUNK_SHA);
+    const at = nextLayer(stack("leave"), HEADS, fromBottom, TRUNK_SHA);
     if (at === undefined) throw new Error("no layer");
     expect(layerRebaseRequest(PLACE, stack("leave"), at, FIRST, true, false).agent).toBe(false);
     const merge = layerRebaseRequest(
@@ -217,7 +216,7 @@ describe("crates/mergepatrol/src/queue.rs rebase_layers: a stack's request of ea
       ...stack(),
       layers: [LAYERS[0], { ...layer(2, H2), isCrossRepository: true }],
     };
-    const at = nextLayer(forked as SandboxJob, [H1, H2], startAt([H1, H2], 0), TRUNK_SHA);
+    const at = nextLayer(forked as SandboxJob, [H1, H2], fromBottom, TRUNK_SHA);
     if (at === undefined) throw new Error("no layer");
     expect(() => layerRebaseRequest(PLACE, forked as SandboxJob, at, FIRST, true, false)).toThrow(
       "a stack with a fork's PR",
@@ -225,17 +224,107 @@ describe("crates/mergepatrol/src/queue.rs rebase_layers: a stack's request of ea
   });
 });
 
-describe("crates/mergepatrol/src/queue.rs restack: the layers above a fix", () => {
-  it("go onto the fix, from the layer above it, the layers below as they are", () => {
-    const fixed = "6".repeat(40);
-    const heads = [H1, fixed, H3];
-    const at = nextLayer(stack(), heads, startAt(heads, 2), TRUNK_SHA);
+// The join of the commit the layer below's branch holds now (`withBelowAt`): the runner's request
+// has no field for it yet. Once its rebase request gains any field, this does not compile until
+// the join passes it on, if it is that field, and this line says so.
+type RebaseAsked = Extract<Front.Asked, { readonly task: "rebase" }>;
+type Known =
+  | "requesterTag"
+  | "installationId"
+  | "repoId"
+  | "requesterId"
+  | "prNumber"
+  | "expectedHead"
+  | "agent"
+  | "publishMode"
+  | "trunk"
+  | "trunkSha"
+  | "base"
+  | "upstream"
+  | "ontoRef"
+  | "update"
+  | "settings"
+  | "task";
+type BelowAtJoined = [Exclude<keyof RebaseAsked, Known>] extends [never] ? "not yet" : "passed on";
+const BELOW_AT_JOINED: BelowAtJoined = "not yet";
+
+// The Rust's `restack` read the fixed layer's branch again and started the layer above at the fix
+// (`a_stack_s_lower_layer_is_fixed_off_the_lane_and_the_layer_above_goes_onto_it`, where the fix
+// only added a commit). Unlike it, on purpose: the layer above starts at the commit it sits on, the
+// fixed layer's head before the fix, which is right where the fix rewrote the layer too.
+describe("crates/mergepatrol/src/queue.rs restack: the layers above a fix or a recheck", () => {
+  const FIXED = "6".repeat(40);
+
+  it("go onto the fix, from the layer below's head before it, the layers below as they are", () => {
+    const at = nextLayer(stack(), HEADS, restackAbove(HEADS, 1, FIXED), TRUNK_SHA);
     expect(at).toMatchObject({
       index: 2,
       head: H3,
-      onto: fixed,
-      below: { branch: "pr-2", upstream: fixed },
+      onto: FIXED,
+      below: { branch: "pr-2", upstream: H2, at: FIXED },
+      ontoRef: restackRef(STACK_ID, 2),
     });
+  });
+
+  it("the layer above that goes onto it as it was replayed, from its head as it was", () => {
+    let p = restackAbove(HEADS, 0, FIXED);
+    expect(nextLayer(stack(), HEADS, p, TRUNK_SHA)).toMatchObject({
+      index: 1,
+      onto: FIXED,
+      below: { branch: "pr-1", upstream: H1, at: FIXED },
+    });
+    p = advance(p, R2, "replayed");
+    expect(nextLayer(stack(), HEADS, p, TRUNK_SHA)).toMatchObject({
+      index: 2,
+      onto: R2,
+      below: { branch: "pr-2", upstream: H2, at: H2 },
+    });
+  });
+
+  it("lets the layer above merge the fix in, which only added to the layer, as the Rust's restack", () => {
+    const p = restackAbove(HEADS, 1, FIXED);
+    expect(mayMergeAt(true, p)).toBe(true);
+    expect(mayMergeAt(false, p)).toBe(false);
+  });
+
+  // `fix_and_publish`: a layer behind the trunk is not fixed and then restacked; the whole stack
+  // is rebased first, and the layers above the bottom are replays.
+  it("a fix behind the trunk rebases the whole stack first, and no layer above a replay merges", () => {
+    const p = advance(fromBottom, R1, "replayed");
+    expect(mayMergeAt(true, p)).toBe(false);
+    const at = nextLayer(stack(), HEADS, p, TRUNK_SHA);
+    if (at === undefined) throw new Error("no layer");
+    const before = { beforeFix: true, merge: false };
+    expect(
+      layerRebaseRequest(PLACE, stack(), at, before, mayMergeAt(true, p), false),
+    ).toMatchObject({ update: "rebase", agent: true });
+  });
+
+  it("asks with upstream the head before the fix, and joins the branch's commit in one place", () => {
+    const at = nextLayer(stack(), HEADS, restackAbove(HEADS, 1, FIXED), TRUNK_SHA);
+    if (at === undefined) throw new Error("no layer");
+    const r = layerRebaseRequest(PLACE, stack(), at, FIRST, true, false);
+    expect(r).toMatchObject({ trunkSha: FIXED, base: "pr-2", upstream: H2, expectedHead: H3 });
+    expect(BELOW_AT_JOINED).toBe("not yet");
+    expect(withBelowAt(FIXED, r)).toEqual(r);
+  });
+
+  it("a plain rebase starts each layer at the one below as the run found it, its branch there", () => {
+    for (const came of ["kept", "replayed", "merged"] as const)
+      expect(nextLayer(stack(), HEADS, progressOf([came]), TRUNK_SHA)).toMatchObject({
+        below: { upstream: H1, at: H1 },
+      });
+  });
+});
+
+describe("crates/mergepatrol/src/queue.rs rebase_and_publish: a stack's failure, naming its layer", () => {
+  const NOT_ON = "#2 does not sit on the layer below as it is now: restack it";
+
+  it("names the layer as the Rust did, unless the reason names it first", () => {
+    expect(layerFailure(2, "the agent broke")).toBe("#2: the agent broke");
+    expect(layerFailure(2, NOT_ON)).toBe(NOT_ON);
+    expect(layerFailure(2, "#2: already named")).toBe("#2: already named");
+    expect(layerFailure(12, NOT_ON)).toBe(`#12: ${NOT_ON}`);
   });
 });
 

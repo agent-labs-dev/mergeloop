@@ -20,7 +20,7 @@
 // queue's own job row, never because it is settled: a replayed start finds it, and changes nothing.
 import type { Delivered } from "./contract.ts";
 import { FIRST, type Variant } from "./request.ts";
-import { advance, type StackProgress, startAt } from "./stack.ts";
+import { advance, fromBottom, type StackProgress } from "./stack.ts";
 
 /** The layer the run asks the runner for: its place, PR, how it is asked, its digest. */
 export interface InFlight {
@@ -99,7 +99,7 @@ export const begun = (
   heads,
   trunkSha,
   mayMerge,
-  progress: startAt(heads, 0),
+  progress: fromBottom,
   resolved: [],
   phase: "running",
   inFlight: null,

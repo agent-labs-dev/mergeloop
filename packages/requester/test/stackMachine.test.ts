@@ -3,7 +3,7 @@
 import { describe, expect, it } from "@effect/vitest";
 import type { Delivered } from "../src/contract.ts";
 import { FIRST } from "../src/request.ts";
-import { restackRef } from "../src/stack.ts";
+import { layerFailure, restackRef } from "../src/stack.ts";
 import {
   asked,
   asking,
@@ -211,5 +211,16 @@ describe("a stack's run, layer by layer, on its record", () => {
     expect(asking(fresh(), { ...flight(0), layer: 9 })).toBeUndefined();
     const r = must(kept(through(fresh(), 0, C1), 1, H2, ref(2)));
     expect(r.refs).toEqual({ owed: [{ ref: ref(2), sha: H2, made: false }], gone: [ref(1)] });
+  });
+});
+
+describe("a layer the runner refuses, as it is not on the layer below as it is now", () => {
+  const NOT_ON = "#2 does not sit on the layer below as it is now: restack it";
+
+  it("ends the run with the runner's reason as it is, named once", () => {
+    const r = must(asked(must(asking(must(kept(fresh(), 0, H1, ref(1))), flight(1)))));
+    const ended = must(taken(r, delivery("d1", failure("Refused", NOT_ON)), 2, FIRST, null, null));
+    expect(ended.outcome).toMatchObject({ kind: "failed", index: 1, reason: NOT_ON });
+    expect(layerFailure(2, NOT_ON)).toBe(NOT_ON);
   });
 });

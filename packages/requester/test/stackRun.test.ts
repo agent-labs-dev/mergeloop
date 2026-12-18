@@ -38,6 +38,7 @@ describe("crates/mergepatrol/src/queue.rs rebase_layers: a stack's layers, one j
               heads: [H1, H2, H3],
               progress: { rebased: [C1, C2, C3], moved: [0, 1, 2], merged: [] },
               resolved: [],
+              fixed: null,
             },
           ],
         ]);

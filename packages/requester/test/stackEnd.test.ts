@@ -4,6 +4,7 @@
 // name, through the run's world, the branches moved by its fake GitHub's atomic update.
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
+import { requesterIdOf } from "../src/request.ts";
 import { restackRef } from "../src/stack.ts";
 import { failedOf, movesOf, rebasedOf } from "../src/stackEnd.ts";
 import type { StackOutcome } from "../src/stackMachine.ts";
@@ -216,6 +217,7 @@ describe("crates/mergepatrol/src/queue.rs rebase_and_publish: a stack's ending, 
       heads: [H1, H2, H3],
       progress: { rebased: [C1, C2, C3], moved, merged },
       resolved: [],
+      fixed: null,
     }) as const;
   const failedAt = (
     ending: Parameters<typeof delivered>[1],
@@ -233,8 +235,56 @@ describe("crates/mergepatrol/src/queue.rs rebase_and_publish: a stack's ending, 
         request: { ...d.request, agent, update: "rebase" },
       },
       reason: "",
+      fixed: null,
     };
   };
+
+  // The Rust's `restack` after a fix or a re-check: `Fixed` at the top's head; a layer above that
+  // fails is `RestackFailed`, said so. Unlike the Rust, on purpose, on the heads the run found:
+  // the fix never reached its branch.
+  it("after a fix: Fixed at the top's head, the fixed layer moved unforced", () => {
+    const o = { ...created([0, 1], [0]), fixed: { index: 0, sha: C1 } };
+    expect(rebasedOf(o)).toEqual({ kind: "event", event: { kind: "Fixed", head: C3 } });
+    expect(movesOf(job, o).map((m) => [m.before, m.after, m.force])).toEqual([
+      [H1, C1, false],
+      [H2, C2, true],
+      [H3, C3, false],
+    ]);
+  });
+
+  it("a restack's failure after a fix is RestackFailed, naming its layer, nothing moved", () => {
+    const o = { ...failedAt(failure("Rejected", "the agent broke")), fixed: { index: 0, sha: C1 } };
+    expect(failedOf(job, o)).toEqual({
+      kind: "event",
+      event: {
+        kind: "RestackFailed",
+        reason: "restacking after it: #2: the agent broke",
+        heads: [H1, H2, H3],
+      },
+    });
+  });
+
+  it("a rebase before a fix that fails is RestackFailed, saying so and naming its layer", () => {
+    const o = failedAt(failure("Rejected", "the agent broke"));
+    const before = {
+      ...o,
+      delivery: {
+        ...(o.delivery as NonNullable<Failed["delivery"]>),
+        who: {
+          ...(o.delivery as NonNullable<Failed["delivery"]>).who,
+          requesterId: requesterIdOf(ID, { beforeFix: true, merge: false }, 2),
+        },
+      },
+    };
+    expect(failedOf(job, before)).toEqual({
+      kind: "event",
+      event: {
+        kind: "RestackFailed",
+        reason: "rebasing onto `main` before the fix: #2: the agent broke",
+        heads: [H1, H2, H3],
+      },
+    });
+  });
 
   it("forces only a replayed layer; a merged or kept one is leased all the same", () => {
     expect(movesOf(job, created([0, 1], [1])).map((m) => m.force)).toEqual([true, false, false]);
@@ -279,6 +329,7 @@ describe("crates/mergepatrol/src/queue.rs rebase_and_publish: a stack's ending, 
       heads: [H1, H2, H3],
       delivery: null,
       reason: "the job runner holds another request under the layer's name",
+      fixed: null,
     };
     expect(failedOf(job, o)).toEqual({
       kind: "error",

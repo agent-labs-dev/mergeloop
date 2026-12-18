@@ -1,16 +1,24 @@
 // How a stack's run ends, told to the queue: the end of the Rust's `rebase_and_publish` for a
-// stack (`crates/mergepatrol/src/queue.rs`). It is the run's `ended`, called under the run's lock,
-// at least once for an outcome, so it may be called twice.
+// stack, and of `fix` and `recheck` with their `restack` (`crates/mergepatrol/src/queue.rs`). It is
+// the run's `ended`, called under the run's lock, at least once for an outcome, so it may be called
+// twice.
 //
-// - Created, no layer moved: `Rebased` at the top's head, nothing written, as the Rust's.
+// - Created, no layer moved: `Rebased` at the top's head, nothing written, as the Rust's. After a
+//   fix or a re-check, its layer always moved: `Fixed` at the top's head, by the one update.
 // - Created, a layer moved: one update moves every layer's branch, all or none, each leased on its
-//   head as the run found it, forced only for a replay; a merged or kept layer is in it unforced,
-//   so it also fails if an author pushed to one. Refused, the branches are read: all at the run's
-//   commits is done (a replay of this, or an answer lost); a layer's branch at a third commit was
-//   pushed to (`HeadMoved`, the layer named on its PR); else, a branch gone among them, the update
-//   failed, which the queue runs again.
-// - Failed: what the failing layer's delivery means, as one PR's (`nextOf`), the layer named in
-//   a failure's reason (`layerFailure`) and the stack's heads as the run found them.
+//   head as the run found it, forced only for a replay; a merged, kept or fixed layer is in it
+//   unforced, so it also fails if an author pushed to one. Refused, the branches are read: all at the run's commits is done (a
+//   replay of this, or an answer lost); a layer's branch at a third commit was pushed to
+//   (`HeadMoved`, the layer named on its PR); else, a branch gone among them, the update failed,
+//   which the queue runs again.
+// - Failed: what the failing layer's delivery means, as one PR's (`nextOf`), the layer named in a
+//   failure's reason (`layerFailure`): a restack above a fix fails as the Rust's
+//   (`RestackFailed`, "restacking after it"), on the heads as the run found them: unlike the
+//   Rust's, the fix never reached its branch, and is dropped with the run. So does a rebase of the
+//   whole stack before a fix ("rebasing onto `<trunk>` before the fix"). A fix's own ending is
+//   one PR's fix's: `FixFailed`, `FixGaveUp`, `HeadMoved`, or a title it proposes, set on the
+//   layer's PR while its branch is where the fix found it (`Retitled`).
+// - A result decided before any layer was asked, or of a re-check, is told as it is.
 //
 // Approvals are not carried here, unlike the Rust's `settle_reviews`: the review gate carries a
 // review to a head whose changes are those it approved (`carryReview`), so a layer replayed clean
@@ -22,7 +30,7 @@ import type { JobResult, SandboxJob } from "@mergeloop/queue";
 import * as Effect from "effect/Effect";
 import type { History } from "./queueJob.ts";
 import { FIRST, fromRequesterId } from "./request.ts";
-import { nextOf } from "./result.ts";
+import { nextOf, validTitle } from "./result.ts";
 import { layerFailure } from "./stack.ts";
 import type { StackOutcome } from "./stackMachine.ts";
 
@@ -31,7 +39,10 @@ type Failed = Extract<StackOutcome, { readonly kind: "failed" }>;
 
 const event = (e: Events.Event): JobResult => ({ kind: "event", event: e });
 
-/** Every layer's move, leased on its head as the run found it: forced only for a replay. */
+/**
+ * Every layer's move, leased on its head as the run found it: forced only for a replay. A fixed
+ * layer moves to its fix, which only adds to its head, unforced.
+ */
 export const movesOf = (job: SandboxJob, o: Created): ReadonlyArray<BranchMove> =>
   job.layers.map((l, i) => ({
     branch: l.headRefName,
@@ -40,9 +51,16 @@ export const movesOf = (job: SandboxJob, o: Created): ReadonlyArray<BranchMove> 
     force: o.progress.moved.includes(i) && !o.progress.merged.includes(i),
   }));
 
-/** A created run's result, its branches at its commits: the top's head, on the trunk's. */
-export const rebasedOf = (o: Created): JobResult =>
-  event({ kind: "Rebased", head: o.progress.rebased.at(-1) as string, base: o.trunkSha });
+/**
+ * A created run's result, its branches at its commits: the top's head, on the trunk's, or after a
+ * fix or a re-check, the top's head as the fix and the restack left it.
+ */
+export const rebasedOf = (o: Created): JobResult => {
+  const head = o.progress.rebased.at(-1) as string;
+  return event(
+    o.fixed === null ? { kind: "Rebased", head, base: o.trunkSha } : { kind: "Fixed", head },
+  );
+};
 
 /** A refused update, by the layers' branches as they are `now`. */
 export type AfterRefused =
@@ -58,6 +76,9 @@ export const afterRefused = (o: Created, now: ReadonlyArray<string>): AfterRefus
     : { kind: "unmoved" };
 };
 
+/** How a rebase before a fix names its failure, as the Rust's `fix_and_publish`. */
+const beforeFix = (trunk: string) => `rebasing onto \`${trunk}\` before the fix: `;
+
 /** A failed run's result: the failing layer's delivery, as one PR's, the layer named. */
 export const failedOf = (job: SandboxJob, o: Failed): JobResult => {
   const pr = job.layers[o.index]?.number as number;
@@ -69,13 +90,28 @@ export const failedOf = (job: SandboxJob, o: Failed): JobResult => {
   switch (next.kind) {
     case "result": {
       const r = next.result;
-      return r.kind === "event" && r.event.kind === "RebaseFailed"
-        ? event({ kind: "RebaseFailed", reason: layerFailure(pr, r.event.reason), heads: o.heads })
-        : r;
+      if (r.kind !== "event") return r;
+      if (r.event.kind === "RebaseFailed") {
+        const why = layerFailure(pr, r.event.reason);
+        // After a fix or a re-check, the restack's: nothing moved, the fix dropped with it.
+        return o.fixed === null
+          ? event({ kind: "RebaseFailed", reason: why, heads: o.heads })
+          : event({ kind: "RestackFailed", reason: `restacking after it: ${why}`, heads: o.heads });
+      }
+      if (r.event.kind === "RestackFailed" && r.event.reason.startsWith(beforeFix(job.trunk))) {
+        const why = r.event.reason.slice(beforeFix(job.trunk).length);
+        return event({
+          kind: "RestackFailed",
+          reason: `${beforeFix(job.trunk)}${layerFailure(pr, why)}`,
+          heads: o.heads,
+        });
+      }
+      return r;
     }
     // Never: the run asks such a layer again as a merge (`stackRun.ts`), and ends on that.
     case "again":
       return { kind: "error", reason: layerFailure(pr, next.why), agentUnavailable: null };
+    // Never here: the ending sets a fix's title itself (`ending`).
     case "retitle":
       return { kind: "error", reason: "a rebase proposed a title", agentUnavailable: null };
   }
@@ -85,7 +121,7 @@ export interface EndDeps {
   readonly repo: RepoName;
   readonly repoNodeId: Effect.Effect<string, unknown>;
   readonly github: Pick<GitHub["Service"], "branchSha">;
-  readonly git: Pick<GitData["Service"], "updateBranches">;
+  readonly git: Pick<GitData["Service"], "updateBranches" | "setTitle">;
   readonly history: History;
   /** The queue's `jobFinished`. */
   readonly finished: (id: string, result: JobResult) => Effect.Effect<void, unknown>;
@@ -96,7 +132,13 @@ export const ending =
   (deps: EndDeps) =>
   (id: string, outcome: StackOutcome, job: SandboxJob): Effect.Effect<void, unknown> =>
     Effect.gen(function* () {
-      if (outcome.kind === "failed") return yield* deps.finished(id, failedOf(job, outcome));
+      if (outcome.kind === "result") return yield* deps.finished(id, outcome.result);
+      if (outcome.kind === "failed") {
+        const title = proposedTitle(job, outcome);
+        if (title !== undefined)
+          return yield* deps.finished(id, yield* retitled(deps, id, job, outcome, title));
+        return yield* deps.finished(id, failedOf(job, outcome));
+      }
       if (outcome.progress.moved.length === 0) return yield* deps.finished(id, rebasedOf(outcome));
       const moved = yield* Effect.result(
         deps.git.updateBranches(yield* deps.repoNodeId, movesOf(job, outcome)),
@@ -130,3 +172,39 @@ export const ending =
         }
       }
     });
+
+/** The title a failed fix's delivery proposes, if it is a fix's that proposes one. */
+const proposedTitle = (job: SandboxJob, o: Failed): string | undefined => {
+  if (o.delivery === null || o.delivery.request.task !== "fix") return undefined;
+  const next = nextOf(o.delivery, FIRST, job.trunk);
+  return next.kind === "retitle" ? next.title : undefined;
+};
+
+/**
+ * The Rust's `retitle`: the title a fix proposed, set on its layer's PR while the branch is where
+ * the fix found it, and told on the PR. A title GitHub would not take fails the fix.
+ */
+const retitled = (deps: EndDeps, id: string, job: SandboxJob, o: Failed, title: string) =>
+  Effect.gen(function* () {
+    const layer = job.layers[o.index];
+    const asked = o.delivery?.request.expectedHead;
+    if (layer === undefined || asked === undefined) return yield* Effect.die("no fixed layer");
+    if (!validTitle(title))
+      return event({
+        kind: "FixFailed",
+        reason: `the agent proposed a title GitHub would not take: ${title}`,
+      });
+    // The author pushed while the fix ran, or the branch is gone: their head is to be tested,
+    // their title kept.
+    const now = yield* deps.github
+      .branchSha(deps.repo, layer.headRefName)
+      .pipe(Effect.catchTag("GitHubNotFound", () => Effect.succeed(undefined)));
+    if (now !== asked) return event({ kind: "HeadMoved" });
+    yield* deps.git.setTitle(deps.repo, layer.number, title);
+    yield* deps.history.record(
+      layer.number,
+      [{ kind: "retitled", message: title }],
+      `${id}:retitled`,
+    );
+    return event({ kind: "Retitled" });
+  });

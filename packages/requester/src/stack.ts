@@ -56,18 +56,23 @@ export interface StackProgress {
 export const fromBottom: StackProgress = { rebased: [], moved: [], merged: [] };
 
 /**
- * A restack above layer `index`, which a fix or a recheck moved to `fixed`: the layers below it as
- * they are, `heads` as the run found them, before the change. The layer above goes onto `fixed`
- * and starts at `heads[index]`, the commit it sits on. `fixed` only adds to `heads[index]`: a fix's
- * result sits on the PR's head, and a recheck's commit on the head it had. So the layer above may
- * merge it in, as the Rust's restack did. A layer behind the trunk is never restacked above: its
- * fix rebases the whole stack first (`fromBottom`), every layer above a replay.
+ * A restack above layer `index`, whose fix or re-check created `fixed`: the layers below it as
+ * they are, `heads` as the run found them. Its branch stays at `heads[index]` until every layer
+ * moves together, so the layer above starts there (`upstream`, its branch pinned there) and goes
+ * onto `fixed` by its restack ref. `fixed` only adds to `heads[index]` (a fix's result sits on the
+ * PR's head, a re-check's commit on the head it had): it moves the branch as a merge of its base
+ * would, unforced, and the layer above may merge it in, as the Rust's restack did. A layer behind
+ * the trunk is never restacked above: its fix rebases the whole stack first (`fromBottom`).
  */
 export const restackAbove = (
   heads: ReadonlyArray<string>,
   index: number,
   fixed: string,
-): StackProgress => ({ rebased: [...heads.slice(0, index), fixed], moved: [], merged: [] });
+): StackProgress => ({
+  rebased: [...heads.slice(0, index), fixed],
+  moved: [index],
+  merged: [index],
+});
 
 /** How the next layer came up to date: already on its base, replayed, or by a merge of its base. */
 export type Came = "kept" | "replayed" | "merged";

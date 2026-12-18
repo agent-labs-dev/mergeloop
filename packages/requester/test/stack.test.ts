@@ -254,13 +254,14 @@ const BELOW_AT_JOINED: BelowAtJoined = "passed on";
 describe("crates/mergepatrol/src/queue.rs restack: the layers above a fix or a recheck", () => {
   const FIXED = "6".repeat(40);
 
-  it("go onto the fix, from the layer below's head before it, the layers below as they are", () => {
+  // Unlike the Rust, on purpose: the fixed layer's branch has not moved; it moves with every layer.
+  it("go onto the fix by its restack ref, from the layer below's head, its branch still there", () => {
     const at = nextLayer(stack(), HEADS, restackAbove(HEADS, 1, FIXED), TRUNK_SHA);
     expect(at).toMatchObject({
       index: 2,
       head: H3,
       onto: FIXED,
-      below: { branch: "pr-2", upstream: H2, at: FIXED },
+      below: { branch: "pr-2", upstream: H2, at: H2 },
       ontoRef: restackRef(STACK_ID, 2),
     });
   });
@@ -270,7 +271,7 @@ describe("crates/mergepatrol/src/queue.rs restack: the layers above a fix or a r
     expect(nextLayer(stack(), HEADS, p, TRUNK_SHA)).toMatchObject({
       index: 1,
       onto: FIXED,
-      below: { branch: "pr-1", upstream: H1, at: FIXED },
+      below: { branch: "pr-1", upstream: H1, at: H1 },
     });
     p = advance(p, R2, "replayed");
     expect(nextLayer(stack(), HEADS, p, TRUNK_SHA)).toMatchObject({
@@ -299,7 +300,7 @@ describe("crates/mergepatrol/src/queue.rs restack: the layers above a fix or a r
     ).toMatchObject({ update: "rebase", agent: true });
   });
 
-  it("asks with upstream the head before the fix, and joins the branch's commit in one place", () => {
+  it("asks with upstream and the branch below both its head, the fix by its ref", () => {
     const at = nextLayer(stack(), HEADS, restackAbove(HEADS, 1, FIXED), TRUNK_SHA);
     if (at === undefined) throw new Error("no layer");
     const r = layerRebaseRequest(PLACE, stack(), at, FIRST, true, false);
@@ -307,13 +308,21 @@ describe("crates/mergepatrol/src/queue.rs restack: the layers above a fix or a r
       trunkSha: FIXED,
       base: "pr-2",
       upstream: H2,
-      baseSha: FIXED,
+      baseSha: H2,
+      ontoRef: restackRef(STACK_ID, 2),
       expectedHead: H3,
     });
     expect(BELOW_AT_JOINED).toBe("passed on");
-    expect(withBelowAt(FIXED, r)).toEqual(r);
-    // The pair the runner pins: the head before the fix below the fixed head. It takes it.
+    expect(withBelowAt(H2, r)).toEqual(r);
     expect(takenTag(r)).toBe("Request");
+  });
+
+  it("moves the fixed layer by its fix, which only adds to its head: unforced, as a merge", () => {
+    expect(restackAbove(HEADS, 1, FIXED)).toEqual({
+      rebased: [H1, FIXED],
+      moved: [1],
+      merged: [1],
+    });
   });
 
   it("a plain rebase starts each layer at the one below as the run found it, its branch there", () => {

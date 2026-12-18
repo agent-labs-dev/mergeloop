@@ -83,6 +83,8 @@ export const world = (o: Options = {}) => {
     [ID, { spec: stack(), open: true }],
   ]);
   const ended: Array<[string, StackOutcome]> = [];
+  /** The titles set on PRs. */
+  const titles: Array<string> = [];
   /** What the queue was told, by its job's id. */
   const finished: Array<[string, JobResult]> = [];
   /** Each update of the branches GitHub took, all or none. */
@@ -158,6 +160,11 @@ export const world = (o: Options = {}) => {
     repoNodeId: Effect.succeed("R"),
     github: { branchSha: (_, name) => branchOf(name) },
     git: {
+      setTitle: (_, pr, title) =>
+        act(
+          `title #${pr}`,
+          Effect.sync(() => void titles.push(title)),
+        ),
       updateBranches: (_, moves) =>
         act(
           "update branches",
@@ -354,6 +361,7 @@ export const world = (o: Options = {}) => {
     records,
     jobs,
     ended,
+    titles,
     finished,
     updates,
     faults,

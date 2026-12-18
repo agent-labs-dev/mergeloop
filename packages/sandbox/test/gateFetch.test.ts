@@ -95,7 +95,12 @@ const world = (
     late: false,
     lateBody: undefined as { cancelled: boolean } | undefined,
     /** On its signal's abort, the internet fails: with the abort itself, or for its own reason. */
-    onAbort: undefined as "abort" | "own" | undefined,
+    onAbort: undefined as "abort" | "fresh" | "own" | undefined,
+    /** The internet fails at once with an abort error of its own, with no abort of ours. */
+    upstreamAbort: false,
+    /** The late answer's body takes this long to cancel. */
+    lateCancelMs: 0,
+    lateCancelled: false,
   };
   /**
    * A grant, or a lease, that fails for its own reason once the test says, whatever the signal:
@@ -110,7 +115,19 @@ const world = (
     asked: [] as Array<{ readonly who: string; readonly answer: Deferred.Deferred<boolean> }>,
   };
   /** Whether a grant, or the proxy, waits until interrupted; then what its finalizer saw. */
-  const waits = { grant: false, models: false, modelsInterrupted: false, modelsFinalized: false };
+  const waits = {
+    grant: false,
+    models: false,
+    modelsInterrupted: false,
+    modelsFinalized: false,
+    /** A grant, or the proxy, that never ends, even interrupted. */
+    grantDeaf: false,
+    modelsDeaf: false,
+    /** The proxy interrupting itself, with no abort of ours. */
+    modelsInterrupts: false,
+    /** A grant that answers only after a turn of the platform's timers. */
+    grantLater: false,
+  };
   /**
    * What a failure says: the token, so a log that repeats it is seen. The proxy's failure is named
    * with the token too, as a failure's name is whatever made it.
@@ -136,9 +153,16 @@ const world = (
             ),
             failsAfter.grant !== undefined
               ? failLater(failsAfter.grant, "grant")
-              : waits.grant
-                ? Effect.never
-                : Effect.succeed(grant),
+              : waits.grantDeaf
+                ? Effect.uninterruptible(Effect.never)
+                : waits.grant
+                  ? Effect.never
+                  : waits.grantLater
+                    ? Effect.as(
+                        Effect.promise(() => new Promise((r) => setTimeout(r, 1))),
+                        grant,
+                      )
+                    : Effect.succeed(grant),
           ),
         ),
       responseBytes: (caller, bytes) =>
@@ -216,6 +240,8 @@ const world = (
         if (fails.has("models")) return yield* Effect.fail(boom("models"));
         models.push({ who, tenant, request, props: p });
         log.push(`models ${p.host} ${request.method} ${new URL(request.url).pathname}`);
+        if (waits.modelsDeaf) return yield* Effect.uninterruptible(Effect.never);
+        if (waits.modelsInterrupts) return yield* Effect.interrupt;
         if (waits.models)
           return yield* Effect.never.pipe(
             Effect.onInterrupt(() =>
@@ -242,11 +268,16 @@ const world = (
         const auth = init.headers.find(([k]) => k === "authorization")?.[1];
         sent.push({ url, auth, signal: init.signal });
         if (hang.deaf) return new Promise<Response>(() => {});
+        if (hang.upstreamAbort) throw new DOMException("the upstream gave up", "AbortError");
         if (hang.onAbort !== undefined)
           return new Promise<Response>((_, reject) =>
             init.signal.addEventListener("abort", () =>
               reject(
-                hang.onAbort === "abort" ? init.signal.reason : new TypeError("connection reset"),
+                hang.onAbort === "abort"
+                  ? init.signal.reason
+                  : hang.onAbort === "fresh"
+                    ? new DOMException("aborted", "AbortError")
+                    : new TypeError("connection reset"),
               ),
             ),
           );
@@ -257,17 +288,20 @@ const world = (
               const s = { cancelled: false };
               hang.lateBody = s;
               const body = new ReadableStream<Uint8Array>({
-                cancel: () => {
+                cancel: async () => {
                   s.cancelled = true;
+                  await new Promise((r) => setTimeout(r, hang.lateCancelMs));
+                  hang.lateCancelled = true;
                 },
               });
               resolve(new Response(body));
             }),
           );
         if (hang.on)
-          return new Promise<Response>((_, reject) =>
-            init.signal.addEventListener("abort", () => reject(new Error("aborted"))),
-          );
+          return new Promise<Response>((_, reject) => {
+            if (init.signal.aborted) reject(new Error("aborted"));
+            init.signal.addEventListener("abort", () => reject(new Error("aborted")));
+          });
         return new Response("upstream");
       })();
     },
@@ -732,11 +766,15 @@ describe("a failure the container's hanging up did not make", () => {
 });
 
 describe("the internet's failure as the container hangs up", () => {
-  for (const [how, level] of [
-    ["abort", "DEBUG"],
-    ["own", "ERROR"],
+  for (const [how, reason, level] of [
+    ["abort", undefined, "DEBUG"],
+    // A reason of the container's own: the abort is still the signal's.
+    ["abort", "gone", "DEBUG"],
+    // An abort error of the internet's, made as the signal aborted.
+    ["fresh", undefined, "DEBUG"],
+    ["own", undefined, "ERROR"],
   ] as const)
-    it.effect(`is a hang-up only if it is the abort itself: ${how}`, () =>
+    it.effect(`is a hang-up only if it is the abort itself: ${how} ${reason ?? ""}`, () =>
       Effect.gen(function* () {
         const { logs, seen } = capturing();
         const w = world();
@@ -746,13 +784,73 @@ describe("the internet's failure as the container hangs up", () => {
           seen(w.ask(NPM, "GET", "https://registry.npmjs.org/a", { signal: hangUp.signal })),
         );
         yield* until(() => w.sent.length === 1);
-        hangUp.abort();
+        hangUp.abort(reason);
         expect((yield* Fiber.join(fiber)).status).toBe(502);
         expect(logs).toHaveLength(1);
         expect(logs[0]).toContain(`level=${level}`);
         expect(logs[0]).toContain("stage=internet");
       }),
     );
+});
+
+describe("a failure that looks like a hang-up, with no container gone", () => {
+  it.effect("an abort error of the internet's own is an error", () =>
+    Effect.gen(function* () {
+      const { logs, seen } = capturing();
+      const w = world();
+      w.hang.upstreamAbort = true;
+      expect((yield* seen(w.ask(NPM, "GET", "https://registry.npmjs.org/a"))).status).toBe(502);
+      expect(logs).toHaveLength(1);
+      expect(logs[0]).toContain("level=ERROR");
+      expect(logs[0]).toContain("stage=internet kind=AbortError");
+    }),
+  );
+
+  it.effect("the proxy interrupting itself is an error", () =>
+    Effect.gen(function* () {
+      const { logs, seen } = capturing();
+      const w = world();
+      w.waits.modelsInterrupts = true;
+      const res = yield* seen(
+        w.ask(MODELS, "HEAD", "http://models.mergeloop.internal/anthropic/api/hello"),
+      );
+      expect(res.status).toBe(502);
+      expect(logs).toHaveLength(1);
+      expect(logs[0]).toContain("level=ERROR");
+      expect(logs[0]).toContain("stage=models");
+    }),
+  );
+});
+
+describe("a request already stopped", () => {
+  it.effect("begins no call: no runner, no internet; a hang-up, no error", () =>
+    Effect.gen(function* () {
+      const { logs, seen } = capturing();
+      const w = world();
+      const res = yield* seen(
+        w.ask(NPM, "GET", "https://registry.npmjs.org/a", { signal: AbortSignal.abort() }),
+      );
+      expect(res.status).toBe(502);
+      expect([w.runners, w.sent]).toEqual([[], []]);
+      expect(logs).toHaveLength(1);
+      expect(logs[0]).toContain("level=DEBUG");
+    }),
+  );
+
+  it.effect("stopped as its grant answers: the internet is not asked", () =>
+    Effect.gen(function* () {
+      const w = world();
+      w.waits.grantLater = true;
+      const hangUp = new AbortController();
+      const fiber = yield* Effect.forkChild(
+        w.ask(NPM, "GET", "https://registry.npmjs.org/a", { signal: hangUp.signal }),
+      );
+      yield* until(() => w.log.some((l) => l.startsWith("grant")));
+      hangUp.abort();
+      expect((yield* Fiber.join(fiber)).status).toBe(502);
+      expect(w.sent).toEqual([]);
+    }),
+  );
 });
 
 describe("two responses of one run leasing at once", () => {
@@ -899,30 +997,95 @@ describe("an interrupted request's work", () => {
     }),
   );
 
-  it.effect("that answers as it is interrupted: the answer's body is cancelled", () =>
-    Effect.gen(function* () {
-      const w = world();
-      w.hang.late = true;
-      const fiber = yield* Effect.forkChild(w.ask(NPM, "GET", "https://registry.npmjs.org/a"));
-      yield* until(() => w.sent.length === 1);
-      yield* Fiber.interrupt(fiber);
-      yield* until(() => w.hang.lateBody?.cancelled === true);
-    }),
+  it.effect(
+    "that answers as it is interrupted: the answer's body is cancelled, and waited for",
+    () =>
+      Effect.gen(function* () {
+        const w = world();
+        w.hang.late = true;
+        w.hang.lateCancelMs = 30;
+        const fiber = yield* Effect.forkChild(w.ask(NPM, "GET", "https://registry.npmjs.org/a"));
+        yield* until(() => w.sent.length === 1);
+        yield* Fiber.interrupt(fiber);
+        // Ended only once the answer's cancel has.
+        expect([w.hang.lateBody?.cancelled, w.hang.lateCancelled]).toEqual([true, true]);
+      }),
   );
+
+  for (const stage of ["runner", "models"] as const)
+    it.effect(`that never ends, in the ${stage}: the handler ends all the same, saying so`, () =>
+      Effect.gen(function* () {
+        const { logs, seen } = capturing();
+        const w = world({ _tag: "Pass" }, { stopWaitMs: 30 });
+        if (stage === "runner") w.waits.grantDeaf = true;
+        else w.waits.modelsDeaf = true;
+        const fiber = yield* Effect.forkChild(
+          seen(w.ask(MODELS, "HEAD", "http://models.mergeloop.internal/anthropic/api/hello")),
+        );
+        yield* until(() =>
+          w.log.some((l) => l.startsWith(stage === "runner" ? "grant" : "models")),
+        );
+        yield* Fiber.interrupt(fiber);
+        expect(Exit.hasInterrupts(yield* Fiber.await(fiber))).toBe(true);
+        expect(logs).toHaveLength(1);
+        expect(logs[0]).toContain("level=ERROR");
+        expect(logs[0]).toContain(`stage=${stage}`);
+      }),
+    );
 
   it.effect("interrupted at any point as it starts: nothing it started goes on", () =>
     Effect.gen(function* () {
+      let grants = 0;
       for (let turns = 0; turns < 8; turns++) {
+        const { logs, seen } = capturing();
         const w = world();
         w.hang.on = true;
-        const fiber = yield* Effect.forkChild(w.ask(NPM, "GET", "https://registry.npmjs.org/a"));
+        // A grant that answers a timer's turn later: work left running would reach the internet.
+        w.waits.grantLater = true;
+        const fiber = yield* Effect.forkChild(
+          seen(w.ask(NPM, "GET", "https://registry.npmjs.org/a")),
+        );
         for (let i = 0; i < turns; i++) yield* Effect.yieldNow;
         yield* Fiber.interrupt(fiber);
         expect(Exit.hasInterrupts(yield* Fiber.await(fiber)), `${turns}`).toBe(true);
+        // Time for anything left running to go on.
+        yield* Effect.promise(() => new Promise((r) => setTimeout(r, 10)));
+        if (w.log.some((l) => l.startsWith("grant"))) grants++;
         expect(
           w.sent.every((x) => x.signal.aborted),
           `${turns}`,
         ).toBe(true);
+        expect(
+          logs.filter((l) => l.includes("level=ERROR")),
+          `${turns}`,
+        ).toEqual([]);
+      }
+      // Some of them reached the grant before the interruption.
+      expect(grants).toBeGreaterThan(0);
+    }),
+  );
+});
+
+describe("a request's body whose cancel never settles", () => {
+  it.effect("holds neither the 404 nor the 502", () =>
+    Effect.gen(function* () {
+      const w = world();
+      w.fails.add("grant");
+      const stuck = () => new ReadableStream<Uint8Array>({ cancel: () => new Promise(() => {}) });
+      for (const p of [{ role: "job" }, props()]) {
+        const answered = yield* Effect.promise(() =>
+          Promise.race([
+            Effect.runPromise(
+              w
+                .ask(p, "POST", "https://github.com/owner/repo.git/git-upload-pack", {
+                  body: stuck(),
+                })
+                .pipe(Effect.provideService(Who, { name: "one" })),
+            ).then((res) => res.status),
+            new Promise<"held">((r) => setTimeout(() => r("held"), 200)),
+          ]),
+        );
+        expect(answered, JSON.stringify(p)).toBe(p.role === "job" && !("key" in p) ? 404 : 502);
       }
     }),
   );

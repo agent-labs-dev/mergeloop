@@ -25,11 +25,17 @@
 //   signal says by the time it is logged.
 // - A request interrupted cancels its body, stops the work it started, and waits for that work to
 //   end and run its finalizers, at most `STOP_WAIT_MS`; past that it ends all the same, and says
-//   which stage did not. An answer that arrives once it is interrupted has its body cancelled.
+//   which stage did not. Nothing is waited on past that bound: a request's body, on every path,
+//   has its cancel started and never waited on.
+// - An answer the mailbox, the proxy or the internet makes as the request is stopped is handed on,
+//   not lost: their work is stopped a timer's turn after the signal, and an interrupted request
+//   cancels any answer its work gives, within its bound. Work is not begun once the request is
+//   stopped.
 import { type Custody, Gate, Rows, Send } from "@mergeloop/gate";
 import * as Cause from "effect/Cause";
 import type * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import type * as Exit from "effect/Exit";
 import type * as Mailbox from "./mailbox.ts";
 import * as MailboxHttp from "./mailboxHttp.ts";
 
@@ -125,8 +131,11 @@ const requestOf = (url: string, init: Parameters<Send.Deps["fetch"]>[1], signal:
     ...(init.body === null ? {} : { duplex: "half" }),
   } as RequestInit);
 
+/** The request's body let go of: its cancel started, never waited on, so none can hold a handler. */
 const letGo = (request: Request) =>
-  Effect.promise(() => request.body?.cancel().catch(() => {}) ?? Promise.resolve());
+  Effect.sync(() => {
+    void request.body?.cancel().catch(() => {});
+  });
 
 /** The sandbox Worker's default fetch over `deps`. */
 export const make = <E, R>(deps: Deps<E, R>) => {
@@ -144,10 +153,29 @@ export const make = <E, R>(deps: Deps<E, R>) => {
       senders.set(id, kept);
       return kept;
     }
-    /** `effect` run for `call`, its failure the stage's: a hang-up only if it was stopped by it. */
+    /**
+     * `effect` run for `call`, its failure the stage's: a hang-up only if it was stopped by it. Not
+     * begun once the request is stopped. Stopped a timer's turn after the signal aborts, so an
+     * answer it makes as the signal aborts is handed on, and let go of by whoever holds it then.
+     */
     const run = async <A>(call: Call<R>, stage: Stage, effect: Effect.Effect<A, E, R>) => {
       call.at.stage = stage;
-      const exit = await Effect.runPromiseExitWith(call.context)(effect, { signal: call.signal });
+      if (call.signal.aborted) throw new Failed(stage, kindOf(call.signal.reason), true);
+      const exit = await new Promise<Exit.Exit<A, E>>((resolve) => {
+        const fiber = Effect.runForkWith(call.context)(effect);
+        // An interruption pending as the effect makes its answer would lose that answer, unseen:
+        // given a turn first, an answer made as the signal aborts is returned.
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const stop = () => {
+          timer = setTimeout(() => fiber.interruptUnsafe(), 0);
+        };
+        call.signal.addEventListener("abort", stop, { once: true });
+        fiber.addObserver((ended) => {
+          call.signal.removeEventListener("abort", stop);
+          clearTimeout(timer);
+          resolve(ended);
+        });
+      });
       if (exit._tag === "Success") return exit.value;
       throw new Failed(
         stage,
@@ -204,16 +232,17 @@ export const make = <E, R>(deps: Deps<E, R>) => {
         // Called within a promise: a throw before it returns one is the internet's too. It is a
         // hang-up only if it is the signal's own abort.
         call.at.stage = "internet";
-        return (async () => deps.fetch(url, { ...init, signal: call.signal }))().catch(
-          (e: unknown) => {
-            const aborted =
-              e === call.signal.reason ||
-              (typeof e === "object" &&
-                e !== null &&
-                (e as { name?: unknown }).name === "AbortError");
-            throw new Failed("internet", kindOf(e), call.signal.aborted && aborted);
-          },
-        );
+        return (async () => {
+          if (call.signal.aborted) throw call.signal.reason;
+          return deps.fetch(url, { ...init, signal: call.signal });
+        })().catch((e: unknown) => {
+          const aborted =
+            e === call.signal.reason ||
+            (typeof e === "object" &&
+              e !== null &&
+              (e as { name?: unknown }).name === "AbortError");
+          throw new Failed("internet", kindOf(e), call.signal.aborted && aborted);
+        });
       },
     });
     senders.set(id, made);
@@ -232,9 +261,10 @@ export const make = <E, R>(deps: Deps<E, R>) => {
     Effect.flatMap(
       Effect.promise(async () => {
         interrupted.abort();
+        // An answer given meanwhile is let go of, its cancel waited for within the bound.
         const ended = sent.then(
-          (answer) => {
-            void answer.body?.cancel().catch(() => {});
+          async (answer) => {
+            await answer.body?.cancel().catch(() => {});
             return true;
           },
           () => true,

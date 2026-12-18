@@ -63,8 +63,24 @@ export interface Replay {
   readonly update: "rebase" | "merge" | "either";
 }
 
+/**
+ * What creation makes of one kept commit: its tree, and its message and author as the original
+ * commit's bytes hold them, never as a scaffold commit has them.
+ */
+export interface Carried {
+  readonly tree: string;
+  readonly message: string;
+  readonly author: { readonly name: string; readonly email: string };
+}
+
 export type Replayed =
-  | { readonly _tag: "Clean"; readonly head: string; readonly replayed: number }
+  | {
+      readonly _tag: "Clean";
+      readonly head: string;
+      readonly replayed: number;
+      /** Oldest first; none when the PR is already on its trunk, which creates nothing. */
+      readonly commits: ReadonlyArray<Carried>;
+    }
   | { readonly _tag: "Conflict"; readonly why: string };
 
 /** Why the replay is not sure: it ends there, a conflict for the JobBox. */
@@ -109,8 +125,11 @@ const attempt = async (
   if (r.upstream !== null) unsure("a stack layer");
   if (r.update === "merge") unsure("an update that merges");
   /** A git of the replay's: within what is left of its time. */
-  const git = (args: ReadonlyArray<string>, call: Git.Call = {}) =>
-    Git.run(repo, args, { ...call, ms: Math.max(1, Budget.msLeft(budget)) });
+  const git = (args: ReadonlyArray<string>, call: Git.Call = {}) => {
+    // Past its time, no git is started at all.
+    Budget.check(budget);
+    return Git.run(repo, args, { ...call, ms: Budget.msLeft(budget) });
+  };
   const text = async (args: ReadonlyArray<string>) =>
     (await git(args)).stdout.toString("utf8").trim();
   const lines = async (args: ReadonlyArray<string>) => {
@@ -118,10 +137,11 @@ const attempt = async (
     return t === "" ? [] : t.split("\n");
   };
   const base = await text(["merge-base", r.onto, r.head]);
+  // Already on `onto`, merges and all (a branch updated by a merge): a rebase leaves it as it is.
+  if (base === r.onto && r.head !== r.onto)
+    return { _tag: "Clean", head: r.head, replayed: 0, commits: [] };
   if ((await lines(["rev-list", "--merges", "-n1", `${base}..${r.head}`])).length > 0)
     unsure(r.update === "either" ? "an update that may merge" : "a merge commit");
-  // Already on `onto`: a rebase leaves it as it is.
-  if (base === r.onto && r.head !== r.onto) return { _tag: "Clean", head: r.head, replayed: 0 };
   const range = `${r.onto}...${r.head}`;
   const all = await lines(["rev-list", "--reverse", "--right-only", "--no-merges", range]);
   if (all.length > most) unsure(`more than ${most} commits`);
@@ -137,19 +157,32 @@ const attempt = async (
   }
   /** Every path `to` changes of `from`, looked at: no submodule, attributes holding still. */
   const look = async (from: string, to: string) => {
-    const paths: Array<string> = [];
+    const changes: Array<Trees.Change> = [];
     await walk(objects, budget, from, to, (ch) => {
       if (ch.from === GITLINK || ch.to === GITLINK) unsure(`a submodule at ${ch.path}`);
       if (ch.path === ".gitattributes" || ch.path.endsWith("/.gitattributes"))
         unsure(`the PR changes ${ch.path}`);
-      paths.push(ch.path);
+      changes.push(ch);
     });
-    await attributes(git, r.onto, paths);
+    await attributes(
+      git,
+      r.onto,
+      changes.map((ch) => ch.path),
+    );
+    return changes;
   };
   let current = r.onto;
-  let replayed = 0;
+  const carried: Array<Carried> = [];
   for (const c of commits) {
-    await look(c.parent, c.oid);
+    const own = await look(c.parent, c.oid);
+    // A path the commit changes, deletes or renames away must be at that name where it lands:
+    // so no merge follows the trunk's rename onto a name the walk has not judged.
+    const gone = new Set<string>();
+    await walk(objects, budget, c.parent, current, (ch) => {
+      if (ch.to === Trees.NONE) gone.add(ch.path);
+    });
+    for (const ch of own)
+      if (ch.from !== Trees.NONE && gone.has(ch.path)) unsure(`the trunk moved ${ch.path}`);
     const merged = await git(
       [
         `--attr-source=${r.onto}`,
@@ -171,11 +204,11 @@ const attempt = async (
     await look(was, tree.trim());
     // Become empty: dropped. Empty to begin with: kept, as a rebase keeps it.
     if (tree.trim() === was && !c.empty) continue;
-    current = await scaffold(objects, budget, git, c.oid, tree.trim(), current);
-    replayed++;
+    carried.push({ tree: tree.trim(), ...(await original(objects, budget, c.oid)) });
+    current = await scaffold(git, tree.trim(), current);
   }
-  if (replayed === 0) unsure("the PR has no changes left after the rebase");
-  return { _tag: "Clean", head: current, replayed };
+  if (carried.length === 0) unsure("the PR has no changes left after the rebase");
+  return { _tag: "Clean", head: current, replayed: carried.length, commits: carried };
 };
 
 /** A commit's tree, first parent, and its raw headers and message. */
@@ -189,21 +222,14 @@ const commitOf = async (objects: Trees.Objects, budget: Budget.Budget, rev: stri
   return { tree, parent, data: o.data, end };
 };
 
-/** `c` again, as `tree` on `parent`: its message byte for byte, its author's name and mail. */
-const scaffold = async (
-  objects: Trees.Objects,
-  budget: Budget.Budget,
-  git: (args: ReadonlyArray<string>, call?: Git.Call) => Promise<{ stdout: Buffer }>,
-  c: string,
-  tree: string,
-  parent: string,
-) => {
+/** The message and author of `c`, as its object's bytes hold them, each UTF-8; else not sure. */
+const original = async (objects: Trees.Objects, budget: Budget.Budget, c: string) => {
   const o = await commitOf(objects, budget, c);
   const headers = o.data.subarray(0, o.end < 0 ? o.data.length : o.end);
   const message = o.end < 0 ? Buffer.alloc(0) : o.data.subarray(o.end + 2);
   if (/^encoding /m.test(headers.toString("latin1"))) unsure(`${c} names its encoding`);
   const author = /^author (.*) <(.*)> \d+ [+-]\d{4}$/m.exec(headers.toString("latin1"));
-  if (author === null) unsure(`${c} has no author git would print`);
+  if (author === null) return unsure(`${c} has no author git would print`);
   const text = (bytes: Buffer, what: string) => {
     try {
       return utf8.decode(bytes);
@@ -211,12 +237,26 @@ const scaffold = async (
       return unsure(`${c} has ${what} that is not UTF-8`);
     }
   };
-  text(message, "a message");
-  const name = text(Buffer.from(author?.[1] ?? "", "latin1"), "an author");
-  const email = text(Buffer.from(author?.[2] ?? "", "latin1"), "an author");
-  const out = await git(["commit-tree", tree, "-p", parent], {
-    input: message,
-    identity: { author: { name, email, date: "@0 +0000" }, committer: COMMITTER },
+  return {
+    message: text(message, "a message"),
+    author: {
+      name: text(Buffer.from(author[1] ?? "", "latin1"), "an author"),
+      email: text(Buffer.from(author[2] ?? "", "latin1"), "an author's email"),
+    },
+  };
+};
+
+/**
+ * A scaffold commit of `tree` on `parent`, for the next step to merge onto: one fixed identity of
+ * the replay's own, its date fixed too, so nothing downstream can take it for any commit's author.
+ */
+const scaffold = async (
+  git: (args: ReadonlyArray<string>, call?: Git.Call) => Promise<{ stdout: Buffer }>,
+  tree: string,
+  parent: string,
+) => {
+  const out = await git(["commit-tree", tree, "-p", parent, "-m", "replay"], {
+    identity: { author: { ...COMMITTER, date: "@0 +0000" }, committer: COMMITTER },
   });
   return out.stdout.toString("utf8").trim();
 };
@@ -229,6 +269,7 @@ const walk = async (
   to: string,
   each: (c: Trees.Change) => void,
 ) => {
+  Budget.check(budget);
   const bounds = {
     entries: WALK_ENTRIES,
     bytes: WALK_BYTES,

@@ -105,7 +105,7 @@ const both = async (w: World, onto: string, head: string, more: Partial<Replay> 
     r._tag === "Clean"
       ? {
           tree: at(["rev-parse", `${r.head}^{tree}`]),
-          messages: at(["log", "--reverse", "--format=%s", `${onto}..${r.head}`]),
+          messages: r.commits.map((c) => c.message.split("\n")[0]).join("\n"),
         }
       : "conflict";
   return { r, got, rust: rebased(w.w, onto, head), repo };
@@ -147,7 +147,7 @@ describe("a rebase's replay, against the Rust's rebase", () => {
     const { w, base, head } = history([], [{ "p.txt": "one\n" }]);
     await inWorld(w, async () => {
       const { r, rust } = await both(w, base, head);
-      expect(r).toEqual({ _tag: "Clean", head, replayed: 0 });
+      expect(r).toEqual({ _tag: "Clean", head, replayed: 0, commits: [] });
       expect(rust).toEqual(shape(w.w, base, head));
     });
   });
@@ -302,7 +302,7 @@ describe("a rebase's replay, against the Rust's rebase", () => {
         const repo = await w.bare();
         expect(await replay(repo, rebase(onto, head)), what).toMatchObject({
           _tag: "Conflict",
-          why: expect.stringMatching(/has a filter|names the merge driver/),
+          why: expect.stringMatching(/has a filter|names the merge driver|the trunk moved/),
         });
       });
     }
@@ -416,73 +416,231 @@ describe("a rebase's replay, against the Rust's rebase", () => {
 });
 
 describe("what the replay carries for creation", () => {
-  /** A commit written whole, as its bytes say, on `parent`. */
-  const raw = (w: World, parent: string, tree: string, author: Buffer, message: Buffer) => {
+  /** A commit written whole, as its bytes say: its author line and message as given. */
+  const raw = (
+    w: World,
+    parent: string,
+    tree: string,
+    author: Buffer,
+    message: Buffer,
+    headers = "",
+  ) => {
     const body = Buffer.concat([
       Buffer.from(`tree ${tree}\nparent ${parent}\nauthor `),
       author,
-      Buffer.from(" 1700000000 -0000\ncommitter C <c@example.com> 1700000000 +0000\n\n"),
+      Buffer.from(` 1700000000 -0000\ncommitter C <c@example.com> 1700000000 +0000\n${headers}\n`),
       message,
     ]);
     const r = spawnSync("git", ["hash-object", "-t", "commit", "-w", "--stdin"], {
       cwd: w.w,
       input: body,
     });
-    return r.stdout.toString().trim();
+    const c = r.stdout.toString().trim();
+    plain(w.w, ["update-ref", "refs/heads/pr", c]);
+    return c;
+  };
+  /** A base, a trunk past it, and the tree of one change to put in commits written whole. */
+  const start = (w: World) => {
+    const base = w.commit("base", { "a.txt": "a\n" });
+    const onto = w.commit("trunk", { "t.txt": "t\n" });
+    plain(w.w, ["checkout", "-q", "-b", "pr", base]);
+    w.commit("tree", { "p.txt": "p\n" });
+    return { base, onto, tree: plain(w.w, ["rev-parse", "HEAD^{tree}"]) };
   };
 
-  it("keeps each message byte for byte, its body too, and refuses an author not in UTF-8", async () => {
+  it("carries each message byte for byte and each author as the commit's own bytes", async () => {
     const w = world();
     await inWorld(w, async () => {
-      const base = w.commit("base", { "a.txt": "a\n" });
-      const onto = w.commit("trunk", { "t.txt": "t\n" });
-      plain(w.w, ["checkout", "-q", "-b", "pr", base]);
-      w.commit("tree", { "p.txt": "p\n" });
-      const tree = plain(w.w, ["rev-parse", "HEAD^{tree}"]);
+      const { base, onto, tree } = start(w);
       const messages = [
         "one line\n",
         "subject\n\nbody line 1.\nbody line 2.\n",
         "no trailing newline",
       ];
-      // Each kind of message, alone, byte for byte.
-      for (const m of messages) {
-        const one = raw(w, base, tree, Buffer.from("Jürgen <j@example.com>"), Buffer.from(m));
-        plain(w.w, ["update-ref", "refs/heads/pr", one]);
-        const repo1 = await w.bare();
-        const r1 = await replay(repo1, rebase(onto, one));
-        const body = spawnSync("git", [
-          "--git-dir",
-          repo1.gitDir,
-          "cat-file",
-          "commit",
-          (r1 as { head: string }).head,
-        ]).stdout;
-        expect(body.subarray(body.indexOf("\n\n") + 2).toString("utf8"), JSON.stringify(m)).toBe(m);
-        expect(
-          plain(w.s.dir, [
-            "--git-dir",
-            repo1.gitDir,
-            "log",
-            "-1",
-            "--format=%an <%ae>",
-            (r1 as { head: string }).head,
-          ]),
-        ).toBe("Jürgen <j@example.com>");
+      // Names and addresses git's own identity cleanup would change.
+      const authors = [
+        '"Alice" <alice@example.com>',
+        "'Bob' <bob@example.com>",
+        "Alice, <alice@example.com>",
+        "Alice; <alice@example.com>",
+        "Alice: <alice@example.com>",
+        "Alice\\ <alice@example.com>",
+        'Alice <"alice"@example.com>',
+        "Alice <alice@example.com,>",
+        "Jürgen <j@example.com>",
+      ];
+      const cases = [
+        ...messages.map((m) => [m, authors[8] as string] as const),
+        ...authors.map((a) => ["m\n", a] as const),
+      ];
+      for (const [message, author] of cases) {
+        const c = raw(w, base, tree, Buffer.from(author), Buffer.from(message));
+        const r = await replay(await w.bare(), rebase(onto, c));
+        const [name, email] = [
+          author.slice(0, author.lastIndexOf(" <")),
+          author.slice(author.lastIndexOf(" <") + 2, -1),
+        ];
+        expect(r, author).toMatchObject({
+          _tag: "Clean",
+          commits: [{ message, author: { name, email } }],
+        });
       }
-      // A Latin-1 author: it could not be carried as it is.
-      const latin = raw(
-        w,
-        base,
-        tree,
-        Buffer.from([
-          0x4a, 0xfc, 0x72, 0x67, 0x65, 0x6e, 0x20, 0x3c, 0x6a, 0x40, 0x65, 0x2e, 0x63, 0x3e,
-        ]),
-        Buffer.from("m\n"),
+    });
+  });
+
+  it("refuses what it could not carry as it is: not UTF-8, or a named encoding", async () => {
+    const w = world();
+    await inWorld(w, async () => {
+      const { base, onto, tree } = start(w);
+      const latin = (text: string) => Buffer.from(text, "latin1");
+      const ok = Buffer.from("J <j@example.com>");
+      const cases: ReadonlyArray<readonly [string, () => string, RegExp]> = [
+        [
+          "an author's name",
+          () => raw(w, base, tree, latin("J\u00fcrgen <j@example.com>"), Buffer.from("m\n")),
+          /an author that is not UTF-8/,
+        ],
+        [
+          "an author's email",
+          () => raw(w, base, tree, latin("J <j\u00fc@example.com>"), Buffer.from("m\n")),
+          /email that is not UTF-8/,
+        ],
+        [
+          "a message",
+          () => raw(w, base, tree, ok, latin("caf\u00e9\n")),
+          /a message that is not UTF-8/,
+        ],
+        [
+          "a named encoding",
+          () => raw(w, base, tree, ok, Buffer.from("m\n"), "encoding ISO-8859-1\n"),
+          /names its encoding/,
+        ],
+      ];
+      for (const [what, make, why] of cases) {
+        const c = make();
+        expect(await replay(await w.bare(), rebase(onto, c)), what).toMatchObject({
+          _tag: "Conflict",
+          why: expect.stringMatching(why),
+        });
+      }
+    });
+  });
+});
+
+describe("a path the trunk moved", () => {
+  const eight = "1\n2\n3\n4\n5\n6\n7\n8\n";
+  const edited = "ONE\n2\n3\n4\n5\n6\n7\nEIGHT\n";
+
+  it("refuses a commit that changes a path the trunk moved, onto a judged name or not", async () => {
+    for (const [attr, name] of [
+      ["*.custom merge=ours-custom\n", "new.custom"],
+      ["*.bin filter=lfs\n", "new.bin"],
+      ["", "new.txt"],
+    ] as const) {
+      const { w, onto, head } = history(
+        [{ ".gitattributes": attr, "old.txt": null, [name]: edited }],
+        [{ "old.txt": "1\n2\n3\n4\n5\n6\n7\nEIGHT\n" }, { "p.txt": "p\n" }],
+        { "old.txt": eight },
       );
-      plain(w.w, ["update-ref", "refs/heads/pr", latin]);
-      expect(await replay(await w.bare(), rebase(onto, latin))).toMatchObject({
+      await inWorld(w, async () => {
+        expect(await replay(await w.bare(), rebase(onto, head)), name).toEqual({
+          _tag: "Conflict",
+          why: "the trunk moved old.txt",
+        });
+      });
+    }
+  });
+
+  it("follows the PR's own rename as the rebase does: its new name is the PR's, judged", async () => {
+    const { w, onto, head } = history(
+      [{ "old.txt": "1\n2\n3\n4\n5\n6\n7\nEIGHT\n" }],
+      [{ "old.txt": null, "new.txt": eight }],
+      { "old.txt": eight },
+    );
+    await inWorld(w, async () => {
+      const { r, got, rust } = await both(w, onto, head);
+      expect(r._tag).toBe("Clean");
+      expect(got).toEqual(rust);
+    });
+  });
+
+  it("conflicts as the rebase does on a file the PR adds under a directory the trunk renamed", async () => {
+    const { w, onto, head } = history(
+      [{ ".gitattributes": "B/** filter=lfs\n", "A/one.txt": null, "B/one.txt": "1\n" }],
+      [{ "A/two.txt": "2\n" }],
+      { "A/one.txt": "1\n" },
+    );
+    await inWorld(w, async () => {
+      const { r, rust } = await both(w, onto, head);
+      expect([r._tag, rust]).toEqual(["Conflict", "conflict"]);
+    });
+  });
+});
+
+describe("the rules' edges", () => {
+  it("is not clean for a head at its trunk, nor for onto not an object id", async () => {
+    const { w, onto } = history([{ "t.txt": "t\n" }], []);
+    await inWorld(w, async () => {
+      const repo = await w.bare();
+      expect(await replay(repo, rebase(onto, onto))).toMatchObject({ _tag: "Conflict" });
+      expect(await replay(repo, rebase("--all", onto))).toEqual({
         _tag: "Conflict",
-        why: expect.stringContaining("UTF-8"),
+        why: "not an object id",
+      });
+    });
+  });
+
+  it("takes union as git's own merge, and only git's three", async () => {
+    for (const [driver, tag] of [
+      ["union", "Clean"],
+      ["text", "Clean"],
+      ["binary", "Clean"],
+      ["ours", "Conflict"],
+    ] as const) {
+      const { w, onto, head } = history([{ "t.md": "t\n" }], [{ "p.txt": "p\n" }], {
+        ".gitattributes": `*.txt merge=${driver}\n`,
+      });
+      await inWorld(w, async () => {
+        expect((await replay(await w.bare(), rebase(onto, head)))._tag, driver).toBe(tag);
+      });
+    }
+  });
+
+  it("refuses a submodule the PR removes", async () => {
+    const w = world();
+    await inWorld(w, async () => {
+      w.commit("base", { "a.txt": "a\n" });
+      plain(w.w, ["update-index", "--add", "--cacheinfo", `160000,${"1".repeat(40)},sub`]);
+      plain(w.w, ["commit", "-q", "-m", "sub"]);
+      const start = plain(w.w, ["rev-parse", "HEAD"]);
+      const onto = w.commit("trunk", { "t.txt": "t\n" });
+      plain(w.w, ["checkout", "-q", "-b", "pr", start]);
+      plain(w.w, ["rm", "-q", "--cached", "sub"]);
+      plain(w.w, ["commit", "-q", "-m", "pr removes sub"]);
+      const head = plain(w.w, ["rev-parse", "HEAD"]);
+      expect(await replay(await w.bare(), rebase(onto, head))).toMatchObject({
+        _tag: "Conflict",
+        why: expect.stringContaining("submodule"),
+      });
+    });
+  });
+
+  it("leaves a branch already on its trunk by a merge as it is, as the Rust keeps it", async () => {
+    const w = world();
+    await inWorld(w, async () => {
+      const base = w.commit("base", { "a.txt": "a\n" });
+      plain(w.w, ["checkout", "-q", "-b", "pr", base]);
+      w.commit("pr", { "p.txt": "p\n" });
+      plain(w.w, ["checkout", "-q", "main"]);
+      const onto = w.commit("trunk", { "t.txt": "t\n" });
+      plain(w.w, ["checkout", "-q", "pr"]);
+      plain(w.w, ["merge", "-q", "--no-edit", "main"]);
+      const head = plain(w.w, ["rev-parse", "HEAD"]);
+      expect(await replay(await w.bare(), rebase(onto, head))).toEqual({
+        _tag: "Clean",
+        head,
+        replayed: 0,
+        commits: [],
       });
     });
   });
@@ -603,6 +761,31 @@ describe("its fetch", () => {
         mkdirSync(work);
         await expect(prepared({ work, fetch, fetched }, spec), what).rejects.toBeInstanceOf(Moved);
       }
+      // A ref at an annotated tag of the commit is not at the commit.
+      const tag = plain(
+        w.w,
+        ["mktag"],
+        `object ${onto}\ntype commit\ntag t\ntagger T <t@example.com> 1700000000 +0000\n\nt\n`,
+      );
+      plain(w.w, ["update-ref", "refs/tags/t", tag]);
+      const tagged = async (repo: Git.Repo) => {
+        plain(w.s.dir, [
+          "--git-dir",
+          repo.gitDir,
+          "fetch",
+          "-q",
+          w.w,
+          "+refs/heads/*:refs/heads/*",
+          "+refs/tags/*:refs/tags/*",
+        ]);
+      };
+      const work = join(w.s.dir, "work-tag");
+      mkdirSync(work);
+      const atTag = {
+        ...specOf(head, onto),
+        refs: { head: "refs/heads/pr", onto: "refs/tags/t", upstream: null },
+      };
+      await expect(prepared({ work, fetch: tagged, fetched }, atTag)).rejects.toBeInstanceOf(Moved);
       expect(said).toBe(0);
     });
   });

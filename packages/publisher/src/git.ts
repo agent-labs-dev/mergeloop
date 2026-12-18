@@ -5,11 +5,11 @@
 // - its environment is built here, whole: `PATH` and `HOME` from the Publisher's own, no system or
 //   global configuration (`GIT_CONFIG_NOSYSTEM`, `GIT_CONFIG_GLOBAL=/dev/null`), no prompt;
 // - before its arguments, an explicit `--git-dir` (git never looks for a repository) and the
-//   settings in `SETTINGS`: no hook, no fsmonitor, no `ext::` or `file://` transport, no submodule
-//   recursion, no credential helper, and every object a fetch takes checked by fsck, at the
-//   severities `fetch.fsck.*` sets. Git applies those on a fetch over its own transport. Git 2.47
-//   does not apply them to a fetch from a bundle, so a bundle is never fetched: its import runs
-//   `index-pack` with them itself (`bundle.ts`, `FSCK`);
+//   settings in `SETTINGS`: no hook, no attributes file of the home's, no fsmonitor, no `ext::`
+//   or `file://` transport, no submodule recursion, no credential helper, and every object a
+//   fetch takes checked by fsck, at the severities `fetch.fsck.*` sets. Git applies those on a
+//   fetch over its own transport. Git 2.47 does not apply them to a fetch from a bundle, so a
+//   bundle is never fetched: its import runs `index-pack` with them itself (`bundle.ts`, `FSCK`);
 // - a repository is bare, made with no template, and its own config is written here, read-only.
 //
 // Every git runs in a process group of its own, with a budget (`Budget`, from `@mergeloop/job`) of
@@ -23,6 +23,7 @@ import { Budget, Child } from "@mergeloop/job";
 /** Each `-c` every git runs with, as git reads it. */
 export const SETTINGS: ReadonlyArray<readonly [string, string]> = [
   ["core.hooksPath", "/dev/null"],
+  ["core.attributesFile", "/dev/null"],
   ["core.fsmonitor", "false"],
   ["protocol.ext.allow", "never"],
   ["submodule.recurse", "false"],

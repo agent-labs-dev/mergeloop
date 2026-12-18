@@ -6,10 +6,11 @@
 // each action's completion before the next begins. A step that dies part-way leaves a record that
 // owes exactly what is left; the next step of the run (a replay, a delivery, the sweep) finishes it.
 //
-// - `running`: a layer is to be asked, asked (`inFlight`), or the next is to be found. Each layer,
-//   once up to date, has a restack ref the record owes at it: the layer above goes onto it, made
-//   before that layer is asked. Every ref is kept until the run is told, so each commit the run
-//   created is held by a ref until the branches move to it.
+// - `running`: a layer is to be asked, asked (`inFlight`), or the next is to be found. Each layer
+//   a job created has a restack ref the record owes at its commit; a layer kept as it was has one
+//   only once a layer above is asked, which goes onto it, made before that layer is asked. Every
+//   ref is kept until the run is told, so each commit the run created is held by a ref until the
+//   branches move to it; a stack already up to date makes none.
 // - `ending`: every layer created, or one failed: the outcome is held and told (`ended`, which
 //   moves the branches of a created run) until a telling returned, so at least once. A failed
 //   run's refs are owed gone at once: nothing moves to them.
@@ -135,21 +136,30 @@ const atNext = (r: StackRecord, index: number) =>
   index < r.layers.length &&
   r.progress.rebased.length === index;
 
-/** The next layer already on its base: kept as it is, no job; `ref` owed at its head. */
-export const kept = (
-  r: StackRecord,
-  index: number,
-  head: string,
-  ref: string,
-): StackRecord | undefined =>
-  atNext(r, index)
-    ? next(r, { progress: advance(r.progress, head, "kept"), refs: upToDate(r, head, ref) })
-    : undefined;
+/**
+ * The next layer already on its base: kept as it is, no job, and no ref yet: its commit is its
+ * branch's, and a ref is owed at it only once a layer above is asked (`asking`).
+ */
+export const kept = (r: StackRecord, index: number, head: string): StackRecord | undefined =>
+  atNext(r, index) ? next(r, { progress: advance(r.progress, head, "kept") }) : undefined;
 
-/** The next layer to be asked for: recorded before the runner is asked. */
-export const asking = (r: StackRecord, f: Omit<InFlight, "asked">): StackRecord | undefined =>
+/**
+ * The next layer to be asked for: recorded before the runner is asked, with the ref it goes onto
+ * (`onto`, none at the bottom) owed if the layer below did not owe it already, as a kept one.
+ */
+export const asking = (
+  r: StackRecord,
+  f: Omit<InFlight, "asked">,
+  onto: { readonly ref: string; readonly sha: string } | null,
+): StackRecord | undefined =>
   atNext(r, f.index) && r.layers[f.index] === f.layer
-    ? next(r, { inFlight: { ...f, asked: false } })
+    ? next(r, {
+        inFlight: { ...f, asked: false },
+        refs:
+          onto === null || r.refs.owed.some((o) => o.ref === onto.ref)
+            ? r.refs
+            : { owed: [...r.refs.owed, { ...onto, made: false }], gone: r.refs.gone },
+      })
     : undefined;
 
 /** The runner took the layer asked, or attached to it. */

@@ -38,6 +38,13 @@ const flight = (index: number): Omit<InFlight, "asked"> => ({
   digest: `d${index}`,
   onPlan: false,
 });
+/** Layer `index` asked, onto the ref at the layer below as the run left it. */
+const askingOf = (r: StackRecord, index: number) =>
+  asking(
+    r,
+    flight(index),
+    index === 0 ? null : { ref: ref(index), sha: r.progress.rebased[index - 1] as string },
+  );
 const delivery = (digest: string, ending = output(C1)): Delivered => ({
   ...deliveredOf(rebaseOf(rebaseJob()), ending),
   digest,
@@ -52,7 +59,7 @@ const through = (r: StackRecord, index: number, created: string, resolved = fals
     made(
       must(
         taken(
-          must(asked(must(asking(r, flight(index))))),
+          must(asked(must(askingOf(r, index)))),
           delivery(`d${index}`, output(created)),
           index + 1,
           FIRST,
@@ -68,7 +75,7 @@ describe("a stack's run, layer by layer, on its record", () => {
   it("asks each layer once the ref below is made, each completion written, and ends created", () => {
     let r = fresh();
     expect(owed(r)).toEqual({ make: [], gone: [], action: { kind: "next" } });
-    r = must(asking(r, flight(0)));
+    r = must(askingOf(r, 0));
     expect(owed(r).action).toEqual({ kind: "ask", inFlight: { ...flight(0), asked: false } });
     expect(owed(must(asked(r))).action).toEqual({ kind: "wait" });
     expect(asked(must(asked(r)))).toBeUndefined();
@@ -128,17 +135,15 @@ describe("a stack's run, layer by layer, on its record", () => {
     expect(settled(r)).toBe(true);
   });
 
-  it("a layer already on its base is kept with no job, and owes a ref at its own head", () => {
-    const r = must(kept(fresh(), 0, H1, ref(1)));
-    expect([r.progress, r.refs.owed]).toEqual([
-      { rebased: [H1], moved: [], merged: [] },
-      [{ ref: ref(1), sha: H1, made: false }],
-    ]);
-    expect([kept(r, 0, H1, ref(1)), kept(fresh(), 3, H1, ref(4))]).toEqual([undefined, undefined]);
+  it("a layer already on its base is kept with no job, and a ref at its head once one above is asked", () => {
+    const r = must(kept(fresh(), 0, H1));
+    expect([r.progress, r.refs.owed]).toEqual([{ rebased: [H1], moved: [], merged: [] }, []]);
+    expect(must(askingOf(r, 1)).refs.owed).toEqual([{ ref: ref(1), sha: H1, made: false }]);
+    expect([kept(r, 0, H1), kept(fresh(), 3, H1)]).toEqual([undefined, undefined]);
   });
 
   it("a delivery not the awaited one (its PR, its variant, its digest) changes nothing", () => {
-    const r = must(asked(must(asking(fresh(), flight(0)))));
+    const r = must(asked(must(askingOf(fresh(), 0))));
     const c = { sha: C1, merged: false, resolved: false };
     expect(taken(r, delivery("other"), 1, FIRST, c, ref(1))).toBeUndefined();
     expect(taken(r, delivery("d0"), 2, FIRST, c, ref(1))).toBeUndefined();
@@ -150,7 +155,7 @@ describe("a stack's run, layer by layer, on its record", () => {
   });
 
   it("a layer that fails ends the run with its delivery, every ref owed gone", () => {
-    const r = must(asking(through(fresh(), 0, C1), flight(1)));
+    const r = must(askingOf(through(fresh(), 0, C1), 1));
     const d = delivery("d1", failure("Unfinished", "out of turns"));
     const f = must(taken(must(asked(r)), d, 2, FIRST, null, ref(2)));
     expect(f.outcome).toEqual({
@@ -164,7 +169,7 @@ describe("a stack's run, layer by layer, on its record", () => {
   });
 
   it("another request under the layer's name: that job owed a stop, confirmed before the ending is told", () => {
-    const r = must(asking(through(fresh(), 0, C1), flight(1)));
+    const r = must(askingOf(through(fresh(), 0, C1), 1));
     expect(stopped(r, 3, "x")).toBeUndefined();
     const s = must(stopped(r, 2, "the runner holds another request"));
     expect([s.phase, s.stop, owed(s).action.kind]).toEqual([
@@ -179,7 +184,7 @@ describe("a stack's run, layer by layer, on its record", () => {
   });
 
   it("cancelled: the layer in flight owed a stop until the runner confirms; every ref owed gone", () => {
-    const r = must(cancelled(must(asked(must(asking(through(fresh(), 0, C1), flight(1)))))));
+    const r = must(cancelled(must(asked(must(askingOf(through(fresh(), 0, C1), 1))))));
     expect(owed(r)).toEqual({
       make: [],
       gone: [ref(1)],
@@ -192,7 +197,7 @@ describe("a stack's run, layer by layer, on its record", () => {
       false,
       true,
     ]);
-    expect([asking(h, flight(1)), finished(h), told(h), cancelled(h)]).toEqual([
+    expect([askingOf(h, 1), finished(h), told(h), cancelled(h)]).toEqual([
       undefined,
       undefined,
       undefined,
@@ -201,11 +206,7 @@ describe("a stack's run, layer by layer, on its record", () => {
   });
 
   it("an ending is told until the telling returned; cancelled before it, not told", () => {
-    const ending = must(
-      finished(
-        must(kept(must(kept(must(kept(fresh(), 0, H1, ref(1))), 1, H2, ref(2))), 2, H3, ref(3))),
-      ),
-    );
+    const ending = must(finished(must(kept(must(kept(must(kept(fresh(), 0, H1)), 1, H2)), 2, H3))));
     expect(owed(ending).action.kind).toBe("tell");
     expect(owed(must(cancelled(ending))).action.kind).toBe("wait");
     expect(told(must(told(ending)))).toBeUndefined();
@@ -221,26 +222,23 @@ describe("a stack's run, layer by layer, on its record", () => {
   });
 
   it("a layer is kept, a ref made, only once; a stop owed is not settled, refs or none", () => {
-    const all = must(
-      kept(must(kept(must(kept(fresh(), 0, H1, ref(1))), 1, H2, ref(2))), 2, H3, ref(3)),
-    );
-    expect(kept(all, 3, H3, ref(4))).toBeUndefined();
-    const once = must(made(must(kept(fresh(), 0, H1, ref(1))), ref(1)));
+    const all = must(kept(must(kept(must(kept(fresh(), 0, H1)), 1, H2)), 2, H3));
+    expect(kept(all, 3, H3)).toBeUndefined();
+    expect(all.refs).toEqual({ owed: [], gone: [] });
+    const once = must(made(must(askingOf(must(kept(fresh(), 0, H1)), 1)), ref(1)));
     expect(made(once, ref(1))).toBeUndefined();
-    const stopping = must(cancelled(must(asked(must(asking(fresh(), flight(0)))))));
+    const stopping = must(cancelled(must(asked(must(askingOf(fresh(), 0))))));
     expect([stopping.refs, settled(stopping)]).toEqual([{ owed: [], gone: [] }, false]);
   });
 
-  it("a layer is asked only as the layer its index names, and kept after a moved one owes its own ref", () => {
-    expect(asking(fresh(), { ...flight(0), layer: 9 })).toBeUndefined();
-    const r = must(kept(through(fresh(), 0, C1), 1, H2, ref(2)));
-    expect(r.refs).toEqual({
-      owed: [
-        { ref: ref(1), sha: C1, made: true },
-        { ref: ref(2), sha: H2, made: false },
-      ],
-      gone: [],
-    });
+  it("a layer is asked only as the layer its index names; the ref it goes onto owed once", () => {
+    expect(asking(fresh(), { ...flight(0), layer: 9 }, null)).toBeUndefined();
+    const r = must(kept(through(fresh(), 0, C1), 1, H2));
+    expect(r.refs).toEqual({ owed: [{ ref: ref(1), sha: C1, made: true }], gone: [] });
+    // Over a replayed layer, the ref it goes onto is the one already owed: not owed twice.
+    expect(must(askingOf(through(fresh(), 0, C1), 1)).refs.owed).toEqual([
+      { ref: ref(1), sha: C1, made: true },
+    ]);
   });
 });
 
@@ -248,7 +246,7 @@ describe("a layer the runner refuses, as it is not on the layer below as it is n
   const NOT_ON = "#2 does not sit on the layer below as it is now: restack it";
 
   it("ends the run with the runner's reason as it is, named once", () => {
-    const r = must(asked(must(asking(must(kept(fresh(), 0, H1, ref(1))), flight(1)))));
+    const r = must(asked(must(askingOf(must(kept(fresh(), 0, H1)), 1))));
     const ended = must(
       taken(r, delivery("d1", failure("Refused", NOT_ON)), 2, FIRST, null, ref(2)),
     );

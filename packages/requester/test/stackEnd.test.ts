@@ -21,11 +21,53 @@ const rebased = (head: string) => ({
 });
 
 describe("crates/mergepatrol/src/queue.rs rebase_and_publish: a stack's branches, moved together", () => {
-  it.effect("a stack already up to date moves nothing, and is Rebased at its top's head", () =>
+  it.effect("a stack already up to date writes nothing, and is Rebased at its top's head", () =>
     Effect.gen(function* () {
       const w = world({ upToDate: [`${TRUNK_SHA}..${H1}`, `${H1}..${H2}`, `${H2}..${H3}`] });
       yield* w.run.begin(stack());
       expect([w.updates, w.finished]).toEqual([[], [[ID, rebased(H3)]]]);
+      expect(w.log.filter((l) => l.startsWith("create") || l.startsWith("delete"))).toEqual([]);
+    }),
+  );
+
+  it.effect("an update refused over a layer kept as it was is not read as done", () =>
+    Effect.gen(function* () {
+      const w = world({ upToDate: [`${TRUNK_SHA}..${H1}`] });
+      yield* w.run.begin(stack());
+      yield* w.deliver(2, out(C2));
+      w.faults.push("refused");
+      yield* w.deliver(3, out(C3));
+      // The kept layer is at its commit, the others are not: not moved, so not Rebased.
+      expect([branch(w, 1), branch(w, 2), branch(w, 3)]).toEqual([H1, H2, H3]);
+      expect(w.finished.map(([, r]) => r.kind)).toEqual(["error"]);
+    }),
+  );
+
+  it.effect("each branch is leased on its head as the run read it, not as the job named it", () =>
+    Effect.gen(function* () {
+      const w = world();
+      // The author pushed to #2 after the queue read it, before the run began: the run reads it.
+      const pushed = "7".repeat(40);
+      w.refs.set("refs/heads/pr-2", pushed);
+      yield* w.run.begin(stack());
+      yield* w.deliver(1, out(C1));
+      yield* w.deliver(2, out(C2));
+      yield* w.deliver(3, out(C3));
+      expect(w.updates[0]?.map((m) => m.before)).toEqual([H1, pushed, H3]);
+      expect(w.finished).toEqual([[ID, rebased(C3)]]);
+    }),
+  );
+
+  it.effect("a layer's branch gone before the move: the queue is told the update failed", () =>
+    Effect.gen(function* () {
+      const w = world();
+      yield* w.run.begin(stack());
+      yield* w.deliver(1, out(C1));
+      yield* w.deliver(2, out(C2));
+      w.refs.delete("refs/heads/pr-2");
+      yield* w.deliver(3, out(C3));
+      expect(w.finished.map(([, r]) => r.kind)).toEqual(["error"]);
+      expect([w.records.get(ID)?.phase, w.restacks()]).toEqual(["done", []]);
     }),
   );
 

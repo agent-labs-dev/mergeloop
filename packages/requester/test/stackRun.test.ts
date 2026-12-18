@@ -107,7 +107,7 @@ describe("crates/mergepatrol/src/queue.rs rebase_layers: a stack's layers, one j
       }),
   );
 
-  it.effect("a top layer already on its base gets no job, and a ref at its head", () =>
+  it.effect("a top layer already on its base gets no job, and no ref", () =>
     Effect.gen(function* () {
       const w = world({ upToDate: [`${C2}..${H3}`] });
       yield* w.run.begin(stack());
@@ -116,7 +116,6 @@ describe("crates/mergepatrol/src/queue.rs rebase_layers: a stack's layers, one j
       expect(w.log.filter((l) => l.startsWith("create"))).toEqual([
         `create ${ref(1)}`,
         `create ${ref(2)}`,
-        `create ${ref(3)}`,
       ]);
       expect([w.starts().length, w.records.get(ID)?.phase, w.restacks()]).toEqual([2, "done", []]);
     }),

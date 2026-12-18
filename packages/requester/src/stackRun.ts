@@ -229,14 +229,13 @@ export const make = (deps: StackDeps) => {
               yield* write(id, r, finished(r));
               continue;
             }
-            const ref = restackRef(id, at.pr.number);
             // Unrelated histories: GitHub's compare finds no base, which the Rust's ancestry read
             // as not on it.
             const behind = yield* github
               .behind(repo, at.onto, at.head)
               .pipe(Effect.catchTag("GitHubNotFound", () => Effect.succeed(true)));
             if (!behind) {
-              yield* write(id, r, kept(r, at.index, at.head, ref));
+              yield* write(id, r, kept(r, at.index, at.head));
               continue;
             }
             const [provider] = RepoConfig.agentModel(decodeSettings(job.settings).agent, "rebase");
@@ -248,7 +247,11 @@ export const make = (deps: StackDeps) => {
             yield* write(
               id,
               r,
-              asking(r, { index: at.index, layer: at.pr.number, variant, digest, onPlan }),
+              asking(
+                r,
+                { index: at.index, layer: at.pr.number, variant, digest, onPlan },
+                at.ontoRef === null ? null : { ref: at.ontoRef, sha: at.onto },
+              ),
             );
             continue;
           }

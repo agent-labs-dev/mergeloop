@@ -7,8 +7,8 @@
 //   head as the run found it, forced only for a replay; a merged or kept layer is in it unforced,
 //   so it also fails if an author pushed to one. Refused, the branches are read: all at the run's
 //   commits is done (a replay of this, or an answer lost); a layer's branch at a third commit was
-//   pushed to (`HeadMoved`, the layer named on its PR); else the update failed, which the queue
-//   runs again.
+//   pushed to (`HeadMoved`, the layer named on its PR); else, a branch gone among them, the update
+//   failed, which the queue runs again.
 // - Failed: what the failing layer's delivery means, as one PR's (`nextOf`), the layer named in
 //   a failure's reason (`layerFailure`) and the stack's heads as the run found them.
 //
@@ -104,10 +104,13 @@ export const ending =
       if (moved._tag === "Success") return yield* deps.finished(id, rebasedOf(outcome));
       // Rate limited: told nothing, the telling stays owed for the run's next step.
       if (moved.failure._tag === "GitHubRateLimited") return yield* Effect.fail(moved.failure);
-      const now = yield* Effect.forEach(job.layers, (l) =>
+      const read = yield* Effect.forEach(job.layers, (l) =>
         deps.github.branchSha(deps.repo, l.headRefName),
+      ).pipe(
+        Effect.map((now) => afterRefused(outcome, now)),
+        // A layer's branch is gone: the update failed, as the Rust's, and the queue is told.
+        Effect.catchTag("GitHubNotFound", () => Effect.succeed({ kind: "unmoved" } as const)),
       );
-      const read = afterRefused(outcome, now);
       switch (read.kind) {
         case "done":
           return yield* deps.finished(id, rebasedOf(outcome));

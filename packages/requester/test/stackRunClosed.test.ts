@@ -190,13 +190,17 @@ describe("a stop, and the refs a run could make", () => {
 
   it("a cancel keeps a stop owed with no layer in flight; a halt needs a stop", () => {
     const r = asked(
-      asking(begun([1, 2], ["1".repeat(40), "2".repeat(40)], "b".repeat(40), true), {
-        index: 0,
-        layer: 1,
-        variant: FIRST,
-        digest: "d",
-        onPlan: false,
-      }) as never,
+      asking(
+        begun([1, 2], ["1".repeat(40), "2".repeat(40)], "b".repeat(40), true),
+        {
+          index: 0,
+          layer: 1,
+          variant: FIRST,
+          digest: "d",
+          onPlan: false,
+        },
+        null,
+      ) as never,
     ) as never;
     const s = stopped(r, 1, "held") as NonNullable<ReturnType<typeof stopped>>;
     expect([s.inFlight, s.stop]).toEqual([null, { layer: 1, variant: FIRST }]);

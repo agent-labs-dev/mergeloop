@@ -133,11 +133,19 @@ export const world = (o: Options = {}) => {
       }
       return lock.withPermit(step);
     });
+  /** A branch's head, as GitHub reads it: not found once deleted. */
+  const branchOf = (name: string) =>
+    Effect.suspend(() => {
+      const at = refs.get(`refs/heads/${name}`);
+      return at === undefined
+        ? Effect.fail(new GitHubNotFound({ what: `branch ${name}` }))
+        : Effect.succeed(at);
+    });
   /** The run's `ended`, the real one, over this world's branches and queue. */
   const end = ending({
     repo: REPO,
     repoNodeId: Effect.succeed("R"),
-    github: { branchSha: (_, name) => Effect.sync(() => refs.get(`refs/heads/${name}`) ?? "") },
+    github: { branchSha: (_, name) => branchOf(name) },
     git: {
       updateBranches: (_, moves) =>
         act(
@@ -191,7 +199,7 @@ export const world = (o: Options = {}) => {
           strict: false,
           mergeMethods: ["squash", "merge", "rebase"],
         } as never),
-      branchSha: (_, name) => Effect.sync(() => refs.get(`refs/heads/${name}`) ?? ""),
+      branchSha: (_, name) => branchOf(name),
       commit: (_, c) =>
         Effect.suspend(() => {
           reads.push(c);

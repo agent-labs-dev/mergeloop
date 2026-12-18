@@ -760,7 +760,7 @@ export const RULES: Readonly<Record<string, Rule>> = {
       return JSON.stringify(repos) === '["o/r"]' ? undefined : `repos ${JSON.stringify(repos)}`;
     },
   ),
-  "queue.openPulls": notPorted({ none: 401, setup: 401, user: 501, other: 501, token: 501 }),
+  "queue.openPulls": workspaceRule(200),
   "queue.events": eventsRule(200),
   "queue.events/otherRepo": eventsRule(404),
   "queue.events/unread": {

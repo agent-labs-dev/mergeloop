@@ -16,7 +16,7 @@ import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as SqlClient from "effect/sql/SqlClient";
 import { expect } from "vitest";
-import { QueueLanes, Stripe } from "../src/index.ts";
+import { GitHubAccess, QueueLanes, Stripe } from "../src/index.ts";
 import { PullStatus } from "../src/pullStatus.ts";
 import { make as queuePort } from "../src/queue.ts";
 import { FakeStripe } from "./fakeStripe.ts";
@@ -1248,18 +1248,22 @@ describe("round 2", () => {
       let reads = 0;
       const counting = Layer.effect(
         QueueHandlers,
-        Effect.zipWith(Effect.zip(History, QueueLanes), PullStatus, ([h, lanes], status) =>
-          queuePort(
-            {
-              ...h,
-              exitStats: (...args) => {
-                reads++;
-                return h.exitStats(...args);
+        Effect.zipWith(
+          Effect.zip(Effect.zip(History, QueueLanes), GitHubAccess),
+          PullStatus,
+          ([[h, lanes], access], status) =>
+            queuePort(
+              {
+                ...h,
+                exitStats: (...args) => {
+                  reads++;
+                  return h.exitStats(...args);
+                },
               },
-            },
-            lanes,
-            status,
-          ),
+              lanes,
+              status,
+              access,
+            ),
         ),
       ) as unknown as Layer.Layer<never, never, never>;
       const a = app({ github: reading(names), ports: { queue: counting } });
@@ -1310,18 +1314,22 @@ describe("round 2", () => {
       let reads = 0;
       const counting = Layer.effect(
         QueueHandlers,
-        Effect.zipWith(Effect.zip(History, QueueLanes), PullStatus, ([h, lanes], status) =>
-          queuePort(
-            {
-              ...h,
-              exitStats: (...args) => {
-                reads++;
-                return h.exitStats(...args);
+        Effect.zipWith(
+          Effect.zip(Effect.zip(History, QueueLanes), GitHubAccess),
+          PullStatus,
+          ([[h, lanes], access], status) =>
+            queuePort(
+              {
+                ...h,
+                exitStats: (...args) => {
+                  reads++;
+                  return h.exitStats(...args);
+                },
               },
-            },
-            lanes,
-            status,
-          ),
+              lanes,
+              status,
+              access,
+            ),
         ),
       ) as unknown as Layer.Layer<never, never, never>;
       const a = app({ github: reading(["o/busy", "o/quiet"], 3001), ports: { queue: counting } });

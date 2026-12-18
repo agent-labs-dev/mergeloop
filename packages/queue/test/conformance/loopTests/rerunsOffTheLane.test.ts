@@ -11,7 +11,7 @@ import * as Option from "effect/Option";
 import { TestClock } from "effect/testing";
 import { test } from "../../support/conformance.ts";
 import { Fake, type State, TRIGGER } from "../../support/FakeGitHub.ts";
-import { Run } from "../../support/Run.ts";
+import { Run, seed } from "../../support/Run.ts";
 
 /** Rust's `failing_job`: `ci` fails on every commit, as a GitHub Actions job that may run again. */
 const failingJob = (s: State) => {
@@ -65,8 +65,10 @@ describe("loop_tests: a failed job run again off the lane", () => {
     (run) =>
       Effect.gen(function* () {
         const head = run.gh.state.head(1 as never);
-        yield* Effect.flatMap(QueueStore, (q) =>
-          q.setFlake({ pr: 1, head, kind: "refused", at: 0, body: "" }),
+        yield* seed(
+          Effect.flatMap(QueueStore, (q) =>
+            q.setFlake({ pr: 1, head, kind: "refused", at: 0, body: "" }),
+          ),
         );
         yield* run.tick();
         expect(yield* run.prepAsked()).toEqual([[1, FIX]]);
@@ -195,6 +197,102 @@ describe("a failed job run again off the lane, beyond the Rust's tests", () => {
         expect(yield* run.messages(1, "rerun-failed")).toEqual(["the App needs `actions: write`"]);
         expect(run.rebase.fixes).toEqual([["ci"]]);
         expect(run.gh.log.filter(([name]) => name === "rerunFailedJobs")).toHaveLength(1);
+      }),
+  );
+
+  // GitHub's answer in doubt to a first ask: nothing shows it ran, so it is a refusal at once,
+  // kept on the PR at that head, and the fix is asked.
+  test(
+    "aRerunOffTheLaneGithubAnswersInDoubtFirstIsARefusalAtOnce",
+    () =>
+      Run.new(
+        new Fake((s) => {
+          failingJob(s);
+          s.rerunInDoubt = Option.some("GitHub did not say whether it ran them");
+        }),
+      ).jobsBesideTheLane(true),
+    (run) =>
+      Effect.gen(function* () {
+        yield* run.tick();
+        expect(yield* run.messages(1, "rerun-failed")).toEqual([
+          "GitHub did not say whether it ran them",
+        ]);
+        const head = run.gh.state.head(1 as never);
+        expect(
+          (yield* run.flakes()).filter((f) => f.kind === "refused").map((f) => [f.pr, f.head]),
+        ).toEqual([[1, head]]);
+        yield* run.tick();
+        expect(run.rebase.fixes).toEqual([["ci"]]);
+        expect(run.gh.log.filter(([name]) => name === "rerunFailedJobs")).toHaveLength(1);
+      }),
+  );
+
+  // An ask whose call fails is asked again in place at the next pass, its row and its record as
+  // they were: one "rerunning", one rerun.
+  test(
+    "aRerunOffTheLaneWhoseAskFailsIsAskedAgainInPlace",
+    () =>
+      Run.new(
+        new Fake((s) => {
+          failingJob(s);
+          s.flaky = true;
+          s.failNext = ["rerunFailedJobs"];
+        }),
+      ).jobsBesideTheLane(true),
+    (run) =>
+      Effect.gen(function* () {
+        yield* run.tick();
+        expect(run.gh.state.reran).toEqual([]);
+        expect(yield* run.messages(1, "rerun-failed")).toEqual([]);
+        yield* TestClock.adjust(Duration.minutes(1));
+        yield* run.tick();
+        expect(run.gh.state.reran).toEqual(["pr-1-v0"]);
+        expect(run.gh.log.filter(([name]) => name === "rerunFailedJobs")).toHaveLength(2);
+        expect((yield* run.kinds(1)).filter((k) => k === "rerunning")).toHaveLength(1);
+        expect(yield* run.messages(1, "rerun-failed")).toEqual([]);
+      }),
+  );
+
+  // Its call failing until the rerun should have started: a refusal at that head, said as GitHub
+  // never starting it.
+  test(
+    "aRerunOffTheLaneWhoseAskKeepsFailingIsRefusedAtItsDeadline",
+    () => Run.new(new Fake(failingJob)).jobsBesideTheLane(true),
+    (run) =>
+      Effect.gen(function* () {
+        run.gh.state.failingAlways = ["rerunFailedJobs"];
+        yield* run.tick();
+        yield* TestClock.adjust(Duration.subtract(Loop.RERUN_STARTS_WITHIN, Duration.millis(1)));
+        yield* run.tick();
+        expect(yield* run.messages(1, "rerun-failed")).toEqual([]);
+        yield* TestClock.adjust(Duration.millis(1));
+        yield* run.tick();
+        expect(yield* run.messages(1, "rerun-failed")).toEqual([
+          "GitHub did not start the failed jobs again within 2 minutes",
+        ]);
+        expect(run.gh.state.reran).toEqual([]);
+      }),
+  );
+
+  // A stack's refusal is kept on the layer that failed, at its head: the PR it was asked for.
+  test(
+    "aStacksRerunRefusedOffTheLaneIsKeptOnTheLayerThatFailed",
+    () =>
+      Run.new(
+        new Fake((s) => {
+          s.addStack(10 as never, [1 as never, 2 as never], [1 as never, 2 as never]);
+          s.required = ["ci"];
+          s.checksOn.set(s.head(2 as never), new Map([["ci", "Failed"]]));
+          s.actions = true;
+          s.rerunRefused = Option.some("the App needs `actions: write`");
+        }),
+      ).jobsBesideTheLane(true),
+    (run) =>
+      Effect.gen(function* () {
+        yield* run.tick();
+        expect(
+          (yield* run.flakes()).filter((f) => f.kind === "refused").map((f) => [f.pr, f.head]),
+        ).toEqual([[2, run.gh.state.head(2 as never)]]);
       }),
   );
 

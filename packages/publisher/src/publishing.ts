@@ -26,10 +26,11 @@ import { Mismatch, Refused, type Remote } from "./remote.ts";
 export type Fetch = (repo: Git.Repo, url: string, refs: ReadonlyArray<string>) => Promise<void>;
 
 /**
- * The fetch through the read row: no tags, no token (the gate injects it), dropped once silent for
- * a minute, within the import's time, each ref fetched into itself. The limit is one byte a second:
- * while the server prepares a large pack, a quiet fetch gets only its keepalive, 5 bytes every 5
- * seconds (`uploadpack.keepAlive`), so a higher limit cuts off a server still working.
+ * The fetch through the read row: no tags, no token (the gate injects it), within the import's
+ * time, each ref fetched into itself. No `http.lowSpeedLimit`: while the server prepares a large
+ * pack, a quiet fetch gets only its keepalive, 5 bytes every 5 seconds (`uploadpack.keepAlive`),
+ * which curl rounds down to 0 bytes a second, so any limit cuts off a server still working. Git
+ * keeps TCP keepalive on, which drops a dead connection in about 10 minutes.
  */
 export const fetchRefs: Fetch = async (repo, url, refs) => {
   await Git.run(repo, fetchArgs(url, refs), { ms: Bundle.FETCH_MS });
@@ -37,10 +38,6 @@ export const fetchRefs: Fetch = async (repo, url, refs) => {
 
 /** The fetch's arguments: `refs` of `url`, each into itself. */
 export const fetchArgs = (url: string, refs: ReadonlyArray<string>): ReadonlyArray<string> => [
-  "-c",
-  "http.lowSpeedLimit=1",
-  "-c",
-  "http.lowSpeedTime=60",
   "fetch",
   "-q",
   "--no-tags",

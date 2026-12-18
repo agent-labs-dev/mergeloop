@@ -27,8 +27,8 @@ import { COMMITTER, GitFailed, type Run, run } from "./run.ts";
 
 export { refspec };
 
-/** The longest a fetch may take: a first fetch of a large repository is slow; a stalled one is
- * cut short sooner, once it sends nothing for `http.lowSpeedTime`. */
+/** The longest a fetch may take: a first fetch of a large repository is slow; a dead connection is
+ * dropped sooner, by TCP keepalive. */
 export const FETCH_TIMEOUT_MS = 20 * 60_000;
 
 export type RebaseStep =
@@ -117,34 +117,20 @@ export const init = async (dir: string, url: string) => {
 
 /**
  * Fetches `refspecs` (each made by `refspec`) from `origin`. No token: the gate adds the fetch's
- * own on the way out. A connection that stalls is dropped, rather than waited on.
+ * own on the way out. No `http.lowSpeedLimit`: while the server prepares a large pack, a quiet
+ * fetch gets only its keepalive, 5 bytes every 5 seconds (`uploadpack.keepAlive`), which curl
+ * rounds down to 0 bytes a second, so any limit cuts off a server still working. Git keeps TCP
+ * keepalive on, which drops a dead connection in about 10 minutes; `timeoutMs` caps the rest.
  */
 export const fetch = async (
   repo: string,
   refspecs: ReadonlyArray<Refspec>,
   timeoutMs = FETCH_TIMEOUT_MS,
 ) => {
-  await git(
-    repo,
-    [
-      ...fixed(
-        // One byte a second: while the server prepares a large pack, a quiet fetch gets only its
-        // keepalive, 5 bytes every 5 seconds (`uploadpack.keepAlive`), so a higher limit cuts off
-        // a server still working. A connection silent for a minute is dropped.
-        "-c",
-        "http.lowSpeedLimit=1",
-        "-c",
-        "http.lowSpeedTime=60",
-        "fetch",
-        "-q",
-        "--no-tags",
-        "--force",
-        "origin",
-      ),
-      ...refspecs,
-    ],
-    { timeoutMs, what: "git fetch" },
-  );
+  await git(repo, [...fixed("fetch", "-q", "--no-tags", "--force", "origin"), ...refspecs], {
+    timeoutMs,
+    what: "git fetch",
+  });
 };
 
 export const revParse = async (wt: string, rev: string) =>

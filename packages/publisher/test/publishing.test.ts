@@ -371,14 +371,10 @@ describe("a publishing phase", () => {
     );
   });
 
-  it("fetches with git's own bounds: no tags, a minimum speed, each ref into itself", () => {
+  it("fetches with git's own bounds: no tags, each ref into itself", () => {
     expect(
       Publishing.fetchArgs("https://github.com/o/r.git", ["refs/heads/a", "refs/pull/7/head"]),
     ).toEqual([
-      "-c",
-      "http.lowSpeedLimit=1",
-      "-c",
-      "http.lowSpeedTime=60",
       "fetch",
       "-q",
       "--no-tags",

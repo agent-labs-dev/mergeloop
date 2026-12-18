@@ -184,6 +184,60 @@ describe("an object that wakes", () => {
   );
 });
 
+describe("the box's row", () => {
+  it.effect("is none before it is written, and once written outlives the record and a purge", () =>
+    Effect.gen(function* () {
+      const first = yield* Rows.make;
+      expect(yield* first.containers.get).toBeUndefined();
+      const row = {
+        runs: { jobbox: { attempt: 1, run: 2, try: 1 }, publisher: { attempt: 1, run: 1, try: 3 } },
+        destroyed: { attempt: 1, run: 1 },
+      };
+      expect(yield* first.containers.update((was) => [row, was])).toEqual({});
+      const job = { attempt: 1, phase: { _tag: "Delivered" } } as unknown as R.Job;
+      yield* first.storage.transaction(first.storage.putJob(job));
+      yield* first.storage.transaction(first.storage.purge(1));
+      expect(yield* first.storage.job).toBeUndefined();
+      expect(yield* first.containers.get).toEqual(row);
+      const again = yield* Rows.make;
+      expect(yield* again.containers.get).toEqual(row);
+    }).pipe(Effect.provide(Db)),
+  );
+
+  it.effect(
+    "updated while a transaction is open waits for it, reads what it left, and is kept when it is rolled back",
+    () =>
+      Effect.gen(function* () {
+        const { storage, containers } = yield* Rows.make;
+        const open = yield* Deferred.make<void>();
+        const writing = yield* Deferred.make<void>();
+        const failing = yield* Effect.forkChild(
+          Effect.exit(
+            storage.transaction(
+              Effect.gen(function* () {
+                yield* storage.putSpec("lost");
+                yield* Deferred.succeed(writing, undefined);
+                yield* Deferred.await(open);
+                return yield* Effect.die("crash");
+              }),
+            ),
+          ),
+        );
+        yield* Deferred.await(writing);
+        const destroyed = { attempt: 1, run: 1 };
+        const update = yield* Effect.forkChild(
+          Effect.exit(containers.update((was) => [{ ...was, destroyed }, was])),
+        );
+        yield* Effect.yieldNow;
+        yield* Deferred.succeed(open, undefined);
+        expect(Exit.isFailure(yield* Fiber.join(failing))).toBe(true);
+        expect(yield* Fiber.join(update)).toEqual(Exit.succeed({}));
+        expect(yield* storage.spec).toBeUndefined();
+        expect(yield* containers.get).toEqual({ destroyed });
+      }).pipe(Effect.provide(Db)),
+  );
+});
+
 describe("the slots port's key", () => {
   it.effect(
     "is no key before one is written, and once written outlives the record, a purge and the rows that wrote it",

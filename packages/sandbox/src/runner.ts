@@ -572,7 +572,8 @@ const LIMIT: Record<BoxTag, number | null> = {
   Running: null,
   Publishing: PUBLISH_MS,
 };
-const CONTAINER: Record<BoxTag, Container> = {
+/** The container each phase of the box runs. */
+export const CONTAINER: Record<BoxTag, Container> = {
   Preparing: "publisher",
   Running: "jobbox",
   Publishing: "publisher",

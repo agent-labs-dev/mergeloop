@@ -2,7 +2,7 @@
 // ones the tracer path passes, in the Rust's order. The rest are declared in
 // `loopTests.todo.test.ts`, each with the feature it needs.
 import { describe, expect, it } from "@effect/vitest";
-import { Hold, Job, Lane } from "@mergeloop/core";
+import { Hold, Job, Lane, Steps } from "@mergeloop/core";
 import { Loop, Pending, type StepFailed } from "@mergeloop/queue";
 import { RepoStore } from "@mergeloop/store";
 import * as Duration from "effect/Duration";
@@ -2236,3 +2236,274 @@ function cutShortWhileMerging(run: Run, hang: "merged" | "pending") {
     expect(Option.isNone(run.gh.state.mergeHangs), "no merge yet").toBe(true);
   });
 }
+
+// A failed required check fixed in the lane, as the Rust's `run_job` runs `Phase::Fixing` and
+// `Phase::Rechecking`: the queue's script fixes each layer, and re-checks one the agent gave up on.
+describe("loop_tests: a failed check fixed in the lane", () => {
+  /** `ci` fails on the PR's every commit. */
+  const failingCi = (s: State) => {
+    s.addPr(1);
+    s.required = ["ci"];
+    s.checks.set("ci", "Failed");
+  };
+
+  test(
+    "aFailedRequiredCheckIsFixedThenMerged",
+    () => Run.onTheLane(new Fake(failingCi)),
+    (run) =>
+      Effect.gen(function* () {
+        yield* run.tick();
+        expect(run.rebase.fixes).toEqual([["ci"]]);
+        expect(yield* run.kinds(1)).toEqual([
+          "enqueued",
+          "rebasing",
+          "published",
+          "fixing",
+          "published",
+          "merged",
+        ]);
+        expect(run.merged()).toEqual([1]);
+      }),
+  );
+
+  // The history splits a PR's time by the events the queue records: a renamed event would leave
+  // its step at zero.
+  test(
+    "eachStepOfAJobHasAnEventThatBeginsIt",
+    () => Run.onTheLane(new Fake(failingCi)),
+    (run) =>
+      Effect.gen(function* () {
+        yield* run.tick();
+        const kinds = yield* run.kinds(1);
+        const times = Steps.stepTimes(kinds.map((k, i) => [i, k] as const));
+        for (const step of ["waiting", "rebasing", "checks", "fixing"] as const)
+          expect(times[step], `${step} in ${kinds}`).toBeGreaterThan(0);
+      }),
+  );
+
+  test(
+    "fixesThatDoNotMendTheChecksEjectAfterTheAttempts",
+    () => Run.onTheLane(new Fake(failingCi)),
+    (run) =>
+      Effect.gen(function* () {
+        run.rebase.fixWorks = false;
+        yield* run.tick();
+        expect(run.rebase.fixes).toHaveLength(3);
+        expect(run.labels(1)).toEqual([FAILED]);
+        expect(run.lastComment()).toContain("required checks failed: ci, after 3 fixes");
+      }),
+  );
+
+  test(
+    "fixesAPrUsedBeforeThisJobCountAgainstItsBudget",
+    () =>
+      Run.onTheLane(
+        new Fake((s) => {
+          failingCi(s);
+          s.fixesUsed.set(1 as never, 2);
+        }),
+      ),
+    (run) =>
+      Effect.gen(function* () {
+        run.rebase.fixWorks = false;
+        yield* run.tick();
+        expect(run.rebase.fixes, "one left of the three").toHaveLength(1);
+        expect(run.labels(1)).toEqual([FAILED]);
+        expect(run.lastComment()).toContain("after 3 fixes");
+      }),
+  );
+
+  test(
+    "theConfigFileSetsTheFixAttempts",
+    () =>
+      Run.onTheLane(
+        new Fake((s) => {
+          failingCi(s);
+          s.config = Option.some("version: 1\nfix_ci: { attempts: 1 }\n");
+        }),
+      ),
+    (run) =>
+      Effect.gen(function* () {
+        run.rebase.fixWorks = false;
+        yield* run.tick();
+        expect(run.rebase.fixes).toHaveLength(1);
+        expect(run.labels(1)).toEqual([FAILED]);
+      }),
+  );
+
+  test(
+    "aFixThatFailsEjectsWithItsReason",
+    () => Run.onTheLane(new Fake(failingCi)),
+    (run) =>
+      Effect.gen(function* () {
+        run.rebase.fixFails = "the agent failed: over its time";
+        yield* run.tick();
+        expect(run.labels(1)).toEqual([FAILED]);
+        expect(run.lastComment()).toContain("the fix failed: the agent failed: over its time");
+      }),
+  );
+
+  test(
+    "aCheckTheAgentGivesUpOnRunsAgainAndAFlakyOneMerges",
+    () => Run.onTheLane(new Fake(failingCi)),
+    (run) =>
+      Effect.gen(function* () {
+        run.rebase.fixGivesUp = "the agent gave up: a flaky test";
+        run.rebase.recheckPasses = true;
+        yield* run.tick();
+        expect(run.rebase.fixes).toHaveLength(1);
+        expect((yield* run.kinds(1)).at(-1)).toBe("merged");
+      }),
+  );
+
+  // What the lane's own job does: no getting ready takes the PR's agent work.
+  test(
+    "aTitleTheAgentChangesRunsTheChecksAgainAndMerges",
+    () => Run.new(new Fake(failingCi)),
+    (run) =>
+      Effect.gen(function* () {
+        run.rebase.fixRetitles = true;
+        run.rebase.recheckPasses = true;
+        yield* run.tick();
+        expect(run.rebase.fixes).toHaveLength(1);
+        expect((yield* run.kinds(1)).at(-1)).toBe("merged");
+      }),
+  );
+
+  test(
+    "aTitleThatStillFailsEjectsWithNoSecondFix",
+    () => Run.new(new Fake(failingCi)),
+    (run) =>
+      Effect.gen(function* () {
+        run.rebase.fixRetitles = true;
+        yield* run.tick();
+        expect(run.rebase.fixes).toHaveLength(1);
+        expect(run.labels(1)).toEqual([FAILED]);
+      }),
+  );
+
+  test(
+    "aRecheckCiSkipsDoesNotPass",
+    () =>
+      Run.onTheLane(
+        new Fake((s) => {
+          s.addPr(1);
+          s.checks.set("ci", "Failed");
+        }),
+      ),
+    (run) =>
+      Effect.gen(function* () {
+        run.rebase.fixGivesUp = "the agent gave up: a flaky test";
+        run.rebase.recheckSkipped = true;
+        yield* run.tick();
+        expect(run.merged()).toEqual([]);
+        expect(run.labels(1)).toEqual([FAILED]);
+      }),
+  );
+
+  test(
+    "aRecheckWaitsOutTheGraceWithNoRequiredChecks",
+    () =>
+      Run.onTheLane(
+        new Fake((s) => {
+          s.addPr(1);
+          s.checks.set("ci", "Failed");
+        }),
+      ),
+    (run) =>
+      Effect.gen(function* () {
+        run.rebase.fixGivesUp = "the agent gave up: a flaky test";
+        run.rebase.recheckPasses = true;
+        const start = yield* now;
+        yield* run.tick();
+        expect((yield* run.kinds(1)).at(-1)).toBe("merged");
+        expect((yield* now) - start).toBeGreaterThanOrEqual(NO_CHECKS_GRACE);
+      }),
+  );
+
+  test(
+    "aRecheckWhoseCheckIsSkippedDoesNotPass",
+    () => Run.onTheLane(new Fake(failingCi)),
+    (run) =>
+      Effect.gen(function* () {
+        run.rebase.fixGivesUp = "the agent gave up: a flaky test";
+        run.rebase.recheckPasses = true;
+        run.gh.state.skipped = ["ci"];
+        yield* run.tick();
+        expect(run.merged()).toEqual([]);
+        expect(run.labels(1)).toEqual([FAILED]);
+      }),
+  );
+
+  test(
+    "aRecheckHoldsAcrossARestart",
+    () =>
+      Run.new(
+        new Fake((s) => {
+          s.addPr(1);
+          s.required = ["ci"];
+          s.checks.set("ci", "Passed");
+          s.skipped = ["ci"];
+        }),
+      ),
+    (run) =>
+      Effect.gen(function* () {
+        const head = run.gh.state.head(1 as never);
+        const [synced] = Lane.sync(Lane.emptyLane, [
+          {
+            number: 1 as never,
+            priority: false,
+            hold: Option.none(),
+            summary: Lane.emptyPrSummary,
+            layers: [],
+            pin: Option.none(),
+            labeled: [],
+          },
+        ]);
+        const lane = Lane.setRecheck(synced, 1 as never, `${head}-c`, ["ci"]);
+        const store = yield* RepoStore;
+        yield* seed(store.transaction(store.saveLane("main", lane)));
+        // It runs on the head the recheck pushed: a clean rebase leaves that as it is.
+        run.rebase.rebasesOnce = true;
+        run.gh.state.push(1 as never, `${head}-c`);
+        run.rebase.rebasedAlready();
+        yield* run.tick();
+        expect(run.rebase.fixes, "the skip is no pass").toEqual([["ci"]]);
+      }),
+  );
+
+  test(
+    "aCheckThatFailsAgainAfterTheAgentGaveUpEjectsWithNoSecondFix",
+    () => Run.onTheLane(new Fake(failingCi)),
+    (run) =>
+      Effect.gen(function* () {
+        run.rebase.fixGivesUp = "the agent gave up: the PR's title";
+        yield* run.tick();
+        expect(run.rebase.fixes).toHaveLength(1);
+        expect(run.labels(1)).toEqual([FAILED]);
+      }),
+  );
+
+  test(
+    "aFailedCheckOnALayerIsFixedThereAndTheLayersAboveGoOntoTheFix",
+    () =>
+      Run.onTheLane(
+        new Fake((s) => {
+          s.addStack(10 as never, [1, 2] as never, [2] as never);
+          s.required = ["ci"];
+          s.checksOn.set("pr-1-r1", new Map([["ci", "Failed"]]));
+        }),
+      ),
+    (run) =>
+      Effect.gen(function* () {
+        yield* run.tick();
+        expect(run.rebase.fixes).toEqual([["ci"]]);
+        expect(run.merged()).toEqual([1, 2]);
+        expect(run.gh.state.head(1 as never)).toBe("pr-1-r1-f1");
+        expect(run.gh.state.head(2 as never)).toBe("pr-2-r1-s1");
+        expect(
+          run.commentsOn(2 as never).some((c) => c.startsWith("Required checks failed on #1: ci.")),
+        ).toBe(true);
+      }),
+  );
+});

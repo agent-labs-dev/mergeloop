@@ -335,6 +335,34 @@ describe("a failed read of D1's exits", () => {
   });
 });
 
+describe("a failed read of D1's events", () => {
+  it.effect("fails an off repo's events, never reads as none, and says why", () => {
+    const a = app();
+    return a.run(
+      Effect.gen(function* () {
+        yield* setUp((w) => w.setHasConfig(1, { repoId: ID, name: repo }, false, 0));
+        const failed = yield* Effect.flip(
+          Effect.flatMap(PullStatus, (s) =>
+            s.events({ repoId: ID, name: repo }, 1, Option.none(), 10),
+          ).pipe(
+            Effect.provide(a.pullStatus),
+            Effect.updateService(History, (h) =>
+              History.of({
+                ...h,
+                events: () => Effect.fail(new Store.StoreError({ message: "D1 is gone" })),
+              }),
+            ),
+          ),
+        );
+        expect([failed._tag, failed.message]).toEqual([
+          "PullStatusFailed",
+          "the events in D1: StoreError: D1 is gone",
+        ]);
+      }),
+    );
+  });
+});
+
 describe("crates/web/src/v1.rs RepoStatusView::read", () => {
   it.effect("says whether a repo uses MergeLoop (v1_says_whether_a_repo_uses_mergeloop)", () => {
     const a = app();

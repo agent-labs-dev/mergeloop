@@ -8,11 +8,12 @@ import * as Effect from "effect/Effect";
 import * as C from "../src/custody.ts";
 import * as JR from "../src/JobRunner.ts";
 import * as J from "../src/job.ts";
+import * as P from "../src/publisherSpec.ts";
 import type * as R from "../src/runner.ts";
 import { harness, RESTACK, requestOf } from "../src/testing.ts";
 
 const A = "a".repeat(40);
-const layer = { base: "layer-1", upstream: A };
+const layer = { base: "layer-1", upstream: A, baseSha: A };
 const decoded = (more: Record<string, unknown>) =>
   J.decodeRequest({ ...requestOf("rebase"), ...more });
 
@@ -111,4 +112,53 @@ describe("the read row a layer's Publisher fetches through", () => {
         });
     }),
   );
+});
+
+describe("a rebase's baseSha", () => {
+  const H = "c".repeat(40);
+  const F = "f".repeat(40);
+  const before = { base: "layer-1", upstream: H, baseSha: F, ontoRef: RESTACK };
+
+  it("is the layer below's branch head, a commit, exactly when the layer below is named", () => {
+    expect(decoded(before)).toMatchObject({
+      _tag: "Request",
+      request: { upstream: H, baseSha: F },
+    });
+    expect(decoded({ ...before, baseSha: H })._tag).toBe("Request");
+    for (const [more, reason] of [
+      [{ ...before, baseSha: null }, "baseSha"],
+      [{ baseSha: F }, "baseSha"],
+      [{ ...before, baseSha: "head0" }, "baseSha"],
+      [{ ...before, baseSha: "0".repeat(40) }, "baseSha"],
+    ] as const)
+      expect(decoded(more), JSON.stringify(more)).toEqual({ _tag: "Invalid", reason });
+    for (const task of ["fix", "review", "answer"] as const)
+      expect(J.decodeRequest({ ...requestOf(task), baseSha: null }), task).toEqual({
+        _tag: "Invalid",
+        reason: "fields",
+      });
+  });
+
+  it.effect(
+    "for a restack above a fix, is taken by the runner beside the head before the fix",
+    () =>
+      Effect.gen(function* () {
+        const h = harness();
+        const runner = yield* JR.make(h.storage, h.alarm, h.ports);
+        // `upstream` the layer below's head before the fix, `baseSha` its fixed head.
+        expect((yield* runner.start(requestOf("rebase", before)))._tag).toBe("Accepted");
+        yield* runner.settled;
+        // Its preparing Publisher started, so its spec was written: naming both.
+        expect(h.started).toEqual(["publisher 1/1"]);
+        const w = P.preparingSpecOf(h.s.job as R.Job);
+        expect(w._tag === "Spec" && JSON.parse(w.text)).toMatchObject({ upstream: H, baseSha: F });
+      }),
+  );
+
+  it("is covered by the request's digest", async () => {
+    const digest = (r: J.Request) => Effect.runPromise(JR.digestOf(r));
+    expect(await digest(requestOf("rebase", before))).not.toBe(
+      await digest(requestOf("rebase", { ...before, baseSha: H })),
+    );
+  });
 });

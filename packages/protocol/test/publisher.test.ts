@@ -17,6 +17,7 @@ const rebase = {
   head: A,
   onto: B,
   upstream: null,
+  baseSha: null,
   update: "either",
   refs: { head: "refs/heads/feature", onto: "refs/heads/main", upstream: null },
   parts: [HASH, HASH],
@@ -31,6 +32,7 @@ const fix = {
 const layer = {
   ...rebase,
   upstream: C,
+  baseSha: B,
   update: "rebase",
   refs: { ...rebase.refs, upstream: "refs/heads/below" },
 };
@@ -47,7 +49,7 @@ const push = {
 
 const { task: _task, parts: _parts, ...base } = rebase;
 const preparing = { ...base, phase: "preparing" };
-const preparingLayer = { ...preparing, upstream: C, refs: layer.refs };
+const preparingLayer = { ...preparing, upstream: C, baseSha: B, refs: layer.refs };
 
 const spec = (u: unknown) => Publisher.decodeSpec(JSON.stringify(u));
 const refused = (u: unknown) => expect(spec(u)._tag).toBe("Invalid");
@@ -73,6 +75,18 @@ describe("a preparing phase's spec", () => {
     refused({ ...preparing, refs: { ...preparing.refs, onto: null } });
     refused({ ...preparingLayer, refs: { ...preparingLayer.refs, upstream: null } });
     refused({ ...preparing, refs: { ...preparing.refs, onto: preparing.refs.head } });
+  });
+
+  it("names the commit a layer below's branch is pinned at exactly with an upstream", () => {
+    expect(spec({ ...preparingLayer, baseSha: C })._tag).toBe("Decoded");
+    refused({ ...preparingLayer, baseSha: null });
+    refused({ ...preparing, baseSha: B });
+    refused({ ...preparingLayer, baseSha: "B".repeat(40) });
+    refused({ ...preparingLayer, baseSha: "0".repeat(40) });
+    const { baseSha: _b, ...noBase } = preparingLayer;
+    refused(noBase);
+    refused({ ...layer, baseSha: null });
+    refused({ ...fix, baseSha: B });
   });
 });
 

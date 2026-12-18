@@ -164,6 +164,7 @@ export const layerRebaseRequest = (
     base: at.below?.branch ?? null,
     upstream: at.below?.upstream ?? null,
     ontoRef: null,
+    baseSha: null,
     update: variant.merge ? "merge" : mayMerge ? "either" : "rebase",
     settings: settingsOf(place, job, "rebase", false, onPlan),
   });
@@ -175,11 +176,12 @@ export const withOntoRef = (ontoRef: string | null, request: Front.Asked): Front
   request.task === "rebase" ? { ...request, ontoRef } : request;
 
 /**
- * Where the commit the layer below's branch holds now joins a layer's request: the one place. The
- * runner's request has no field for it yet and pins `base` at `upstream`, so a restack above a fix,
- * whose two differ, is refused until it has; a test fails once its request gains a field.
+ * Where the commit the layer below's branch holds now joins a layer's request: the one place. It is
+ * the request's `baseSha`, which the runner pins `base` at, `upstream` an ancestor of it: so a
+ * restack above a fix names the head before the fix as `upstream` and the fixed head here.
  */
-export const withBelowAt = (_at: string | null, request: Front.Asked): Front.Asked => request;
+export const withBelowAt = (at: string | null, request: Front.Asked): Front.Asked =>
+  request.task === "rebase" ? { ...request, baseSha: at } : request;
 
 /**
  * A stack's failure at layer `pr`, named as the Rust's `#<pr>: <why>`; a reason that names its

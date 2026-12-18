@@ -115,6 +115,7 @@ const rebaseSpec = (
   head: h.head,
   onto: h.onto,
   upstream: null,
+  baseSha: null,
   update: "rebase",
   refs: { head: "refs/heads/pr", onto: "refs/heads/main", upstream: null },
   parts: parts.map(hash),
@@ -230,6 +231,7 @@ describe("a publishing phase", () => {
     const spec: Publisher.PublishingSpec = {
       ...rebaseSpec(h, parts),
       upstream: h.head,
+      baseSha: h.head,
       refs: { head: "refs/heads/pr", onto: "refs/heads/main", upstream: "refs/heads/lower" },
     };
     const box = mailboxFor(spec, parts);

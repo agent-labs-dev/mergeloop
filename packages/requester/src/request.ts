@@ -220,8 +220,9 @@ export const rebaseRequest = (
     expectedHead: job.task === "fix" ? job.head : pr.headRefOid,
     agent: resolve,
     trunkSha: onto,
-    // A PR's: onto the trunk's branch, no restack ref.
+    // A PR's: onto the trunk's branch, no restack ref, no layer below.
     ontoRef: null,
+    baseSha: null,
     update: variant.merge ? "merge" : mayMerge ? "either" : "rebase",
     settings: settingsOf(place, job, "rebase", pr.isCrossRepository, onPlan),
   };

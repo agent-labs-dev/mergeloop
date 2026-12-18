@@ -39,6 +39,7 @@ describe("a rebase's request", () => {
       base: null,
       upstream: null,
       ontoRef: null,
+      baseSha: null,
       update: "rebase",
       settings: {
         provider: "anthropic",

@@ -151,6 +151,7 @@ describe("a requester's real runners", () => {
         publishMode: "createOnly",
         base: "layer-1",
         upstream: "b".repeat(40),
+        baseSha: "b".repeat(40),
         ontoRef: RESTACK,
       };
       const e = yield* ended("rebase", { prepared: "clean" }, layer);

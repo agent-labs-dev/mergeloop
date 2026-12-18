@@ -13,8 +13,8 @@ import type * as J from "../src/job.ts";
 import type * as M from "../src/mailbox.ts";
 import type * as O from "../src/RunnerObject.ts";
 import * as R from "../src/runner.ts";
+import { requestOf } from "../src/testing.ts";
 import { CREDENTIALS, custodyStore } from "./support/custody.ts";
-import { requestOf } from "./support/request.ts";
 
 const request = (more: Partial<J.Request> = {}): J.Request =>
   requestOf(more.task ?? "review", more);

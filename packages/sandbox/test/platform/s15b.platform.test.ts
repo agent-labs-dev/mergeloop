@@ -32,7 +32,7 @@ import { bundleOne } from "../../../images/bundle.ts";
 import { testCa } from "../../../images/test/support/docker.ts";
 import * as JR from "../../src/JobRunner.ts";
 import type * as R from "../../src/runner.ts";
-import { requestOf } from "../support/request.ts";
+import { requestOf } from "../../src/testing.ts";
 import { JOBBOX, jobbox, PUBLISHER, publisher, testLayer } from "./images.ts";
 import * as P from "./platform.ts";
 import Stack from "./stack.ts";

@@ -14,8 +14,7 @@ import * as JR from "../src/JobRunner.ts";
 import type * as M from "../src/mailbox.ts";
 import * as R from "../src/runner.ts";
 import * as Spec from "../src/spec.ts";
-import { harness } from "./support/custodyHarness.ts";
-import { requestOf } from "./support/request.ts";
+import { harness, requestOf } from "../src/testing.ts";
 
 const usage: Price.Usage = { ...Price.EMPTY_USAGE, input: 100, output: 40 };
 const text = (s: string) => new TextEncoder().encode(s);

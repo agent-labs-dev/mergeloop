@@ -18,7 +18,7 @@ import { testCa } from "../../../images/test/support/docker.ts";
 import * as JR from "../../src/JobRunner.ts";
 import type * as J from "../../src/job.ts";
 import type * as R from "../../src/runner.ts";
-import { requestOf } from "../support/request.ts";
+import { requestOf } from "../../src/testing.ts";
 import { JOBBOX_STUB as JOBBOX, jobbox } from "./images.ts";
 import * as P from "./platform.ts";
 import Stack from "./stack.ts";

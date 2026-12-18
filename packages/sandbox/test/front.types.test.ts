@@ -4,7 +4,7 @@
 import { describe, expect, it } from "@effect/vitest";
 import type * as D from "../src/delivered.ts";
 import type * as F from "../src/front.ts";
-import { requestOf } from "./support/request.ts";
+import { requestOf } from "../src/testing.ts";
 
 describe("what a front takes, by its type", () => {
   it("takes each kind of request whole, and none with its requester or missing its parts", () => {

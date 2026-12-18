@@ -1,5 +1,5 @@
 // Requests for the tests: every task's shape, a review's and an answer's with their parameters.
-import type * as J from "../../src/job.ts";
+import type * as J from "../job.ts";
 
 /** The settings a test's job is asked with. */
 export const SETTINGS: J.Settings = {

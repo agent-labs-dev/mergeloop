@@ -7,7 +7,7 @@ import * as J from "../src/job.ts";
 import type * as M from "../src/mailbox.ts";
 import * as P from "../src/publisherSpec.ts";
 import type * as R from "../src/runner.ts";
-import { RESTACK, requestOf, TRUNK_SHA } from "./support/request.ts";
+import { RESTACK, requestOf, TRUNK_SHA } from "../src/testing.ts";
 
 const HEAD = "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0";
 const AFTER = "c".repeat(40);

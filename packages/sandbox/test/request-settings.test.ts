@@ -3,7 +3,7 @@
 // one past it, or for its type.
 import { describe, expect, it } from "@effect/vitest";
 import * as J from "../src/job.ts";
-import { requestOf, SETTINGS } from "./support/request.ts";
+import { requestOf, SETTINGS } from "../src/testing.ts";
 
 const withSettings = (more: Record<string, unknown>) =>
   J.decodeRequest({ ...requestOf("fix"), settings: { ...SETTINGS, ...more } });

@@ -16,7 +16,7 @@ import * as TestClock from "effect/testing/TestClock";
 import type * as J from "../../src/job.ts";
 import * as O from "../../src/RunnerObject.ts";
 import * as R from "../../src/runner.ts";
-import { requestOf } from "./request.ts";
+import { requestOf } from "../../src/testing.ts";
 
 export type Mode = "fail" | "die" | "slow";
 export const MODES: ReadonlyArray<Mode> = ["fail", "die", "slow"];

@@ -15,7 +15,7 @@ import * as TestClock from "effect/testing/TestClock";
 import type * as J from "../src/job.ts";
 import * as O from "../src/RunnerObject.ts";
 import * as R from "../src/runner.ts";
-import { requestOf } from "./support/request.ts";
+import { requestOf } from "../src/testing.ts";
 import { CROSSINGS, crossing } from "./support/times.ts";
 import { wanted } from "./support/wanted.ts";
 

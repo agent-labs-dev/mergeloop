@@ -6,11 +6,10 @@ import { describe, expect, it } from "@effect/vitest";
 import { Review } from "@mergeloop/core";
 import type { SandboxJob } from "@mergeloop/queue";
 import { type Delivered as D, Front, JobRunner, type Runner, Sender } from "@mergeloop/sandbox";
-import { memoryRunners } from "@mergeloop/sandbox/testing";
+import { PR, type Real, realRunners } from "@mergeloop/sandbox/testing";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Schema from "effect/Schema";
-import { harness, PR } from "../../sandbox/test/support/custodyHarness.ts";
 import { consumer, dispatch } from "../src/consumer.ts";
 import type { Delivered } from "../src/contract.ts";
 import { fixRequest, REQUESTER_TAG } from "../src/request.ts";
@@ -29,35 +28,16 @@ import {
 import { type ReviewStore, reviewConsumer, reviewTake } from "../src/reviewTake.ts";
 import { fixJob, PLACE, settings, TRUNK_SHA } from "./support.ts";
 
-type Real = {
-  readonly h: ReturnType<typeof harness>;
-  readonly runner: Effect.Success<ReturnType<typeof JobRunner.make>>;
-};
-
 const caller = { attempt: 1, run: 1 };
 /** The repo the runners' GitHub shows, and its PR. */
 const HERE = { ...PLACE, repoId: PR.baseRepoId };
 
 /** Real runners by key; what each job's program hands back at done, by its requester id. */
 const world = () => {
-  const real = new Map<string, Real>();
-  const programs = new Map<string, D.Handed>();
-  const w = memoryRunners((key) =>
-    Effect.suspend(() => {
-      const h = harness();
-      const ports = {
-        ...h.ports,
-        handed: (job: Runner.Job) => programs.get(job.request.requesterId) ?? null,
-      };
-      return Effect.map(JobRunner.make(h.storage, h.alarm, ports), (runner) => {
-        real.set(key, { h, runner });
-        return runner;
-      });
-    }),
-  );
+  const w = realRunners();
   return {
-    real,
-    programs,
+    real: w.real,
+    programs: w.programs,
     queue: Front.make(REQUESTER_TAG, w.runners),
     review: Front.make(REVIEW_TAG, w.runners),
   };

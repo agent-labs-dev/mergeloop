@@ -3,8 +3,8 @@ import * as Effect from "effect/Effect";
 import { TestClock } from "effect/testing";
 import * as JR from "../src/JobRunner.ts";
 import * as R from "../src/runner.ts";
+import { requestOf } from "../src/testing.ts";
 import { memoryWorld } from "./support/doneOnce.ts";
-import { requestOf } from "./support/request.ts";
 
 describe("the first done after its deadline", () => {
   for (const alarmRan of [false, true]) {

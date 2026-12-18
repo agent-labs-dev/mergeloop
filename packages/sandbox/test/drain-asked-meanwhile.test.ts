@@ -8,8 +8,8 @@ import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as JR from "../src/JobRunner.ts";
 import * as R from "../src/runner.ts";
+import { requestOf } from "../src/testing.ts";
 import { memoryWorld } from "./support/doneOnce.ts";
-import { requestOf } from "./support/request.ts";
 
 /** `w`'s storage, whose `n`th transaction from `hold` on is held once it has committed. */
 const holding = (w: ReturnType<typeof memoryWorld>) => {

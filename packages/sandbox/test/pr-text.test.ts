@@ -2,7 +2,7 @@
 // the derived job, cut at GitHub's own limits, never between the halves of a surrogate pair.
 import { describe, expect, it } from "@effect/vitest";
 import * as J from "../src/job.ts";
-import { requestOf } from "./support/request.ts";
+import { requestOf } from "../src/testing.ts";
 
 const pr = (title: string, body: string): J.Pr => ({
   number: 5,

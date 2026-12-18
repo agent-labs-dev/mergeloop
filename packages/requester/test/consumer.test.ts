@@ -6,13 +6,11 @@ import { describe, expect, it } from "@effect/vitest";
 import { RepoName } from "@mergeloop/core";
 import type { SandboxJob } from "@mergeloop/queue";
 import { Front, JobRunner, Runner, Sender } from "@mergeloop/sandbox";
-import { memoryRunners } from "@mergeloop/sandbox/testing";
+import { PR, type Real, realRunners, requestOf } from "@mergeloop/sandbox/testing";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Option from "effect/Option";
 import { TestClock } from "effect/testing";
-import { harness, PR } from "../../sandbox/test/support/custodyHarness.ts";
-import { requestOf } from "../../sandbox/test/support/request.ts";
 import { make } from "../src/adapter.ts";
 import { consumer, dispatch } from "../src/consumer.ts";
 import type { Delivered, JobOf, RunnerPort, Taken } from "../src/contract.ts";
@@ -20,11 +18,6 @@ import { fixRequest, REQUESTER_TAG } from "../src/request.ts";
 import { REVIEW_TAG } from "../src/review.ts";
 import { FakeRunner } from "./fakeRunner.ts";
 import { fixJob, PLACE } from "./support.ts";
-
-type Real = {
-  readonly h: ReturnType<typeof harness>;
-  readonly runner: Effect.Success<ReturnType<typeof JobRunner.make>>;
-};
 
 const caller = { attempt: 1, run: 1 };
 
@@ -44,18 +37,9 @@ const fixHere = () => {
 
 /** Real runners, one per key, as the platform's namespace has them, and the two requesters' fronts. */
 const world = () => {
-  const real = new Map<string, Real>();
-  const w = memoryRunners((key) =>
-    Effect.suspend(() => {
-      const h = harness();
-      return Effect.map(JobRunner.make(h.storage, h.alarm, h.ports), (runner) => {
-        real.set(key, { h, runner });
-        return runner;
-      });
-    }),
-  );
+  const w = realRunners();
   return {
-    real,
+    real: w.real,
     queue: Front.make(REQUESTER_TAG, w.runners),
     review: Front.make(REVIEW_TAG, w.runners),
   };

@@ -8,8 +8,7 @@ import * as Effect from "effect/Effect";
 import * as C from "../src/custody.ts";
 import * as JR from "../src/JobRunner.ts";
 import * as R from "../src/runner.ts";
-import { harness } from "./support/custodyHarness.ts";
-import { RESTACK, requestOf } from "./support/request.ts";
+import { harness, RESTACK, requestOf } from "../src/testing.ts";
 
 const caller = { attempt: 1, run: 1 };
 

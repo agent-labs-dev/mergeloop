@@ -47,8 +47,8 @@ import * as O from "../../src/RunnerObject.ts";
 import * as R from "../../src/runner.ts";
 import * as SlotsObject from "../../src/SlotsObject.ts";
 import type * as Slots from "../../src/slots.ts";
+import { requestOf } from "../../src/testing.ts";
 import { CREDENTIALS, custodyStore } from "./custody.ts";
-import { requestOf } from "./request.ts";
 import { crossing } from "./times.ts";
 import { wanted } from "./wanted.ts";
 

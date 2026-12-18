@@ -68,6 +68,13 @@ export type Task =
 
 export type SandboxJob = JobContext & Task & { readonly id: string };
 
+/**
+ * Whether `job` is a re-check that is only its commit: one PR's, or a stack's top layer's, with no
+ * layer above to go onto it. It asks the runner for no run, so it is never counted.
+ */
+export const commitOnly = (job: SandboxJob): boolean =>
+  job.task === "recheck" && job.layer === job.layers.length - 1;
+
 /** What a job reported: the `Event` the Rust method returned, or the error it failed with. */
 export type JobResult =
   | { readonly kind: "event"; readonly event: Job.Event }

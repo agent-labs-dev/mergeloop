@@ -8,6 +8,7 @@
 // carries sets either.
 import { GitHub } from "@mergeloop/github";
 import {
+  commitOnly,
   type JobResult,
   type NotPorted,
   Sandbox,
@@ -69,11 +70,15 @@ export const forwardedGitHub = (url: string, installationId: number, repoId?: nu
 export const forwardedSandbox = (url: string, repoId?: number) =>
   Effect.map(Effect.context<HttpClient.HttpClient>(), (context) =>
     Sandbox.of({
-      start: (job) =>
-        // Its answer as the test's sandbox gave it: a job's result at once, or none.
-        forward(url, { seam: "sandbox", method: "start", args: [job], repoId }).pipe(
-          Effect.provide(context),
-        ) as Effect.Effect<JobResult | undefined, SandboxError | SandboxNotYet | NotPorted>,
+      start: (job, counted) =>
+        // Counted here, as the adapter counts a run it asks for: the count does not cross the
+        // wire. Its answer as the test's sandbox gave it: a job's result at once, or none.
+        Effect.andThen(
+          commitOnly(job) ? Effect.void : counted,
+          forward(url, { seam: "sandbox", method: "start", args: [job], repoId }).pipe(
+            Effect.provide(context),
+          ) as Effect.Effect<JobResult | undefined, SandboxError | SandboxNotYet | NotPorted>,
+        ),
       // Best effort, as every sandbox's: a cancel the test's fakes do not take changes nothing.
       cancel: (id) =>
         forward(url, { seam: "sandbox", method: "cancel", args: [id], repoId }).pipe(

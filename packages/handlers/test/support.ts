@@ -466,7 +466,7 @@ export const app = (options: AppOptions = {}) => {
           }
           return Effect.succeed(options.queueRead?.(repoId, prs) ?? { lanes: [], exits: [] });
         }),
-      events: (repoId, _name, pr, limit) =>
+      events: (repoId, pr, limit) =>
         Effect.suspend(() => {
           lanes.push(repoId);
           if (options.lanesDown?.includes(repoId)) {

@@ -86,7 +86,7 @@ const everythingOf = (installationId: number) =>
         (p) => p.rows,
       )).length,
       reviewStats: (yield* h.reviewStats(installationId, everything, 30, NOW)).prs,
-      named: (yield* h.repos(installationId, [R])).map((r) => r.name),
+      named: (yield* h.repos(installationId, [R])).map((r) => r.repoId),
       calls: Option.getOrNull(yield* h.calls(installationId, "job-r")),
     };
   });
@@ -120,7 +120,7 @@ describe("tenancy", () => {
       yield* w.setHasConfig(B, { repoId: R, name: name("b/r") }, true, T0 + 1);
       // A's own history stays A's; the repo's name is B's now, so A names no live repo.
       expect(yield* everythingOf(A)).toEqual({ ...before, lanes: [], named: [] });
-      expect(before.named).toEqual(["a/r"]);
+      expect(before.named).toEqual([R]);
       expect(before.exits).toEqual([[1, "a/r", "A's secret"]]);
       expect(yield* everythingOf(B)).toEqual({
         exits: [],
@@ -135,7 +135,7 @@ describe("tenancy", () => {
         reviews: 0,
         reviewsOfPrs: 0,
         reviewStats: 0,
-        named: ["b/r"],
+        named: [R],
         calls: null,
       });
       expect((yield* Effect.map(w.reposOf(A, 1000, Option.none()), (p) => p.rows)).length).toBe(0);

@@ -171,10 +171,9 @@ describe("a PR's status, read of its repository's object", () => {
 });
 
 describe("a repo's events, read of its object", () => {
-  const OR = Option.getOrThrow(RepoName.parse("o/r"));
   const eventsOver = (queues: Layer.Layer<RepoQueues>) =>
     Effect.runPromiseExit(
-      Effect.flatMap(QueueLanes, (l) => l.events(42, OR, Option.some(4), 10)).pipe(
+      Effect.flatMap(QueueLanes, (l) => l.events(42, Option.some(4), 10)).pipe(
         Effect.provide(RepoQueues.lanes.pipe(Layer.provide(queues))),
       ),
     );

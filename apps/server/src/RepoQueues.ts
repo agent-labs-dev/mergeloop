@@ -265,7 +265,7 @@ export class RepoQueues extends Context.Service<
             queues.read(repoId, repo, prs),
             (cause) => new QueueLanesFailed({ repoId, cause }),
           ),
-        events: (repoId, _repo, pr, limit) =>
+        events: (repoId, pr, limit) =>
           Effect.mapError(
             queues.events(repoId, pr, limit),
             (cause) => new QueueLanesFailed({ repoId, cause }),

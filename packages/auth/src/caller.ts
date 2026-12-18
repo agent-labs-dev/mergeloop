@@ -167,18 +167,10 @@ export interface CallerOps {
    */
   readonly repoOn: (repo: RepoName) => Effect.Effect<RepoOn, AuthError>;
   /**
-   * The repo GitHub names to the caller at `repo`, by its id: after `repo` in the same call, the
-   * very one its rule judged (a user's from GitHub's listing to them, a token's from GitHub's read
-   * of it), so a route reads the repo it was let at; else GitHub's answer to the caller's own read,
-   * `repoOn` without the installation, and nothing asked of the App.
-   */
-  readonly repoSeen: (
-    repo: RepoName,
-  ) => Effect.Effect<{ readonly repoId: number; readonly name: RepoName }, AuthError>;
-  /**
    * After `repo`, the id of the repo GitHub names to the caller at `repo`: a signed-in user's from
    * the installation's repos GitHub listed to them, which `repo` read, so no call more; a token's,
-   * or a repo listed without one, as `repoSeen`.
+   * or a repo listed without one, as GitHub answers the caller's own read of it (`repoOn` without
+   * the installation, and nothing asked of the App).
    */
   readonly repoIdIn: (installationId: number, repo: RepoName) => Effect.Effect<number, AuthError>;
   /** The GitHub token to act with, so GitHub checks what the caller may do. */
@@ -321,7 +313,7 @@ const makeCaller = (
   const seenAs = (repo: RepoName, forbidden: "noRepo" | "internal" = "internal") =>
     Effect.map(seenWith(repo, forbidden), (w) => w.seen);
 
-  /** The repo each `repo` call of this caller judged, by the name asked: what `repoSeen` reads. */
+  /** The repo each `repo` call of this caller judged, by the name asked: what `repoIdIn` reads. */
   const judged = new Map<string, { readonly repoId: number; readonly name: RepoName }>();
 
   const repoOn = (repo: RepoName) =>
@@ -434,11 +426,6 @@ const makeCaller = (
     workspaceOf,
     installationOn,
     repoOn,
-    repoSeen: (repo) =>
-      Effect.flatMap(known(repo), (name) => {
-        const it = judged.get(name);
-        return it === undefined ? seenAs(repo) : Effect.succeed(it);
-      }),
     repoIdIn: (installationId, repo) =>
       Effect.gen(function* () {
         const it = judged.get(yield* known(repo));

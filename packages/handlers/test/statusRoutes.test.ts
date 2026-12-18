@@ -172,7 +172,7 @@ describe("crates/web/src/api.rs pull_status", () => {
   });
 
   it.effect(
-    "cold, a user's status reads no repo of GitHub (the listing names it); a token's, once",
+    "cold, a user's status and events read no repo of GitHub (the listing names it); a token's, once",
     () => {
       const repoReads: Array<string> = [];
       const a = world([], {
@@ -187,6 +187,8 @@ describe("crates/web/src/api.rs pull_status", () => {
           yield* known(1, ID, "o/r");
           const user = yield* a.fetch(get("/api/w/1/repos/o/r/pulls/4/status"));
           expect([user.status, repoReads]).toEqual([200, []]);
+          const events = yield* a.fetch(get("/api/w/1/events?repo=o/r"));
+          expect([events.status, repoReads]).toEqual([200, []]);
           const token = yield* a.fetch(
             get("/api/w/1/repos/o/r/pulls/4/status", { authorization: "Bearer ghp_y" }),
           );

@@ -5,6 +5,7 @@
 import * as Cloudflare from "@alchemy.run/cloudflare";
 import type * as cf from "@cloudflare/workers-types";
 import * as SqliteClient from "@effect/sql-sqlite-do/SqliteClient";
+import type { Custody, Gate } from "@mergeloop/gate";
 import { type Access, emptyKept } from "@mergeloop/proxy";
 import type { RuntimeContext } from "alchemy/RuntimeContext";
 import * as Cause from "effect/Cause";
@@ -47,6 +48,8 @@ export interface World {
   readonly branch: string;
   /** The leases the fake slots object holds: `key attempt`. */
   readonly leases: ReadonlyArray<string>;
+  /** How long a lease of response bytes takes to answer, as a slow object's would. */
+  readonly leaseMs: number;
 }
 
 const WORLD: World = {
@@ -61,6 +64,7 @@ const WORLD: World = {
   broken: [],
   branch: "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0",
   leases: [],
+  leaseMs: 0,
 };
 
 const pr: J.Pr = {
@@ -99,6 +103,14 @@ export interface RunnerShape {
     stream: ReadableStream<Uint8Array>,
   ) => Effect.Effect<M.Answer>;
   readonly done: (caller: M.Caller) => Effect.Effect<M.Answer>;
+  /** The gate's calls (`gateFetch.ts`). */
+  readonly grant: (
+    caller: M.Caller,
+    decision: Gate.Decision,
+    external: boolean,
+  ) => Effect.Effect<Custody.Grant>;
+  readonly responseBytes: (caller: M.Caller, bytes: number) => Effect.Effect<boolean>;
+  readonly denied: (caller: M.Caller, denial: Gate.Denial) => Effect.Effect<boolean>;
   /** What the model proxy reads of the job for a call from `caller`. */
   readonly access: (caller: M.Caller) => Effect.Effect<Access | null>;
   readonly confirm: (lease: Lease) => Effect.Effect<"stopped" | "running">;
@@ -115,6 +127,8 @@ export interface RunnerShape {
   readonly evict: () => Effect.Effect<void>;
   /** The key the slots port keeps in the rows, or nothing. */
   readonly slotsKey: () => Effect.Effect<string | null>;
+  /** The response bytes the attempt has leased, as its budget's row holds them; none before any. */
+  readonly leasedBytes: () => Effect.Effect<number | null>;
   /** The commands owed, by tag. */
   readonly owed: () => Effect.Effect<Array<string>>;
   /**
@@ -402,6 +416,13 @@ export default class TestRunner extends Cloudflare.DurableObject<TestRunner>()(
         spec: (c) => timed(runner.spec(c)),
         upload: (c, name, length, stream) => timed(runner.uploadStream(c, name, length, stream)),
         done: (c) => timed(runner.done(c)),
+        grant: (c, decision, external) => timed(runner.grant(c, decision, external)),
+        responseBytes: (c, bytes) =>
+          Effect.andThen(
+            Effect.flatMap(load, (w) => Effect.sleep(w.leaseMs ?? 0)),
+            timed(runner.responseBytes(c, bytes)),
+          ),
+        denied: (c, denial) => timed(runner.denied(c, denial)),
         access: (c) => timed(Effect.map(runner.access(c), (a) => a ?? null)),
         confirm: (lease) => timed(runner.confirm(lease)),
         part: (key) =>
@@ -553,6 +574,18 @@ export default class TestRunner extends Cloudflare.DurableObject<TestRunner>()(
         evict: () =>
           Effect.sync(() => (native as unknown as { abort: (r: string) => void }).abort("evicted")),
         // Read from the object's storage as it is, not through rows that keep their own view.
+        leasedBytes: () =>
+          db(
+            Effect.flatMap(SqlClient.SqlClient, (sql) =>
+              Effect.map(
+                sql<{ value: string }>`SELECT value FROM runner_one WHERE key = 'budget'`,
+                (rows) =>
+                  rows[0] === undefined
+                    ? null
+                    : (JSON.parse(rows[0].value) as { readonly bytes: number }).bytes,
+              ),
+            ),
+          ),
         slotsKey: () =>
           Effect.sync(() => {
             if (!stored("runner_one")) return null;

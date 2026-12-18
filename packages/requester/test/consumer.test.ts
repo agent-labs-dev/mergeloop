@@ -6,14 +6,14 @@ import { describe, expect, it } from "@effect/vitest";
 import { RepoName } from "@mergeloop/core";
 import type { SandboxJob } from "@mergeloop/queue";
 import { Front, JobRunner, Runner, Sender } from "@mergeloop/sandbox";
-import { PR, type Real, realRunners, requestOf } from "@mergeloop/sandbox/testing";
+import { PR, type Real, realRunners, requestOf, toDone } from "@mergeloop/sandbox/testing";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Option from "effect/Option";
 import { TestClock } from "effect/testing";
 import { make } from "../src/adapter.ts";
 import { consumer, dispatch } from "../src/consumer.ts";
-import type { Delivered, JobOf, RunnerPort, Taken } from "../src/contract.ts";
+import type { Delivered, RunnerPort, Taken } from "../src/contract.ts";
 import { fixRequest, REQUESTER_TAG } from "../src/request.ts";
 import { REVIEW_TAG } from "../src/review.ts";
 import { FakeRunner } from "./fakeRunner.ts";
@@ -113,15 +113,12 @@ const startFix = (w: ReturnType<typeof world>) =>
   });
 
 /**
- * The runner tells the attempt's result: stopped through its requester's own front (`cancel`), the
- * attempt ends `Cancelled`, which the runner tells. The message its sender sends, as text.
+ * The runner tells the attempt's result: the fix done, published and its branch moved
+ * (`toDone`), which the runner tells. The message its sender sends, as text.
  */
-const tell = (front: RunnerPort, job: JobOf, real: Real) =>
+const tell = (real: Real) =>
   Effect.gen(function* () {
-    const status = yield* front.status(job);
-    if (status === undefined) throw new Error("no job");
-    yield* front.cancel(job, status.digest);
-    yield* real.runner.settled;
+    yield* toDone(real);
     return Sender.encode(Sender.messageOf(real.h.s.job as Runner.Job));
   });
 
@@ -132,7 +129,7 @@ describe("a runner's message, consumed by the requester it names", () => {
       const { request, job, real } = yield* startFix(w);
       const { c, handed } = queueConsumer(w.queue);
       const consume = dispatch([c]);
-      const text = yield* tell(w.queue, job, real);
+      const text = yield* tell(real);
       expect((yield* w.queue.status(job))?.state).toBe("Notifying");
       expect(yield* consume(text)).toBe("acked");
       expect(handed.map((d) => [d.who, d.attempt, d.request.task])).toEqual([
@@ -165,10 +162,10 @@ describe("a runner's message, consumed by the requester it names", () => {
   it.effect("no longer kept: gone once purged, or once a later attempt replaced it", () =>
     Effect.gen(function* () {
       const w = world();
-      const { job, real } = yield* startFix(w);
+      const { real } = yield* startFix(w);
       const { c, handed } = queueConsumer(w.queue);
       const consume = dispatch([c]);
-      const text = yield* tell(w.queue, job, real);
+      const text = yield* tell(real);
       expect(yield* consume(text)).toBe("acked");
       yield* TestClock.adjust(Runner.PURGE_AFTER_MS);
       yield* real.runner.alarm;
@@ -181,7 +178,7 @@ describe("a runner's message, consumed by the requester it names", () => {
       // A message of attempt 1 after a later attempt began: gone, as the runner keeps no result of it.
       const later = world();
       const fix = yield* startFix(later);
-      const old = yield* tell(later.queue, fix.job, fix.real);
+      const old = yield* tell(fix.real);
       fix.real.h.s.job = { ...(fix.real.h.s.job as Runner.Job), attempt: 2 };
       fix.real.h.s.last = 2;
       const laterCounted = counting(later.queue);
@@ -230,7 +227,7 @@ describe("a runner's message, consumed by the requester it names", () => {
     Effect.gen(function* () {
       const w = world();
       const { job, real } = yield* startFix(w);
-      const text = yield* tell(w.queue, job, real);
+      const text = yield* tell(real);
       const answers: Array<Effect.Effect<Taken, unknown>> = [
         Effect.fail("the queue's object is down"),
         Effect.succeed("leave"),
@@ -252,7 +249,7 @@ describe("a runner's message, consumed by the requester it names", () => {
     Effect.gen(function* () {
       const w = world();
       const { job, real } = yield* startFix(w);
-      const text = yield* tell(w.queue, job, real);
+      const text = yield* tell(real);
       const fake = new FakeRunner();
       const { c, handed } = queueConsumer(fake.port);
       const consume = dispatch([c]);
@@ -280,17 +277,13 @@ describe("the messages of every requester, on one queue", () => {
     Effect.gen(function* () {
       const w = world();
       const fix = yield* startFix(w);
-      const fixText = yield* tell(w.queue, fix.job, fix.real);
+      const fixText = yield* tell(fix.real);
       // The review's own job, started through its own front, of the same installation and repo.
       const { requesterTag: _, ...asReview } = requestOf("review", { requesterId: "r/5/12/1" });
       expect(yield* w.review.start(asReview)).toMatchObject({ _tag: "Accepted" });
       const reviewReal = [...w.real.values()].at(-1) as Real;
       yield* reviewReal.runner.spec(caller);
-      const reviewText = yield* tell(
-        w.review,
-        Front.jobOf({ ...asReview, requesterTag: REVIEW_TAG }),
-        reviewReal,
-      );
+      const reviewText = yield* tell(reviewReal);
       const queue = queueConsumer(w.queue);
       const reviews: Array<string> = [];
       const reviewConsumer = consumer({
@@ -323,7 +316,7 @@ describe("the messages of every requester, on one queue", () => {
       Effect.gen(function* () {
         const w = world();
         const fix = yield* startFix(w);
-        const text = yield* tell(w.queue, fix.job, fix.real);
+        const text = yield* tell(fix.real);
         const message = Sender.decode(text) as Sender.Message;
         // The review's consumer, handed the queue's message by mistake: dropped, never read.
         const reviewConsumer = consumer({

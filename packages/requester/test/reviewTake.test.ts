@@ -6,7 +6,7 @@ import { describe, expect, it } from "@effect/vitest";
 import { Review } from "@mergeloop/core";
 import type { SandboxJob } from "@mergeloop/queue";
 import { type Delivered as D, Front, JobRunner, type Runner, Sender } from "@mergeloop/sandbox";
-import { PR, type Real, realRunners } from "@mergeloop/sandbox/testing";
+import { PR, type Real, realRunners, toDone } from "@mergeloop/sandbox/testing";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Schema from "effect/Schema";
@@ -315,14 +315,11 @@ describe("both requesters' consumers on one queue", () => {
       const s = fakeStore();
       s.wait(REVIEW_NAMED);
       const review = yield* run(w, REVIEW, { result: DONE, review: OUTPUT });
-      // A queue fix of the same repo, through the queue's front, stopped there: told `Cancelled`.
+      // A queue fix of the same repo, through the queue's front, published: told its head.
       const fix = fixRequest(HERE, fixHere(), false);
       expect(yield* w.queue.start(fix)).toMatchObject({ _tag: "Accepted" });
       const fixReal = [...w.real.values()].at(-1) as Real;
-      yield* fixReal.runner.spec(caller);
-      const fixJob_ = Front.jobOf({ ...fix, requesterTag: REQUESTER_TAG });
-      yield* w.queue.cancel(fixJob_, (yield* w.queue.status(fixJob_))?.digest ?? "");
-      yield* fixReal.runner.settled;
+      yield* toDone(fixReal);
       const fixText = Sender.encode(Sender.messageOf(fixReal.h.s.job as Runner.Job));
       const queued: Array<string> = [];
       const consume = dispatch([

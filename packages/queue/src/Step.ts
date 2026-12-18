@@ -6,7 +6,14 @@
 // its own writes before they commit.
 import { Lane, type PrNumber } from "@mergeloop/core";
 import type { GitHub, GitHubRateLimited } from "@mergeloop/github";
-import { type JobRecord, QueueStore, RepoStore, type StoreError } from "@mergeloop/store";
+import {
+  type JobRecord,
+  type PrepMark,
+  type PrepMarkKind,
+  QueueStore,
+  RepoStore,
+  type StoreError,
+} from "@mergeloop/store";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -79,6 +86,8 @@ export class Pending {
   private readonly jobs: Array<JobWrite> = [];
   private readonly failing: Array<readonly [string, PrNumber, boolean]> = [];
   private readonly spends: Array<readonly [PrNumber, Option.Option<number>, number]> = [];
+  /** Getting ready's marks the step sets, or forgets (`None`), in order. */
+  private readonly marks: Array<readonly [PrNumber, PrepMarkKind, Option.Option<PrepMark>]> = [];
   private readonly metas: Array<readonly [string, string]> = [];
   /** The meta key and value the wakeup is taken only at: none came since the step read it. */
   private consumeAt: Option.Option<readonly [string, number]> = Option.none();
@@ -199,6 +208,25 @@ export class Pending {
         result,
         Option.match(record, { onNone: () => true, onSome: (r) => Option.isNone(r.result) }),
       ),
+    );
+
+  /** Getting ready's marks, by PR and kind, as the store has them: the step's own are not read back. */
+  readonly prepMarks = (): Effect.Effect<
+    ReadonlyMap<PrNumber, ReadonlyMap<PrepMarkKind, PrepMark>>,
+    StoreError,
+    QueueStore
+  > =>
+    Effect.map(
+      Effect.flatMap(QueueStore, (q) => q.prepMarks),
+      (stored) => {
+        const by = new Map<PrNumber, Map<PrepMarkKind, PrepMark>>();
+        for (const m of stored) {
+          const of = by.get(m.pr as PrNumber) ?? new Map<PrepMarkKind, PrepMark>();
+          of.set(m.kind, m);
+          by.set(m.pr as PrNumber, of);
+        }
+        return by;
+      },
     );
 
   /** The job `id` as the store has it: the step's own job writes are not read back. */
@@ -374,6 +402,14 @@ export class Pending {
   setMeta(key: string, value: string): void {
     this.metas.push([key, value]);
   }
+  /** Sets getting ready's mark of its PR and kind, in place of the one it had. */
+  setPrepMark(mark: PrepMark): void {
+    this.marks.push([mark.pr as PrNumber, mark.kind, Option.some(mark)]);
+  }
+  /** Forgets PR `pr`'s mark of `kind`. */
+  dropPrepMark(pr: PrNumber, kind: PrepMarkKind): void {
+    this.marks.push([pr, kind, Option.none()]);
+  }
   /** Deletes finished jobs and failures older than `before`. */
   prune(before: number): void {
     this.pruneBefore = Option.some(before);
@@ -409,6 +445,7 @@ export class Pending {
     this.failing.push(...other.failing);
     this.spends.push(...other.spends);
     this.metas.push(...other.metas);
+    this.marks.push(...other.marks);
     for (const w of other.writes) if (!same.has(w.pr)) this.writes.push(w);
     for (const a of other.after) {
       this.after = [...this.after.filter((b) => !b.prs.some((pr) => a.prs.includes(pr))), a];
@@ -541,6 +578,10 @@ export class Pending {
           }
           for (const [pr, labelled, n] of self.spends) yield* q.spendFork(pr, labelled, n);
           for (const [key, value] of self.metas) yield* store.setMeta(key, value);
+          for (const [pr, kind, mark] of self.marks) {
+            if (Option.isSome(mark)) yield* q.setPrepMark(mark.value);
+            else yield* q.deletePrepMark(pr, kind);
+          }
           if (Option.isSome(self.pruneBefore)) {
             yield* q.pruneJobs(self.pruneBefore.value);
             yield* q.pruneFailing(self.pruneBefore.value);

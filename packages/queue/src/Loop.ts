@@ -795,6 +795,13 @@ export const readRepo = (
     // A stack whose read still lists a layer seen merged waits for the read to catch up: one queued
     // keeps its entry as it was.
     const all = yield* units(repo, labeled);
+    // So are getting ready's marks: kept while their PR, or stack, is queued, whatever their age;
+    // one of a PR no longer queued goes a day after it was set.
+    const queued = new Set<number>([...shown, ...all.map((u) => u.number)]);
+    for (const mark of yield* (yield* QueueStore).prepMarks) {
+      if (!queued.has(mark.pr) && p.now - mark.at >= ms(KEEP_FOR))
+        p.dropPrepMark(mark.pr as PrNumber, mark.kind);
+    }
     const lagging = all.filter((u) => u.layers.some((pr) => merged.includes(pr.number)));
     const read = all.filter((u) => !lagging.includes(u));
     const labelled = yield* labelLayers(repo, labels, read, lanes, tick);
@@ -2081,7 +2088,12 @@ const tickLane = (
     // No agent fixes a fork PR: its job is told it is one (`LayerSpec.isCrossRepository`), and
     // has no fixes. `agent` is whether this job, not the prep, works on the PR's checks.
     const fixAttempts = isFork(unit) ? 0 : RepoConfig.fixCiAllowed(read.settings.fix_ci);
-    const agent = !(yield* (yield* Prep).takesAgentWork(number, top(unit).headRefOid));
+    const agent = !(yield* (yield* Prep).takesAgentWork(
+      p,
+      number,
+      top(unit).headRefOid,
+      isFork(unit),
+    ));
     const started = (yield* metaNumber(META.runs)) + 1;
     p.setMeta(META.runs, String(started));
     const atBound = isFork(unit) ? yield* spendForkStart(p, number, read.settings.label) : false;
@@ -2143,6 +2155,8 @@ const syncLane = (
     const gate = read.gate;
     const us = us0.filter((u) => !running.includes(u.number));
     const prep = yield* Prep;
+    // Once for the sync, not once for each unit.
+    const prepRead = yield* prep.read(p);
     const review = yield* ReviewGate;
     const builders = yield* Builders;
 
@@ -2287,9 +2301,26 @@ const syncLane = (
         hold = Option.some(noQueue(unit.base, read.snap.defaultBranch, settings));
       } else if (Option.isSome(draft)) hold = draft;
       else {
-        hold = Lane.isActive(lane0, unit.number)
-          ? Option.none()
-          : yield* prep.hold(unit.number, t.headRefOid);
+        if (Lane.isActive(lane0, unit.number)) hold = Option.none();
+        else {
+          const prepared = yield* Effect.result(
+            prep.hold({
+              repo,
+              trunk,
+              unit,
+              settings,
+              p,
+              read: prepRead,
+              gaveUp: Lane.gaveUp(lane0, unit.number),
+            }),
+          );
+          if (Result.isFailure(prepared)) {
+            if (prepared.failure._tag !== "NotPorted") return yield* prepared.failure;
+            yield* refuse(unit, prepared.failure);
+            continue;
+          }
+          hold = prepared.success;
+        }
         if (Option.isNone(hold)) {
           const heads = unit.layers.map((pr) =>
             pr.number === t.number
@@ -3114,7 +3145,9 @@ export const laneStep = (
         if (Option.isSome(record.result)) {
           const result = record.result.value as JobResult;
           const at = Option.getOrElse(record.finishedAt, () => p.now);
-          return yield* afterSandbox(c, result, at);
+          // The head the rebase judged: the job's own, which a push since may have left behind.
+          const judged = (record.spec as SandboxJob).layers.at(-1)?.headRefOid ?? "";
+          return yield* afterSandbox(c, result, at, judged);
         }
         if (p.now >= record.deadline) {
           return yield* new JobFailed({
@@ -3575,6 +3608,7 @@ const afterSandbox = (
   c: Ctx,
   result: JobResult,
   at: number,
+  judged: string,
 ): Effect.Effect<StepResult, LoopError, LoopEnv> =>
   Effect.gen(function* () {
     if (result.kind === "error") {
@@ -3600,6 +3634,11 @@ const afterSandbox = (
         where: "a sandbox result",
       });
     }
+    // Getting ready resolves it off the lane: GitHub may not show the conflict yet.
+    // Of the head the rebase read: a stack's run reads its branches as it begins, after the job
+    // was saved; a sandbox that does not say read the job's.
+    if (event.kind === "RebaseConflict")
+      yield* (yield* Prep).conflicted(c.p, c.run.unit.number, event.heads?.at(-1) ?? judged);
     c.run = { ...c.run, publishedAt: at };
     // What the rebase judged, before any publish: not the refs as they are now.
     if (event.kind === "RebaseFailed") c.run = { ...c.run, heads: event.heads };

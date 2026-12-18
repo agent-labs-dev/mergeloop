@@ -106,7 +106,9 @@ const rebase = (d: Delivered, variant: Variant, trunk: string): Next => {
       return event({ kind: "HeadMoved" });
     case "conflict":
       // No agent was asked for: the conflict is left for off the lane.
-      return d.request.agent ? failed(LEFT_CONFLICT) : event({ kind: "RebaseConflict" });
+      return d.request.agent
+        ? failed(LEFT_CONFLICT)
+        : event({ kind: "RebaseConflict", heads: [d.request.expectedHead] });
     case "again":
       return error(e.reason, e.agentUnavailable);
     case "timedOut":
@@ -120,7 +122,7 @@ const rebase = (d: Delivered, variant: Variant, trunk: string): Next => {
         : error(e.reason);
     case "failed":
       return !d.request.agent && e.reason.startsWith(LEFT_CONFLICT)
-        ? event({ kind: "RebaseConflict" })
+        ? event({ kind: "RebaseConflict", heads: [d.request.expectedHead] })
         : failed(e.reason);
   }
 };

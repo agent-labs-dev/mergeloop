@@ -335,8 +335,10 @@ export const orderings = (sample: boolean) => {
                 );
               // Job selection reads what the step read: never after its step saw the PR refused.
               run.prep = {
+                read: () => Effect.succeed({ held: new Map(), marks: new Map() }),
                 hold: () => Effect.succeedNone,
-                takesAgentWork: (n) =>
+                conflicted: () => Effect.void,
+                takesAgentWork: (_, n) =>
                   Effect.sync(() => {
                     if (refusedAt === run.committed && n === 1) {
                       violations.push(

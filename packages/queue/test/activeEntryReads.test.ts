@@ -60,7 +60,7 @@ describe("a stack whose merge was asked, its layers' read failing once", () => {
 
 describe("an active entry whose checks read failed once, while another PR retargets", () => {
   it.effect("isNotMutatedByTheOtherPrsRestart", () => {
-    const run = Run.new(
+    const run = Run.onTheLane(
       new Fake((s) => {
         s.addBranch("release");
         s.config = Option.some("version: 1\nbranches: [release]\n");

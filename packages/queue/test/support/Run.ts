@@ -8,6 +8,7 @@ import {
   Builders,
   defaultSettings,
   Flakes,
+  GettingReady,
   Loop,
   Prep,
   Queue,
@@ -153,12 +154,111 @@ export class Run {
     this.rebase = new Scripted(gh);
   }
 
-  /** Rust's `Run::new`. Getting ready is off in this slice, so the lane takes every PR. */
+  /**
+   * Rust's `Run::new`: getting a PR ready is on, as the Rust's `config.prep`. Its jobs are asked
+   * for, and run only where a test runs them, as the Rust's `prep::drain`.
+   */
   static new(gh: Fake): Run {
-    return new Run(gh);
+    const run = new Run(gh);
+    run.prep = GettingReady.prepOn();
+    return run;
   }
 
-  /** Rust's `Run::on_the_lane`: the same here, getting ready being off. */
+  /** The rows of the jobs getting ready asked for, or runs, on `trunk`. */
+  private prepRows(trunk: string) {
+    return Effect.map(
+      Effect.flatMap(QueueStore, (q) => q.jobsUnder(GettingReady.PREP_KEY)),
+      (rows) => rows.filter((r) => GettingReady.askedOf(r.spec)?.trunk === trunk),
+    );
+  }
+
+  /** The jobs getting ready asked for on `trunk` and that have not started: Rust's `asked`. */
+  prepAsked(trunk = "main") {
+    return Effect.map(this.prepRows(trunk), (rows) =>
+      rows
+        .filter((r) => !r.started)
+        .map((r) => [r.pr, (r.spec as { asked: GettingReady.Asked }).asked.work] as const),
+    );
+  }
+
+  /** Its jobs on `trunk` start, as Rust's `take` hands them to their tasks: they hold their PRs. */
+  prepTake(trunk = "main") {
+    return seed(
+      Effect.flatMap(QueueStore, (q) =>
+        Effect.flatMap(this.prepRows(trunk), (rows) =>
+          Effect.forEach(rows, (r) => q.jobStarted(r.id), { discard: true }),
+        ),
+      ),
+    );
+  }
+
+  /** PR `n`'s job ends, its claim with it: Rust's `end_job`. */
+  prepEnd(n: number, trunk = "main") {
+    return seed(
+      Effect.flatMap(QueueStore, (q) =>
+        Effect.flatMap(this.prepRows(trunk), (rows) =>
+          Effect.forEach(
+            rows.filter((r) => r.pr === n),
+            (r) => q.deleteJob(r.id),
+            { discard: true },
+          ),
+        ),
+      ),
+    );
+  }
+
+  /** Holds PR `n` as a running job would, if no job has it: Rust's `claim`. Its row's id. */
+  prepClaim(n: number, trunk = "main") {
+    return seed(
+      Effect.flatMap(QueueStore, (q) =>
+        Effect.flatMap(q.jobsUnder(GettingReady.PREP_KEY), (rows) =>
+          rows.some((r) => r.pr === n)
+            ? Effect.succeedNone
+            : Effect.map(
+                q.addJob({
+                  id: `claim/${n}/${rows.length}`,
+                  trunk: GettingReady.PREP_KEY,
+                  pr: n,
+                  spec: {
+                    asked: { trunk, hold: { kind: "prep_fixing" }, work: { kind: "rebase" } },
+                  },
+                  startedAt: 0,
+                  deadline: Number.MAX_SAFE_INTEGER,
+                }),
+                () => Option.some(`claim/${n}/${rows.length}`),
+              ),
+        ),
+      ),
+    );
+  }
+
+  /** The jobs asked for that never started are gone: Rust's `start_over`, and `abort_wanted`. */
+  prepStartOver(trunk = "main") {
+    return seed(
+      Effect.flatMap(QueueStore, (q) =>
+        Effect.flatMap(this.prepRows(trunk), (rows) =>
+          Effect.forEach(
+            rows.filter((r) => !r.started),
+            (r) => q.deleteJob(r.id),
+            { discard: true },
+          ),
+        ),
+      ),
+    );
+  }
+
+  /** Getting ready could not settle PR `n` at `head`: Rust's `leave_to_lane`. */
+  prepLeave(n: number, head: string) {
+    return seed(
+      Effect.flatMap(Clock.currentTimeMillis, (at) =>
+        Effect.flatMap(QueueStore, (q) =>
+          q.setPrepMark({ pr: n, kind: "left", head, at, why: Option.none() }),
+        ),
+      ),
+    );
+  }
+
+  /** Rust's `Run::on_the_lane`: getting ready off, so the lane takes every PR. */
   static onTheLane(gh: Fake): Run {
     return new Run(gh);
   }

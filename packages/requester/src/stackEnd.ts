@@ -91,6 +91,9 @@ export const failedOf = (job: SandboxJob, o: Failed): JobResult => {
     case "result": {
       const r = next.result;
       if (r.kind !== "event") return r;
+      // The stack's conflict is of the heads its run read as it began, not the job's.
+      if (r.event.kind === "RebaseConflict")
+        return event({ kind: "RebaseConflict", heads: o.heads });
       if (r.event.kind === "RebaseFailed") {
         const why = layerFailure(pr, r.event.reason);
         // After a fix or a re-check, the restack's: nothing moved, the fix dropped with it.

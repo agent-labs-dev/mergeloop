@@ -21,7 +21,7 @@ afterAll(() => {
 describe("a PR already on its trunk", () => {
   it.effect("is asked of no runner and counted nothing, waits for its checks, and merges", () => {
     // On its trunk, its checks still running: the lane rebases it before it judges them.
-    const run = Run.new(
+    const run = Run.onTheLane(
       new Fake((s) => {
         s.addPr(1);
         s.required = ["ci"];

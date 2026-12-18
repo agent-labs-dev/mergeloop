@@ -10,7 +10,7 @@ import { Run } from "./support/Run.ts";
 
 for (const stacked of [false, true])
   it.effect(`aRunWhosePrJoinsARefusedStackAtItsMergeMergesNothing:stacked=${stacked}`, () => {
-    const run = Run.new(new Fake((s) => s.addPr(1)));
+    const run = Run.onTheLane(new Fake((s) => s.addPr(1)));
     let refusing = false;
     run.review = {
       hold: () =>

@@ -595,8 +595,17 @@ describe("the adapter's runs", () => {
 describe("the seams that gate nothing", () => {
   it.effect("areOff", () =>
     Effect.gen(function* () {
-      expect(yield* (yield* Prep).hold(1 as never, "h")).toEqual(Option.none());
-      expect(yield* (yield* Prep).takesAgentWork(1 as never, "h")).toBe(false);
+      const prep = yield* Prep;
+      // Off, it reads nothing: what its type allows it to read is not provided here.
+      const holds = prep.hold({} as never) as Effect.Effect<Option.Option<unknown>>;
+      expect(yield* holds).toEqual(Option.none());
+      const takes = prep.takesAgentWork(
+        {} as never,
+        1 as never,
+        "h",
+        false,
+      ) as Effect.Effect<boolean>;
+      expect(yield* takes).toBe(false);
       expect(yield* (yield* Flakes).notes(1 as never)).toEqual(Option.none());
       const summary = { title: "t" } as never;
       expect(yield* (yield* Builders).summary(1 as never, summary)).toBe(summary);

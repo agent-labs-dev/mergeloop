@@ -35,7 +35,7 @@ const STEPS: ReadonlyArray<[string, (s: State) => void, string]> = [
 describe("a step not yet ported", () => {
   for (const [step, setup, cannot] of STEPS) {
     it.effect(`ejectsOnceAt${step}`, () => {
-      const run = Run.new(
+      const run = Run.onTheLane(
         new Fake((s) => {
           s.addPr(1);
           s.required = ["ci"];
@@ -232,7 +232,7 @@ describe("a gate this deployment cannot check", () => {
       it.effect(
         `${what}WaitingBehindAJobRefusedFromAsk${from}OnceQueued${labelRefused ? "ItsLabelRefusedOnce" : ""}IsToldOnceOnEachLayer`,
         () => {
-          const run = Run.new(
+          const run = Run.onTheLane(
             new Fake((s) => {
               ready(s);
               s.checksOn.set("pr-1-v0", new Map([["ci", "Pending"]]));

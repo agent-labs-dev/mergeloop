@@ -3,7 +3,7 @@
 // `loopTests.todo.test.ts`, each with the feature it needs.
 import { describe, expect, it } from "@effect/vitest";
 import { Hold, Job, Lane, Steps } from "@mergeloop/core";
-import { Loop, Pending, type StepFailed } from "@mergeloop/queue";
+import { GettingReady, Loop, Pending, type StepFailed } from "@mergeloop/queue";
 import { RepoStore } from "@mergeloop/store";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -2356,10 +2356,10 @@ describe("loop_tests: a failed check fixed in the lane", () => {
       }),
   );
 
-  // What the lane's own job does: no getting ready takes the PR's agent work.
+  // What the lane's own job does: getting ready off, as the Rust's `config.prep = false`.
   test(
     "aTitleTheAgentChangesRunsTheChecksAgainAndMerges",
-    () => Run.new(new Fake(failingCi)),
+    () => Run.onTheLane(new Fake(failingCi)),
     (run) =>
       Effect.gen(function* () {
         run.rebase.fixRetitles = true;
@@ -2372,7 +2372,7 @@ describe("loop_tests: a failed check fixed in the lane", () => {
 
   test(
     "aTitleThatStillFailsEjectsWithNoSecondFix",
-    () => Run.new(new Fake(failingCi)),
+    () => Run.onTheLane(new Fake(failingCi)),
     (run) =>
       Effect.gen(function* () {
         run.rebase.fixRetitles = true;
@@ -2504,6 +2504,540 @@ describe("loop_tests: a failed check fixed in the lane", () => {
         expect(
           run.commentsOn(2 as never).some((c) => c.startsWith("Required checks failed on #1: ci.")),
         ).toBe(true);
+      }),
+  );
+});
+
+// Getting a PR ready off the lane, as the Rust's `prep::hold` decides it on each tick: what a PR
+// needs is asked for as a job off the lane, which these tests take, end or claim as the Rust's
+// `prep_run` tests do, and run nowhere.
+describe("loop_tests: getting a PR ready off the lane", () => {
+  const failingCi = (s: State) => {
+    s.addPr(1);
+    s.required = ["ci"];
+    s.checks.set("ci", "Failed");
+  };
+  /** `numbers`, whose head fails its checks once #1 is rebased in the lane. */
+  const failsOnceRebased = (numbers: ReadonlyArray<number>) => (s: State) => {
+    prs(numbers)(s);
+    s.checks.set("ci", "Passed");
+    s.checksOn.set("pr-1-r1", new Map([["ci", "Failed"]]));
+  };
+  /** A stack of #1 and #2, labeled on #2, whose top layer fails `ci`. */
+  const failingStack = (s: State) => {
+    s.addStack(10 as never, [1, 2] as never, [2] as never);
+    s.required = ["ci"];
+    s.checks.set("ci", "Passed");
+    s.checksOn.set(s.head(2 as never), new Map([["ci", "Failed"]]));
+  };
+  const fix = (layer: number) => ({ kind: "fix", layer, failed: ["ci"] }) as const;
+  const REBASE = { kind: "rebase" } as const;
+  /** The lane with PR 1 in it, active as a run of it would have it. */
+  const activeLane = (recheck?: string) =>
+    Effect.gen(function* () {
+      const [synced] = Lane.sync(Lane.emptyLane, [
+        {
+          number: 1 as never,
+          priority: false,
+          hold: Option.none(),
+          summary: Lane.emptyPrSummary,
+          layers: [],
+          pin: Option.none(),
+          labeled: [],
+        },
+      ]);
+      let lane = Lane.activate(synced, 1 as never);
+      if (recheck !== undefined) lane = Lane.setRecheck(lane, 1 as never, recheck, ["ci"]);
+      const store = yield* RepoStore;
+      yield* seed(store.transaction(store.saveLane("main", lane)));
+    });
+
+  test(
+    "aPrWhoseChecksRunWaitsOffTheLaneAndHoldsUpNoOther",
+    () =>
+      Run.new(
+        new Fake((s) => {
+          s.addPr(1);
+          s.addPr(2);
+          s.required = ["ci"];
+          s.checks.set("ci", "Passed");
+          s.checksOn.set(s.head(1 as never), new Map([["ci", "Pending"]]));
+        }),
+      ),
+    (run) =>
+      Effect.gen(function* () {
+        yield* run.tick();
+        yield* run.tick();
+        expect(yield* run.lane()).toEqual([[1, 'Held(PrepChecks { waiting: ["ci"] })']]);
+        expect(run.merged(), "#2 passes #1, which holds no job").toEqual([2]);
+        expect(run.rebase.rebases).toBe(1);
+      }),
+  );
+
+  test(
+    "aFailedCheckIsFixedOffTheLaneWhileFixesAreLeft",
+    () => Run.new(new Fake(failingCi)),
+    (run) =>
+      Effect.gen(function* () {
+        expect(yield* run.tick()).toBe("idle");
+        expect(yield* run.lane()).toEqual([[1, "Held(PrepFixing)"]]);
+        expect(yield* run.prepAsked()).toEqual([[1, fix(0)]]);
+        // A tick does not ask twice.
+        yield* run.tick();
+        expect(yield* run.prepAsked()).toHaveLength(1);
+
+        const spent = Run.new(
+          new Fake((s) => {
+            failingCi(s);
+            s.fixesUsed.set(1 as never, 3);
+          }),
+        );
+        yield* Effect.provide(
+          Effect.gen(function* () {
+            yield* spent.tick();
+            expect(yield* spent.prepAsked()).toEqual([]);
+            expect(spent.labels(1), "no fixes left: the lane ejects it").toEqual([FAILED]);
+          }),
+          spent.layer,
+        );
+      }),
+  );
+
+  test(
+    "aPrTheLaneIsRunningGetsNoJobOffIt",
+    () => Run.new(new Fake(failingCi)),
+    (run) =>
+      Effect.gen(function* () {
+        yield* activeLane();
+        yield* run.tick();
+        expect(yield* run.prepAsked()).toEqual([]);
+        expect(run.rebase.rebases, "the lane ran it again").toBe(1);
+      }),
+  );
+
+  test(
+    "aCheckFixWaitsForTheJobThatHoldsItsPr",
+    () => Run.new(new Fake(failingCi)),
+    (run) =>
+      Effect.gen(function* () {
+        expect(Option.isSome(yield* run.prepClaim(1))).toBe(true);
+        expect(Option.isNone(yield* run.prepClaim(1)), "one job on a PR").toBe(true);
+        yield* run.prepTake();
+        yield* run.tick();
+        expect(yield* run.lane()).toEqual([[1, "Held(PrepFixing)"]]);
+        expect(yield* run.prepAsked(), "the check fix waits").toEqual([]);
+        // A claim ends with its job.
+        yield* run.prepEnd(1);
+        yield* run.tick();
+        expect(yield* run.prepAsked(), "now it can").toHaveLength(1);
+        expect(Option.isNone(yield* run.prepClaim(1)), "and it holds the PR").toBe(true);
+      }),
+  );
+
+  test(
+    "aJobAbortedBeforeItFirstRunsLetsGoOfItsPr",
+    () => Run.new(new Fake(failingCi)),
+    (run) =>
+      Effect.gen(function* () {
+        yield* run.tick();
+        expect(yield* run.lane()).toEqual([[1, "Held(PrepFixing)"]]);
+        yield* run.prepStartOver();
+        // No job holds it: the next tick asks for one again.
+        yield* run.tick();
+        expect(yield* run.prepAsked(), "no job holds it").toEqual([[1, fix(0)]]);
+      }),
+  );
+
+  // Unlike the Rust, on purpose: its queue that started over forgot the jobs it had asked for and
+  // not started, which ran in its own process. Here a job is its row, which a restart of the
+  // queue's object keeps: asked once, it is not asked again.
+  test(
+    "aQueueThatStartsOverKeepsTheJobsItAskedForDifferingFromTheRustOnPurpose",
+    () => Run.new(new Fake(failingCi)),
+    (run) =>
+      Effect.gen(function* () {
+        yield* run.tick();
+        expect(yield* run.prepAsked()).toHaveLength(1);
+        run.prep = GettingReady.prepOn();
+        yield* run.tick();
+        expect(yield* run.prepAsked(), "not asked twice").toHaveLength(1);
+      }),
+  );
+
+  test(
+    "anEntrySaysWhatFixesItHasUsedOfItsBudget",
+    () =>
+      Run.new(
+        new Fake((s) => {
+          s.addPr(1);
+          s.pr(1).fixCommits = 2;
+          s.required = ["ci"];
+          s.checks.set("ci", "Pending");
+        }),
+      ),
+    (run) =>
+      Effect.gen(function* () {
+        yield* run.tick();
+        const lanes = yield* (yield* RepoStore).lanes;
+        const entry = lanes[0]?.lane.entries[0];
+        expect([entry?.summary.fixes, entry?.summary.fixBudget]).toEqual([2, 3]);
+        expect(Option.flatMap(Option.fromNullishOr(entry), (e) => Lane.stage(e.state))).toEqual(
+          Option.some("checks"),
+        );
+      }),
+  );
+
+  test(
+    "aConflictIsRebasedOffTheLane",
+    () =>
+      Run.new(
+        new Fake((s) => {
+          s.addPr(1);
+          s.pr(1).conflicting = true;
+        }),
+      ),
+    (run) =>
+      Effect.gen(function* () {
+        expect(yield* run.tick()).toBe("idle");
+        expect(yield* run.lane()).toEqual([[1, "Held(PrepRebasing)"]]);
+        expect(yield* run.prepAsked()).toEqual([[1, REBASE]]);
+        expect(run.rebase.rebases).toBe(0);
+      }),
+  );
+
+  test(
+    "aConflictTheLaneFindsGoesBackOffItAndTheNextPrGoesOn",
+    () => Run.new(new Fake(prs([1, 2]))),
+    (run) =>
+      Effect.gen(function* () {
+        run.rebase.conflictsOn = [1];
+        yield* run.tick();
+        expect((yield* run.lane())[0]).toEqual([1, "Held(PrepRebasing)"]);
+        expect(yield* run.kinds(1)).not.toContain("ejected");
+        yield* run.tick();
+        expect(yield* run.prepAsked()).toEqual([[1, REBASE]]);
+        expect(run.merged()).toEqual([2]);
+        expect(yield* run.lane()).toEqual([[1, "Held(PrepRebasing)"]]);
+        // Its job ended with the head as it was: the lane's word on that head is used up.
+        yield* run.prepTake();
+        yield* run.prepEnd(1);
+        run.rebase.conflictsOn = [];
+        yield* run.tick();
+        expect(yield* run.prepAsked()).toEqual([]);
+        expect(run.merged()).toEqual([2, 1]);
+      }),
+  );
+
+  test(
+    "aConflictPrepCouldNotSettleIsTheLanesToEject",
+    () => Run.new(new Fake(prs([1]))),
+    (run) =>
+      Effect.gen(function* () {
+        run.rebase.conflictsOn = [1];
+        yield* run.prepLeave(1, run.gh.state.head(1 as never));
+        yield* run.tick();
+        expect(run.labels(1)).toEqual([FAILED]);
+      }),
+  );
+
+  test(
+    "aFailureTheLaneFindsGoesBackOffItAndTheNextPrGoesOn",
+    () => Run.new(new Fake(failsOnceRebased([1, 2]))),
+    (run) =>
+      Effect.gen(function* () {
+        yield* run.tick();
+        expect((yield* run.lane())[0]).toEqual([1, "Held(PrepFixing)"]);
+        expect(run.rebase.fixes, "no agent in the lane").toEqual([]);
+        expect(yield* run.kinds(1)).not.toContain("ejected");
+        yield* run.tick();
+        expect(yield* run.prepAsked()).toEqual([[1, fix(0)]]);
+        expect(run.merged()).toEqual([2]);
+        expect(yield* run.lane()).toEqual([[1, "Held(PrepFixing)"]]);
+        // Its fix is published: it takes the lane again, in its place.
+        yield* run.prepTake();
+        yield* run.prepEnd(1);
+        run.gh.state.push(1 as never, "pr-1-r1-f1");
+        yield* run.tick();
+        expect(run.merged()).toEqual([2, 1]);
+      }),
+  );
+
+  test(
+    "aFailureInTheLaneWithNoFixesLeftEjects",
+    () =>
+      Run.new(
+        new Fake((s) => {
+          failsOnceRebased([1])(s);
+          s.fixesUsed.set(1 as never, 3);
+        }),
+      ),
+    (run) =>
+      Effect.gen(function* () {
+        yield* run.tick();
+        expect(run.labels(1)).toEqual([FAILED]);
+        expect(yield* run.prepAsked()).toEqual([]);
+      }),
+  );
+
+  test(
+    "aStacksFailureGoesBackOffTheLaneOnTheLayerThatFailed",
+    () =>
+      Run.new(
+        new Fake((s) => {
+          s.addStack(10 as never, [1, 2] as never, [2] as never);
+          s.required = ["ci"];
+          s.checks.set("ci", "Passed");
+          s.checksOn.set("pr-1-r1", new Map([["ci", "Failed"]]));
+        }),
+      ),
+    (run) =>
+      Effect.gen(function* () {
+        yield* run.tick();
+        expect(run.rebase.fixes, "no agent in the lane").toEqual([]);
+        expect((yield* run.lane())[0]?.[1]).toBe("Held(PrepFixing)");
+        yield* run.tick();
+        expect(yield* run.prepAsked()).toEqual([[10, fix(0)]]);
+      }),
+  );
+
+  test(
+    "whatGettingReadyCannotSettleGoesToTheLane",
+    () => Run.new(new Fake(failingCi)),
+    (run) =>
+      Effect.gen(function* () {
+        yield* run.prepLeave(1, run.gh.state.head(1 as never));
+        yield* run.tick();
+        expect(yield* run.prepAsked()).toEqual([]);
+        expect(run.rebase.rebases, "the lane took it").toBe(1);
+        expect(run.rebase.fixes, "and fixed it").toEqual([["ci"]]);
+      }),
+  );
+
+  // Getting ready reads a skipped check as a pass, so it would send the PR straight back.
+  test(
+    "aRecheckCutShortStaysInTheLane",
+    () =>
+      Run.new(
+        new Fake((s) => {
+          s.addPr(1);
+          s.required = ["ci"];
+          s.checks.set("ci", "Passed");
+          s.skipped = ["ci"];
+        }),
+      ),
+    (run) =>
+      Effect.gen(function* () {
+        const head = `${run.gh.state.head(1 as never)}-c`;
+        yield* activeLane(head);
+        run.rebase.rebasesOnce = true;
+        run.gh.state.push(1 as never, head);
+        run.rebase.rebasedAlready();
+        yield* run.tick();
+        expect(run.rebase.fixes, "the skip is no pass").toEqual([["ci"]]);
+      }),
+  );
+
+  for (const passes of [true, false])
+    test(
+      `aPrRetitledOffTheLaneGetsOneGuardedRecheckInTheLane:passes=${passes}`,
+      () => Run.new(new Fake(failingCi)),
+      (run) =>
+        Effect.gen(function* () {
+          // What getting ready does when the agent sets a title: it leaves the head to the lane.
+          yield* run.prepLeave(1, run.gh.state.head(1 as never));
+          run.rebase.fixRetitles = true;
+          run.rebase.recheckPasses = passes;
+          yield* run.tick();
+          expect(run.rebase.fixes).toHaveLength(1);
+          if (passes) expect((yield* run.kinds(1)).at(-1)).toBe("merged");
+          else expect(run.labels(1)).toEqual([FAILED]);
+        }),
+    );
+
+  test(
+    "aRequiredCheckNoWorkflowRunsIsTheLanesToEject",
+    () =>
+      Run.new(
+        new Fake((s) => {
+          s.addPr(1);
+          s.required = ["never"];
+          s.checks.set("other", "Passed");
+        }),
+      ),
+    (run) =>
+      Effect.gen(function* () {
+        yield* run.tick();
+        expect(run.rebase.rebases, "the lane took it").toBe(1);
+      }),
+  );
+
+  test(
+    "aStackWaitsOffTheLaneForEveryLayersChecks",
+    () =>
+      Run.new(
+        new Fake((s) => {
+          s.addStack(10 as never, [1, 2] as never, [2] as never);
+          s.addPr(3 as never);
+          s.required = ["ci"];
+          s.checks.set("ci", "Passed");
+          s.checksOn.set(s.head(1 as never), new Map([["ci", "Pending"]]));
+        }),
+      ),
+    (run) =>
+      Effect.gen(function* () {
+        yield* run.tick();
+        yield* run.tick();
+        expect(yield* run.lane()).toEqual([[10, 'Held(PrepChecks { waiting: ["ci"] })']]);
+        expect(run.merged(), "#3 passes the stack, which holds no job").toEqual([3]);
+      }),
+  );
+
+  test(
+    "aStackIsFixedOffTheLaneOnTheLayerThatFailed",
+    () => Run.new(new Fake(failingStack)),
+    (run) =>
+      Effect.gen(function* () {
+        expect(yield* run.tick()).toBe("idle");
+        expect(yield* run.lane()).toEqual([[10, "Held(PrepFixing)"]]);
+        expect(yield* run.prepAsked()).toEqual([[10, fix(1)]]);
+      }),
+  );
+
+  test(
+    "theLowestFailedLayerOfAStackIsFixedFirst",
+    () =>
+      Run.new(
+        new Fake((s) => {
+          failingStack(s);
+          s.checks.set("ci", "Failed");
+        }),
+      ),
+    (run) =>
+      Effect.gen(function* () {
+        yield* run.tick();
+        expect(yield* run.prepAsked()).toEqual([[10, fix(0)]]);
+      }),
+  );
+
+  test(
+    "aStacksLayersShareOneFixBudget",
+    () =>
+      Run.new(
+        new Fake((s) => {
+          failingStack(s);
+          s.checks.set("ci", "Failed");
+          s.fixesUsed.set(1 as never, 2);
+          s.fixesUsed.set(2 as never, 1);
+        }),
+      ),
+    (run) =>
+      Effect.gen(function* () {
+        yield* run.tick();
+        expect(yield* run.prepAsked()).toEqual([]);
+        expect(run.labels(2), "no fixes left: the lane ejects it").toEqual([FAILED]);
+      }),
+  );
+
+  test(
+    "aConflictOnAnyLayerRebasesTheStackOffTheLane",
+    () =>
+      Run.new(
+        new Fake((s) => {
+          s.addStack(10 as never, [1, 2] as never, [2] as never);
+          s.pr(1).conflicting = true;
+        }),
+      ),
+    (run) =>
+      Effect.gen(function* () {
+        expect(yield* run.tick()).toBe("idle");
+        expect(yield* run.lane()).toEqual([[10, "Held(PrepRebasing)"]]);
+        expect(yield* run.prepAsked()).toEqual([[10, REBASE]]);
+        expect(run.rebase.rebases).toBe(0);
+      }),
+  );
+
+  test(
+    "aConflictTheLaneFindsInAStackGoesBackOffIt",
+    () => Run.new(new Fake((s) => s.addStack(10 as never, [1, 2] as never, [2] as never))),
+    (run) =>
+      Effect.gen(function* () {
+        run.rebase.conflictsOn = [10];
+        yield* run.tick();
+        expect(yield* run.lane()).toEqual([[10, "Held(PrepRebasing)"]]);
+        expect(yield* run.kinds(2)).not.toContain("ejected");
+        yield* run.tick();
+        expect(yield* run.prepAsked()).toEqual([[10, REBASE]]);
+      }),
+  );
+
+  test(
+    "aReviewFixOnALayerHoldsTheWholeStack",
+    () => Run.new(new Fake(failingStack)),
+    (run) =>
+      Effect.gen(function* () {
+        yield* run.prepClaim(10);
+        yield* run.prepTake();
+        yield* run.tick();
+        expect(yield* run.lane()).toEqual([[10, "Held(PrepFixing)"]]);
+        expect(yield* run.prepAsked(), "the check fix waits").toEqual([]);
+      }),
+  );
+
+  test(
+    "aGreenStackGoesOnFromGettingReadyAndMergesAtOnce",
+    () =>
+      Run.new(
+        new Fake((s) => {
+          s.addStack(10 as never, [1, 2] as never, [2] as never);
+          s.required = ["ci"];
+          s.checks.set("ci", "Passed");
+        }),
+      ),
+    (run) =>
+      Effect.gen(function* () {
+        yield* run.tick();
+        expect(yield* run.prepAsked()).toEqual([]);
+        expect(run.merged()).toEqual([1, 2]);
+      }),
+  );
+
+  test(
+    "aForkPrSkipsGettingReady",
+    () =>
+      Run.new(
+        new Fake((s) => {
+          forkPr(s);
+          s.pr(1).conflicting = true;
+          s.required = ["ci"];
+          s.checks.set("ci", "Failed");
+        }),
+      ).withForksLabeled(),
+    (run) =>
+      Effect.gen(function* () {
+        yield* run.tick();
+        expect(yield* run.prepAsked()).toEqual([]);
+        expect(run.rebase.rebases, "the lane took it").toBe(1);
+      }),
+  );
+
+  test(
+    "gettingReadySaysSoOnceHoweverManyStepsItTakes",
+    () =>
+      Run.new(
+        new Fake((s) => {
+          s.addPr(1);
+          s.required = ["ci"];
+          s.checks.set("ci", "Pending");
+        }),
+      ),
+    (run) =>
+      Effect.gen(function* () {
+        yield* run.tick();
+        expect(yield* run.lane()).toEqual([[1, 'Held(PrepChecks { waiting: ["ci"] })']]);
+        run.gh.state.checks.set("ci", "Failed");
+        yield* run.tick();
+        expect(yield* run.lane()).toEqual([[1, "Held(PrepFixing)"]]);
+        expect(run.commentsOn(1)).toEqual([Loop.GETTING_READY]);
       }),
   );
 });

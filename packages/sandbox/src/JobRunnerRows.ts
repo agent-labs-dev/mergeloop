@@ -31,15 +31,21 @@ export const streamBody = (stream: ReadableStream<Uint8Array>): StreamBody => ({
   cancel: Effect.promise(() => stream.cancel().catch(() => undefined)),
 });
 
-const TABLES = [
-  "CREATE TABLE IF NOT EXISTS runner_one (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT",
+/** Each table, by its name, and how it is made: the one list the check of what is made reads too. */
+export const TABLES: ReadonlyArray<readonly [string, string]> = [
+  ["runner_one", "(key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT"],
   // AUTOINCREMENT: an id is never used again, even once the row is gone.
   // `at`: when it is next tried; `tries`: how many times it was picked to run.
-  "CREATE TABLE IF NOT EXISTS runner_owed (id INTEGER PRIMARY KEY AUTOINCREMENT, command TEXT NOT NULL, at INTEGER NOT NULL, tries INTEGER NOT NULL) STRICT",
-  "CREATE TABLE IF NOT EXISTS runner_chunk (part TEXT NOT NULL, seq INTEGER NOT NULL, bytes BLOB NOT NULL, PRIMARY KEY (part, seq)) STRICT",
+  [
+    "runner_owed",
+    "(id INTEGER PRIMARY KEY AUTOINCREMENT, command TEXT NOT NULL, at INTEGER NOT NULL, tries INTEGER NOT NULL) STRICT",
+  ],
+  [
+    "runner_chunk",
+    "(part TEXT NOT NULL, seq INTEGER NOT NULL, bytes BLOB NOT NULL, PRIMARY KEY (part, seq)) STRICT",
+  ],
 ];
 
-/** The rows, over the object's SQLite. Creates its tables first. */
 /**
  * The chunks `seqs` as one stream, each read by `chunk` only when the reader asks for it. A chunk
  * gone meanwhile errors the stream: the reader is never handed a part short of what it holds.
@@ -74,15 +80,24 @@ export const make = Effect.gen(function* () {
   const run = <A>(e: Effect.Effect<A, unknown, SqlClient.SqlClient>) =>
     Effect.provideService(e, SqlClient.SqlClient, sql).pipe(Effect.orDie);
   // Nothing is made until the first row is written: an object only asked, and never written, keeps
-  // no table. Whether its tables are there is read once as it wakes, and again after a transaction
-  // that failed, which may have taken the tables it made with it.
-  const there = Effect.map(
-    run(
-      sql<{ n: number }>`SELECT count(*) AS n FROM sqlite_master WHERE type = 'table'
-        AND name IN ('runner_one', 'runner_owed', 'runner_chunk')`,
-    ),
-    (rows) => Number(rows[0]?.n ?? 0) === TABLES.length,
+  // no table. What is there is read as it wakes, and again after a transaction that failed, which
+  // may have taken the tables it made with it: none, nothing is made; every one, all is made; some
+  // (an older object that a newer list has more tables for), the missing ones are made at once.
+  const makeAll = Effect.forEach(
+    TABLES,
+    ([name, columns]) => run(sql.unsafe(`CREATE TABLE IF NOT EXISTS ${name} ${columns}`)),
+    { discard: true },
   );
+  const there = Effect.gen(function* () {
+    const rows = yield* run(
+      sql<{ name: string }>`SELECT name FROM sqlite_master WHERE type = 'table'`,
+    );
+    const names = new Set(rows.map((r) => r.name));
+    const found = TABLES.filter(([name]) => names.has(name)).length;
+    if (found === 0) return false;
+    if (found < TABLES.length) yield* makeAll;
+    return true;
+  });
   let made = yield* there;
   /** A query: what it finds, or what it would find in no table, with none made yet. */
   const query = <A>(e: Effect.Effect<ReadonlyArray<A>, unknown, SqlClient.SqlClient>) =>
@@ -93,7 +108,7 @@ export const make = Effect.gen(function* () {
       made
         ? run(e)
         : Effect.andThen(
-            Effect.forEach(TABLES, (t) => run(sql.unsafe(t)), { discard: true }),
+            makeAll,
             Effect.andThen(
               Effect.sync(() => {
                 made = true;
@@ -342,7 +357,6 @@ export const make = Effect.gen(function* () {
    * with their whole length: so one part is never held whole in memory while it is served. None
    * when no chunk is stored.
    */
-  const locked = <A>(e: Effect.Effect<A, unknown, SqlClient.SqlClient>) => lock.withPermit(run(e));
   const readStream = (key: Mailbox.PartKey) =>
     Effect.map(
       // Each query takes the lock alone, as every other does, never across the reader's waits.
@@ -361,10 +375,12 @@ export const make = Effect.gen(function* () {
           async (seq) =>
             (
               await Effect.runPromise(
-                locked(
-                  sql<{
-                    bytes: Uint8Array | ArrayBuffer;
-                  }>`SELECT bytes FROM runner_chunk WHERE part = ${keyOf(key)} AND seq = ${seq}`,
+                lock.withPermit(
+                  query(
+                    sql<{
+                      bytes: Uint8Array | ArrayBuffer;
+                    }>`SELECT bytes FROM runner_chunk WHERE part = ${keyOf(key)} AND seq = ${seq}`,
+                  ),
                 ),
               )
             )[0]?.bytes,

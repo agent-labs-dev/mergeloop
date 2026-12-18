@@ -54,7 +54,7 @@ const WALK_BYTES = 64 * 1024 * 1024;
 const DRIVERS = new Set(["text", "binary", "union"]);
 const GITLINK = "160000";
 const OID = /^[0-9a-f]{40}([0-9a-f]{24})?$/;
-const utf8 = new TextDecoder("utf-8", { fatal: true });
+const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 export interface Replay {
   readonly head: string;

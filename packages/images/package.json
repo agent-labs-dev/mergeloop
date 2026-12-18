@@ -7,10 +7,12 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run --project pins",
     "test:images": "vitest run --project images",
-    "images:clean": "node test/support/clean.mjs"
+    "images:clean": "node test/support/clean.mjs",
+    "bundle": "node bundle.ts"
   },
   "devDependencies": {
     "@types/node": "^24.19.4",
+    "rolldown": "1.3.4",
     "vitest": "^5.1.2"
   }
 }

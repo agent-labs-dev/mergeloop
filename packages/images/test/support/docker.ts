@@ -114,6 +114,47 @@ export const build = (
   return { ...r, seconds: Math.round((Date.now() - start) / 1000) };
 };
 
+/**
+ * `base`, an image built here, with `files` (each a path in this context and where it goes)
+ * copied over it, as `tag`: a test's own layer, never one an image ships. Docker's own builder
+ * makes it, which sees the images built here; the layer only copies, so it has no network.
+ */
+export const layer = (
+  base: string,
+  files: ReadonlyArray<readonly [string, string]>,
+  tag: string,
+): Ran & { readonly seconds: number } => {
+  const s = scratch();
+  try {
+    const dockerfile = join(s.dir, "Dockerfile");
+    writeFileSync(
+      dockerfile,
+      [`FROM ${base}`, ...files.map(([from, to]) => `COPY --chmod=0755 ${from} ${to}`), ""].join(
+        "\n",
+      ),
+    );
+    const start = Date.now();
+    const r = sh([
+      "docker",
+      "build",
+      "--network",
+      "none",
+      "--platform",
+      PLATFORM,
+      "--progress",
+      "plain",
+      "-t",
+      tag,
+      "-f",
+      dockerfile,
+      CONTEXT,
+    ]);
+    return { ...r, seconds: Math.round((Date.now() - start) / 1000) };
+  } finally {
+    s.done();
+  }
+};
+
 /** A directory of its own under the system's temporary directory, removed by `done`. */
 export const scratch = () => {
   const dir = mkdtempSync(join(tmpdir(), "mergeloop-images-"));

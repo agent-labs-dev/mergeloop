@@ -7,6 +7,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
+import { PROGRAMS } from "../bundle.ts";
 import { entrypointOf, SNAPSHOT, SPECS, type Spec } from "./support/images.ts";
 
 const CONTEXT = fileURLToPath(new URL("../", import.meta.url));
@@ -29,6 +30,9 @@ const OPS = ["FROM", "WORKDIR", "COPY", "RUN", "ENTRYPOINT", "CMD"];
 
 const KEYRING = "/usr/share/keyrings/debian-archive-keyring.gpg";
 const PINNED = /^[a-z0-9./_-]+:[A-Za-z0-9._-]+@sha256:[0-9a-f]{64}$/;
+
+/** What `bundle.ts` builds into this context before an image's build: no file kept here. */
+const BUILT = PROGRAMS.map((p) => p.file);
 
 /** Whitespace runs as one space, ends trimmed: how two commands are compared. */
 const squeeze = (s: string) => s.replace(/\s+/g, " ").trim();
@@ -216,7 +220,7 @@ const describeSpec = (spec: Spec) => {
     it("has every file it copies", () => {
       for (const c of copies.filter((c) => !c.some((a) => a.startsWith("--from="))))
         for (const source of c.filter((a) => !a.startsWith("--")).slice(0, -1))
-          expect(existsSync(join(CONTEXT, source)), source).toBe(true);
+          if (!BUILT.includes(source)) expect(existsSync(join(CONTEXT, source)), source).toBe(true);
     });
 
     it("ends in a stage that runs its entrypoint as root, with no command", () => {
@@ -225,7 +229,9 @@ const describeSpec = (spec: Spec) => {
       expect(of("CMD")).toEqual(["[]"]);
       // The entrypoint and the program, executable.
       expect(of("COPY")).toContain(`--chmod=0755 ${spec.entrypoint} /usr/local/bin/entrypoint`);
-      expect(of("COPY")).toContain(`--chmod=0755 stub/stub.mjs /usr/local/bin/${spec.program}`);
+      // The program: the stub, or one file `bundle.ts` builds from the repository.
+      expect(["stub/stub.mjs", ...BUILT]).toContain(spec.source);
+      expect(of("COPY")).toContain(`--chmod=0755 ${spec.source} /usr/local/bin/${spec.program}`);
       if (!spec.userFromBase)
         expect(
           of("RUN").some((r) =>

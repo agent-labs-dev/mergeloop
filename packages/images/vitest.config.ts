@@ -4,7 +4,7 @@ export default defineConfig({
   test: {
     projects: [
       // What the Dockerfiles and entrypoints say, read as text: no Docker, so CI runs it with `ts`.
-      { extends: true, test: { name: "pins", include: ["test/pins.test.ts"] } },
+      { extends: true, test: { name: "pins", include: ["test/pins.test.ts", "test/bundle.test.ts"] } },
       // Builds each image and runs it: needs Docker, so it is run by hand (`pnpm test:images`).
       {
         extends: true,

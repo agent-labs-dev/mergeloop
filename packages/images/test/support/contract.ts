@@ -1,13 +1,17 @@
 // What every image holds to, checked by building it and running it as the platform runs it: against
 // a fake mailbox, on a network with no way out, its CA mounted where the platform puts it. Each
-// property is read from inside the running container, from the stub program's report.
+// property is read from inside the running container, from the stub program's report: an image
+// whose program is built (`bundle.ts`) is run with the stub copied over it in a layer of the test's
+// own, and its own program is run once as the entrypoint runs it.
 import { chmodSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { bundle } from "../../bundle.ts";
 import {
   build,
   contents,
   type Image,
+  layer,
   must,
   reportOf,
   runOnce,
@@ -48,6 +52,15 @@ export interface Contract {
   readonly fixtures?: ReadonlyArray<string>;
   /** Changes to the Dockerfile that a pinned build must refuse: why, and the text replaced. */
   readonly changedPins: ReadonlyArray<readonly [string, string, string]>;
+  /**
+   * For an image whose program is built, a spec its program takes, and what it then sends its
+   * mailbox after the spec, by path, with the report it posts.
+   */
+  readonly own?: {
+    readonly spec: unknown;
+    readonly sends: ReadonlyArray<string>;
+    readonly report: unknown;
+  };
 }
 
 /** Set by the shell and by Node itself as they start, not handed to the program. */
@@ -68,16 +81,28 @@ export const describeImage = (c: Contract) => {
     pid1: ["timeout", "-k", "10s", c.spec.limit, c.spec.program, "--remote", REMOTE],
     memory: c.memory,
   };
+  const built = c.spec.source !== "stub/stub.mjs";
+  // What the stub's report is read from: the image, or the image with the stub over its program.
+  const stubbed: Image = built ? { ...image, tag: `${image.tag}-stub` } : image;
   const env = { ...Object.fromEntries(c.spec.exports), ...c.fromSetpriv };
   const path = (env.PATH ?? "").split(":");
   let ca: ReturnType<typeof testCa>;
 
-  beforeAll(() => {
+  beforeAll(async () => {
+    if (built) await bundle();
     ca = testCa();
     // Mounted readable by root alone: the program still reads the CA, as installed.
     chmodSync(ca.path, 0o600);
     const b = build(image.dockerfile, image.tag, { noCache: process.env.IMAGES_COLD === "1" });
     if (b.status !== 0) throw new Error(`the build failed:\n${b.stderr.slice(-4000)}`);
+    if (built) {
+      const l = layer(
+        image.tag,
+        [["stub/stub.mjs", `/usr/local/bin/${c.spec.program}`]],
+        stubbed.tag,
+      );
+      if (l.status !== 0) throw new Error(`the stub's layer failed:\n${l.stderr.slice(-4000)}`);
+    }
   });
 
   afterAll(() => ca?.done());
@@ -102,7 +127,7 @@ export const describeImage = (c: Contract) => {
         probe: [...c.writable, ...RUNTIME, ...c.mayNotWrite, ...path],
         run: [...Object.values(checks), ...c.versions.map(([argv]) => argv)],
       };
-      const { ran, taken } = await runOnce(image, spec, { ca: ca.path, env: CALLER });
+      const { ran, taken } = await runOnce(stubbed, spec, { ca: ca.path, env: CALLER });
       expect(ran.status).toBe(0);
       // Its mailbox, in order: the spec, what it says, the report, done.
       expect(taken.map((t) => `${t.method} ${t.url}`)).toEqual([
@@ -171,7 +196,7 @@ export const describeImage = (c: Contract) => {
         for (const [what, text] of Object.entries(cases)) {
           const file = join(s.dir, what.replace(/ /g, "-"));
           if (text !== undefined) writeFileSync(file, text);
-          const { ran, taken } = await runOnce(image, {}, text === undefined ? {} : { ca: file });
+          const { ran, taken } = await runOnce(stubbed, {}, text === undefined ? {} : { ca: file });
           expect(ran.status, what).not.toBe(0);
           // Refused at the platform's own file, before anything is installed.
           expect(ran.stderr, what).toContain(CA_FILE);
@@ -195,7 +220,7 @@ export const describeImage = (c: Contract) => {
           ["grep", "-c", "-F", first, CA_STORE],
           ["grep", "-c", "-F", other, CA_STORE],
         ];
-        const { ran, taken } = await runOnce(image, { run }, { ca: file });
+        const { ran, taken } = await runOnce(stubbed, { run }, { ca: file });
         expect(ran.status).toBe(0);
         const r = reportOf(taken);
         expect(r.ran.map((x) => x.out)).toEqual([ca.pem.trim(), "1", "0"]);
@@ -206,8 +231,8 @@ export const describeImage = (c: Contract) => {
     });
 
     it("stops at once on SIGTERM, writing nothing more", async () => {
-      await withMailbox(image, { hold: true }, async ({ network, taken }) => {
-        const box = startBox(image, network, { ca: ca.path });
+      await withMailbox(stubbed, { hold: true }, async ({ network, taken }) => {
+        const box = startBox(stubbed, network, { ca: ca.path });
         try {
           const started = ["/jobs/self/spec", ...c.says.map((s) => `/jobs/self/${s}`)];
           // Running once it has said all it says before its report.
@@ -225,6 +250,22 @@ export const describeImage = (c: Contract) => {
         }
       });
     });
+
+    if (c.own !== undefined) {
+      const own = c.own;
+      it("runs its own program as the entrypoint runs it: its spec taken, its report, then done", async () => {
+        const { ran, taken } = await runOnce(image, own.spec, { ca: ca.path, env: CALLER });
+        expect(ran.status).toBe(0);
+        expect(taken.map((t) => `${t.method} ${t.url}`)).toEqual([
+          "GET /jobs/self/spec",
+          ...own.sends.map((s) => `POST /jobs/self/${s}`),
+          "POST /jobs/self/done",
+        ]);
+        expect(JSON.parse(taken.find((t) => t.url.endsWith("/result.json"))?.body ?? "{}")).toEqual(
+          own.report,
+        );
+      });
+    }
 
     it("holds no credential: none in any layer, deleted files included, nor in its config", async () => {
       const scan = await scanLayers(image.tag, c.fixtures);

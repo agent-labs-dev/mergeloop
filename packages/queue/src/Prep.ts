@@ -287,6 +287,20 @@ export const hold = (
       : Option.some({ kind: "prep_checks", waiting: named });
   });
 
+/**
+ * Where the tick's read queues a PR: its unit, the unit's trunk, and whether the read is behind
+ * for it.
+ */
+export interface Queued {
+  readonly unit: PrepUnit;
+  readonly trunk: string;
+  /**
+   * Its stack's listing does not list it yet, so its unit is the PR alone (`RepoRead.behind`): in
+   * no lane, whatever entry of its number the lane holds.
+   */
+  readonly behind: boolean;
+}
+
 /** What a step of the jobs beside the lane reads of the tick: the Rust's `Wanted`, for a trunk. */
 export interface Beside {
   readonly repo: RepoName;
@@ -320,7 +334,7 @@ export interface Beside {
    * unit and that trunk: where a rerun's PR is now. A PR retargeted onto a branch with no queue,
    * unlabelled, closed or merged is in none.
    */
-  readonly queued: ReadonlyMap<PrNumber, readonly [PrepUnit, string]>;
+  readonly queued: ReadonlyMap<PrNumber, Queued>;
   /** What each job names of the repo and its trunk, as the lane's jobs do, but the trunk's head. */
   readonly context: Omit<JobContext, "number" | "base" | "stacked" | "layers" | "trunkSha">;
   /** The trunk's head each job is asked onto, read once a job is to be asked. */
@@ -703,9 +717,9 @@ const rerunStep = (
     // nowhere, in the pass of the trunk it was asked on. That pass synced no lane: untouched.
     const own =
       asked.trunk === b.trunk || (b.trunk === b.trunks[0] && !b.trunks.includes(asked.trunk));
-    if (queued === undefined ? !own : queued[1] !== b.trunk) return false;
+    if (queued === undefined ? !own : queued.trunk !== b.trunk) return false;
     if (!b.synced) return false;
-    const unit = queued?.[0];
+    const unit = queued?.unit;
     const layer = unit?.layers.find((l) => l.number === pr);
     const one = new Pending(`${b.key}/beside:${b.trunk}/${row.id}`, b.now);
     let ended = false;
@@ -722,8 +736,9 @@ const rerunStep = (
       // the new one.
       drop();
     } else {
-      // The lane as committed: its unit in it, held for getting ready, and billing's gate open.
-      const inLane = b.entries.has(unit.number);
+      // The lane as committed: its unit in it, held for getting ready, and billing's gate open. A PR
+      // the read is behind for is in none: an entry of its number is another unit, or its old one.
+      const inLane = queued?.behind === false && b.entries.has(unit.number);
       const mayAsk =
         inLane && b.gettingReady.has(unit.number) && !b.deferred.has(unit.number) && !b.gated;
       const prs = unit.layers.map((l) => l.number);

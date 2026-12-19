@@ -2060,9 +2060,14 @@ export const tickStep = (
               gated: Option.isSome(read.gate) || Option.isSome(read.refused),
               deferred: new Set(read.left),
               queued: new Map(
-                [...read.units, ...read.leftUnits, ...read.behind].flatMap((u) =>
-                  laneOf(read, u.base) === u.base
-                    ? u.layers.map((l) => [l.number, [u, u.base] as const] as const)
+                [
+                  ...[...read.units, ...read.leftUnits].map((u) => [u, false] as const),
+                  ...read.behind.map((u) => [u, true] as const),
+                ].flatMap(([unit, behind]) =>
+                  laneOf(read, unit.base) === unit.base
+                    ? unit.layers.map(
+                        (l) => [l.number, { unit, trunk: unit.base, behind }] as const,
+                      )
                     : [],
                 ),
               ),

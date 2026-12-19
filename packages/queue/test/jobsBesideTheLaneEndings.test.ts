@@ -328,6 +328,8 @@ describe("one PR's trouble beside the lane", () => {
                 trunk: "main",
                 hold: { kind: "prep_fixing" },
                 work: { kind: "fix", layer: 0, failed: ["ci"] },
+                stacked: false,
+                layers: [1, 2],
                 heads: [head, "pr-gone-v0"],
               },
             },

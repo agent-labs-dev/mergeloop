@@ -12,7 +12,7 @@
 // step that decides it: the object may sleep between any two ticks, and a mark lost would cost a
 // job again, or send a PR back and forth between the lane and getting ready.
 import { type Hold, Job, Lane, type PrNumber, RepoConfig, type RepoName } from "@mergeloop/core";
-import { Checks, GitHub, type GitHubError, type PullRequest } from "@mergeloop/github";
+import { Checks, GitHub, type GitHubError, PullRequest } from "@mergeloop/github";
 import {
   PREP_JOBS,
   type PrepMark,
@@ -45,12 +45,14 @@ export type Work =
 
 /**
  * A job asked for, as its row keeps it: the trunk it was asked on, what it holds the PR for, what
- * it does, and the layers' heads it was asked on.
+ * it does, and the unit it was asked on: stacked or not, its layers and their heads.
  */
 export interface Asked {
   readonly trunk: string;
   readonly hold: Hold.Hold;
   readonly work: Work;
+  readonly stacked: boolean;
+  readonly layers: ReadonlyArray<PrNumber>;
   readonly heads: ReadonlyArray<string>;
 }
 
@@ -148,7 +150,16 @@ const want = (ask: PrepAsk, hold: Hold.Hold, work: Work): Hold.Hold => {
     id,
     trunk: PREP_KEY,
     pr: unit.number,
-    spec: { asked: { trunk, hold, work, heads: unit.layers.map((l) => l.headRefOid) } },
+    spec: {
+      asked: {
+        trunk,
+        hold,
+        work,
+        stacked: unit.stacked,
+        layers: unit.layers.map((l) => l.number),
+        heads: unit.layers.map((l) => l.headRefOid),
+      },
+    },
     startedAt: p.now,
     deadline: Number.MAX_SAFE_INTEGER,
   });
@@ -231,8 +242,8 @@ export interface Beside {
   readonly units: ReadonlyArray<PrepUnit>;
   readonly settings: RepoConfig.RepoSettings;
   /**
-   * Whether billing's gate holds the workspace, as the lane holds its PRs: nothing new starts, and
-   * what ended is still taken.
+   * Whether billing's gate holds the workspace, or billing cannot check it, as the lane holds its
+   * PRs: nothing new starts, and what ended is still taken.
    */
   readonly gated: boolean;
   /** What each job names of the repo and its trunk, as the lane's jobs do, but the trunk's head. */
@@ -275,6 +286,39 @@ const stillQueued = (b: Beside, unit: PrepUnit, heads: ReadonlyArray<string>) =>
     }
     return true;
   });
+
+/**
+ * The Rust's `fixable` and `reshaped`, as its `still_queued` reads them before a job beside the
+ * lane moves anything: the unit's PRs, read `now` (`undefined` for one GitHub no longer has), are
+ * still queued into `trunk` as it was asked. Each layer open, from no fork, with the trigger label,
+ * as the lane reads a unit's; the bottom based on the trunk and each layer above on the head branch
+ * of the layer below; a stack the same stack, its layers `stackLayers` as read now; a PR that was
+ * not stacked still not stacked. The queue checks a job's unit by it, and the requester its PRs.
+ */
+export const stillAsAsked = (
+  asked: {
+    readonly number: PrNumber;
+    readonly stacked: boolean;
+    readonly layers: ReadonlyArray<{ readonly number: PrNumber }>;
+  },
+  now: ReadonlyArray<PullRequest.PullRequest | undefined>,
+  trunk: string,
+  label: string,
+  stackLayers: ReadonlyArray<PrNumber> | undefined,
+): boolean => {
+  if (now.length !== asked.layers.length) return false;
+  const stack = asked.stacked ? asked.number : undefined;
+  for (const [i, pr] of now.entries()) {
+    if (pr === undefined || pr.number !== asked.layers[i]?.number) return false;
+    if (!PullRequest.isOpen(pr) || pr.isCrossRepository) return false;
+    if (!PullRequest.hasLabel(pr, label)) return false;
+    if (Option.getOrUndefined(pr.stack)?.number !== stack) return false;
+    if (PullRequest.mergesInto(pr) !== trunk) return false;
+    const below = i === 0 ? trunk : now[i - 1]?.headRefName;
+    if (pr.baseRefName !== below) return false;
+  }
+  return !asked.stacked || stackLayers?.join() === asked.layers.map((l) => l.number).join();
+};
 
 /** Getting ready could not settle the unit at its head: the lane takes it, saying why. */
 const leave = (
@@ -405,9 +449,24 @@ const rowsOf = (b: Beside) =>
       }),
   );
 
-/** The unit as it was asked for: queued into the trunk it was asked on, if it still is. */
-const queuedAsAsked = (b: Beside, asked: Asked, pr: number): PrepUnit | undefined =>
-  asked.trunk === b.trunk ? b.units.find((u) => u.number === pr) : undefined;
+/**
+ * The unit as it was asked for, if it still is, as the tick read it: queued into the trunk it was
+ * asked on, its PRs as `stillAsAsked` judges them. A PR retargeted onto a branch with no queue of
+ * its own stays in the trunk's lane, held, but no longer merges into the trunk.
+ */
+const queuedAsAsked = (b: Beside, asked: Asked, pr: number): PrepUnit | undefined => {
+  if (asked.trunk !== b.trunk) return undefined;
+  const unit = b.units.find((u) => u.number === pr);
+  if (unit === undefined) return undefined;
+  const as = {
+    number: unit.number,
+    stacked: asked.stacked,
+    layers: asked.layers.map((number) => ({ number })),
+  };
+  const label = RepoConfig.labels(b.settings).trigger;
+  const stackLayers = unit.stacked ? unit.layers.map((l) => l.number) : undefined;
+  return stillAsAsked(as, unit.layers, b.trunk, label, stackLayers) ? unit : undefined;
+};
 
 /** Why a start failed, as the job's own error says it. */
 const why = (e: { readonly _tag: string }): string =>
@@ -437,20 +496,21 @@ export const beside = (
     );
     let ended = false;
     // The asks become jobs, committed before any is asked of the sandbox: a job's id is fixed
-    // first. While billing's gate holds, they wait.
+    // first. While billing's gate holds, they wait; one no longer as asked is dropped all the same.
     const asks = new Pending(`${b.key}/beside:${b.trunk}`, b.now);
     let runs = yield* metaNumber(META.runs);
     const first = runs;
     let trunkSha: string | undefined;
-    for (const row of b.gated ? [] : yield* rowsOf(b)) {
+    for (const row of yield* rowsOf(b)) {
       if (isStarted(row.spec)) continue;
       const asked = askedOf(row.spec);
       const unit = asked === undefined ? undefined : queuedAsAsked(b, asked, row.pr);
-      // It left the queue, or its trunk, since the tick asked: no agent for that.
+      // It left the queue or its trunk, or its unit changed, since the tick asked: no agent for that.
       if (asked === undefined || unit === undefined) {
         asks.dropJob(row.id);
         continue;
       }
+      if (b.gated) continue;
       // One PR's GitHub error, but GitHub's limit, costs that PR alone: as the Rust's, its ask is
       // dropped and the PR left to the lane, which bounds its own errors.
       const one = new Pending(`${b.key}/beside:${b.trunk}/${row.id}`, b.now);

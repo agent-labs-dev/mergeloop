@@ -1977,7 +1977,8 @@ export const tickStep = (
               trunk,
               units: us,
               settings: read.settings,
-              gated: Option.isSome(read.gate),
+              // Billing's gate holding the workspace, or not to be checked: nothing new starts.
+              gated: Option.isSome(read.gate) || Option.isSome(read.refused),
               context: {
                 repo: repo.toString(),
                 private: read.snap.private,

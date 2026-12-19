@@ -68,6 +68,19 @@ const DIFFER = new Map([
   ["past its deadline is stopped, and leaves the PR to the lane, saying why", THE_RUNNERS_DEADLINE],
   ["its sandbox has yet to take is asked again by its id, and runs once", THE_SCRIPTS_NOT_YET],
   [
+    "is dropped by its id, its run asked to stop: retargeted onto a branch with no queue",
+    THE_SCRIPTS_NOT_YET,
+  ],
+  ["is dropped by its id, its run asked to stop: a stack given a layer above", THE_SCRIPTS_NOT_YET],
+  [
+    "is dropped by its id, its run asked to stop: a PR alone stacked as a stack of its number",
+    THE_SCRIPTS_NOT_YET,
+  ],
+  [
+    "starts no job the sandbox has yet to take while GitHub refuses its labels",
+    THE_SCRIPTS_NOT_YET,
+  ],
+  [
     "answered at its start is taken at once, and the tick goes on at once",
     THE_SCRIPTS_ANSWER_AT_ONCE,
   ],

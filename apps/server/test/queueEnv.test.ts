@@ -2,6 +2,7 @@
 // honest "off" where it gates nothing, or a refusal where the Rust would check before it acts and
 // this deployment cannot. Never a pass. GitHub is the App's, read fresh; webhooks counted on only
 // where GitHub delivers them.
+
 import { generateKeyPairSync } from "node:crypto";
 import * as SqliteClient from "@effect/sql-sqlite-node/SqliteClient";
 import { describe, expect, it } from "@effect/vitest";
@@ -21,6 +22,7 @@ import {
   Sandbox,
   Workspace,
 } from "@mergeloop/queue";
+import type { RunCounts } from "@mergeloop/requester";
 import * as Store from "@mergeloop/store";
 import { Scope, SecretRowsError, Vault } from "@mergeloop/vault";
 import { Billing as BillingStore, History, Settings, Workspaces } from "@mergeloop/workspace";
@@ -221,8 +223,51 @@ describe("the queue's world in a repository's object", () => {
       const refused = yield* Effect.flip(sandbox.start({} as never));
       expect(refused._tag).toBe("NotPorted");
       expect(refused._tag === "NotPorted" && refused.feature).toBe("sandbox");
+      expect(refused._tag === "NotPorted" && refused.where).toBe("this deployment has no sandbox");
     }).pipe(Effect.provide(env())),
   );
+
+  it.effect("startsJobsOnTheRunnersPortOverTheReposBillingAndStillRefusesTheReview", () => {
+    const started: Array<string> = [];
+    const port = (runs: RunCounts) =>
+      Sandbox.of({
+        start: (job) =>
+          Effect.gen(function* () {
+            started.push(job.id);
+            yield* Effect.orDie(runs.counted(`run of ${job.id}`, false)) as Effect.Effect<void>;
+            return undefined;
+          }),
+        cancel: () => Effect.void,
+      });
+    const w: World = {};
+    return Effect.gen(function* () {
+      yield* (yield* Sandbox).start({ id: "j1" } as never);
+      expect(started).toEqual(["j1"]);
+      const review = yield* Effect.result(
+        (yield* ReviewGate).hold(
+          repoWith(Option.some(true)),
+          false,
+          [[1 as never, "h", 0]],
+          "main",
+          NO_STEP,
+          [],
+        ),
+      );
+      expect(Result.isFailure(review) && (review.failure as { feature?: string }).feature).toBe(
+        "review",
+      );
+    }).pipe(
+      Effect.provide(
+        queueEnv(held, {
+          github: failingGitHub(7, "no call expected"),
+          webhooks: false,
+          billing: "off",
+          publicUrl: "https://mergeloop.test",
+          port,
+        }).pipe(Layer.provide(around(w)), Layer.provideMerge(objectStores)),
+      ),
+    );
+  });
 
   it.effect("startsJobsOnTheSandboxItIsGivenOnADevStack", () => {
     const started: Array<string> = [];

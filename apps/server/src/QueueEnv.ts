@@ -30,15 +30,9 @@
 //   PR leaves once, told MergeLoop cannot run a job in this deployment yet.
 // - QueueConfig: the Rust's, its `webhooks` as `webhooksOn` says.
 
-import {
-  forQueue,
-  type LoopBilling,
-  ProviderVerdict,
-  plansFromWorkspace,
-  QueueBilling,
-} from "@mergeloop/billing";
+import { forQueue, ProviderVerdict, plansFromWorkspace, QueueBilling } from "@mergeloop/billing";
 import { type Provider, RepoConfig, type RepoName, ReviewSettings } from "@mergeloop/core";
-import { App, Client, GitHub, Tokens, User } from "@mergeloop/github";
+import { Api, App, Client, GitData, GitHub, Tokens, User } from "@mergeloop/github";
 import { InstanceDefaults, STRIPE_ENV, stripeConfig } from "@mergeloop/handlers";
 import {
   Analytics,
@@ -53,6 +47,7 @@ import {
   Sandbox,
   Workspace,
 } from "@mergeloop/queue";
+import type { RunCounts } from "@mergeloop/requester";
 import { reviewGate } from "@mergeloop/review";
 import { StoreError } from "@mergeloop/store";
 import { CHATGPT_LOGIN, GITHUB_APP, Scope, Vault } from "@mergeloop/vault";
@@ -123,12 +118,15 @@ export const readApp: Effect.Effect<AppNow, GitHubUnavailable, Vault> = Effect.g
   return { creds: creds.value, webhookSecret };
 });
 
-/** The App's client for `installationId`, for as long as the scope lasts. */
-export const appGitHub = (app: AppNow, installationId: number) =>
+/**
+ * The App's clients for `installationId`, for as long as the scope lasts: GitHub's reads and
+ * writes, and its git data, over the one set of the installation's tokens.
+ */
+export const appClients = (app: AppNow, installationId: number) =>
   Effect.gen(function* () {
     const http = yield* HttpClient.HttpClient;
     const context = yield* Layer.build(
-      Client.layer.pipe(
+      Layer.mergeAll(Client.layer, GitData.layer.pipe(Layer.provide(Api.layer))).pipe(
         Layer.provide(Tokens.layerMemory(installationId)),
         Layer.provide(App.layer({ appId: app.creds.id, privateKey: app.creds.pem })),
         Layer.provide(Layer.succeed(HttpClient.HttpClient, http)),
@@ -143,8 +141,12 @@ export const appGitHub = (app: AppNow, installationId: number) =>
         ),
       ),
     );
-    return Context.get(context, GitHub);
+    return { github: Context.get(context, GitHub), gitData: Context.get(context, GitData) };
   });
+
+/** The App's client for `installationId`, for as long as the scope lasts. */
+export const appGitHub = (app: AppNow, installationId: number) =>
+  Effect.map(appClients(app, installationId), (c) => c.github);
 
 /**
  * How this deployment bills, as Stripe's bindings say: not at all (none set), with the plan's gate
@@ -179,6 +181,12 @@ export interface Given {
   readonly publicUrl: string;
   /** A dev stack's test's sandbox; by default none (`noSandbox`). */
   readonly sandbox?: Sandbox["Service"];
+  /**
+   * The job runners' sandbox (`SandboxPort.ts`), where the deployment's switch lets it: built over
+   * the repo's own billing, which counts each run it asks. It runs jobs, never the review: the
+   * review gate keeps refusing as with no sandbox, as no worker runs a review yet.
+   */
+  readonly port?: (runs: RunCounts) => Sandbox["Service"];
 }
 
 /**
@@ -224,11 +232,17 @@ export const onPlanOf =
  * refused to start, on the runner's answer. The queue decides who may run; the adapter only
  * reports runs.
  */
-export const runCountsOf = ({
+export const runCountsOf = <
+  B extends {
+    readonly jobStarted: (isPrivate: boolean, run: string) => Effect.Effect<void, unknown>;
+    readonly jobEnded: (isPrivate: boolean, run: string) => Effect.Effect<void, unknown>;
+    readonly jobRefused: (isPrivate: boolean, run: string) => Effect.Effect<void, unknown>;
+  },
+>({
   jobStarted,
   jobEnded,
   jobRefused,
-}: LoopBilling): {
+}: B): {
   readonly counted: (run: string, isPrivate: boolean) => Effect.Effect<void, unknown>;
   readonly takenBack: (
     run: string,
@@ -260,6 +274,7 @@ export const queueEnv = (held: Held, given: Given) =>
           ),
         now: Clock.currentTimeMillis,
       });
+      const billed = yield* billing(held, given);
       const settings = yield* Settings;
       const workspaces = yield* Workspaces;
       const instance = yield* InstanceDefaults;
@@ -277,15 +292,31 @@ export const queueEnv = (held: Held, given: Given) =>
           }),
         ),
         Layer.succeed(ReviewGate, review),
-        yield* billing(held, given),
+        billed,
         Analytics.off,
         Prep.off,
         Builders.off,
-        given.sandbox === undefined ? noSandbox : Layer.succeed(Sandbox, given.sandbox),
+        sandboxOf(given, billed),
         QueueConfig.layer({ webhooks: given.webhooks }),
       );
     }),
   );
+
+/**
+ * The repo's `Sandbox`: a dev stack's test's, the runners' over the repo's billing where the switch
+ * lets them, or none.
+ */
+const sandboxOf = (given: Given, billed: Layer.Layer<Billing>) => {
+  const port = given.port;
+  if (port !== undefined)
+    return Layer.effect(
+      Sandbox,
+      Effect.gen(function* () {
+        return port(runCountsOf(yield* Billing));
+      }),
+    ).pipe(Layer.provide(billed));
+  return given.sandbox === undefined ? noSandbox : Layer.succeed(Sandbox, given.sandbox);
+};
 
 /** The repo's `Billing`, as `given.billing` says (`billingSetup`). */
 const billing = (held: Held, given: Given) =>

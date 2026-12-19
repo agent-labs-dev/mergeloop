@@ -2,7 +2,8 @@
 import { describe, expect, it } from "@effect/vitest";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
-import { SANDBOX_SWITCH, sandboxSwitchAtRuntime } from "../src/Runners.ts";
+import * as Option from "effect/Option";
+import { runnersFor, SANDBOX_SWITCH, sandboxSwitchAtRuntime } from "../src/Runners.ts";
 
 const read = (env: Record<string, string>) =>
   sandboxSwitchAtRuntime.pipe(
@@ -18,4 +19,14 @@ describe("the sandbox's switch, running", () => {
         expect(yield* read({ [SANDBOX_SWITCH]: v }), JSON.stringify(v)).toBe(false);
     }),
   );
+});
+
+describe("the runners a repo's alarm asks for jobs", () => {
+  it("are the stack's, only with the switch on and no dev stack's fakes", () => {
+    const bound = Option.some("runners");
+    expect(runnersFor(true, bound, false)).toEqual(bound);
+    expect(Option.isNone(runnersFor(false, bound, false))).toBe(true);
+    expect(Option.isNone(runnersFor(true, bound, true))).toBe(true);
+    expect(Option.isNone(runnersFor(true, Option.none(), false))).toBe(true);
+  });
 });

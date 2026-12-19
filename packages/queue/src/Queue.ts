@@ -172,6 +172,16 @@ export class Queue extends Context.Service<
      * its deadline; a job never recorded, or finished, is no matter.
      */
     readonly jobExtended: (id: string, until: number) => Effect.Effect<void, StoreError>;
+    /**
+     * What a sandbox job told of PR `pr`, recorded on its history once for `key`: each event under
+     * its place in the list, in one transaction, so a delivery taken again records none twice.
+     * Nothing else changes; no call to GitHub.
+     */
+    readonly jobEvents: (
+      pr: PrNumber,
+      events: ReadonlyArray<{ readonly kind: string; readonly message: string }>,
+      key: string,
+    ) => Effect.Effect<void, StoreError>;
     /** How many GitHub calls the steps made: what the alarm's budget counts. */
     readonly calls: Effect.Effect<number>;
   }
@@ -464,6 +474,17 @@ export class Queue extends Context.Service<
                 if (!(yield* q.extendJob(id, until))) yield* q.extendJob(stoppingOf(id), until);
               }),
             ),
+          jobEvents: (pr, events, key) =>
+            Effect.gen(function* () {
+              const now = yield* Clock.currentTimeMillis;
+              yield* store.transaction(
+                Effect.forEach(
+                  events,
+                  (e, i) => store.record(pr, e.kind, e.message, now, `${key}#${i}`),
+                  { discard: true },
+                ),
+              );
+            }),
           calls: Effect.sync(() => calls),
         });
       }),

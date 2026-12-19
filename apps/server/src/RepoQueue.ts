@@ -1,7 +1,7 @@
 import * as Cloudflare from "@alchemy.run/cloudflare";
 import * as SQL from "@alchemy.run/cloudflare/D1/SQL";
 import { type PrNumber, RepoName } from "@mergeloop/core";
-import { type GitHub, RequestCount } from "@mergeloop/github";
+import { type GitData, type GitHub, RequestCount } from "@mergeloop/github";
 import {
   appKeyOf,
   InstanceDefaults,
@@ -14,11 +14,13 @@ import {
   reviewRead,
 } from "@mergeloop/handlers";
 import { type JobResult, Queue, type QueueEnv } from "@mergeloop/queue";
+import { memoryJobLock, type RunCounts } from "@mergeloop/requester";
 import { retryForAuthor } from "@mergeloop/review";
 import * as Store from "@mergeloop/store";
 import { type ProbeReport, probe } from "@mergeloop/store/probe";
-import { Vault } from "@mergeloop/vault";
-import { isOn, Workspaces } from "@mergeloop/workspace";
+import { Vault, Scope as VaultScope } from "@mergeloop/vault";
+import { isOn, Projection, Workspaces } from "@mergeloop/workspace";
+import { RuntimeContext } from "alchemy/RuntimeContext";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -54,9 +56,10 @@ import {
 import { publicUrlAtRuntime } from "./PublicUrl.ts";
 import {
   type AppNow,
-  appGitHub,
+  appClients,
   billingSetup,
   doorEnv,
+  onPlanOf,
   queueEnv,
   readApp,
   webhooksOn,
@@ -74,7 +77,8 @@ import {
   TICKS,
   WOKE_AT,
 } from "./QueueStore.ts";
-import { runnersUnlessDev } from "./Runners.ts";
+import { runnersFor, runnersUnlessDev, sandboxSwitchAtRuntime } from "./Runners.ts";
+import { portOf, type RunnerNamespace } from "./SandboxPort.ts";
 import { secretKeyAtRuntime } from "./Secrets.ts";
 import { storesOn } from "./Services.ts";
 
@@ -232,7 +236,6 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
     // The Sandbox's runners, outside dev: what the queue's jobs are asked of, where the switch lets
     // it (`Runners.ts`). Bound here, the Api's Worker carries the binding; nothing else reaches it.
     const runners = yield* runnersUnlessDev;
-    void runners;
     // Runs on activation, inside the object's `blockConcurrencyWhile`: no call is served before
     // the database is migrated. A migration that fails fails every call.
     return Effect.gen(function* () {
@@ -240,6 +243,15 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
       const queueStore = yield* buildStore(state);
       const { store, alarms, context } = queueStore;
       const on = yield* queueSwitchAtRuntime;
+      const sandboxOn = yield* sandboxSwitchAtRuntime;
+      // This activation's platform context, where it has one: what a job's fact handed over is run
+      // in, whichever call hands it over.
+      const runtime = yield* Effect.serviceOption(RuntimeContext);
+      const inActivation = <A, E>(e: Effect.Effect<A, E, RuntimeContext>) =>
+        Option.match(runtime, {
+          onNone: () => Effect.die(new Error("no platform context to hand a job's fact over in")),
+          onSome: (r) => Effect.provideService(e, RuntimeContext, r),
+        });
       const publicUrl = yield* publicUrlAtRuntime;
       const dev = yield* devRoutesAtRuntime;
       // A dev stack's test may run the queue against its fakes, with the clock it advances; a
@@ -299,6 +311,59 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
       const withDoorQueue = <A, E, R>(use: (queue: Queue["Service"]) => Effect.Effect<A, E, R>) =>
         withQueue(UNNAMED, doorEnv, use);
 
+      /** A job's fact handed to the queue through its door, and the alarm it calls for set. */
+      const jobFact = <E>(fact: (queue: Queue["Service"]) => Effect.Effect<void, E>) =>
+        withDoorQueue((queue) =>
+          Effect.gen(function* () {
+            yield* fact(queue);
+            const next = yield* queue.nextAlarm;
+            yield* store.transaction(
+              Effect.gen(function* () {
+                const pending = yield* alarms.get;
+                const at = alarmFor(yield* switchOn, next, pending);
+                if (at !== null && at !== pending) yield* alarms.set(at);
+              }),
+            );
+          }),
+        );
+
+      /** One step of a queue job's at a time, across this activation's alarms and deliveries. */
+      const jobLock = memoryJobLock();
+
+      /** The runners' sandbox for `held`, over the alarm's App clients (`SandboxPort.ts`). */
+      const portFor =
+        (
+          held: {
+            readonly repo: RepoName;
+            readonly repoId: number;
+            readonly installationId: number;
+          },
+          clients: { readonly github: GitHub["Service"]; readonly gitData: GitData["Service"] },
+          runners: RunnerNamespace,
+          vault: Context.Service.Shape<typeof Vault>,
+          projection: Context.Service.Shape<typeof Projection>,
+        ) =>
+        (runs: RunCounts) =>
+          portOf({
+            place: { installationId: held.installationId, repoId: held.repoId, publicUrl },
+            repo: held.repo,
+            runners,
+            github: clients.github,
+            gitData: clients.gitData,
+            queueStore: Context.get(context, Store.QueueStore),
+            projection,
+            hasKey: (provider) =>
+              vault.hasModelKey(VaultScope.installation(held.installationId), provider),
+            onPlan: onPlanOf(vault, held.installationId),
+            runs,
+            finished: (id, result) =>
+              inActivation(jobFact((queue) => queue.jobFinished(id, result))),
+            extended: (id, until) => inActivation(jobFact((queue) => queue.jobExtended(id, until))),
+            events: (pr, events, key) =>
+              inActivation(withDoorQueue((queue) => queue.jobEvents(pr as PrNumber, events, key))),
+            lock: jobLock,
+          }).sandbox;
+
       /**
        * The App's client as last built, kept while App, key and installation stay, for its tokens.
        * Keyed by a digest of the App and its private key (`appKeyOf`): a rotated key is a new client.
@@ -306,21 +371,24 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
       let client:
         | {
             readonly key: string;
-            readonly github: GitHub["Service"];
+            readonly clients: {
+              readonly github: GitHub["Service"];
+              readonly gitData: GitData["Service"];
+            };
             readonly scope: Scope.Closeable;
           }
         | undefined;
       const gitHubFor = (app: AppNow, installationId: number) =>
         Effect.gen(function* () {
           const key = `${installationId}:${yield* appKeyOf(app.creds.id, app.creds.pem)}`;
-          if (client?.key === key) return client.github;
+          if (client?.key === key) return client.clients;
           const scope = Scope.makeUnsafe();
-          const github = yield* Scope.provide(appGitHub(app, installationId), scope).pipe(
+          const clients = yield* Scope.provide(appClients(app, installationId), scope).pipe(
             Effect.tapError(() => Scope.close(scope, Exit.void)),
           );
           if (client !== undefined) yield* Scope.close(client.scope, Exit.void);
-          client = { key, github, scope };
-          return github;
+          client = { key, clients, scope };
+          return clients;
         });
 
       /** What one alarm runs: the switch, the repository, its queue's due steps. */
@@ -372,12 +440,19 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
                 : yield* forwardedSandbox(seams.value, held.repoId),
             }
           : undefined;
+        // The runners' sandbox, where the switch lets it and the stack binds them: never beside a
+        // dev stack's fakes. The App's clients are this alarm's.
+        const asked = runnersFor(sandboxOn, runners, fakes !== undefined);
+        const port = Option.isSome(asked)
+          ? portFor(held, github.success, asked.value, yield* Vault, yield* Projection)
+          : undefined;
         const given = {
-          github: fakes?.github ?? github.success,
+          github: fakes?.github ?? github.success.github,
           webhooks: webhooksOn(app.success.webhookSecret, publicUrl, dev),
           billing: yield* billingSetup,
           publicUrl,
           ...(fakes?.sandbox === undefined ? {} : { sandbox: fakes.sandbox }),
+          ...(port === undefined ? {} : { port }),
         };
         // The review gate reads and writes the object's own reviews, beside the queue's rows.
         const env = queueEnv(held, given).pipe(

@@ -13,7 +13,16 @@ export type Waiting =
    * The sandbox job `id`, committed with the step that decided it: once `started`, its result or
    * its deadline; before, the next step starts it.
    */
-  | { readonly kind: "sandbox"; readonly id: string; readonly started: boolean }
+  | {
+      readonly kind: "sandbox";
+      readonly id: string;
+      readonly started: boolean;
+      /**
+       * Its start was answered "not yet" (the sandbox may hold it): at its deadline the PR is
+       * ejected, never run again for another.
+       */
+      readonly notYet?: boolean;
+    }
   /**
    * The merge saved in `lane.merging`, to ask GitHub for; `waited`, the heads it waits at for the
    * review's rows to commit, if it does. Any other wait forgets them.

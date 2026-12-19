@@ -26,7 +26,13 @@ export type Next =
    * The queue job asks again, as `variant`: a rebase that may merge ran out of time, and is
    * asked as a merge. `why` is told as the Rust's `merging-base` event.
    */
-  | { readonly kind: "again"; readonly variant: Variant; readonly why: string }
+  | {
+      readonly kind: "again";
+      readonly variant: Variant;
+      /** What ended the attempt, and the history's line for the merge asked in its place. */
+      readonly reason: string;
+      readonly why: string;
+    }
   /** A fix proposes the PR's title: set, it is `Retitled`. */
   | { readonly kind: "retitle"; readonly title: string };
 
@@ -117,6 +123,7 @@ const rebase = (d: Delivered, variant: Variant, trunk: string): Next => {
         ? {
             kind: "again",
             variant: { ...variant, merge: true },
+            reason: e.reason,
             why: `${e.reason}: merging \`${trunk}\` in instead`,
           }
         : error(e.reason);
@@ -151,6 +158,30 @@ const fix = (d: Delivered): Next => {
     }
   }
 };
+
+/**
+ * A rebase of `variant` on `trunk` that could not be finished, for `why`: what its attempt `d` means
+ * when what would come next (a merge of the trunk in) is a job that may not start.
+ */
+export const unfinished = (
+  d: Delivered,
+  variant: Variant,
+  trunk: string,
+  why: string,
+): JobResult =>
+  variant.beforeFix
+    ? {
+        kind: "event",
+        event: {
+          kind: "RestackFailed",
+          reason: `rebasing onto \`${trunk}\` before the fix: ${why}`,
+          heads: [d.request.expectedHead],
+        },
+      }
+    : {
+        kind: "event",
+        event: { kind: "RebaseFailed", reason: why, heads: [d.request.expectedHead] },
+      };
 
 /** What `d`, an attempt of `variant` of a job on `trunk`, means to the queue. */
 export const nextOf = (d: Delivered, variant: Variant, trunk: string): Next =>

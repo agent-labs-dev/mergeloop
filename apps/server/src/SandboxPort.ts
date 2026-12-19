@@ -182,6 +182,7 @@ export const jobNamed =
           open: Option.isNone(row.result),
           startedAt: row.startedAt,
           deadline: row.deadline,
+          ...(Option.isSome(row.asked) ? { asked: row.asked.value } : {}),
         };
       }
       return Option.fromNullishOr(found);
@@ -218,6 +219,8 @@ export interface PortDeps {
     key: string,
   ) => Effect.Effect<void, unknown>;
   readonly finished: (id: string, result: JobResult) => Effect.Effect<void, unknown>;
+  /** The queue's `jobAsked`, through its door: what a job's runner is about to be asked. */
+  readonly asked: (id: string, requesterId: string | undefined) => Effect.Effect<void, unknown>;
   readonly extended: (id: string, until: number) => Effect.Effect<void, unknown>;
   /** One step of a queue job's at a time: the object's own, kept across its alarms. */
   readonly lock: ReturnType<typeof memoryJobLock>;
@@ -245,7 +248,9 @@ export const portOf = (deps: PortDeps) => {
     onPlan: deps.onPlan,
     job: jobNamed(deps.queueStore),
     finished: deps.finished,
+    asked: deps.asked,
     extended: deps.extended,
+    starts,
     history: historyOf({
       installationId: deps.place.installationId,
       repoId: deps.place.repoId,

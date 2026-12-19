@@ -354,6 +354,10 @@ const FLAKES_DDL = [
   ) STRICT`,
 ];
 
+// `jobs.asked`: the request of a job its sandbox was asked, by its requester's id, written before
+// the ask is sent and kept: whether a start may have reached the sandbox, and as which request.
+const JOB_ASKED_DDL = ["ALTER TABLE jobs ADD COLUMN asked TEXT"];
+
 /** By `<id>_<name>`, as `Migrator.fromRecord` reads them: no files, so a Durable Object can run them. */
 export const migrations = {
   "1_repo_store": statements(...REPO_STORE_DDL),
@@ -362,6 +366,7 @@ export const migrations = {
   "4_outbox_effects": statements(...OUTBOX_EFFECTS_DDL),
   "5_prep": statements(...PREP_DDL),
   "6_flakes": statements(...FLAKES_DDL),
+  "7_job_asked": statements(...JOB_ASKED_DDL),
 };
 
 /**

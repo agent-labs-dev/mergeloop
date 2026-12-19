@@ -407,6 +407,7 @@ export const world = (o: Options = {}) => {
     onPlan: runDeps.onPlan,
     job: runDeps.job,
     finished: endDeps.finished,
+    asked: () => Effect.void,
     extended: runDeps.extended,
     history: runDeps.history,
   });

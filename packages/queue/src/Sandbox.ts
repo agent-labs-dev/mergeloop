@@ -139,6 +139,11 @@ export class Sandbox extends Context.Service<
      */
     readonly cancel: (id: string) => Effect.Effect<void>;
     /**
+     * Job `id` is about to end: what was asked for it that no runner holds is settled first. Stops
+     * nothing, and never fails: what it cannot settle stays as it is, and the job ends all the same.
+     */
+    readonly ending: (id: string) => Effect.Effect<void>;
+    /**
      * Asks that job `id` stop, as `cancel` does: whether the sandbox took the ask. One not taken
      * is asked again. None: `cancel` is asked, and taken as taken.
      */

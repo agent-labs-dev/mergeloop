@@ -80,6 +80,7 @@ const adapterOf = (runner: RunnerPort) => {
     hasKey: nothing,
     job: nothing,
     finished: nothing,
+    asked: () => Effect.void,
     extended: nothing,
     history: { record: nothing, spent: nothing },
   });

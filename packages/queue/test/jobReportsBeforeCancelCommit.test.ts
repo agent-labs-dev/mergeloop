@@ -20,6 +20,7 @@ it.effect("a job reporting before its ending commits is never asked to stop", ()
       Sandbox.of({
         start: () => Effect.succeed(undefined),
         cancel: (id) => Effect.sync(() => void cancelled.push(id)),
+        ending: () => Effect.void,
       }),
     ),
   );

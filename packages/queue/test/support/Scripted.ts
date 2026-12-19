@@ -39,7 +39,7 @@ export interface RunCounts {
   readonly takenBack: (
     run: string,
     isPrivate: boolean,
-    why: "not run" | "refused",
+    why: "not run" | "refused" | "not held",
   ) => Effect.Effect<void, BillingUnavailable>;
 }
 

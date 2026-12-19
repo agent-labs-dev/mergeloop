@@ -48,14 +48,16 @@ export interface RunCounts {
   /**
    * The run's own count taken back, no other's: `not run`, its agent the provider would not run,
    * as the proxy's record of it must show; `refused`, its start the runner refused for now, by the
-   * runner's own answer to the ask just made, never a job's word or a delivery's. A `not run` is
+   * runner's own answer to the ask just made, never a job's word or a delivery's; `not held`, the
+   * runner holding none of the job's runs as a start of it asks nothing more, or is not taken, so
+   * an earlier ask's count, its answer lost, leaves no run. A `not run` is
    * asked only after the run's spend is written (`History.spent`), which must have committed it
    * where billing reads it, as that record is the take-back's evidence.
    */
   readonly takenBack: (
     run: string,
     isPrivate: boolean,
-    why: "not run" | "refused",
+    why: "not run" | "refused" | "not held",
   ) => Effect.Effect<void, unknown>;
 }
 
@@ -69,6 +71,11 @@ export interface QueueJob {
   readonly startedAt: number;
   /** When the queue takes it for lost, in unix milliseconds, as its record has it now. */
   readonly deadline: number;
+  /**
+   * The request its runner was last asked, by its requester's id, as its row records before the
+   * ask is sent: none while none may have reached the runner.
+   */
+  readonly asked?: string;
 }
 
 /**

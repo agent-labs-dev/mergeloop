@@ -9,6 +9,7 @@ import type { GitData, GitHub } from "@mergeloop/github";
 import {
   FIRST,
   memoryJobLock,
+  NO_MERGE_RETRY,
   RunnerUnavailable,
   rebaseRequest,
   requesterIdOf,
@@ -23,6 +24,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import {
   delivered,
+  failure,
   fixJob,
   output,
   PLACE,
@@ -43,7 +45,15 @@ import {
 const REPO = Option.getOrThrow(RepoName.parse("o/r"));
 
 /** Real runners in memory, one per key, each behind the object binding's shape. */
-const runnersInMemory = (o: { readonly answersLost?: { n: number } } = {}) => {
+const runnersInMemory = (
+  o: {
+    readonly answersLost?: { n: number };
+    /** Starts lost on the way there, the runner never asked, while any are to be lost. */
+    readonly startsLost?: { n: number };
+    /** While on, no runner can be reached. */
+    readonly down?: { on: boolean };
+  } = {},
+) => {
   const made = new Map<string, ReturnType<RunnerNamespace["getByName"]>>();
   const real = new Map<string, Effect.Success<ReturnType<typeof JobRunner.make>>>();
   const keys: Array<string> = [];
@@ -55,15 +65,29 @@ const runnersInMemory = (o: { readonly answersLost?: { n: number } } = {}) => {
       const h = harness();
       const runner = Effect.runSync(JobRunner.make(h.storage, h.alarm, h.ports));
       real.set(key, runner);
+      const reachable = <A, E>(e: Effect.Effect<A, E>): Effect.Effect<A, E | Error> =>
+        Effect.suspend(
+          (): Effect.Effect<A, E | Error> =>
+            o.down?.on === true ? Effect.fail(new Error("the runner cannot be reached")) : e,
+        );
       const shape = {
         // The runner takes the start; its answer is lost on the way back while any are to be lost.
         start: (input: unknown) =>
-          Effect.flatMap(runner.start(input as never), (reply) => {
-            if (o.answersLost === undefined || o.answersLost.n === 0) return Effect.succeed(reply);
-            o.answersLost.n -= 1;
-            return Effect.fail(new Error("the connection was reset"));
-          }),
-        status: () => runner.status,
+          reachable(
+            Effect.suspend(() => {
+              if (o.startsLost !== undefined && o.startsLost.n > 0) {
+                o.startsLost.n -= 1;
+                return Effect.fail(new Error("the connection was reset before it was sent"));
+              }
+              return Effect.flatMap(runner.start(input as never), (reply) => {
+                if (o.answersLost === undefined || o.answersLost.n === 0)
+                  return Effect.succeed(reply);
+                o.answersLost.n -= 1;
+                return Effect.fail(new Error("the connection was reset"));
+              });
+            }),
+          ),
+        status: () => reachable(runner.status),
         cancel: runner.cancel,
         ack: runner.ack,
         result: runner.result,
@@ -90,21 +114,61 @@ const portWith = (
     behind?: boolean;
     runners?: RunnerNamespace;
     answersLost?: { n: number };
+    startsLost?: { n: number };
+    down?: { on: boolean };
+    /** While on, the PR's head is not the one the job named. */
+    moved?: { on: boolean };
   } = {},
 ) => {
   const counted: Array<string> = [];
+  /** What each job's runner was last asked, as its row records. */
+  const marks = new Map<string, string | undefined>();
   const r = runnersInMemory({
     ...(o.answersLost === undefined ? {} : { answersLost: o.answersLost }),
+    ...(o.startsLost === undefined ? {} : { startsLost: o.startsLost }),
+    ...(o.down === undefined ? {} : { down: o.down }),
   });
+  const github = githubOf(o.behind ?? true);
   const port = portOf({
     place: PLACE,
     repo: REPO,
     runners: o.runners ?? r.namespace,
-    github: githubOf(o.behind ?? true),
+    github: {
+      ...github,
+      branchSha: (repo: unknown, branch: string) =>
+        o.moved?.on === true && branch !== "main"
+          ? Effect.succeed("b".repeat(40))
+          : github.branchSha(repo as never, branch),
+    } as GitHub["Service"],
     gitData: {} as GitData["Service"],
     repoNodeId: Effect.succeed("R"),
     events: () => Effect.die("not asked here"),
-    queueStore: { runs: Effect.succeed([]), jobsUnder: () => Effect.succeed([]) } as never,
+    // The queue's rows as far as a start reads them: what each job's runner was last asked.
+    queueStore: {
+      runs: Effect.succeed([]),
+      jobsUnder: () => Effect.succeed([]),
+      jobsOfPr: (pr: number) =>
+        Effect.sync(() =>
+          [...marks]
+            .filter(([id]) => id.split("/")[2] === String(pr))
+            .map(([id, asked]) => ({
+              id,
+              trunk: "main",
+              pr,
+              spec: {},
+              startedAt: 0,
+              deadline: 0,
+              started: false,
+              result: Option.none(),
+              finishedAt: Option.none(),
+              asked: Option.fromNullishOr(asked),
+            })),
+        ),
+    } as never,
+    asked: (id, requesterId) =>
+      Effect.sync(() => {
+        marks.set(id, requesterId);
+      }),
     projection: {} as never,
     hasKey: () => Effect.succeed(o.hasKey ?? true),
     onPlan: () => Effect.succeed(false),
@@ -116,7 +180,17 @@ const portWith = (
     extended: () => Effect.die("not asked here"),
     lock: memoryJobLock(),
   });
-  return { port, counted, keys: r.keys, made: r.made };
+  /** The counts that stand: each counted, less those taken back. */
+  const standing = () => {
+    const now = new Set<string>();
+    for (const c of counted) {
+      const back = /^back (.*) [a-z ]+$/.exec(c);
+      if (back === null) now.add(c);
+      else for (const k of now) if (c.startsWith(`back ${k} `)) now.delete(k);
+    }
+    return [...now];
+  };
+  return { port, counted, standing, marks, keys: r.keys, made: r.made };
 };
 
 describe("the runners' sandbox", () => {
@@ -161,6 +235,54 @@ describe("the runners' sandbox", () => {
       }),
   );
 
+  it.effect("stays not yet while the runner cannot say whether it holds a start sent", () =>
+    Effect.gen(function* () {
+      const down = { on: false };
+      const t = portWith({ answersLost: { n: 1 }, down });
+      const job = rebaseJob();
+      expect((yield* Effect.flip(t.port.sandbox.start(job)))._tag).toBe("SandboxNotYet");
+      // An outage longer than the queue's poll: each replay is not yet, never an error.
+      down.on = true;
+      for (let i = 0; i < 3; i++)
+        expect((yield* Effect.flip(t.port.sandbox.start(job)))._tag).toBe("SandboxNotYet");
+      // The outage over, the replay attaches: one job, one count, nothing taken back.
+      down.on = false;
+      expect(yield* t.port.sandbox.start(job)).toBeUndefined();
+      expect(t.counted).toHaveLength(1);
+    }),
+  );
+
+  it.effect(
+    "takes back the count of a start the runner never had, once a replay asks nothing",
+    () =>
+      Effect.gen(function* () {
+        const moved = { on: false };
+        const t = portWith({ startsLost: { n: 1 }, moved });
+        const job = rebaseJob();
+        // Counted, then lost before the runner had it: not known, so not yet.
+        expect((yield* Effect.flip(t.port.sandbox.start(job)))._tag).toBe("SandboxNotYet");
+        expect(t.counted).toHaveLength(1);
+        const [run] = t.counted;
+        // Replayed, the runner holds nothing, and the head has moved: asked nothing, count back.
+        moved.on = true;
+        expect(yield* t.port.sandbox.start(job)).toMatchObject({
+          kind: "event",
+          event: { kind: "HeadMoved" },
+        });
+        expect(t.counted).toContain(`back ${run} not held`);
+      }),
+  );
+
+  it.effect("keeps the count of a start the runner holds, and of one it is still taking", () =>
+    Effect.gen(function* () {
+      const t = portWith();
+      const job = rebaseJob();
+      expect(yield* t.port.sandbox.start(job)).toBeUndefined();
+      expect(yield* t.port.sandbox.start(job)).toBeUndefined();
+      expect(t.counted.filter((c) => c.startsWith("back"))).toEqual([]);
+    }),
+  );
+
   it.effect("answers a stacked job not ported, asking nothing", () =>
     Effect.gen(function* () {
       const t = portWith();
@@ -176,8 +298,9 @@ describe("the runners' sandbox", () => {
       const t = portWith({ hasKey: false, behind: false });
       const result = yield* t.port.sandbox.start(fixJob());
       expect(result).toMatchObject({ kind: "event", event: { kind: "FixFailed" } });
-      // Nothing asked of the runner: no run counted.
-      expect(t.counted).toEqual([]);
+      // Nothing asked of the runner: no run counted, and none stands.
+      expect(t.counted.filter((c) => !c.startsWith("back"))).toEqual([]);
+      expect(t.standing()).toEqual([]);
     }),
   );
 });
@@ -419,6 +542,7 @@ describe("a runner's notice, read over the port", () => {
       started: true,
       result: isOpen ? Option.none() : Option.some({}),
       finishedAt: Option.none(),
+      asked: Option.none(),
     });
     const port = portOf({
       place: PLACE,
@@ -442,6 +566,7 @@ describe("a runner's notice, read over the port", () => {
           isOpen = false;
         }),
       extended: () => Effect.void,
+      asked: () => Effect.void,
       lock: memoryJobLock(),
     });
     return { notice: noticeOver(port), asked, finished };
@@ -525,6 +650,7 @@ describe("a runner's notice, read over the port", () => {
               Effect.asVoid(store.finishJob(id, result, 1)),
             ),
           extended: () => Effect.void,
+          asked: (id, requesterId) => Effect.asVoid(store.markAsked(id, requesterId)),
           lock: memoryJobLock(),
           starts: may,
         });
@@ -579,14 +705,130 @@ describe("a runner's notice, read over the port", () => {
     Effect.gen(function* () {
       const t = yield* realOver(false);
       const before = [...t.r.keys];
-      const counts = t.counted.length;
+      const counts = t.counted.filter((c) => !c.startsWith("back")).length;
       const other = { ...rebaseJob(), id: "R/main/2/1/0", number: 2 } as typeof job;
       const e = yield* Effect.flip(t.port.sandbox.start(other));
       expect(e._tag).toBe("SandboxError");
-      expect(t.counted).toHaveLength(counts);
+      expect(t.counted.filter((c) => !c.startsWith("back"))).toHaveLength(counts);
       // Looked at, maybe (whether it holds the job), but never asked to start it.
       for (const k of t.r.keys.slice(before.length))
         expect(yield* t.r.real.get(k)?.status ?? Effect.succeed(undefined)).toBeUndefined();
     }).pipe(Effect.provide(jobStores)),
+  );
+});
+
+describe("a rebase's end whose next step is a merge of the trunk in", () => {
+  // A rebase that may merge ran out of time: its next step is the same rebase, as a merge.
+  const job = rebaseJob();
+  const timedOutAs = (variant: typeof FIRST) =>
+    delivered(
+      rebaseOf(job, variant, true),
+      failure("DeadlineExceeded", "the rebase ran out of time"),
+    );
+  const timedOut = timedOutAs(FIRST);
+
+  const over = (starts: boolean, variant: typeof FIRST = FIRST) =>
+    Effect.gen(function* () {
+      const timedOut = timedOutAs(variant);
+      const text = Sender.encode({ who: timedOut.who, attempt: timedOut.attempt });
+      const ownKey = yield* Job.keyOf(timedOut.who);
+      const told: Array<string> = [];
+      const finished: Array<unknown> = [];
+      const runners = {
+        getByName: (key: string) => ({
+          result: () => Effect.succeed({ _tag: "Delivered", delivered: timedOut }),
+          ack: (attempt: number) => Effect.sync(() => void told.push(`ack ${attempt}`)),
+          status: () =>
+            Effect.succeed(
+              key === ownKey
+                ? { attempt: timedOut.attempt, digest: timedOut.digest, state: "Notifying" }
+                : undefined,
+            ),
+          start: () =>
+            Effect.sync(() => {
+              told.push("start");
+              return { _tag: "Accepted", acceptedAt: 0 };
+            }),
+          cancel: () => Effect.void,
+        }),
+      } as unknown as RunnerNamespace;
+      const port = portOf({
+        place: PLACE,
+        repo: REPO,
+        runners,
+        github: githubOf(false),
+        gitData: {} as GitData["Service"],
+        repoNodeId: Effect.succeed("R"),
+        events: (_pr, events) => Effect.sync(() => void told.push(...events.map((e) => e.kind))),
+        queueStore: {
+          jobsOfPr: () =>
+            Effect.succeed([
+              {
+                id: job.id,
+                trunk: "main",
+                pr: 1,
+                spec: job,
+                startedAt: 0,
+                // Still to come: its merge may yet be asked.
+                deadline: 3_600_000,
+                started: true,
+                result: Option.none(),
+                finishedAt: Option.none(),
+                asked: Option.none(),
+              },
+            ]),
+        } as never,
+        projection: {} as never,
+        hasKey: () => Effect.succeed(true),
+        onPlan: () => Effect.succeed(false),
+        runs: { counted: () => Effect.void, takenBack: () => Effect.void },
+        finished: (_id, result) => Effect.sync(() => void finished.push(result)),
+        extended: () => Effect.void,
+        asked: () => Effect.void,
+        lock: memoryJobLock(),
+        starts,
+      });
+      return { taken: yield* noticeOver(port)(text), told, finished };
+    });
+
+  it.effect("the switch off: ends the job as a rebase not finished, starts nothing, acks", () =>
+    Effect.gen(function* () {
+      const t = yield* over(false);
+      expect(t.taken).toBe("acked");
+      expect(t.finished).toEqual([
+        {
+          kind: "event",
+          event: {
+            kind: "RebaseFailed",
+            reason: `the rebase ran out of time: ${NO_MERGE_RETRY}`,
+            heads: [timedOut.request.expectedHead],
+          },
+        },
+      ]);
+      // No merge asked, and none told on the PR's history.
+      expect(t.told).not.toContain("start");
+      expect(t.told).not.toContain("merging-base");
+      expect(t.told).toContain("ack 1");
+    }),
+  );
+
+  it.effect("the switch off, before a fix: ends the job as a restack not finished", () =>
+    Effect.gen(function* () {
+      const t = yield* over(false, { beforeFix: true, merge: false });
+      expect(t.taken).toBe("acked");
+      expect(t.finished).toMatchObject([
+        { kind: "event", event: { kind: "RestackFailed", heads: [timedOut.request.expectedHead] } },
+      ]);
+      expect(JSON.stringify(t.finished)).toContain("before the fix");
+    }),
+  );
+
+  it.effect("the switch on: tells the merge on the PR's history and asks it", () =>
+    Effect.gen(function* () {
+      const t = yield* over(true);
+      expect(t.told).toContain("merging-base");
+      expect(t.told).toContain("start");
+      expect(t.finished).toEqual([]);
+    }),
   );
 });

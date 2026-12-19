@@ -400,12 +400,13 @@ export class Run {
     this.rebase.runs = {
       counted: (run, isPrivate) =>
         Effect.suspend(() => this.billing?.jobStarted(isPrivate, run) ?? Effect.void),
-      // A refused run taken back as the billing's own refusal, never as a run not run.
+      // A run refused, or never held, taken back as the billing's own refusal; one not run, as
+      // the proxy's record says, as a run not run. As the server binds it.
       takenBack: (run, isPrivate, why) =>
         Effect.suspend(() =>
-          why === "refused"
-            ? (this.billing?.jobRefused(isPrivate, run) ?? Effect.void)
-            : (this.billing?.jobEnded(isPrivate, run) ?? Effect.void),
+          why === "not run"
+            ? (this.billing?.jobEnded(isPrivate, run) ?? Effect.void)
+            : (this.billing?.jobRefused(isPrivate, run) ?? Effect.void),
         ),
     };
     const through = jobsThrough.current?.sandbox(this);
@@ -420,6 +421,8 @@ export class Run {
           ),
         // Not a call a fault is placed at: a cancel is best effort, and changes nothing here.
         cancel: (id) => (through === undefined ? this.rebase.cancel(id) : through.cancel(id)),
+        // The scripted sandbox counts nothing of its own: nothing to settle as a job ends.
+        ending: (id) => (through === undefined ? Effect.void : through.ending(id)),
         ...(through === undefined
           ? { stop: (id: string) => this.rebase.stop(id) }
           : through.stop === undefined

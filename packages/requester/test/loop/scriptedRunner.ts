@@ -37,7 +37,7 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import { type Jobs, REPO, type Run } from "../../../queue/test/support/Run.ts";
 import { scriptRun } from "../../../queue/test/support/Scripted.ts";
-import { QueueStore } from "../../../store/src/index.ts";
+import { QueueStore, RepoStore } from "../../../store/src/index.ts";
 import { digestOf, make, type QueueJob } from "../../src/adapter.ts";
 import { consumer, dispatch } from "../../src/consumer.ts";
 import type { Delivered, RunnerPort, RunnerUnavailable, Status } from "../../src/contract.ts";
@@ -269,6 +269,8 @@ const through = (run: Run) => {
   let queue: Parameters<Jobs["results"]>[1] | undefined;
   /** The queue's store, where each job's record says when it began and when it is due. */
   let store: QueueStore["Service"] | undefined;
+  /** The queue's stores as a start runs in its step: where its row records what it asks. */
+  let stepStores: { queue: QueueStore["Service"]; repo: RepoStore["Service"] } | undefined;
   const holding = { count: 0, ends: "rollsBack" as "goesThrough" | "rollsBack", merges: false };
   const control: Control = {
     hold: (ends, count = 1, merges = false) => {
@@ -555,12 +557,13 @@ const through = (run: Run) => {
     runs: {
       counted: (key, isPrivate) =>
         Effect.suspend(() => run.billing?.jobStarted(isPrivate, key) ?? Effect.void),
-      // A refused run taken back as the billing's own refusal, never as a run not run.
+      // A run refused, or never held, taken back as the billing's own refusal; one not run, as
+      // the proxy's record says, as a run not run. As the server binds it.
       takenBack: (key, isPrivate, why) =>
         Effect.suspend(() =>
-          why === "refused"
-            ? (run.billing?.jobRefused(isPrivate, key) ?? Effect.void)
-            : (run.billing?.jobEnded(isPrivate, key) ?? Effect.void),
+          why === "not run"
+            ? (run.billing?.jobEnded(isPrivate, key) ?? Effect.void)
+            : (run.billing?.jobRefused(isPrivate, key) ?? Effect.void),
         ),
     },
     runner,
@@ -632,12 +635,26 @@ const through = (run: Run) => {
       Effect.gen(function* () {
         const j = queueJob(named);
         if (j === undefined) return Option.none<QueueJob>();
-        if (store === undefined) return yield* Effect.die("a job read before the queue's store");
+        const from = store ?? stepStores?.queue;
+        if (from === undefined) return yield* Effect.die("a job read before the queue's store");
         // When it began, and when it is due, as the queue's record has them now.
-        const record = Option.getOrUndefined(yield* Effect.orDie(store.job(j.id)));
-        if (record === undefined) return yield* Effect.die(`no record of ${j.id}`);
-        return Option.some({ ...j, startedAt: record.startedAt, deadline: record.deadline });
+        const record = Option.getOrUndefined(yield* Effect.orDie(from.job(j.id)));
+        // None recorded (a job never added, or pruned): none, as the server's port answers.
+        if (record === undefined) return Option.none<QueueJob>();
+        return Option.some({
+          ...j,
+          startedAt: record.startedAt,
+          deadline: record.deadline,
+          ...(Option.isSome(record.asked) ? { asked: record.asked.value } : {}),
+        });
       }),
+    // What its runner is about to be asked, on the job's row, as the server's object records it.
+    asked: (id, requesterId) =>
+      stepStores === undefined
+        ? Effect.die("a start outside the queue's step")
+        : Effect.asVoid(
+            Effect.orDie(stepStores.repo.transaction(stepStores.queue.markAsked(id, requesterId))),
+          ),
     finished: (id, result) =>
       Effect.sync(() => {
         told.push([id, result]);
@@ -749,7 +766,15 @@ const through = (run: Run) => {
           Effect.sync(() => {
             rebaseStarting = job.task === "rebase" && !job.stacked && !control.asGitHubSays;
           }),
-          () => adapter.sandbox.start(job),
+          () =>
+            Effect.gen(function* () {
+              // The step's own stores, which the server's object writes the job's row through.
+              const q = yield* Effect.serviceOption(QueueStore);
+              const r = yield* Effect.serviceOption(RepoStore);
+              if (Option.isSome(q) && Option.isSome(r))
+                stepStores = { queue: q.value, repo: r.value };
+              return yield* adapter.sandbox.start(job);
+            }),
           () =>
             Effect.sync(() => {
               rebaseStarting = false;
@@ -776,6 +801,8 @@ const through = (run: Run) => {
             bypassed.has(id) ? Effect.void : adapter.sandbox.cancel(id),
           ),
         ),
+      // The adapter's, on what the runner says; a job the script answered itself asked nothing.
+      ending: (id: string) => (bypassed.has(id) ? Effect.void : adapter.sandbox.ending(id)),
       stop: (id: string) =>
         Effect.andThen(
           Effect.sync(() => {

@@ -129,3 +129,23 @@ describe("a merge asked after a rebase ran out of time, which the runner takes s
     },
   );
 });
+
+describe("a rebase the runner never takes", () => {
+  it.effect("is asked again by the same job to its deadline, then its PR is ejected there", () => {
+    const run = Run.new(new Fake(behind));
+    runnerOf(run).hold("rollsBack", Number.POSITIVE_INFINITY);
+    return Effect.provide(
+      Effect.gen(function* () {
+        // Past its deadline, and past where a second job's would be.
+        expect(yield* mergedBy(run, JOB_WAIT_MS / MIN + 30)).not.toBe("MERGED");
+        // One queue job, asked again and again: no second job for another deadline.
+        const jobs = yield* (yield* SqlClient.SqlClient)<{ id: string }>`SELECT id FROM jobs`;
+        expect(jobs).toHaveLength(1);
+        const kinds = yield* run.kinds(1);
+        expect(kinds.filter((k) => k === "rebasing")).toHaveLength(1);
+        expect(kinds.at(-1)).toBe("ejected");
+      }),
+      run.layer,
+    );
+  });
+});

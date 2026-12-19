@@ -73,6 +73,7 @@ const DIFFER = new Map([
   ],
   ["is asked again by the same id at the next poll, and its run goes on", THE_SCRIPTS_NOT_YET],
   ["never taken by its deadline fails as a job that could not start", THE_SCRIPTS_NOT_YET],
+  ["ejects its PR there, never asking a second job for another deadline", THE_SCRIPTS_NOT_YET],
   ["past its deadline is stopped, and leaves the PR to the lane, saying why", THE_RUNNERS_DEADLINE],
   ["its sandbox has yet to take is asked again by its id, and runs once", THE_SCRIPTS_NOT_YET],
   [

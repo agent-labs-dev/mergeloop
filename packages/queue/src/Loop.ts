@@ -326,6 +326,12 @@ export class JobFailed extends Schema.TaggedError<JobFailed>()("JobFailed", {
   agentUnavailable: Schema.NullOr(Schema.String),
   /** A time-out's: the job's deadline the step found past. */
   deadline: Schema.optionalKey(Schema.Number),
+  /**
+   * A time-out of a job whose start the sandbox answered "not yet" to the end, never saying it took
+   * it: the PR is ejected at once, never run again for a second deadline. A job whose start never
+   * reached the sandbox (its step failing first) is not one.
+   */
+  neverStarted: Schema.optionalKey(Schema.Boolean),
 }) {}
 
 /**
@@ -3236,6 +3242,7 @@ export const laneStep = (
         if (p.now >= record.deadline) {
           return yield* new JobFailed({
             reason: w.started ? "the job timed out" : "the job could not start before its deadline",
+            ...(!w.started && w.notYet === true ? { neverStarted: true } : {}),
             agentUnavailable: null,
             deadline: record.deadline,
           });
@@ -4904,6 +4911,9 @@ export const laneFailed = (
     // started again at the next poll, until its deadline. Nothing of the run ends, and nothing is
     // asked to stop: a second job under a new id could run beside the first.
     if (error._tag === "SandboxNotYet") {
+      // Remembered with the run: a start the sandbox may hold, to its deadline.
+      if (run.kind !== "resume" && run.waiting.kind === "sandbox" && run.waiting.notYet !== true)
+        p.saveRun(trunk, { ...run, waiting: { ...run.waiting, notYet: true } });
       p.arm(laneKey(trunk), p.now + poll);
       return true;
     }
@@ -4996,7 +5006,10 @@ export const laneFailed = (
       () => p.now,
     );
     p.noteFailing(trunk, number);
-    if (p.now - since < ms(JOB_ERRORS_FOR)) {
+    // A job whose start was "not yet" to its deadline has waited its whole time already: ejected
+    // now, not run again for another.
+    const waitedOut = error._tag === "JobFailed" && error.neverStarted === true;
+    if (p.now - since < ms(JOB_ERRORS_FOR) && !waitedOut) {
       p.deleteRun(trunk);
       p.arm(TICK, p.now + poll);
       return true;

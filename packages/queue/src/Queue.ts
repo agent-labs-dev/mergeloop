@@ -182,6 +182,12 @@ export class Queue extends Context.Service<
       events: ReadonlyArray<{ readonly kind: string; readonly message: string }>,
       key: string,
     ) => Effect.Effect<void, StoreError>;
+    /**
+     * Sandbox job `id`'s sandbox is about to be asked `asked`, a requester's id, or nothing was
+     * sent after all (none): recorded before the ask is sent, so a start replayed after its answer
+     * was lost knows the sandbox may hold it, and as which request. A job finished is no matter.
+     */
+    readonly jobAsked: (id: string, asked: string | undefined) => Effect.Effect<void, StoreError>;
     /** How many GitHub calls the steps made: what the alarm's budget counts. */
     readonly calls: Effect.Effect<number>;
   }
@@ -485,6 +491,7 @@ export class Queue extends Context.Service<
                 ),
               );
             }),
+          jobAsked: (id, asked) => Effect.asVoid(store.transaction(q.markAsked(id, asked))),
           calls: Effect.sync(() => calls),
         });
       }),

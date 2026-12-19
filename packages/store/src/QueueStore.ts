@@ -30,6 +30,11 @@ export interface JobRecord {
   /** What it reported, as the queue encoded it: `None` until it reports, or fails. */
   readonly result: Option.Option<unknown>;
   readonly finishedAt: Option.Option<number>;
+  /**
+   * The request its sandbox was asked, by its requester's id, written before the ask was sent:
+   * `None` while none may have reached it.
+   */
+  readonly asked: Option.Option<string>;
 }
 
 /** What getting ready knows of a PR's head: `prep_marks`. */
@@ -102,6 +107,7 @@ type JobRow = {
   started: number;
   result: string | null;
   finished_at: number | null;
+  asked: string | null;
 };
 
 type OutboxRow = {
@@ -178,6 +184,7 @@ const jobRecord = (row: JobRow): Effect.Effect<JobRecord, StoreError> =>
           ? Option.none()
           : Option.some(yield* parseJson(row.result, "job result")),
       finishedAt: option(row.finished_at),
+      asked: option(row.asked),
     };
   });
 
@@ -251,6 +258,14 @@ export class QueueStore extends Context.Service<
      * it moved.
      */
     readonly extendJob: (id: string, deadline: number) => Effect.Effect<boolean, StoreError>;
+    /**
+     * Records that job `id`'s sandbox is about to be asked `asked` (a requester's id), or that
+     * nothing was sent after all (none), while the job has not finished: whether it was recorded.
+     */
+    readonly markAsked: (
+      id: string,
+      asked: string | undefined,
+    ) => Effect.Effect<boolean, StoreError>;
     /**
      * Deletes the jobs that finished before `before`: how many. Never one beside the lanes
      * (`PREP_JOBS`): finished, its result is still to be taken, which forgets its row.
@@ -499,7 +514,7 @@ export class QueueStore extends Context.Service<
             return rows.length === 1;
           }).pipe(wrap("finish job")),
         job: (id) =>
-          sql<JobRow>`SELECT id, trunk, pr, spec, started_at, deadline, started, result, finished_at
+          sql<JobRow>`SELECT id, trunk, pr, spec, started_at, deadline, started, result, finished_at, asked
             FROM jobs WHERE id = ${id}`.pipe(
             Effect.flatMap((rows) =>
               rows[0] === undefined
@@ -509,13 +524,13 @@ export class QueueStore extends Context.Service<
             wrap("read job"),
           ),
         jobsUnder: (trunk) =>
-          sql<JobRow>`SELECT id, trunk, pr, spec, started_at, deadline, started, result, finished_at
+          sql<JobRow>`SELECT id, trunk, pr, spec, started_at, deadline, started, result, finished_at, asked
             FROM jobs WHERE trunk = ${trunk} ORDER BY started_at, id`.pipe(
             Effect.flatMap((rows) => Effect.forEach(rows, jobRecord)),
             wrap("read jobs"),
           ),
         jobsOfPr: (pr) =>
-          sql<JobRow>`SELECT id, trunk, pr, spec, started_at, deadline, started, result, finished_at
+          sql<JobRow>`SELECT id, trunk, pr, spec, started_at, deadline, started, result, finished_at, asked
             FROM jobs WHERE pr = ${pr} ORDER BY started_at, id`.pipe(
             Effect.flatMap((rows) => Effect.forEach(rows, jobRecord)),
             wrap("read a PR's jobs"),
@@ -524,6 +539,12 @@ export class QueueStore extends Context.Service<
           sql<{ id: string }>`DELETE FROM jobs WHERE id = ${id} RETURNING id`.pipe(
             Effect.map((rows) => rows.length === 1),
             wrap("delete job"),
+          ),
+        markAsked: (id, asked) =>
+          sql<{ id: string }>`UPDATE jobs SET asked = ${asked ?? null}
+            WHERE id = ${id} AND finished_at IS NULL RETURNING id`.pipe(
+            Effect.map((rows) => rows.length === 1),
+            wrap("mark a job asked"),
           ),
         extendJob: (id, deadline) =>
           Effect.gen(function* () {

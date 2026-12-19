@@ -792,6 +792,7 @@ describe("the review's requester and the queue's", () => {
         hasKey: nothing,
         job: nothing,
         finished: nothing,
+        asked: () => Effect.void,
         extended: nothing,
         history: { record: nothing, spent: nothing },
       });

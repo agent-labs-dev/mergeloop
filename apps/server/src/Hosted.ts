@@ -143,29 +143,38 @@ export const keepEarlier = (at: number | null, pending: number | null): number |
   at === null ? pending : pending === null ? at : Math.min(at, pending);
 
 /**
- * The alarm to hold once one has run: `at`, or an earlier one set while it ran. The pending alarm
- * is the running one's own only while it is the time that alarm fired at (`firing`), read as it
- * began; one set since stands, a wake-up due at once included.
+ * The alarm to hold once one has run: `at`, or an earlier one pending. A pending alarm set while
+ * it ran (`setWhileRunning`) stands, a wake-up due at once included; else one at or before now is
+ * the running one's own, and only a later one stands.
  */
 export const heldAfter = (
   at: number | null,
   pending: number | null,
-  firing: number | null,
+  setWhileRunning: boolean,
   now: number,
 ): number | null =>
-  keepEarlier(at, pending !== null && (pending > now || pending !== firing) ? pending : null);
+  keepEarlier(at, pending !== null && (pending > now || setWhileRunning) ? pending : null);
+
+/** Whether `at` is to be set: only when it differs from the pending alarm. */
+export const setsAlarm = (at: number | null, pending: number | null): at is number =>
+  at !== null && at !== pending;
 
 /**
- * The alarm a job's fact calls for: as `alarmFor`, but a wake-up the queue has due already is set
- * at `now`, never left at a pending time past, which may be the running alarm's own.
+ * The alarm a job's fact calls for: the queue's next wake-up, never at or before now, or a pending
+ * alarm only while it is later than now (one at or before now may be the running alarm's own).
+ * The queue's next being later means nothing runs before it, so an overdue alarm may give way.
  */
 export const alarmForFact = (
   on: boolean,
   next: Option.Option<number>,
   pending: number | null,
   now: number,
-): number | null =>
-  on && Option.isSome(next) && next.value <= now ? now : alarmFor(on, next, pending);
+): number | null => {
+  if (!on || Option.isNone(next)) return pending;
+  const live = pending !== null && pending > now ? pending : null;
+  const wanted = Math.max(next.value, now + 1);
+  return live === null ? wanted : Math.min(live, wanted);
+};
 
 /**
  * A job's fact and the alarm it calls for, in one transaction, as a delivery's are: an object
@@ -190,7 +199,7 @@ export const factWithAlarm = <E, R, E2, R2>(
       const now = yield* Clock.currentTimeMillis;
       const pending = yield* alarms.get;
       const at = alarmForFact(yield* o.on, next, pending, now);
-      if (at !== null && at !== pending) yield* alarms.set(at);
+      if (setsAlarm(at, pending)) yield* alarms.set(at);
     }),
   );
 

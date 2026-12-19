@@ -81,6 +81,8 @@ export const forwardedSandbox = (url: string, repoId?: number) =>
           Effect.ignore,
           Effect.provide(context),
         ),
+      // The test's sandbox counts the runs it is asked, and settles its own: nothing here.
+      ending: () => Effect.void,
     }),
   );
 

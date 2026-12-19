@@ -97,6 +97,7 @@ describe("a rebase's attempt", () => {
     ).toEqual({
       kind: "again",
       variant: { beforeFix: false, merge: true },
+      reason: "past 42 min",
       why: "past 42 min: merging `main` in instead",
     });
   });

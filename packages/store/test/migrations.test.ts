@@ -54,6 +54,7 @@ describe("Migrations", () => {
         [4, "outbox_effects"],
         [5, "prep"],
         [6, "flakes"],
+        [7, "job_asked"],
       ]);
       expect(yield* migrate).toEqual([]);
       const tables = (yield* exec(
@@ -127,6 +128,7 @@ describe("Migrations", () => {
         [4, "outbox_effects"],
         [5, "prep"],
         [6, "flakes"],
+        [7, "job_asked"],
       ]);
       yield* useLabelHeads;
       const old = yield* Effect.gen(function* () {

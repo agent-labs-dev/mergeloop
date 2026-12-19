@@ -15,7 +15,7 @@ import {
 } from "@mergeloop/handlers";
 import { Billing, type JobResult, Queue, type QueueEnv, type Sandbox } from "@mergeloop/queue";
 import { memoryJobLock, type RunCounts } from "@mergeloop/requester";
-import { retryForAuthor } from "@mergeloop/review";
+import { retryForAuthor, reviewAttemptsOf } from "@mergeloop/review";
 import * as Store from "@mergeloop/store";
 import { type ProbeReport, probe } from "@mergeloop/store/probe";
 import { Vault, Scope as VaultScope } from "@mergeloop/vault";
@@ -385,7 +385,12 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
             extended: (id, until) => inActivation(jobFact((queue) => queue.jobExtended(id, until))),
             asked: (id, requesterId) =>
               inActivation(withDoorQueue((queue) => queue.jobAsked(id, requesterId))),
-            reviews: noReviewWorker,
+            // A review's runs recorded in the object's own store; its deliveries' take is the
+            // review worker's, which does not run yet.
+            reviews: {
+              ...reviewAttemptsOf(Context.get(context, Store.ReviewStore)),
+              store: noReviewWorker.store,
+            },
             stackWritten: (id, version, next) =>
               inActivation(withDoorQueue((queue) => queue.stackRecordWritten(id, version, next))),
             events: (pr, events, key) =>

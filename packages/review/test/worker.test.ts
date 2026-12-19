@@ -185,6 +185,20 @@ describe("the worker's take of a review", () => {
     }).pipe(Effect.provide(stores)),
   );
 
+  it.effect("drops nothing where its claim ended or its end was handed on: said as lost", () =>
+    Effect.gen(function* () {
+      const w = world({ pull: { head: "x".repeat(40) } });
+      const { store, r } = yield* started();
+      // The store took no stale: a delivery handed the review's end to the conclusion meanwhile.
+      const fenced = { ...store, staleReview: () => Effect.succeed(false) };
+      expect(yield* (yield* w.deps(fenced)).take(T0)).toMatchObject({
+        kind: "lost",
+        review: { id: r.id },
+      });
+      expect(Option.getOrThrow(yield* store.review(r.id)).status).toBe("running");
+    }).pipe(Effect.provide(stores)),
+  );
+
   it.effect(
     "refuses a fork's PR, and one of more files than the agent reviews, never retried",
     () =>

@@ -93,7 +93,13 @@ export interface WorkerDeps {
   readonly repo: string;
   readonly store: Pick<
     ReviewStore["Service"],
-    "claimReview" | "staleReview" | "retryReview" | "reviewsOf" | "waitReview" | "attemptsAwaiting"
+    | "claimReview"
+    | "staleReview"
+    | "retryReview"
+    | "reviewsOf"
+    | "waitReview"
+    | "attemptsAwaiting"
+    | "deliveryDue"
   >;
   /** MergeLoop's threads on the PR. */
   readonly threads: (pr: PrNumber) => Effect.Effect<ReadonlyArray<ThreadRead>, unknown>;
@@ -350,7 +356,10 @@ export const worker = (deps: WorkerDeps) => {
     Effect.gen(function* () {
       if (mayRun(yield* newestAwaited(r), now)) return yield* waiting(r, now);
       if (!retries(r.attempts, why))
-        return { kind: "unreviewed", review: r, unreviewed: { why, refused: false } } as const;
+        // A delivery that handed the review's end on meanwhile leaves this failure nothing to end.
+        return Option.isSome(yield* store.deliveryDue(r.id))
+          ? ({ kind: "lost", review: r } as const)
+          : ({ kind: "unreviewed", review: r, unreviewed: { why, refused: false } } as const);
       // A claim that is over retries nothing: said as lost, not retried.
       return (yield* store.retryReview(r.id, r.claim, why, RETRY_AFTER_MS, now))
         ? ({ kind: "retried", review: r } as const)
@@ -363,8 +372,11 @@ export const worker = (deps: WorkerDeps) => {
       const claimed = yield* store.claimReview(LEASE_MS, now);
       if (Option.isNone(claimed)) return { kind: "none" } as const;
       const r = claimed.value;
+      // A claim that ended, or an end a delivery handed on meanwhile, drops nothing: said as lost.
       const stale = () =>
-        Effect.as(store.staleReview(r.id, r.claim, now), { kind: "stale", review: r } as const);
+        Effect.map(store.staleReview(r.id, r.claim, now), (wrote) =>
+          wrote ? ({ kind: "stale", review: r } as const) : ({ kind: "lost", review: r } as const),
+        );
       const pulled = yield* outside(r, now, deps.pull(r.number));
       if (!pulled.ok) return pulled.t;
       const pull = pulled.a;

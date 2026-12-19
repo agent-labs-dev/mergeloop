@@ -117,4 +117,30 @@ describe("the review worker's record of the runs it sends", () => {
         expect((e as AttemptClaimOver).reason).toContain("the answer");
       }).pipe(Effect.provide(stores)),
   );
+
+  it.effect(
+    "concludes an attempt the runner gave up telling: awaited no more, listed no more",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* Store.ReviewStore;
+        const attempts = reviewAttemptsOf(store);
+        const r = yield* store.startReview(7 as PrNumber, "h", Option.none(), Option.none(), T0);
+        const held = Option.getOrThrow(yield* store.claimReview(LEASE, T0));
+        const one: AttemptNamed = { kind: "review", pr: 7, review: r.id, attempt: held.claim };
+        yield* attempts.awaited(one, "r/7/1/1");
+        yield* attempts.concluded(one);
+        expect(yield* attempts.isAwaited(one)).toBe(false);
+        expect(yield* attempts.awaiting({ ...one, attempt: held.claim + 1 })).toEqual([]);
+        // Concluded, not forgotten: its record stays, so a late delivery of it is a replay.
+        expect(
+          yield* store.attemptDelivered(
+            { review: r.id, kind: "review", attempt: held.claim },
+            "h",
+            "{}",
+            { kind: "stale" },
+            T0 + 1,
+          ),
+        ).toBe("replayed");
+      }).pipe(Effect.provide(stores)),
+  );
 });

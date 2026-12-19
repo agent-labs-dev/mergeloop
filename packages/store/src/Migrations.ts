@@ -390,6 +390,21 @@ const REVIEW_ATTEMPTS_DDL = [
   "CREATE INDEX review_attempts_awaiting ON review_attempts (review) WHERE concluded_at IS NULL",
 ];
 
+/**
+ * What a delivery of an attempt brought, kept on its row as it concludes it (`delivery`), and
+ * whether the review's end is still the conclusion's to take from it (`conclusion_due`): only a
+ * review's, only of a delivery kept.
+ */
+const ATTEMPT_DELIVERY_DDL = [
+  `ALTER TABLE review_attempts ADD COLUMN delivery TEXT
+    CHECK (delivery IS NULL OR (concluded_at IS NOT NULL AND json_valid(delivery)))`,
+  `ALTER TABLE review_attempts ADD COLUMN conclusion_due INTEGER NOT NULL DEFAULT 0
+    CHECK (conclusion_due IN (0, 1)
+      AND (conclusion_due = 0 OR (kind = 'review' AND delivery IS NOT NULL)))`,
+  // One end due per review, kept by SQLite itself.
+  "CREATE UNIQUE INDEX review_attempts_due ON review_attempts (review) WHERE conclusion_due = 1",
+];
+
 /** By `<id>_<name>`, as `Migrator.fromRecord` reads them: no files, so a Durable Object can run them. */
 export const migrations = {
   "1_repo_store": statements(...REPO_STORE_DDL),
@@ -401,6 +416,7 @@ export const migrations = {
   "7_job_asked": statements(...JOB_ASKED_DDL),
   "8_stack_records": statements(...STACK_RECORDS_DDL),
   "9_review_attempts": statements(...REVIEW_ATTEMPTS_DDL),
+  "10_attempt_delivery": statements(...ATTEMPT_DELIVERY_DDL),
 };
 
 /**

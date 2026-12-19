@@ -45,7 +45,12 @@ const sameRun = (a: ReviewAttempt, n: AttemptNamed) =>
 export const reviewAttemptsOf = (
   store: Pick<
     ReviewStore["Service"],
-    "attemptAwaited" | "attemptForgotten" | "isAttemptAwaited" | "attemptsAwaiting" | "attemptHolds"
+    | "attemptAwaited"
+    | "attemptForgotten"
+    | "attemptConcluded"
+    | "isAttemptAwaited"
+    | "attemptsAwaiting"
+    | "attemptHolds"
   >,
 ) => ({
   /**
@@ -98,5 +103,10 @@ export const reviewAttemptsOf = (
               reason: `${whose(by)} could not forget an earlier attempt: its claim is over`,
             }),
           ),
+    ),
+  /** An attempt the runner gave up telling, concluded with nothing delivered. */
+  concluded: (named: AttemptNamed) =>
+    Effect.flatMap(Clock.currentTimeMillis, (now) =>
+      Effect.asVoid(store.attemptConcluded(attemptOf(named), now)),
     ),
 });

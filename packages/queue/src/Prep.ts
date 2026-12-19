@@ -666,6 +666,7 @@ export const beside = (
       // The stop is kept until the sandbox took it: the job ends, refusing any later result, and a
       // row in its place holds the PR while the stop is asked, again at each tick if need be.
       if (queuedAsAsked(b, job.asked, job.number) === undefined) {
+        yield* Effect.flatMap(Sandbox, (sandbox) => sandbox.ending(job.id));
         const one = new Pending(`${b.key}/beside:${b.trunk}/${job.id}/left`, b.now);
         // Its row gone, any later result of it finds none, and is refused. The stop's row takes
         // the deadline the job has as this commits; a later one goes to it (`Queue.jobExtended`).
@@ -696,6 +697,7 @@ export const beside = (
         const reason = row.started
           ? "the job timed out"
           : "the job could not start before its deadline";
+        yield* Effect.flatMap(Sandbox, (sandbox) => sandbox.ending(job.id));
         yield* end(job, { kind: "error", reason, agentUnavailable: null }, { due: row.deadline });
         continue;
       }

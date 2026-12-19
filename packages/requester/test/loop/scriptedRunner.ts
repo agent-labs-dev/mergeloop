@@ -801,6 +801,8 @@ const through = (run: Run) => {
             bypassed.has(id) ? Effect.void : adapter.sandbox.cancel(id),
           ),
         ),
+      // The adapter's, on what the runner says; a job the script answered itself asked nothing.
+      ending: (id: string) => (bypassed.has(id) ? Effect.void : adapter.sandbox.ending(id)),
       stop: (id: string) =>
         Effect.andThen(
           Effect.sync(() => {

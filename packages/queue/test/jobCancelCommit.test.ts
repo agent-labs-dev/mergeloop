@@ -22,6 +22,7 @@ const world = () => {
     Sandbox.of({
       start: () => Effect.die("no job starts here"),
       cancel: (id) => Effect.sync(() => void cancelled.push(id)),
+      ending: () => Effect.void,
     }),
   );
   const repoStore = Layer.effect(

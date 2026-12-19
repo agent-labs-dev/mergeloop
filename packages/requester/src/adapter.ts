@@ -405,6 +405,28 @@ export const make = (deps: Deps) => {
     });
 
   /**
+   * Under job `id`'s lock, each of its runners read (`seen`): a request its row says was asked,
+   * none of its runs held, never reached the runner, and its count goes; the row's mark goes only
+   * once it has. One a runner could not answer for may have run, and keeps its count; so does one
+   * whose row `ran` says it did.
+   */
+  const unheldTakenBack = (
+    id: string,
+    seen: ReadonlyArray<"none" | "held" | "unknown">,
+    ran: (record: QueueJob) => boolean,
+  ) =>
+    Effect.gen(function* () {
+      const parts = partsOf(id);
+      if (parts === undefined || !seen.every((x) => x === "none")) return;
+      const record = yield* Effect.orElseSucceed(deps.job({ ...parts, variant: FIRST }), () =>
+        Option.none(),
+      );
+      if (Option.isNone(record) || record.value.asked === undefined || ran(record.value)) return;
+      if (yield* notHeld(id, record.value.asked, record.value.spec.private ?? false))
+        yield* Effect.ignore(deps.asked(id, undefined));
+    });
+
+  /**
    * Asks the runner to stop every request of queue job `id` it holds. Never fails: an id of no
    * queue job's shape holds none.
    */
@@ -424,22 +446,32 @@ export const make = (deps: Deps) => {
                     : Effect.as(runner.cancel(jobNamed(id, v), s.digest), "held" as const),
                 ).pipe(Effect.orElseSucceed(() => "unknown" as const)),
               );
-              // Each read, none of its runs held: a request its row says was asked never reached
-              // the runner, and its count goes. One the runner could not answer for may have run.
-              if (seen.every((x) => x === "none")) {
-                const parts = partsOf(id);
-                const record =
-                  parts === undefined
-                    ? Option.none()
-                    : yield* Effect.orElseSucceed(deps.job({ ...parts, variant: FIRST }), () =>
-                        Option.none(),
-                      );
-                if (Option.isSome(record) && record.value.asked !== undefined)
-                  yield* notHeld(id, record.value.asked, record.value.spec.private ?? false);
-              }
+              // Asked once the queue's own ending has committed: the result its row has is that.
+              yield* unheldTakenBack(id, seen, () => false);
             }),
           ),
           stack.cancel(id),
+        );
+
+  /**
+   * Job `id` is about to end: what was asked for it that no runner holds is settled first, as
+   * `cancel` settles it. Stops nothing, and never fails: a runner that cannot say, or a count that
+   * cannot be taken back, keeps the count, and the job ends all the same.
+   */
+  const jobEnding = (id: string): Effect.Effect<void> =>
+    partsOf(id) === undefined
+      ? Effect.void
+      : deps.lock.exclusively(
+          id,
+          Effect.gen(function* () {
+            const seen = yield* Effect.forEach(VARIANTS, (v) =>
+              Effect.map(runner.status(jobNamed(id, v)), (s) =>
+                s === undefined ? ("none" as const) : ("held" as const),
+              ).pipe(Effect.orElseSucceed(() => "unknown" as const)),
+            );
+            // Before the ending commits, a result on its row is a delivery's: that run ran.
+            yield* unheldTakenBack(id, seen, (record) => !record.open);
+          }),
         );
 
   /**
@@ -659,7 +691,13 @@ export const make = (deps: Deps) => {
     });
 
   return {
-    sandbox: { start, cancel, stop, waitsMs: JOB_WAIT_MS } satisfies Sandbox["Service"],
+    sandbox: {
+      start,
+      cancel,
+      ending: jobEnding,
+      stop,
+      waitsMs: JOB_WAIT_MS,
+    } satisfies Sandbox["Service"],
     delivered,
     started,
     /** Settles a stack's run again, or cancels it: the sweep's, over `Deps.stacks.owing`. */

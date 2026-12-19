@@ -421,6 +421,8 @@ export class Run {
           ),
         // Not a call a fault is placed at: a cancel is best effort, and changes nothing here.
         cancel: (id) => (through === undefined ? this.rebase.cancel(id) : through.cancel(id)),
+        // The scripted sandbox counts nothing of its own: nothing to settle as a job ends.
+        ending: (id) => (through === undefined ? Effect.void : through.ending(id)),
         ...(through === undefined
           ? { stop: (id: string) => this.rebase.stop(id) }
           : through.stop === undefined

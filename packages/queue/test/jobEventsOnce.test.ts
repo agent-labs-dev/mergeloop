@@ -20,7 +20,11 @@ it.effect("aJobsEventsAreRecordedOnItsPrOnceForTheirKey", () => {
     Workspace.layer(defaultSettings()),
     Layer.succeed(
       Sandbox,
-      Sandbox.of({ start: () => Effect.succeed(undefined), cancel: () => Effect.void }),
+      Sandbox.of({
+        start: () => Effect.succeed(undefined),
+        cancel: () => Effect.void,
+        ending: () => Effect.void,
+      }),
     ),
   );
   const layer = Queue.layer(Option.getOrThrow(RepoName.parse("o/r"))).pipe(

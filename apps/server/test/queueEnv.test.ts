@@ -195,6 +195,7 @@ const reviewOf = (w: World, repo: RepoConfig.RepoSettings) =>
 const aSandbox = Sandbox.of({
   start: () => Effect.die("no job is started here"),
   cancel: () => Effect.void,
+  ending: () => Effect.void,
 });
 
 /** A step that keeps nothing the gate writes. */
@@ -240,6 +241,7 @@ describe("the queue's world in a repository's object", () => {
             return undefined;
           }),
         cancel: () => Effect.void,
+        ending: () => Effect.void,
       });
     // Billing on: the port's count is the repo's own, read back from its plans.
     const plans = plansOf({});
@@ -283,6 +285,7 @@ describe("the queue's world in a repository's object", () => {
           return undefined;
         }),
       cancel: () => Effect.void,
+      ending: () => Effect.void,
     });
     return Effect.gen(function* () {
       yield* (yield* Sandbox).start({ id: "j1" } as never);

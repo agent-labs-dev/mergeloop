@@ -3,14 +3,15 @@
 // smallest seam the loop calls, with a layer that does what the Rust does with the feature off.
 import { type Hold, type Lane, type PrNumber, RepoConfig, ReviewSettings } from "@mergeloop/core";
 import type { GitHub, GitHubError, GitHubRateLimited, PullRequest } from "@mergeloop/github";
-import type { QueueStore, StoreError } from "@mergeloop/store";
+import type { QueueStore, RepoStore, StoreError } from "@mergeloop/store";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import type * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-import type { PrepAsk, PrepRead } from "./Prep.ts";
+import type { Beside, PrepAsk, PrepRead } from "./Prep.ts";
+import type { Sandbox } from "./Sandbox.ts";
 import type { Pending } from "./Step.ts";
 
 /**
@@ -327,6 +328,17 @@ export class Prep extends Context.Service<
      * GitHub may not show yet: kept with the step.
      */
     readonly conflicted: (p: Pending, number: PrNumber, head: string) => Effect.Effect<void>;
+    /**
+     * A step of the jobs beside the lane of a trunk, after the tick's: what was asked starts, and
+     * what ended is taken. Whether a job ended, for the tick to go on at once.
+     */
+    readonly beside: (
+      b: Beside,
+    ) => Effect.Effect<
+      boolean,
+      GitHubError | StoreError,
+      Analytics | GitHub | QueueStore | RepoStore | Sandbox | QueueConfig
+    >;
   }
 >()("@mergeloop/queue/Prep") {
   /** `config.prep = false`: nothing waits off the lane, and the lane's job runs the agent. */
@@ -337,6 +349,7 @@ export class Prep extends Context.Service<
       hold: () => Effect.succeedNone,
       takesAgentWork: () => Effect.succeed(false),
       conflicted: () => Effect.void,
+      beside: () => Effect.succeed(false),
     }),
   );
 }

@@ -338,6 +338,7 @@ export const orderings = (sample: boolean) => {
                 read: () => Effect.succeed({ held: new Map(), marks: new Map() }),
                 hold: () => Effect.succeedNone,
                 conflicted: () => Effect.void,
+                beside: () => Effect.succeed(false),
                 takesAgentWork: (_, n) =>
                   Effect.sync(() => {
                     if (refusedAt === run.committed && n === 1) {

@@ -242,6 +242,7 @@ describe("what the gate writes", () => {
       hold: () => Effect.succeedNone,
       takesAgentWork: () => Effect.succeed(true),
       conflicted: () => Effect.void,
+      beside: () => Effect.succeed(false),
     };
     const g = gate(run);
     return against(

@@ -197,6 +197,7 @@ import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
 import { META, metaNumber } from "./Meta.ts";
+import { PREP_KEY } from "./Prep.ts";
 import {
   decodeJob,
   decodeMerge,
@@ -1961,6 +1962,44 @@ export const tickStep = (
         if (Option.isSome(limited)) {
           next = Math.max(now, limited.value);
           break;
+        }
+        // Then the jobs beside the trunk's lane, as the Rust's `prep::drain` runs them: what the
+        // tick asked starts, and what ended is taken, for the next tick to read at once.
+        const jobs = yield* Effect.result(
+          Effect.gen(function* () {
+            const us = unitsInto(read, trunk);
+            return yield* (yield* Prep).beside({
+              repo,
+              trunk,
+              units: us,
+              settings: read.settings,
+              context: {
+                repo: repo.toString(),
+                private: read.snap.private,
+                trunk,
+                trunkSha: yield* laneTrunkSha(repo, read, trunk, us),
+                settings: encodeSettings(read.settings),
+                mergeMethod: read.snap.mergeMethod,
+                mergeMethods: read.snap.mergeMethods,
+              },
+              repoId: read.snap.id,
+              isPrivate: read.snap.private,
+              key: `${key}/${trunk}`,
+              now,
+              trunks: trunks(read),
+            });
+          }),
+        );
+        if (Result.isSuccess(jobs)) {
+          if (jobs.success) next = now;
+        } else {
+          failures.push([trunk, jobs.failure]);
+          if (jobs.failure._tag === "GitHubRateLimited") {
+            const until = DateTime.toEpochMillis(jobs.failure.until);
+            end.limitUntil(until);
+            next = Math.max(now, until);
+            break;
+          }
         }
       } else {
         failures.push([trunk, ran.failure]);
@@ -4713,6 +4752,9 @@ export const wakeStep = (
       const last = yield* metaNumber(META.tickAt);
       p.arm(TICK, Math.max(p.now, last + ms(TICK_GAP)));
     }
+    // A job beside a lane that reported: the tick takes it.
+    const beside = yield* q.jobsUnder(PREP_KEY);
+    if (beside.some((j) => Option.isSome(j.result))) p.arm(TICK, p.now);
     for (const trunk of yield* q.runs) {
       const run = Option.getOrUndefined(yield* p.run(trunk)) as LaneRun | undefined;
       if (run?.kind !== "job") continue;

@@ -56,7 +56,9 @@ type JobWrite =
       readonly id: string;
       readonly result: unknown;
       readonly unwaited: boolean;
-    };
+    }
+  /** Its row is forgotten: a job beside the lane whose result was taken, or an ask replaced. */
+  | { readonly kind: "drop"; readonly id: string };
 
 const encodeLane = Schema.encodeSync(Lane.Lane);
 
@@ -388,6 +390,9 @@ export class Pending {
   finishJob(id: string, result: unknown, unwaited = true): void {
     this.jobs.push({ kind: "finish", id, result, unwaited });
   }
+  dropJob(id: string): void {
+    this.jobs.push({ kind: "drop", id });
+  }
   /** PR `pr`'s job failed now: its first failure, unless one is recorded. */
   noteFailing(trunk: string, pr: PrNumber): void {
     this.failing.push([trunk, pr, true]);
@@ -519,6 +524,9 @@ export class Pending {
                 // Asked to stop only if this commit ended it: one that reported first keeps its result.
                 if ((yield* q.finishJob(j.id, j.result, self.now)) && j.unwaited)
                   stopped.push(j.id);
+                break;
+              case "drop":
+                yield* q.deleteJob(j.id);
                 break;
             }
           }

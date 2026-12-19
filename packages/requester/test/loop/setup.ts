@@ -29,6 +29,13 @@ const THE_RUNNERS_DEADLINE =
  */
 const THE_SCRIPTS_NOT_YET = "the adapter says not yet from the runner's states, not the script's";
 
+/**
+ * The script's own sandbox answering a job at its start, with its result: through the adapter, only
+ * a job that asks the runner for nothing is answered so, which the adapter's own tests hold.
+ */
+const THE_SCRIPTS_ANSWER_AT_ONCE =
+  "the adapter answers a job at its start only when it asks the runner for nothing";
+
 const DIFFER = new Map([
   ["aRebaseFailureAfterAPushRecordsTheBranchDespiteALaggingPr", PUSHED_BEFORE_THE_READ],
   ["initialRebaseExitHeadRegression", PUSHED_BEFORE_THE_READ],
@@ -45,6 +52,12 @@ const DIFFER = new Map([
   ],
   ["is asked again by the same id at the next poll, and its run goes on", THE_SCRIPTS_NOT_YET],
   ["never taken by its deadline fails as a job that could not start", THE_SCRIPTS_NOT_YET],
+  ["past its deadline is stopped, and leaves the PR to the lane, saying why", THE_RUNNERS_DEADLINE],
+  ["its sandbox has yet to take is asked again by its id, and runs once", THE_SCRIPTS_NOT_YET],
+  [
+    "answered at its start is taken at once, and the tick goes on at once",
+    THE_SCRIPTS_ANSWER_AT_ONCE,
+  ],
 ]);
 
 beforeEach((ctx) => {

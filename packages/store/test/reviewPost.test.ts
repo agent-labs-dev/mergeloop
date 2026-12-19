@@ -1,0 +1,513 @@
+// The post's door (`postsDue`, `postDone`, `postDoneSaying`): a post owed listed with the end it
+// is owed for (the review's count of ends), and settled only for that end, once, whatever moves
+// the review's claim meanwhile. Each test ends with what `seen` reads: the review's row (status,
+// claim, ends, post owed), the posts listed, and the PR's activity.
+
+import { describe, expect, it } from "@effect/vitest";
+import { type PrNumber, Review } from "@mergeloop/core";
+import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
+import { RepoStore } from "../src/RepoStore.ts";
+import { type ReviewAnswers, type ReviewDone, ReviewStore } from "../src/ReviewStore.ts";
+import { concludeSaying, finishReviewSaying, postDoneSaying } from "../src/reviewEnd.ts";
+import { StoreError } from "../src/StoreError.ts";
+import { exec, Stores, T0 } from "./support.ts";
+
+const LEASE = 600_000;
+const PR = 7 as PrNumber;
+const HEAD = "a".repeat(40);
+
+const judged = (id: string, o: Record<string, unknown>) =>
+  Schema.decodeUnknownSync(Review.Judged)({
+    id,
+    kind: "other",
+    title: `finding ${id}`,
+    file: "a.rs",
+    line: 3,
+    confidence: 90,
+    lean: "change",
+    finding: "f",
+    unsure: "u",
+    checked: ["c"],
+    would_clear: "w",
+    suggestion: "s",
+    evidence: { command: "cargo test", failed: true },
+    asked: false,
+    sent_back: false,
+    bar: 50,
+    ...o,
+  });
+
+const ending = (status: ReviewDone["status"], o: Partial<ReviewDone> = {}): ReviewDone => ({
+  status,
+  error: status === "failed" ? Option.some("it failed") : Option.none(),
+  refused: false,
+  ranOut: Option.none(),
+  summary: "",
+  findings:
+    status === "asks"
+      ? [judged("f1", { asked: true })]
+      : status === "changes"
+        ? [judged("f1", { sent_back: true })]
+        : [],
+  asked: status === "asks" ? ["mona"] : [],
+  ...o,
+});
+
+/** A review of `head` on `pr`, claimed and concluded `done` under its claim: its post owed. */
+const owed = (pr: PrNumber = PR, head = HEAD, done: ReviewDone = ending("failed")) =>
+  Effect.gen(function* () {
+    const store = yield* ReviewStore;
+    yield* store.startReview(pr, head, Option.none(), Option.none(), T0);
+    const c = Option.getOrThrow(yield* store.claimReview(LEASE, T0));
+    expect(
+      yield* store.concludeReview(
+        c.id,
+        { kind: "claim", claim: c.claim },
+        { kind: "done", done, settles: [] },
+        T0 + 1,
+      ),
+    ).toBe(true);
+    return c.id;
+  });
+
+/** The review's row, the posts listed, and its PR's activity. */
+const seen = (id: number, pr: PrNumber = PR) =>
+  Effect.gen(function* () {
+    const store = yield* ReviewStore;
+    const repo = yield* RepoStore;
+    const [row] = yield* exec("SELECT status, claim, ends, post_due FROM reviews WHERE id = ?", id);
+    const events = yield* repo.events(Option.some(pr), 10);
+    return {
+      row,
+      posts: yield* store.postsDue,
+      activity: events.map((e) => `${e.kind}: ${e.message}`).reverse(),
+    };
+  });
+
+describe("a post owed", () => {
+  it.effect("is listed by review, with the end it is owed for", () =>
+    Effect.gen(function* () {
+      // Concluded later, the lower review is listed first all the same.
+      const a = yield* owed(8 as PrNumber, "b".repeat(40));
+      const b = yield* owed(9 as PrNumber, "c".repeat(40));
+      expect(yield* seen(a, 8 as PrNumber)).toEqual({
+        row: { status: "failed", claim: 2, ends: 1, post_due: 1 },
+        posts: [
+          { review: a, end: 1 },
+          { review: b, end: 1 },
+        ],
+        activity: [],
+      });
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("is settled once, for the end it was owed for alone", () =>
+    Effect.gen(function* () {
+      const store = yield* ReviewStore;
+      const r = yield* owed();
+      // Another end's settles nothing.
+      expect(yield* store.postDone(r, 2, T0 + 2)).toBe(false);
+      expect(yield* seen(r)).toEqual({
+        row: { status: "failed", claim: 2, ends: 1, post_due: 1 },
+        posts: [{ review: r, end: 1 }],
+        activity: [],
+      });
+      expect(yield* store.postDone(r, 1, T0 + 2)).toBe(true);
+      // Settled again, as a replay after its confirmation: nothing more.
+      expect(yield* store.postDone(r, 1, T0 + 3)).toBe(false);
+      expect(yield* seen(r)).toEqual({
+        row: { status: "failed", claim: 2, ends: 1, post_due: 0 },
+        posts: [],
+        activity: [],
+      });
+      expect(yield* exec("SELECT updated_at FROM reviews WHERE id = ?", r)).toEqual([
+        { updated_at: T0 + 2 },
+      ]);
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("is settled for its own review alone, another's of the same end kept", () =>
+    Effect.gen(function* () {
+      const store = yield* ReviewStore;
+      const a = yield* owed(8 as PrNumber, "b".repeat(40));
+      const b = yield* owed(9 as PrNumber, "c".repeat(40));
+      expect(yield* store.postDone(a, 1, T0 + 2)).toBe(true);
+      expect(yield* seen(b, 9 as PrNumber)).toEqual({
+        row: { status: "failed", claim: 2, ends: 1, post_due: 1 },
+        posts: [{ review: b, end: 1 }],
+        activity: [],
+      });
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  for (const status of ["asks", "changes"] as const)
+    it.effect(
+      `of an end that ${status}, is settled under that end though a question moved the claim`,
+      () =>
+        Effect.gen(function* () {
+          const store = yield* ReviewStore;
+          const r = yield* owed(PR, HEAD, ending(status));
+          const listed = yield* store.postsDue;
+          expect(listed).toEqual([{ review: r, end: 1 }]);
+          // A person's question claimed, then a restart's release: the claim moves twice.
+          yield* store.addQuestion(r, "f1", "why?", "mona", T0 + 2);
+          const taken = Option.getOrThrow(yield* store.claimQuestion(LEASE, T0 + 3));
+          expect(taken[0].id).toBe(r);
+          expect(yield* store.releaseReviews(T0 + 4)).toBe(1);
+          expect(yield* seen(r)).toEqual({
+            row: { status, claim: 4, ends: 1, post_due: 1 },
+            posts: [{ review: r, end: 1 }],
+            activity: [],
+          });
+          // The post settled under the end it was listed with: once, and listed no more.
+          expect(yield* store.postDone(r, listed[0]?.end ?? 0, T0 + 5)).toBe(true);
+          expect(yield* store.postDone(r, 1, T0 + 6)).toBe(false);
+          expect(yield* seen(r)).toEqual({
+            row: { status, claim: 4, ends: 1, post_due: 0 },
+            posts: [],
+            activity: [],
+          });
+        }).pipe(Effect.provide(Stores)),
+    );
+
+  it.effect("of an earlier end, settled late, never settles a later end's", () =>
+    Effect.gen(function* () {
+      const store = yield* ReviewStore;
+      const r = yield* owed();
+      // Its author retries it before its post went out; it ends again.
+      expect(yield* store.retryAuthorReview(r, HEAD, 5, T0 + 2)).toBe(true);
+      const c = Option.getOrThrow(yield* store.claimReview(LEASE, T0 + 2));
+      expect(
+        yield* store.concludeReview(
+          r,
+          { kind: "claim", claim: c.claim },
+          { kind: "done", done: ending("failed"), settles: [] },
+          T0 + 3,
+        ),
+      ).toBe(true);
+      // The first end's post, finishing late, settles nothing.
+      expect(yield* store.postDone(r, 1, T0 + 4)).toBe(false);
+      expect(yield* seen(r)).toEqual({
+        row: { status: "failed", claim: 4, ends: 2, post_due: 1 },
+        posts: [{ review: r, end: 2 }],
+        activity: [],
+      });
+      expect(yield* store.postDone(r, 2, T0 + 5)).toBe(true);
+      expect((yield* seen(r)).posts).toEqual([]);
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect(
+    "is settled under its end after a human's answer, a finding withdrawn, or a resolve",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* ReviewStore;
+        // A human answers an end that asks.
+        const a = yield* owed(11 as PrNumber, "b".repeat(40), ending("asks"));
+        const answer: ReviewAnswers = {
+          answers: new Map(),
+          by: "mona",
+          note: "",
+          status: "approved",
+        };
+        expect(yield* store.answerReview(a, answer, T0 + 2)).toBe(true);
+        // The agent withdraws a finding it sent back.
+        const b = yield* owed(12 as PrNumber, "c".repeat(40), ending("changes"));
+        expect(Option.isSome(yield* store.withdrawFinding(b, "f1", "wrong", T0 + 2))).toBe(true);
+        // The author resolves every thread of an end that sent back.
+        const c = yield* owed(13 as PrNumber, "d".repeat(40), ending("changes"));
+        expect(yield* store.approveResolved(c, T0 + 2)).toBe(true);
+        for (const [id, pr] of [
+          [a, 11],
+          [b, 12],
+          [c, 13],
+        ] as const) {
+          expect(yield* seen(id, pr as PrNumber)).toMatchObject({
+            row: { status: "approved", ends: 1, post_due: 1 },
+            activity: [],
+          });
+          expect(yield* store.postDone(id, 1, T0 + 3)).toBe(true);
+        }
+        expect(yield* store.postsDue).toEqual([]);
+      }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect(
+    "given up says why on the PR's activity in the same commit, only where it was owed",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* ReviewStore;
+        const repo = yield* RepoStore;
+        const r = yield* owed();
+        const said = {
+          pr: PR,
+          kind: "review-post-dropped",
+          message: "the PR is gone",
+          key: `review-post:${r}:end:1`,
+        };
+        expect(yield* postDoneSaying(store, repo)(r, 1, T0 + 2, said)).toBe(true);
+        expect(yield* postDoneSaying(store, repo)(r, 1, T0 + 3, said)).toBe(false);
+        expect(yield* seen(r)).toEqual({
+          row: { status: "failed", claim: 2, ends: 1, post_due: 0 },
+          posts: [],
+          activity: ["review-post-dropped: the PR is gone"],
+        });
+      }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("given up, its line's write failing, stays owed and nothing changes", () =>
+    Effect.gen(function* () {
+      const store = yield* ReviewStore;
+      const repo = yield* RepoStore;
+      const r = yield* owed();
+      const failing = {
+        ...repo,
+        record: () => Effect.fail(new StoreError({ message: "the activity is full" })),
+      };
+      const said = {
+        pr: PR,
+        kind: "review-post-dropped",
+        message: "the PR is gone",
+        key: `review-post:${r}:end:1`,
+      };
+      const exit = yield* Effect.exit(postDoneSaying(store, failing)(r, 1, T0 + 2, said));
+      expect(exit._tag).toBe("Failure");
+      expect(yield* seen(r)).toEqual({
+        row: { status: "failed", claim: 2, ends: 1, post_due: 1 },
+        posts: [{ review: r, end: 1 }],
+        activity: [],
+      });
+      expect(yield* exec("SELECT updated_at FROM reviews WHERE id = ?", r)).toEqual([
+        { updated_at: T0 + 1 },
+      ]);
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("settled with nothing to say, says nothing", () =>
+    Effect.gen(function* () {
+      const store = yield* ReviewStore;
+      const repo = yield* RepoStore;
+      const r = yield* owed();
+      expect(yield* postDoneSaying(store, repo)(r, 1, T0 + 2, undefined)).toBe(true);
+      expect(yield* seen(r)).toEqual({
+        row: { status: "failed", claim: 2, ends: 1, post_due: 0 },
+        posts: [],
+        activity: [],
+      });
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("is owed by no review that is not ended: SQLite refuses one on a stale review", () =>
+    Effect.gen(function* () {
+      const r = yield* owed();
+      const exit = yield* Effect.exit(exec("UPDATE reviews SET status = 'stale' WHERE id = ?", r));
+      expect(exit._tag).toBe("Failure");
+      expect(yield* seen(r)).toEqual({
+        row: { status: "failed", claim: 2, ends: 1, post_due: 1 },
+        posts: [{ review: r, end: 1 }],
+        activity: [],
+      });
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("refuses a review id, a time or an end that is none", () =>
+    Effect.gen(function* () {
+      const store = yield* ReviewStore;
+      const r = yield* owed();
+      for (const call of [
+        store.postDone(-1, 1, T0),
+        store.postDone(r, 1, -1),
+        store.postDone(r, 0, T0),
+        store.postDone(r, -1, T0),
+        store.postDone(r, 1.5, T0),
+      ])
+        expect((yield* Effect.exit(call))._tag).toBe("Failure");
+      expect(yield* seen(r)).toEqual({
+        row: { status: "failed", claim: 2, ends: 1, post_due: 1 },
+        posts: [{ review: r, end: 1 }],
+        activity: [],
+      });
+    }).pipe(Effect.provide(Stores)),
+  );
+});
+
+describe("a review's count of ends", () => {
+  it.effect("moves on with each end, its worker's failed end too, and with no stale drop", () =>
+    Effect.gen(function* () {
+      const store = yield* ReviewStore;
+      const repo = yield* RepoStore;
+      // Its worker's failed end: an end, owing no post.
+      yield* store.startReview(PR, HEAD, Option.none(), Option.none(), T0);
+      const c = Option.getOrThrow(yield* store.claimReview(LEASE, T0));
+      expect(
+        yield* finishReviewSaying(store, repo)(c.id, c.claim, ending("failed"), T0 + 1, undefined),
+      ).toBe(true);
+      expect((yield* seen(c.id)).row).toEqual({ status: "failed", claim: 2, ends: 1, post_due: 0 });
+      // Dropped as stale, by its worker or by a conclusion: no end.
+      yield* store.startReview(8 as PrNumber, "b".repeat(40), Option.none(), Option.none(), T0);
+      const s = Option.getOrThrow(yield* store.claimReview(LEASE, T0));
+      expect(yield* store.staleReview(s.id, s.claim, T0 + 1)).toBe(true);
+      yield* store.startReview(9 as PrNumber, "c".repeat(40), Option.none(), Option.none(), T0);
+      const t = Option.getOrThrow(yield* store.claimReview(LEASE, T0));
+      expect(
+        yield* concludeSaying(store, repo)(
+          t.id,
+          { kind: "claim", claim: t.claim },
+          { kind: "stale" },
+          T0 + 1,
+          undefined,
+        ),
+      ).toBe(true);
+      for (const [id, pr] of [
+        [s.id, 8],
+        [t.id, 9],
+      ] as const)
+        expect(yield* seen(id, pr as PrNumber)).toMatchObject({
+          row: { status: "stale", ends: 0, post_due: 0 },
+          activity: [],
+        });
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("names each line by its end: an end, its post given up, a retry, a later end", () =>
+    Effect.gen(function* () {
+      const store = yield* ReviewStore;
+      const repo = yield* RepoStore;
+      // Keys as the wiring builds them: the review, the end's count, and the line's own prefix.
+      const endKey = (id: number, ends: number) => `review:${id}:end:${ends}`;
+      const postKey = (id: number, end: number) => `review-post:${id}:end:${end}`;
+      // Attempt 1 sent; the review ends failed by its worker, its first end.
+      yield* store.startReview(PR, HEAD, Option.none(), Option.none(), T0);
+      const c = Option.getOrThrow(yield* store.claimReview(LEASE, T0));
+      const one = { review: c.id, kind: "review", attempt: c.claim } as const;
+      yield* store.attemptAwaited(one, T0);
+      const before = Option.getOrThrow(yield* store.review(c.id));
+      expect(
+        yield* concludeSaying(store, repo)(
+          c.id,
+          { kind: "claim", claim: c.claim },
+          { kind: "done", done: ending("failed"), settles: [] },
+          T0 + 1,
+          {
+            pr: PR,
+            kind: "review-failed",
+            message: "it failed",
+            key: endKey(c.id, before.ends + 1),
+          },
+        ),
+      ).toBe(true);
+      // Its post given up for good.
+      const [due] = yield* store.postsDue;
+      expect(
+        yield* postDoneSaying(store, repo)(c.id, due?.end ?? 0, T0 + 2, {
+          pr: PR,
+          kind: "review-post-dropped",
+          message: "the PR could not be told",
+          key: postKey(c.id, due?.end ?? 0),
+        }),
+      ).toBe(true);
+      // Its author retries it; attempt 1's run, still awaited, delivers and ends it again.
+      expect(yield* store.retryAuthorReview(c.id, HEAD, 5, T0 + 3)).toBe(true);
+      expect(yield* store.attemptDelivered(one, HEAD, "{}", { kind: "conclude" }, T0 + 4)).toBe(
+        "due",
+      );
+      const later = Option.getOrThrow(yield* store.review(c.id));
+      expect(
+        yield* concludeSaying(store, repo)(
+          c.id,
+          { kind: "due", attempt: 1 },
+          { kind: "done", done: ending("approved"), settles: [] },
+          T0 + 5,
+          {
+            pr: PR,
+            kind: "review-approved",
+            message: "cleared 0 things alone",
+            key: endKey(c.id, later.ends + 1),
+          },
+        ),
+      ).toBe(true);
+      expect(yield* seen(c.id)).toEqual({
+        row: { status: "approved", claim: 3, ends: 2, post_due: 1 },
+        posts: [{ review: c.id, end: 2 }],
+        activity: [
+          "review-failed: it failed",
+          "review-post-dropped: the PR could not be told",
+          "review-approved: cleared 0 things alone",
+        ],
+      });
+    }).pipe(Effect.provide(Stores)),
+  );
+});
+
+describe("the review's other doors, kept to what they do", () => {
+  it.effect(
+    "a human's answer makes the review approved or changes, a status that is none refused first",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* ReviewStore;
+        const r = yield* owed();
+        const answer = (status: string) =>
+          ({ answers: new Map(), by: "mona", note: "", status }) as unknown as ReviewAnswers;
+        // Refused the same on a review that waits on a human and on one that does not.
+        const open = yield* store.startReview(
+          8 as PrNumber,
+          "b".repeat(40),
+          Option.none(),
+          Option.none(),
+          T0,
+        );
+        for (const status of ["pending", "running", "stale", "asks", "failed"])
+          for (const id of [r, open.id])
+            expect(
+              (yield* Effect.exit(store.answerReview(id, answer(status), T0 + 2)))._tag,
+              status,
+            ).toBe("Failure");
+        expect(yield* seen(r)).toEqual({
+          row: { status: "failed", claim: 2, ends: 1, post_due: 1 },
+          posts: [{ review: r, end: 1 }],
+          activity: [],
+        });
+        expect(yield* store.answerReview(r, answer("changes"), T0 + 3)).toBe(true);
+        expect(yield* seen(r)).toEqual({
+          row: { status: "changes", claim: 2, ends: 1, post_due: 1 },
+          posts: [{ review: r, end: 1 }],
+          activity: [],
+        });
+      }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("a stale drops only a review its worker runs: never one pending", () =>
+    Effect.gen(function* () {
+      const store = yield* ReviewStore;
+      const r = yield* store.startReview(PR, HEAD, Option.none(), Option.none(), T0);
+      expect(yield* store.staleReview(r.id, r.claim, T0 + 1)).toBe(false);
+      expect(yield* seen(r.id)).toEqual({
+        row: { status: "pending", claim: 0, ends: 0, post_due: 0 },
+        posts: [],
+        activity: [],
+      });
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("an end due is read of an open review only", () =>
+    Effect.gen(function* () {
+      const store = yield* ReviewStore;
+      yield* store.startReview(PR, HEAD, Option.none(), Option.none(), T0);
+      const c = Option.getOrThrow(yield* store.claimReview(LEASE, T0));
+      const at = { review: c.id, kind: "review", attempt: c.claim } as const;
+      yield* store.attemptAwaited(at, T0);
+      yield* store.attemptDelivered(at, HEAD, "{}", { kind: "conclude" }, T0 + 1);
+      expect(Option.isSome(yield* store.deliveryDue(c.id))).toBe(true);
+      // A row that says its end is due on a review that ended: none read.
+      yield* exec("UPDATE reviews SET status = 'approved' WHERE id = ?", c.id);
+      expect(yield* store.deliveryDue(c.id)).toEqual(Option.none());
+      expect(yield* seen(c.id)).toEqual({
+        row: { status: "approved", claim: 1, ends: 0, post_due: 0 },
+        posts: [],
+        activity: [],
+      });
+    }).pipe(Effect.provide(Stores)),
+  );
+});

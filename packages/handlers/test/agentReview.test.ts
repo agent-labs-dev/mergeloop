@@ -46,6 +46,7 @@ const review = (id: number, head: string, o: Partial<ReviewRecord> = {}): Review
   diffId: Option.none(),
   status: "failed",
   claim: 1,
+  ends: 1,
   error: Option.some("the agent crashed"),
   refused: false,
   ranOut: Option.none(),

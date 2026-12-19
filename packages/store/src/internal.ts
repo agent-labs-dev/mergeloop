@@ -109,6 +109,7 @@ export const TABLE_COLUMNS = {
   fork_waits: ["pr", "since"],
   job_errors: ["trunk", "pr", "since", "spent"],
   prep_marks: ["pr", "kind", "head", "at", "why"],
+  flakes: ["pr", "head", "kind", "at", "body"],
   sticky_comments: ["pr", "comment_id"],
 } as const;
 

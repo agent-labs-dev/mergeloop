@@ -57,9 +57,16 @@ const end = (s: State, ending: Ending) => {
   s.pr(2).baseRefName = "pr-1";
 };
 
-/** PR 1 out of the stack, onto `main`, labelled afresh: queued again. */
+/**
+ * PR 1 out of the stack, onto `main`, labelled afresh: queued again. The stack is gone, and with it
+ * the fork layer, unlabelled, as the ejection on `release` left it when that lane took the stack.
+ */
 const again = (s: State) => {
   s.stacks.delete(10 as never);
+  if (s.prs.has(2 as never)) {
+    s.pr(2).stack = Option.none();
+    s.pr(2).labels = [];
+  }
   s.pr(1).stack = Option.none();
   s.pr(1).baseRefName = "main";
   s.pr(1).labels = [TRIGGER];

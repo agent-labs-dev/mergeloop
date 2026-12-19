@@ -270,15 +270,14 @@ describe("getting_ready", () => {
   todo("aJobThatFailsAgainWithoutAModelKeyEjectsWithNoAgent", "reruns");
   todo("aFixWhoseAgentRunsOutOfTimeRunsAgainNotEjected", "prep");
   todo("aReviewSFindingsGoBackToTheAuthorAndAreNeverFixed", "reviews");
-  // One PR's branch is moved by the job runner, which cannot see the queue: the stack's single
-  // update and a retitle, which the requester makes, are held by its own tests (`stackRunFix`,
-  // `adapter`).
+  // Not declared: the Rust's tests of its local git cache, which has no counterpart here, and of
+  // its job slots: a job reads its PR's head as the runner accepts it (`packages/sandbox`), and a
+  // job beside the lane whose PR leaves is stopped (`jobsBesideTheLaneStops.test.ts`). A timed-out
+  // rebase's fallback is a run of its own, which mints its own tokens. One PR's branch is moved by
+  // the job runner, which cannot see the queue: the stack's single update and a retitle, which the
+  // requester makes, are held by its own tests (`stackRunFix`, `adapter`).
   todo("aPrThatLeavesWhileItsCheckFixRunsGetsNoPush", "a runner's publish that asks the queue");
-  todo("aPrThatLeavesWhileItsCheckFixWaitsForTheCacheGetsNoPush", "git cache");
   todo("aPrThatLeavesWhileItsRebaseRunsGetsNoPush", "a runner's publish that asks the queue");
-  todo("aPushWhileARebaseWaitsForASlotDropsItBeforeItsSandbox", "job slots");
-  todo("aJobWaitsForTheCacheButTheAgentDoesNotHoldIt", "git cache");
-  todo("jobsOnTwoPrsRunAtOnceOnOneCache", "git cache");
   todo("onlyTheLayerWhoseConflictTheAgentResolvedLosesItsApproval", "reviews");
   todo("aCleanRebaseKeepsEveryLayersApproval", "reviews");
   todo("aPrPushedToDuringTheReviewGetsNoOutOfDateReview", "reviews");

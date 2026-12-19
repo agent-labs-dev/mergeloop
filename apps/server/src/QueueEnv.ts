@@ -24,8 +24,8 @@
 // - Prep: off, as the Rust with `MERGEPATROL_PREP=false`: the lane's own job rebases a PR and
 //   waits for its checks before it merges, so nothing passes unchecked. No deployment here turns
 //   it on.
-// - Flakes, Builders, Analytics: off. They gate nothing: the merge comment's flaky-job notes, the
-//   build lane's authors, the product's analytics.
+// - Builders, Analytics: off. They gate nothing: the build lane's authors, the product's
+//   analytics.
 // - Sandbox: none yet. Every job's start is refused as not ported (`NotPorted`, `sandbox`): the
 //   PR leaves once, told MergeLoop cannot run a job in this deployment yet.
 // - QueueConfig: the Rust's, its `webhooks` as `webhooksOn` says.
@@ -44,7 +44,6 @@ import {
   Analytics,
   Billing,
   Builders,
-  Flakes,
   NotPorted,
   Prep,
   QueueConfig,
@@ -281,7 +280,6 @@ export const queueEnv = (held: Held, given: Given) =>
         yield* billing(held, given),
         Analytics.off,
         Prep.off,
-        Flakes.off,
         Builders.off,
         given.sandbox === undefined ? noSandbox : Layer.succeed(Sandbox, given.sandbox),
         QueueConfig.layer({ webhooks: given.webhooks }),
@@ -360,7 +358,6 @@ export const doorEnv = Layer.mergeAll(
   RepoStatus.off,
   Analytics.off,
   Prep.off,
-  Flakes.off,
   Builders.off,
   noSandbox,
   QueueConfig.layer(),

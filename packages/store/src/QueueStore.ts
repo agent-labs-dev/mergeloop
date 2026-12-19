@@ -43,6 +43,18 @@ export interface PrepMark {
   readonly why: Option.Option<string>;
 }
 
+/** What the queue knows of the failed jobs GitHub Actions ran again on a PR's head: `flakes`. */
+export type FlakeKind = "refused" | "reran" | "passed";
+
+export interface Flake {
+  readonly pr: number;
+  readonly head: string;
+  readonly kind: FlakeKind;
+  readonly at: number;
+  /** `reran`: the jobs, as the queue encoded them; `passed`: the note; `refused`: empty. */
+  readonly body: string;
+}
+
 export interface OutboxEntry {
   readonly seq: number;
   readonly pr: number;
@@ -251,6 +263,21 @@ export class QueueStore extends Context.Service<
     readonly deletePrepMark: (pr: number, kind: PrepMarkKind) => Effect.Effect<boolean, StoreError>;
     /** Forgets the marks set before `before`: how many. */
     readonly prunePrepMarks: (before: number) => Effect.Effect<number, StoreError>;
+
+    /** Every PR's flakes, by PR, head and kind. */
+    readonly flakes: Effect.Effect<ReadonlyArray<Flake>, StoreError>;
+    /** PR `pr`'s flakes, by head and kind. */
+    readonly flakesOf: (pr: number) => Effect.Effect<ReadonlyArray<Flake>, StoreError>;
+    /** Sets PR `pr`'s flake of `head` and `kind`, in place of the one it had. */
+    readonly setFlake: (flake: Flake) => Effect.Effect<void, StoreError>;
+    /** Forgets PR `pr`'s flake of `head` and `kind`. */
+    readonly deleteFlake: (
+      pr: number,
+      head: string,
+      kind: FlakeKind,
+    ) => Effect.Effect<void, StoreError>;
+    /** Forgets what ran again on PR `pr`, and its notes: not its refusals, which are of a head. */
+    readonly forgetFlakes: (pr: number) => Effect.Effect<void, StoreError>;
 
     /**
      * Appends a GitHub write, to make once the transaction commits. A write with a `replaces` key
@@ -543,6 +570,30 @@ export class QueueStore extends Context.Service<
           sql<{ pr: number }>`DELETE FROM prep_marks WHERE at < ${before} RETURNING pr`.pipe(
             Effect.map((rows) => rows.length),
             wrap("prune prep marks"),
+          ),
+
+        flakes: sql<Flake>`SELECT pr, head, kind, at, body FROM flakes
+          ORDER BY pr, head, kind`.pipe(wrap("read flakes")),
+        flakesOf: (pr) =>
+          sql<Flake>`SELECT pr, head, kind, at, body FROM flakes WHERE pr = ${pr}
+            ORDER BY head, kind`.pipe(wrap("read flakes")),
+        setFlake: (flake) =>
+          Effect.gen(function* () {
+            yield* naturals({ pr: flake.pr, at: flake.at });
+            yield* fits("flakes", { head: flake.head, kind: flake.kind, body: flake.body });
+            yield* sql`INSERT INTO flakes (pr, head, kind, at, body)
+              VALUES (${flake.pr}, ${flake.head}, ${flake.kind}, ${flake.at}, ${flake.body})
+              ON CONFLICT (pr, head, kind) DO UPDATE SET at = excluded.at, body = excluded.body`;
+          }).pipe(wrap("set flake")),
+        deleteFlake: (pr, head, kind) =>
+          sql`DELETE FROM flakes WHERE pr = ${pr} AND head = ${head} AND kind = ${kind}`.pipe(
+            Effect.asVoid,
+            wrap("delete flake"),
+          ),
+        forgetFlakes: (pr) =>
+          sql`DELETE FROM flakes WHERE pr = ${pr} AND kind != 'refused'`.pipe(
+            Effect.asVoid,
+            wrap("forget flakes"),
           ),
 
         enqueue: (write, now) =>

@@ -53,6 +53,7 @@ describe("Migrations", () => {
         [3, "queue_steps"],
         [4, "outbox_effects"],
         [5, "prep"],
+        [6, "flakes"],
       ]);
       expect(yield* migrate).toEqual([]);
       const tables = (yield* exec(
@@ -61,6 +62,7 @@ describe("Migrations", () => {
       expect(tables.map((t) => t.name)).toEqual([
         "events",
         "exits",
+        "flakes",
         "fork_waits",
         "gh_prs",
         "gh_repo",
@@ -124,6 +126,7 @@ describe("Migrations", () => {
         [3, "queue_steps"],
         [4, "outbox_effects"],
         [5, "prep"],
+        [6, "flakes"],
       ]);
       yield* useLabelHeads;
       const old = yield* Effect.gen(function* () {

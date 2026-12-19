@@ -186,7 +186,10 @@ import {
   Checks,
   GitHub,
   type GitHubError,
+  type GitHubFailed,
+  type GitHubNotFound,
   type GitHubRateLimited,
+  isBudgetExceeded,
   PullRequest,
 } from "@mergeloop/github";
 import { FORK_FAILURES, QueueStore, RepoStore, type StoreError } from "@mergeloop/store";
@@ -196,6 +199,7 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
+import * as Flakes from "./Flakes.ts";
 import { META, metaNumber } from "./Meta.ts";
 import { PREP_KEY } from "./Prep.ts";
 import {
@@ -226,7 +230,6 @@ import {
   Billing,
   type BillingUnavailable,
   Builders,
-  Flakes,
   isBillingUnavailable,
   NotPorted,
   Prep,
@@ -262,6 +265,10 @@ export const MERGE_STATUS_POLL = Duration.seconds(2);
  * on purpose: the wait is bounded.
  */
 export const MERGE_PENDING_FOR = Duration.minutes(30);
+/** How long GitHub may take to show the failed jobs it was asked to run again as running. */
+export const RERUN_STARTS_WITHIN = Duration.minutes(2);
+/** How often to read whether they show as running: the Rust's `RERUN_POLL`. */
+export const RERUN_POLL = Duration.seconds(5);
 /** The least time between two ticks a webhook starts: Rust's `TICK_GAP`. */
 export const TICK_GAP = Duration.seconds(10);
 /** What a tick keeps of finished jobs and of failures: a day. */
@@ -362,7 +369,6 @@ export type LoopEnv =
   | Billing
   | ReviewGate
   | Prep
-  | Flakes
   | Builders
   | QueueConfig
   | Sandbox
@@ -612,10 +618,21 @@ const trunks = (read: RepoRead): Array<string> => {
   return [read.snap.defaultBranch, ...[...others].sort()];
 };
 
+/**
+ * The units the read gives `trunk`'s lane: none of whose PRs another lane holds, as an entry or a
+ * layer of one. A PR is in one lane at a time. A unit another lane holds a PR of waits for that lane
+ * to let it go, as its next sync does, or the end of its running job; one this lane held leaves it
+ * meanwhile, so no two lanes wait on each other. The Rust's `units_into` asks only of the PR
+ * itself: its lanes ran one job at a time and read the repo again after each. A layer still
+ * settling is in no unit at all (`readRepo`).
+ */
 const unitsInto = (read: RepoRead, trunk: string): Array<Unit> => {
-  const elsewhere = (n: PrNumber) =>
-    read.lanes.some(([t, lane]) => t !== trunk && lane.entries.some((e) => e.number === n));
-  return read.units.filter((u) => laneOf(read, u.base) === trunk && !elsewhere(u.number));
+  const elsewhere = new Set(
+    read.lanes.flatMap(([t, lane]) => (t === trunk ? [] : lane.entries.flatMap(Lane.prs))),
+  );
+  return read.units.filter(
+    (u) => laneOf(read, u.base) === trunk && !unitPrs(u).some((n) => elsewhere.has(n)),
+  );
 };
 
 /**
@@ -802,6 +819,18 @@ export const readRepo = (
     for (const mark of yield* (yield* QueueStore).prepMarks) {
       if (!queued.has(mark.pr) && p.now - mark.at >= ms(KEEP_FOR))
         p.dropPrepMark(mark.pr as PrNumber, mark.kind);
+    }
+    // And the flakes, a refusal among them, as getting ready's marks; but kept by a layer's PR, so
+    // kept while any layer of a unit read, of a lane's entry, or of a merge still settling is.
+    const layered = new Set<number>([
+      ...shown,
+      ...all.flatMap((u) => u.layers.map((pr) => pr.number)),
+      ...lanes.flatMap(([, l]) => l.entries.flatMap((e) => Lane.prs(e))),
+      ...(yield* settlingLayers),
+    ]);
+    for (const flake of yield* (yield* QueueStore).flakes) {
+      if (!layered.has(flake.pr) && p.now - flake.at >= ms(KEEP_FOR))
+        p.dropFlake(flake.pr as PrNumber, flake.head, flake.kind);
     }
     const lagging = all.filter((u) => u.layers.some((pr) => merged.includes(pr.number)));
     const read = all.filter((u) => !lagging.includes(u));
@@ -1786,6 +1815,8 @@ const merged = (
       const confirmed = yield* confirmLayer(repo, n);
       if (confirmed.kind === "merged") prs.push([n, Option.some(confirmed.head)]);
       if (confirmed.kind === "unconfirmed") unconfirmed.push(n);
+      // Let go, not merged: its notes were for a merge comment it will not get, as `settle`'s.
+      if (confirmed.kind === "notMerged") p.forgetFlakes(n);
     }
     yield* finalize(repo, p, summaries, trunk, settings, prs, sha);
     if (unconfirmed.length > 0) {
@@ -1821,6 +1852,8 @@ const settle = (
         const confirmed = yield* confirmLayer(repo, n);
         if (confirmed.kind === "merged") prs.push([n, Option.some(confirmed.head)]);
         if (confirmed.kind === "unconfirmed") unconfirmed.push(n);
+        // Let go, not merged: its notes were for a merge comment it will not get.
+        if (confirmed.kind === "notMerged") p.forgetFlakes(n);
       }
       yield* finalize(repo, p, new Map(m.summaries), m.trunk, settings, prs, m.sha);
       if (unconfirmed.length > 0) {
@@ -1861,9 +1894,8 @@ const finalize = (
       }
       exit(p, summaries, trunk, n, "merged", sha, Option.none(), head);
     }
-    const flakes = yield* Flakes;
     for (const n of prs) {
-      const note = yield* flakes.notes(n);
+      const note = yield* Flakes.notes(p, n);
       comment(
         p,
         n,
@@ -1873,6 +1905,7 @@ const finalize = (
         }),
       );
     }
+    // Forgotten with the exit, as its step commits (`Pending`): one cut short says them again.
     const labels = RepoConfig.labels(settings);
     for (const n of prs) {
       for (const label of [labels.trigger, labels.priority, labels.failed]) {
@@ -2487,6 +2520,9 @@ const syncLane = (
           kind = "enqueued";
           message = "added to the queue";
           said = Option.some(ENQUEUED);
+          // A note is of one queueing, on one trunk: one from before, or from another lane's, is
+          // not this merge's. A refusal is of a head, and stays.
+          for (const n of prsOf(number)) p.forgetFlakes(n);
           break;
         }
         case "dequeued": {
@@ -2556,6 +2592,8 @@ const syncLane = (
       }
       if (joined.length > 0) {
         recordAll(p, joined, "enqueued", "added to the queue");
+        // A layer joining brings no note of another queueing, as one enqueued.
+        for (const n of joined) p.forgetFlakes(n);
         // The stack's own comment covers its layers before; a layer new to it says it joined.
         const said = standing(e.state, gate);
         if (Option.isSome(said)) joinedComments.push([joined, said.value]);
@@ -3128,6 +3166,8 @@ const retire = (
       } satisfies JobResult);
     }
     p.saveLane(trunk, leaveLane(p, trunk, yield* p.loadLane(trunk), number));
+    // The ending logged one layer's exit; every layer leaves with the unit, its notes too.
+    for (const l of run.unit.layers) p.forgetFlakes(l.number);
     p.deleteRun(trunk);
     p.arm(TICK, p.now);
     return "finished" as const;
@@ -3294,11 +3334,15 @@ const judge = (
   c: Ctx,
   now: Unit,
   ejecting = false,
+  /** Set once it decides the job ends: what fails after is the ending's, not a read's. */
+  deciding?: { value: boolean },
 ): Effect.Effect<Result.Result<Unit, StepResult>, LoopError, LoopEnv> =>
   Effect.gen(function* () {
     const gh = yield* GitHub;
-    const ended = (outcome: Outcome) =>
-      Effect.map(finish(c, Option.some(now), outcome), (r) => Result.fail(r));
+    const ended = (outcome: Outcome) => {
+      if (deciding !== undefined) deciding.value = true;
+      return Effect.map(finish(c, Option.some(now), outcome), (r) => Result.fail(r));
+    };
     // The merge whose intent is recorded may have landed, its answer lost: it is that merge, and
     // is never asked for again. GitHub may still show the PR open for a moment.
     const merge = Option.getOrUndefined(c.lane.merging);
@@ -3377,9 +3421,34 @@ const judge = (
     return Result.succeed(now);
   });
 
+/**
+ * The screen of a step that waits on a rerun GitHub was asked for. A read of it that fails as
+ * `GitHubFailed` (the alarm's budget spent included) decides nothing: the step polls again in place,
+ * within the wait from the ask, and a read that fails past it ends the wait as a rerun that never
+ * started. Only what the screen decides from a read (the PR gone, retargeted, reshaped or pushed
+ * to) ends the job; a rate limit, or a PR not found, goes on as from any step.
+ */
+const screenAwaitingRerun = (
+  c: Ctx,
+  asked: { readonly head: string; readonly at: number },
+): Effect.Effect<Result.Result<Unit, StepResult>, LoopError, LoopEnv> =>
+  Effect.gen(function* () {
+    const deciding = { value: false };
+    const read = yield* Effect.result(
+      Effect.flatMap(readUnit(c), (now) => judge(c, now, false, deciding)),
+    );
+    if (Result.isSuccess(read)) return read.success;
+    const e = read.failure;
+    if (deciding.value || e._tag !== "GitHubFailed") return yield* Effect.fail(e);
+    return Result.fail(yield* rerunRetry(c, Option.none(), asked.head, asked.at, e));
+  });
+
 const iterate = (c: Ctx): Effect.Effect<StepResult, LoopError, LoopEnv> =>
   Effect.gen(function* () {
-    const screened = yield* screen(c);
+    // Every way out of the wait forgets its ask: one recorded is the wait's.
+    const awaited = c.job.phase.kind === "Rerunning" ? c.run.rerunAsked : undefined;
+    const screened =
+      awaited === undefined ? yield* screen(c) : yield* screenAwaitingRerun(c, awaited);
     if (Result.isFailure(screened)) return screened.failure;
     const now = screened.success;
     const phase = c.job.phase;
@@ -3395,20 +3464,9 @@ const iterate = (c: Ctx): Effect.Effect<StepResult, LoopError, LoopEnv> =>
       case "Rechecking":
         return yield* rechecking(c, now, phase);
       case "Rerunning":
-        return yield* new NotPorted({ feature: phaseFeature(phase.kind), where: "run_job" });
+        return yield* rerunning(c, now, phase);
     }
   });
-
-const phaseFeature = (kind: "Fixing" | "Rerunning" | "Rechecking"): string => {
-  switch (kind) {
-    case "Fixing":
-      return "fixes";
-    case "Rerunning":
-      return "reruns";
-    case "Rechecking":
-      return "rechecks";
-  }
-};
 
 /** Rust's `green_and_clean`: a PR that merges into `trunk` as it is, its checks passed. */
 const greenAndClean = (
@@ -3536,6 +3594,207 @@ const rechecking = (
       layer: failing,
       head: c.run.heads[failing] ?? phase.head,
     });
+  });
+
+/**
+ * Rust's `run_job` for `Phase::Rerunning` and its `rerun_failed`: GitHub Actions runs the failed
+ * jobs of the workflow runs `runs` again, on the failing layer's head as the checks were judged on
+ * it, once; the job waits, at most `RERUN_STARTS_WITHIN` from the ask, for its checks to show none
+ * of the runs still to run again, and reads them again from then. A rerun asks GitHub, not the
+ * runner: nothing counts toward fair use.
+ *
+ * Where it differs from the Rust, on purpose:
+ * - The wait is the job's, polled, where the Rust slept inside one pass.
+ * - The ask is committed before GitHub hears it (`JobRun.rerunAsked`). A step that finds it with
+ *   no answer asks again only the runs still listed to run again, and an answer that may be to a
+ *   rerun GitHub already took is no refusal: the wait from the ask decides.
+ * - A GitHub failure other than a rate limit, in the ask or a read of the wait, is tried again in
+ *   place until the wait from the ask is past, where the Rust took the ask's as a failed rerun.
+ * - The branch is read again before the ask is recorded: a push since is judged afresh.
+ */
+const rerunning = (
+  c: Ctx,
+  now: Unit,
+  phase: Extract<Job.Phase, { readonly kind: "Rerunning" }>,
+): Effect.Effect<StepResult, LoopError, LoopEnv> =>
+  Effect.gen(function* () {
+    // The head the runs were read on: a push since leaves them the old head's.
+    const head = c.run.heads[c.run.failing] ?? phase.head;
+    const recorded = c.run.rerunAsked;
+    if (recorded?.head === head) {
+      return yield* recorded.answered
+        ? rerunWait(c, now, phase, head, recorded.at)
+        : rerunAsk(c, now, phase, head, recorded.at, false);
+    }
+    const prs = unitPrs(now);
+    // The branch read again: a push since is judged afresh, and the old head's runs not asked. A
+    // branch gone is no head to run again: polled, the next step reads the PR as it is. A read
+    // that fails otherwise leaves the ask as the Rust's, which read nothing.
+    if (!isFork(now)) {
+      const branch = yield* rerunCall(branchHeads(c.repo, now.layers));
+      if (Result.isFailure(branch)) {
+        if (branch.failure._tag === "GitHubNotFound")
+          return save(c, { waiting: { kind: "poll" } }, c.p.now + ms(RERUN_POLL));
+        yield* Effect.logWarning(
+          "asking for a rerun on the head read: its branch read failed",
+          branch.failure,
+        );
+      } else if (branch.success.join("\n") !== c.run.heads.join("\n")) {
+        recordAll(c.p, prs, "head-moved", "the PR branch was pushed to");
+        c.run = { ...c.run, heads: branch.success };
+        return yield* step(c, Option.some(now), { kind: "HeadMoved" });
+      }
+    }
+    const asked = { at: c.p.now, head, answered: false };
+    const writing = new Pending(`${c.p.key}/rerun`, c.p.now);
+    const what = phase.failed.join(", ");
+    recordAll(writing, prs, "rerunning", what);
+    for (const n of prs)
+      comment(
+        writing,
+        n,
+        `Required checks failed: ${what}. Running the failed jobs again once, as a failure may not be the code's.`,
+      );
+    // On the run as stored, as an ejection's intent is (`JobRun.ejecting`): a step cut short after
+    // it commits nothing else of its own, and its replay finds the ask.
+    const stored = Option.getOrUndefined(yield* c.p.run(c.trunk)) as LaneRun | undefined;
+    writing.saveRun(c.trunk, {
+      ...(stored?.kind === "job" ? stored : c.run),
+      rerunAsked: asked,
+    } satisfies JobRun);
+    // Guards no job's row, so it stands, or fails the step, which asks nothing.
+    yield* writing.commit(Option.none());
+    c.run = { ...c.run, rerunAsked: asked };
+    return yield* rerunAsk(c, now, phase, head, asked.at, true);
+  });
+
+/**
+ * A GitHub call of the rerun: its failure, rate limits aside, is the rerun's to try again in place
+ * (`rerunRetry`), never the lane's, which would delete the run and rebase it again.
+ */
+const rerunCall = <A>(
+  e: Effect.Effect<A, GitHubError, GitHub>,
+): Effect.Effect<Result.Result<A, GitHubFailed | GitHubNotFound>, GitHubRateLimited, GitHub> =>
+  Effect.catch(Effect.map(e, Result.succeed), (err) =>
+    err._tag === "GitHubRateLimited" ? Effect.fail(err) : Effect.succeed(Result.fail(err)),
+  );
+
+const rerunNeverStarted = () =>
+  `GitHub did not start the failed jobs again within ${Duration.toMinutes(RERUN_STARTS_WITHIN)} minutes`;
+
+/** A failed GitHub call of the rerun: polled again, until the wait from the ask is past. */
+const rerunRetry = (
+  c: Ctx,
+  now: Option.Option<Unit>,
+  head: string,
+  at: number,
+  e: GitHubFailed | GitHubNotFound,
+): Effect.Effect<StepResult, LoopError, LoopEnv> =>
+  Effect.gen(function* () {
+    if (c.p.now - at >= ms(RERUN_STARTS_WITHIN)) {
+      // A wait the alarm's spent budget ended: the step after it runs in another alarm.
+      const after = isBudgetExceeded(e) ? ms((yield* QueueConfig).poll) : 0;
+      return yield* rerunFailed(c, now, head, rerunNeverStarted(), after);
+    }
+    yield* Effect.logWarning("running the failed jobs again", e);
+    return save(c, { waiting: { kind: "poll" } }, c.p.now + ms(RERUN_POLL));
+  });
+
+/**
+ * Asks GitHub to run the failed jobs again: `first`, every run judged; otherwise only those still
+ * listed to run again, as GitHub may have taken an ask whose answer was lost.
+ */
+const rerunAsk = (
+  c: Ctx,
+  now: Unit,
+  phase: Extract<Job.Phase, { readonly kind: "Rerunning" }>,
+  head: string,
+  at: number,
+  first: boolean,
+): Effect.Effect<StepResult, LoopError, LoopEnv> =>
+  Effect.gen(function* () {
+    const gh = yield* GitHub;
+    const prs = unitPrs(now);
+    let runs = phase.runs;
+    if (!first) {
+      const listed = yield* rerunCall(gh.checks(c.repo, head));
+      if (Result.isFailure(listed))
+        return yield* rerunRetry(c, Option.some(now), head, at, listed.failure);
+      const still = new Set(listed.success.reruns.values());
+      runs = runs.filter((run) => still.has(run));
+    }
+    const jobs: Array<Checks.FailedJob> = [];
+    for (const run of runs) {
+      // What failed, read before the run's latest attempt is the next one: a report only, so a
+      // failed read leaves it out and the jobs still run again.
+      const failed = yield* bestEffort(
+        gh.failedJobs(c.repo, run, phase.failed),
+        [],
+        "reading failed jobs",
+      );
+      const outcome = yield* rerunCall(gh.rerunFailedJobs(c.repo, head, run));
+      if (Result.isFailure(outcome)) {
+        // The runs already started are recorded: the replay asks only those still listed.
+        if (jobs.length > 0) yield* Flakes.ranAgain(c.p, prs, head, jobs);
+        return yield* rerunRetry(c, Option.some(now), head, at, outcome.failure);
+      }
+      const answer = outcome.success;
+      // Only a first ask knows no rerun of its own is going: a later one's doubt is the wait's.
+      if (answer.kind === "refused" || (answer.kind === "inDoubt" && first)) {
+        return yield* rerunFailed(c, Option.some(now), head, answer.reason);
+      }
+      // Started, or a later ask's doubt, which the wait reads as running: its jobs ran again.
+      jobs.push(...failed);
+    }
+    if (jobs.length > 0) yield* Flakes.ranAgain(c.p, prs, head, jobs);
+    c.run = { ...c.run, rerunAsked: { at, head, answered: true } };
+    return save(c, { waiting: { kind: "poll" } }, c.p.now + ms(RERUN_POLL));
+  });
+
+/** Waits for GitHub to show the runs running again, at most `RERUN_STARTS_WITHIN` from the ask. */
+const rerunWait = (
+  c: Ctx,
+  now: Unit,
+  phase: Extract<Job.Phase, { readonly kind: "Rerunning" }>,
+  head: string,
+  at: number,
+): Effect.Effect<StepResult, LoopError, LoopEnv> =>
+  Effect.gen(function* () {
+    const checks = yield* rerunCall((yield* GitHub).checks(c.repo, head));
+    if (Result.isFailure(checks))
+      return yield* rerunRetry(c, Option.some(now), head, at, checks.failure);
+    if (![...checks.success.reruns.values()].some((run) => phase.runs.includes(run))) {
+      c.run = { ...c.run, publishedAt: c.p.now, rerunAsked: undefined };
+      return yield* step(c, Option.some(now), { kind: "ChecksRerun" });
+    }
+    if (c.p.now - at >= ms(RERUN_STARTS_WITHIN)) {
+      return yield* rerunFailed(c, Option.some(now), head, rerunNeverStarted());
+    }
+    return save(c, { waiting: { kind: "poll" } }, c.p.now + ms(RERUN_POLL));
+  });
+
+/**
+ * GitHub ran no failed job again on `head`: kept in the store, by the failing layer's PR, so it
+ * is not asked again there; and the fix follows.
+ */
+const rerunFailed = (
+  c: Ctx,
+  now: Option.Option<Unit>,
+  head: string,
+  why: string,
+  after = 0,
+): Effect.Effect<StepResult, LoopError, LoopEnv> =>
+  Effect.gen(function* () {
+    // With no read of the unit, as the job holds it: the same PRs, which a read that showed them
+    // changed would have ended the job for.
+    const layers = Option.match(now, {
+      onNone: () => c.run.unit.layers.map((l) => l.number),
+      onSome: unitPrs,
+    });
+    Flakes.refusedRerun(c.p, layers[c.run.failing] ?? c.run.unit.number, head);
+    recordAll(c.p, layers, "rerun-failed", why);
+    c.run = { ...c.run, rerunAsked: undefined };
+    return yield* step(c, now, { kind: "RerunFailed", reason: why }, after);
   });
 
 /**
@@ -3670,11 +3929,9 @@ const afterSandbox = (
     if (phase.kind === "Fixing" || phase.kind === "Rechecking")
       return yield* afterFix(c, phase, event, at);
     if (phase.kind !== "Rebasing") {
+      // A rerun asks GitHub, not the sandbox: no job of the run's answers it.
       return yield* new NotPorted({
-        feature:
-          phase.kind === "Rerunning"
-            ? phaseFeature(phase.kind)
-            : "a sandbox result outside a rebase",
+        feature: "a sandbox result outside a rebase",
         where: "a sandbox result",
       });
     }
@@ -3825,8 +4082,8 @@ const awaitingChecks = (
       const [s, ns] = checks.verdict;
       if (s === "Failed") {
         failing = i;
-        // Flakes off: no rerun was refused, as none was asked for.
-        reruns = checks.reruns;
+        const layer = now.layers[i]?.number ?? now.number;
+        if (!(yield* Flakes.rerunRefused(c.p, layer, head))) reruns = checks.reruns;
         state = "Failed";
         names = [...ns];
         break;
@@ -3879,7 +4136,11 @@ const awaitingChecks = (
     }
     switch (state) {
       case "Passed":
-        // Flakes off: no rerun to report as passed.
+        for (const head of heads) {
+          const passed = yield* Flakes.reportPassed(c.p, prs, head);
+          if (Option.isNone(passed)) continue;
+          recordAll(c.p, passed.value.prs, "rerun-passed", passed.value.each);
+        }
         return yield* step(c, Option.some(now), { kind: "ChecksPassed" });
       case "Failed":
         if (!c.run.agent && reruns.length > 0) {
@@ -4324,13 +4585,6 @@ const step = (
     const t = Job.step(c.job, event);
     switch (t.kind) {
       case "Continue": {
-        const phase = t.job.phase.kind;
-        if (phase === "Rerunning") {
-          return yield* new NotPorted({
-            feature: phaseFeature(phase),
-            where: `run_job, after ${event.kind}`,
-          });
-        }
         c.job = t.job;
         return save(c, { waiting: { kind: after > 0 ? "poll" : "none" } }, c.p.now + after);
       }
@@ -4484,6 +4738,8 @@ const finish = (
         break;
     }
     p.saveLane(trunk, lane);
+    // A PR that leaves takes its flakes with it as its exit commits (`Pending`): a merge's layers
+    // still settling, with no exit yet, keep theirs for the comment each merges with once confirmed.
     p.deleteRun(trunk);
     // The trunk's count of failures outside the job goes with any outcome, as the Rust's. A
     // fork's spend does not: however its job ended, the next start counts on.

@@ -55,12 +55,20 @@ it.effect("multiTrunkCutEndingOnReleaseDoesNotDoubleExitSharedPrOnMain", () => {
       run.gh.state.pr(5).baseRefName = "pr-4";
       failMain = true;
       cutRelease = true;
-      yield* TestClock.adjust(Duration.minutes(1));
-      yield* run.tryTick();
+      // Release takes the stack once main, whose tick failed, lets PR 1 go: a PR is in one lane
+      // at a time. Its ejection is cut after its fork layer's label is off.
+      for (let i = 0; i < 5 && run.evictions === 0; i++) {
+        yield* TestClock.adjust(Duration.minutes(1));
+        yield* run.tryTick();
+      }
       expect(run.evictions).toBe(1);
       yield* TestClock.adjust(Duration.minutes(1));
       yield* run.tryTick();
-      expect((yield* run.exits()).filter(([n]) => n === 1).map(([, o]) => o)).toEqual(["ejected"]);
+      // Main's exit of its stack, then release's ejection: each enqueue ends once.
+      expect((yield* run.exits()).filter(([n]) => n === 1).map(([, o]) => o)).toEqual([
+        "dequeued",
+        "ejected",
+      ]);
     }),
     run.layer,
   );

@@ -354,18 +354,6 @@ export class Prep extends Context.Service<
   );
 }
 
-/** The failed jobs the queue ran again, for the comment a PR merges with: Rust's `ctx.flakes`. */
-export class Flakes extends Context.Service<
-  Flakes,
-  {
-    /** What passing showed of the PR's flaky jobs, for its merge comment. */
-    readonly notes: (number: PrNumber) => Effect.Effect<Option.Option<string>>;
-  }
->()("@mergeloop/queue/Flakes") {
-  /** No job ran again: no notes. */
-  static readonly off = Layer.succeed(Flakes, Flakes.of({ notes: () => Effect.succeedNone }));
-}
-
 /** The developer behind a PR the build lane opened: Rust's `Builders`. */
 export class Builders extends Context.Service<
   Builders,
@@ -388,7 +376,6 @@ export const FeaturesOff = Layer.mergeAll(
   Analytics.off,
   ReviewGate.off,
   Prep.off,
-  Flakes.off,
   Builders.off,
 );
 

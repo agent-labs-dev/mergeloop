@@ -1001,6 +1001,47 @@ export const scenarios: ReadonlyArray<Scenario> = [
         expect(run.gh.state.branches.get("release")).toBe("merge-2");
       }),
   },
+  // A PR is in one lane at a time: a layer taken off a stack on release, and onto main, while
+  // release rebases the stack, waits for release to let it go before main takes it.
+  {
+    name: "aLayerMovedToAnotherTrunkWaitsForItsStacksLane",
+    lanes: true,
+    make: () => {
+      const run = Run.new(
+        new Fake((s) => {
+          s.addBranch("release");
+          s.config = Option.some("version: 1\nbranches: [release]\n");
+          s.addStack(10, [1, 2], [1, 2]);
+          s.pr(1).baseRefName = "release";
+          for (const n of [1, 2])
+            s.pr(n).stack = Option.some({ number: 10, baseRefName: "release" });
+        }),
+      );
+      run.rebase.custom = (job, gh) => {
+        rebaseOnly(run)(job.task);
+        const result = run.rebase.rebase(job, "resolve");
+        if (run.rebase.rebases === 1) {
+          const s = gh.state;
+          s.pr(1).stack = Option.none();
+          s.pr(1).baseRefName = "main";
+          s.stacks.set(10, [2]);
+          s.pr(2).baseRefName = "release";
+        }
+        return { result };
+      };
+      return run;
+    },
+    check: (run) =>
+      Effect.sync(() => {
+        expect([...run.merged()].sort()).toEqual([1, 2]);
+        // Each merged once, and nothing is said of it after: no lane acted on it beside another.
+        for (const n of [1, 2]) {
+          const said = run.commentsOn(n);
+          expect(said.filter((c) => c.startsWith("Merged as "))).toHaveLength(1);
+          expect(said.at(-1)).toMatch(/^Merged as /);
+        }
+      }),
+  },
   // The generated shapes, played whole and cut as every scenario is.
   ...generated()
     .filter((g) => g.differential !== true)
@@ -1090,6 +1131,8 @@ const byPr = (o: Outcome) => {
   const prs = [...new Set(o.events.map(([n]) => n))].sort();
   return {
     ...o,
+    // Each lane merges in its own order; across lanes, an eviction may let either go first.
+    merged: [...o.merged].sort(),
     events: prs.map((n) => o.events.filter(([m]) => m === n)),
     exits: prs.map((n) => o.exits.filter(([m]) => m === n)),
     exitHeads: prs.map((n) => o.exitHeads.filter(([m]) => m === n)),

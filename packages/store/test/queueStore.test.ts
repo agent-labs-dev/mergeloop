@@ -3,7 +3,13 @@ import { describe, expect, it } from "@effect/vitest";
 import { Lane } from "@mergeloop/core";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
-import { FORK_FAILURES, PREP_JOBS, type PrepMarkKind, QueueStore } from "../src/QueueStore.ts";
+import {
+  type FlakeKind,
+  FORK_FAILURES,
+  PREP_JOBS,
+  type PrepMarkKind,
+  QueueStore,
+} from "../src/QueueStore.ts";
 import { RepoStore } from "../src/RepoStore.ts";
 import { exec, Stores, T0 } from "./support.ts";
 
@@ -156,6 +162,33 @@ describe("QueueStore", () => {
       ]).toEqual([true, false]);
       expect(yield* q.prunePrepMarks(T0 + 5)).toBe(1);
       expect(yield* q.prepMarks).toEqual([mark(3, "left", "h0", T0 + 5)]);
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("aFlakeIsOnePerPrHeadAndKindAndAPrLeavingKeepsOnlyItsRefusals", () =>
+    Effect.gen(function* () {
+      const q = yield* QueueStore;
+      const flake = (pr: number, head: string, kind: FlakeKind, at: number, body = "") => ({
+        pr,
+        head,
+        kind,
+        at,
+        body,
+      });
+      yield* q.setFlake(flake(7, "h1", "reran", T0, "[1]"));
+      yield* q.setFlake(flake(7, "h1", "refused", T0));
+      yield* q.setFlake(flake(7, "h0", "passed", T0, "note"));
+      yield* q.setFlake(flake(3, "h1", "reran", T0, "[3]"));
+      // The same PR, head and kind: the later in its place.
+      yield* q.setFlake(flake(7, "h1", "reran", T0 + 1, "[1,2]"));
+      expect(yield* q.flakesOf(7)).toEqual([
+        flake(7, "h0", "passed", T0, "note"),
+        flake(7, "h1", "refused", T0),
+        flake(7, "h1", "reran", T0 + 1, "[1,2]"),
+      ]);
+      yield* q.forgetFlakes(7);
+      yield* q.deleteFlake(3, "h1", "reran");
+      expect(yield* q.flakes).toEqual([flake(7, "h1", "refused", T0)]);
     }).pipe(Effect.provide(Stores)),
   );
 

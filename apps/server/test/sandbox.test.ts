@@ -109,7 +109,9 @@ describe("the slots' reconcile", () => {
       expect(logs).toHaveLength(1);
       expect(logs[0]).toContain("slots-reconcile: done");
       expect(countsOf(report)).toEqual({ released: 2, kept: 1, abandoned: 1 });
-      for (const k of ["released", "kept", "abandoned"]) expect(logs[0]).toContain(k);
+      // The counts as logged: each kind with its own number.
+      const result = /result=(".*?[^\\]"|\S+)/.exec(logs[0] ?? "")?.[1] ?? "";
+      expect(JSON.parse(JSON.parse(result))).toEqual({ released: 2, kept: 1, abandoned: 1 });
       for (const n of [1, 2, 3, 4]) expect(logs[0]).not.toContain(key(n));
     }),
   );

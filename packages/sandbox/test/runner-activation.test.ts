@@ -22,13 +22,24 @@ const containerOf = () => {
     intercepts: 0,
     /** Intercepts still to refuse, as a container's that has not come back yet. */
     refuse: 0,
+    refused: 0,
+    /** Inactivity timeouts set: the last step of a run's start, and of a wake that registered. */
+    timeouts: 0,
+  };
+  /** Waiters on the container, each told at every call it takes. */
+  const waiters = new Set<() => void>();
+  const told = () => {
+    for (const w of [...waiters]) w();
   };
   const intercept = async () => {
     if (s.refuse > 0) {
       s.refuse--;
+      s.refused++;
+      told();
       throw new Error("the container cannot be reached");
     }
     s.intercepts++;
+    told();
   };
   const container = {
     get running() {
@@ -48,12 +59,38 @@ const containerOf = () => {
       s.info = null;
     },
     signal() {},
-    async setInactivityTimeout() {},
+    async setInactivityTimeout() {
+      s.timeouts++;
+      told();
+    },
     interceptOutboundHttp: intercept,
     interceptOutboundHttps: intercept,
     monitor: () => new Promise<void>(() => {}),
   };
-  return { s, container };
+  /**
+   * Once `ready` holds of the container: checked at each call it takes, and at each turn of the
+   * timers between, as the object's fibers run on them. No fixed wait: as long as it takes.
+   */
+  const until = (ready: () => boolean): Effect.Effect<void> =>
+    Effect.suspend(() =>
+      ready()
+        ? Effect.void
+        : Effect.andThen(
+            Effect.callback<void>((resume) => {
+              const timer = setTimeout(() => resume(Effect.void), 1);
+              const w = () => {
+                if (ready()) resume(Effect.void);
+              };
+              waiters.add(w);
+              return Effect.sync(() => {
+                clearTimeout(timer);
+                waiters.delete(w);
+              });
+            }),
+            Effect.suspend(() => until(ready)),
+          ),
+    );
+  return { s, container, until };
 };
 
 /** GitHub as the runner reads its PR; every other request a 404, a revoke a 204. */
@@ -137,11 +174,14 @@ const objectOf = () => {
     );
     return yield* activation;
   }).pipe(Effect.provideService(RuntimeContext, {} as never), Effect.scoped);
-  return { s: c.s, activate };
+  return { s: c.s, until: c.until, activate };
 };
 
-/** Lets the fibers the object started run. */
-const settled = Effect.promise(() => new Promise((r) => setTimeout(r, 30)));
+/** One turn of the timers, for the object's fibers to run. */
+const turn = Effect.callback<void>((resume) => {
+  const timer = setTimeout(() => resume(Effect.void), 0);
+  return Effect.sync(() => clearTimeout(timer));
+});
 
 describe("the runner object, activated as the platform activates it", () => {
   it.live("starts a job's run in its own image, and answers its installation", () =>
@@ -151,7 +191,7 @@ describe("the runner object, activated as the platform activates it", () => {
       expect(yield* object.installation()).toBeUndefined();
       const request = requestOf("fix");
       yield* object.start(request);
-      yield* settled;
+      yield* o.until(() => o.s.timeouts === 1);
       expect(o.s.started).toEqual(["img-jobbox"]);
       expect(yield* object.installation()).toBe(request.installationId);
     }),
@@ -162,12 +202,13 @@ describe("the runner object, activated as the platform activates it", () => {
       const o = objectOf();
       const object = yield* o.activate;
       yield* object.start(requestOf("fix"));
-      yield* settled;
+      yield* o.until(() => o.s.timeouts === 1);
       const atStart = o.s.intercepts;
       expect(atStart).toBeGreaterThan(0);
-      // Evicted, and activated again over the same storage.
+      // Evicted, and activated again over the same storage: its wake registers them, then sets
+      // the container's timeout.
       yield* o.activate;
-      yield* settled;
+      yield* o.until(() => o.s.timeouts === 2);
       expect(o.s.intercepts).toBe(2 * atStart);
       expect(o.s.started).toEqual(["img-jobbox"]);
     }),
@@ -177,17 +218,25 @@ describe("the runner object, activated as the platform activates it", () => {
     Effect.gen(function* () {
       const o = objectOf();
       yield* (yield* o.activate).start(requestOf("fix"));
-      yield* settled;
+      yield* o.until(() => o.s.timeouts === 1);
       const atStart = o.s.intercepts;
-      // Activated anew while the container cannot be reached: its wake answers unknown.
+      // Activated anew while the container cannot be reached: its wake answers unknown, at the
+      // intercept refused, and sets no timeout.
       o.s.refuse = 1;
       const again = yield* o.activate;
-      yield* settled;
+      yield* o.until(() => o.s.refused === 1);
       expect(o.s.intercepts).toBeLessThan(2 * atStart);
+      expect(o.s.timeouts).toBe(1);
       const before = o.s.intercepts;
-      yield* again.alarm();
-      yield* settled;
-      expect(o.s.intercepts).toBeGreaterThanOrEqual(before + atStart);
+      // An alarm that comes while that wake is still ending leaves it be; the platform's alarms
+      // come again, and the first after it ends runs the wake anew.
+      for (let alarms = 0; o.s.intercepts === before; alarms++) {
+        expect(alarms).toBeLessThan(100);
+        yield* again.alarm();
+        yield* turn;
+      }
+      yield* o.until(() => o.s.timeouts === 2);
+      expect(o.s.intercepts).toBe(before + atStart);
     }),
   );
 });

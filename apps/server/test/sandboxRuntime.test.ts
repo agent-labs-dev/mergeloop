@@ -10,13 +10,17 @@ import {
 } from "@alchemy.run/cloudflare/Workers/WorkerRuntime";
 import { describe, expect, it } from "@effect/vitest";
 import { durableStorage } from "@mergeloop/sandbox/testing";
+import { apiKeySecret } from "@mergeloop/vault";
 import { RuntimeContext } from "alchemy/RuntimeContext";
 import { makeDurableObjectInstance } from "alchemy/Workers/DurableObjectBridge";
 import { getWorkerExport } from "alchemy/Workers/Worker";
+import { processEvent } from "alchemy/Workers/WorkerBridge";
 import { workerdBuildOptions } from "alchemy/Workers/Workerd/WorkerBridge";
+import * as Cause from "effect/Cause";
 import type * as Context from "effect/Context";
 import * as ContextOf from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import SandboxLive from "../src/Sandbox.ts";
 import { SECRET_KEY } from "../src/Secrets.ts";
@@ -24,6 +28,19 @@ import { SECRET_KEY } from "../src/Secrets.ts";
 const KEY = "ZmFrZS10ZXN0LWtleS1mYWtlLXRlc3Qta2V5LWZha2U=";
 const TOKEN = "job_fake-token-fake-token-fake-token-fake-token";
 const RUNNER = "fake-runner-key";
+
+/** The Worker as Alchemy builds it: its handlers, and its runtime's context. */
+interface Built {
+  readonly export: Record<
+    string,
+    (
+      input: unknown,
+      env: unknown,
+      ctx: unknown,
+    ) => readonly [Effect.Effect<unknown>, Context.Context<never>]
+  >;
+  readonly runtimeContext: unknown;
+}
 
 /** An object namespace: each call recorded, each answered as `answers` says. */
 const namespace = (label: string, asked: Array<string>, answers: Record<string, unknown>) => {
@@ -42,6 +59,8 @@ const namespace = (label: string, asked: Array<string>, answers: Record<string, 
 
 /** What the bindings were asked, since the last test cleared it. */
 const asked: Array<string> = [];
+/** The database's reads, each statement with its parameters, since the last test cleared them. */
+const reads: Array<{ readonly sql: string; readonly params: ReadonlyArray<unknown> }> = [];
 
 /**
  * The Worker's default export, built over bindings of the test's own. Alchemy keeps one build of an
@@ -50,6 +69,7 @@ const asked: Array<string> = [];
 const built = () =>
   Effect.gen(function* () {
     asked.length = 0;
+    reads.length = 0;
     const env = {
       ALCHEMY_PHASE: "runtime",
       ALCHEMY_STACK_NAME: "MergeLoop",
@@ -71,10 +91,13 @@ const built = () =>
         },
         installation: 12,
       }),
-      // The vault reads no rows: the workspace keeps no credential.
+      // The vault reads no rows: the workspace keeps no credential. What it was asked, kept.
       Database: {
-        prepare: () => ({
-          bind: () => ({ all: async () => ({ results: [] }), raw: async () => [] }),
+        prepare: (sql: string) => ({
+          bind: (...params: Array<unknown>) => {
+            reads.push({ sql, params });
+            return { all: async () => ({ results: [] }), raw: async () => [] };
+          },
           all: async () => ({ results: [] }),
           raw: async () => [],
         }),
@@ -98,25 +121,29 @@ const built = () =>
         } as never,
       );
     const exported = exportOf("default");
-    const worker = (yield* Effect.promise(() => exported.build(() => {}))) as {
-      export: Record<
-        string,
-        (
-          input: unknown,
-          env: unknown,
-          ctx: unknown,
-        ) => [Effect.Effect<unknown>, Context.Context<never>]
-      >;
-      runtimeContext: unknown;
-    };
-    /** One handler's invocation, as workerd's bridge runs it. */
-    const invoke = (handler: string, input: unknown, ctx: object) => {
-      const [effect, services] = worker.export[handler]?.(input, env, ctx) ?? [Effect.void, null];
-      return Effect.provideContext(effect, services as Context.Context<never>).pipe(
-        Effect.provideService(WorkerExecutionContext, fromExecutionContext(ctx as never, env)),
-        Effect.provideService(RuntimeContext, worker.runtimeContext as never),
+    /**
+     * One handler's invocation, as workerd's bridge runs it (`processEvent`): the built Worker's
+     * handler, with the event's execution context; a handler the Worker does not export fails.
+     */
+    const invoke = (handler: string, input: unknown, ctx: object) =>
+      Effect.promise(
+        () =>
+          processEvent(exported.build, {
+            makeEffect: (built: Built) => {
+              const run = built.export[handler];
+              if (run === undefined) throw new Error(`the Worker exports no ${handler} handler`);
+              return run(input, env, ctx);
+            },
+            services: (built: Built) =>
+              Layer.mergeAll(
+                Layer.succeed(WorkerExecutionContext, fromExecutionContext(ctx as never, env)),
+                Layer.succeed(RuntimeContext, built.runtimeContext as never),
+              ),
+            waitUntil: () => {},
+            onExit: (exit: Exit.Exit<unknown, unknown>) =>
+              Exit.isSuccess(exit) ? exit.value : Promise.reject(Cause.squash(exit.cause)),
+          } as never) as Promise<unknown>,
       );
-    };
     /** The runners' object, activated as the platform activates one, over storage in memory. */
     const runnerObject = Effect.promise(async () => {
       const object = makeDurableObjectInstance({
@@ -143,7 +170,7 @@ const built = () =>
       };
       return (await object.instance).instance;
     });
-    return { asked, invoke, runnerObject };
+    return { asked, reads, invoke, runnerObject };
   });
 
 describe("the Sandbox Worker's handlers", () => {
@@ -209,8 +236,14 @@ describe("the Sandbox Worker's handlers", () => {
         passThroughOnException() {},
       })) as Response;
       expect(w.asked).toContain(`runner ${RUNNER} installation`);
-      // The workspace keeps none: the proxy refuses the call, sending nothing.
-      expect(response.status).toBeGreaterThanOrEqual(400);
+      // The vault was asked for that installation's key for the job's provider, and no other.
+      const scopes = reads
+        .flatMap((r) => r.params)
+        .filter((p) => String(p).startsWith("installation:"));
+      expect(new Set(scopes)).toEqual(new Set(["installation:12"]));
+      expect(reads.flatMap((r) => r.params)).toContain(apiKeySecret("anthropic"));
+      // The workspace keeps none: the proxy's own answer, sending nothing.
+      expect(response.status).toBe(401);
     }),
   );
 

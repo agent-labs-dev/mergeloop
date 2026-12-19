@@ -5,7 +5,7 @@
 import type { PrNumber } from "@mergeloop/core";
 import * as Effect from "effect/Effect";
 import type { RepoStore } from "./RepoStore.ts";
-import type { ReviewDone, ReviewStore } from "./ReviewStore.ts";
+import type { ConcludeBy, ConcludeEnd, ReviewDone, ReviewStore } from "./ReviewStore.ts";
 
 /** What the PR's activity says of a review's end: its kind, its message, and its key. */
 export interface EndSaid {
@@ -31,6 +31,26 @@ export const finishReviewSaying =
       Effect.gen(function* () {
         if (!(yield* reviews.finishReview(id, claim, done, now))) return false;
         if (said !== undefined) yield* repo.record(said.pr, said.kind, said.message, now, said.key);
+        return true;
+      }),
+    );
+
+/**
+ * Concludes review `id` (`concludeReview`) and, in the same commit, records `said`, if any, where
+ * it ended it: whether it concluded it. A review dropped as stale says nothing; one the
+ * conclusion did not take writes nothing and says nothing.
+ */
+export const concludeSaying =
+  (
+    reviews: Pick<ReviewStore["Service"], "concludeReview">,
+    repo: Pick<RepoStore["Service"], "transaction" | "record">,
+  ) =>
+  (id: number, by: ConcludeBy, end: ConcludeEnd, now: number, said: EndSaid | undefined) =>
+    repo.transaction(
+      Effect.gen(function* () {
+        if (!(yield* reviews.concludeReview(id, by, end, now))) return false;
+        if (end.kind === "done" && said !== undefined)
+          yield* repo.record(said.pr, said.kind, said.message, now, said.key);
         return true;
       }),
     );

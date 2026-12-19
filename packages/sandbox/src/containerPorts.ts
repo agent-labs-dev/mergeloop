@@ -379,9 +379,11 @@ export const make = (deps: Deps): Port => {
             yield* intercepted(handle, c, job);
             // Destroyed while its intercepts were registered: nothing is started.
             if (yield* gone) return JR.DidNot();
-            // A refusal the platform reports later marks this try alone.
+            // A refusal the platform reports later marks this try alone, then tells the runner. One
+            // cut between the two (an eviction, a failure) is told no one: the mark is seen again,
+            // and the run's boot deadline bounds how long it goes unnoticed, as after an eviction.
             const refused = () =>
-              Effect.ignore(
+              Effect.catchCause(
                 Effect.flatMap(
                   deps.row.update((r) => {
                     const held = r.runs?.[c.container];
@@ -397,6 +399,7 @@ export const make = (deps: Deps): Port => {
                       ? deps.refused({ attempt: c.attempt, run: c.run })
                       : Effect.void,
                 ),
+                () => Effect.void,
               );
             // The platform's start, in flight as the port's own. Ended as started or given up on,
             // its own fiber destroys what it started if its run is destroyed or no longer the

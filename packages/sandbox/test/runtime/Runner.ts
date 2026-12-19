@@ -127,6 +127,8 @@ export interface RunnerShape {
   ) => Effect.Effect<{ status: number; body: string }>;
   /** The attempt of the record the object's ports read, through what they were built over. */
   readonly portsSee: () => Effect.Effect<number | null>;
+  /** The platform's later word that a start of `run` never ran, as the ports are given to tell. */
+  readonly refusedLate: (attempt: number, run: number) => Effect.Effect<void>;
   readonly world: () => Effect.Effect<World>;
   readonly setWorld: (patch: Partial<World>) => Effect.Effect<World>;
   /**
@@ -626,6 +628,8 @@ export default class TestRunner extends Cloudflare.DurableObject<TestRunner>()(
               : [],
           ),
 
+        refusedLate: (attempt, run) =>
+          timed(own === undefined ? Effect.void : own.startRefused(attempt, run)),
         portsSee: () =>
           Effect.map(own?.job ?? Effect.succeed(undefined), (j) => j?.attempt ?? null),
         viaGate: (props, method, url) =>

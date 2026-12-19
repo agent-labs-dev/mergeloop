@@ -125,6 +125,11 @@ interface Box {
   readonly ending?: Result | PrepareReport | PublishReport;
   /** Executions of its start sent and not yet answered: while any is, it may still come up. */
   readonly starts: number;
+  /**
+   * Executions of its start sent in all, answered or not: what paces a start issued again on the
+   * platform's later word that it never ran. `starts` cannot, as it falls back as starts answer.
+   */
+  readonly sent?: number;
   /** The check count when the run, and any start of it in flight, was destroyed, if it was. */
   readonly destroyedAt?: number;
 }
@@ -239,6 +244,11 @@ export type Command =
       readonly _tag: "StartContainer";
       readonly container: Container;
       readonly inactivityTimeoutMs: number;
+      /**
+       * Its run's start was sent this many times before: owed as that start's next paced retry,
+       * never at once. None: a first start.
+       */
+      readonly sent?: number;
     } & OfRun)
   /** Stops the run; issued with check `check`, and wanted only until a later check is. */
   | ({ readonly _tag: "StopContainer"; readonly check: number } & OfRun)
@@ -834,7 +844,7 @@ const transition = (job: Job | undefined, e: Event, now: number): Out => {
   // A send the shell records is counted whatever the time: the send is made. Then the deadline.
   if (e._tag === "StartSent") {
     const b = boxOf(job.phase) as Box & { readonly _tag: BoxTag };
-    const counted = { ...job, phase: { ...b, starts: b.starts + 1 } };
+    const counted = { ...job, phase: { ...b, starts: b.starts + 1, sent: (b.sent ?? 0) + 1 } };
     return overdue(counted, now) ?? out(counted);
   }
   const late = overdue(job, now);
@@ -916,6 +926,7 @@ const transition = (job: Job | undefined, e: Event, now: number): Out => {
           run: p.run,
           container: CONTAINER[p._tag],
           inactivityTimeoutMs: JOB_CEILING_MS,
+          sent: Math.max(1, p.sent ?? 0),
         });
       if (e._tag === "NotStarted")
         return p.fetched || p.ending !== undefined

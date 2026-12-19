@@ -188,12 +188,12 @@ export const make = Effect.gen(function* () {
           tries: Number(r.tries),
         })),
     ),
-    owe: (commands, at) =>
+    owe: (commands, at, tries = 0) =>
       Effect.forEach(
         commands,
         (c) =>
           insert(
-            sql`INSERT INTO runner_owed (command, at, tries) VALUES (${JSON.stringify(c)}, ${at}, 0)`,
+            sql`INSERT INTO runner_owed (command, at, tries) VALUES (${JSON.stringify(c)}, ${at}, ${tries})`,
           ),
         { discard: true },
       ),

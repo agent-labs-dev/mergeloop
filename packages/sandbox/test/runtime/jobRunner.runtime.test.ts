@@ -585,3 +585,16 @@ test(
   }),
   { timeout: 120_000 },
 );
+
+test(
+  "the ports built over the object's own tell its runner of a late refusal: the run's start is owed again",
+  Effect.gen(function* () {
+    const r = yield* runner("refused-late");
+    yield* r.call("start", request());
+    const starts = (owed: Array<string>) => owed.filter((c) => c === "StartContainer").length;
+    expect(starts(yield* r.call<Array<string>>("owed"))).toBe(0);
+    yield* r.call("refusedLate", 1, 1);
+    expect(starts(yield* r.call<Array<string>>("owed"))).toBe(1);
+  }),
+  { timeout: 120_000 },
+);

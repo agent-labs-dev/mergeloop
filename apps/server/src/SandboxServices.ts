@@ -76,8 +76,9 @@ export const workspaceCredential = (id: number, provider: Provider) =>
   });
 
 /**
- * The model credentials over the vault: renewals of a login one at a time within the isolate, as
- * the vault's versioned write keeps two isolates' from overwriting each other.
+ * The model credentials over the vault, as the Sandbox's model proxy reads them: a ChatGPT login is
+ * never renewed here (`Renewals.never`), used while its access token is valid, so no isolate spends
+ * its refresh token. Renewing it takes one writer across every isolate, which is not here yet.
  */
 export const modelCredentials: Layer.Layer<ModelCredentials, never, Vault | HttpClient.HttpClient> =
-  ModelCredentials.layer.pipe(Layer.provide(Layer.mergeAll(ModelProviders.layer, Renewals.memory)));
+  ModelCredentials.layer.pipe(Layer.provide(Layer.mergeAll(ModelProviders.layer, Renewals.never)));

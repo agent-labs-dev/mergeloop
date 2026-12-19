@@ -15,6 +15,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Scope from "effect/Scope";
 import * as CheckPorts from "./checkPorts.ts";
+import * as CB from "./containerBoot.ts";
 import type * as CP from "./containerPorts.ts";
 import * as JR from "./JobRunner.ts";
 import * as Rows from "./JobRunnerRows.ts";
@@ -55,6 +56,8 @@ export interface Own {
   readonly job: Effect.Effect<R.Job | undefined>;
   readonly slotsKey: SP.KeyRow;
   readonly containers: CP.Deps["row"];
+  /** The platform's word, after a start of `run` answered, that its container never ran. */
+  readonly startRefused: (attempt: number, run: number) => Effect.Effect<void>;
 }
 
 /**
@@ -80,11 +83,18 @@ export const activate = (
       set: (at) => inRuntime(state.storage.setAlarm(at)),
       delete: inRuntime(state.storage.deleteAlarm()),
     };
-    let made: { readonly job: Effect.Effect<R.Job | undefined> } | undefined;
+    let made:
+      | {
+          readonly job: Effect.Effect<R.Job | undefined>;
+          readonly startRefused: (attempt: number, run: number) => Effect.Effect<void>;
+        }
+      | undefined;
     const own: Own = {
       job: Effect.suspend(() => made?.job ?? Effect.succeed(undefined)),
       slotsKey: rows.slotsKey,
       containers: rows.containers,
+      startRefused: (attempt, run) =>
+        Effect.suspend(() => made?.startRefused(attempt, run) ?? Effect.void),
     };
     const ports = typeof given === "function" ? yield* given(own) : given;
     const runner = yield* JR.make(rows.storage, alarm, {
@@ -159,7 +169,12 @@ export const implementation = <Rq>(bindings: Effect.Effect<RP.Bindings, never, R
       const bound = yield* bindings;
       const state = yield* Cloudflare.DurableObjectState;
       return Effect.gen(function* () {
-        const runner = yield* activate(state, RP.make(bound, gateOf(state)));
+        const built = RP.make(bound, gateOf(state));
+        const runner = yield* activate(state, built.ports);
+        // Its running run's intercepts registered again, as it activates and at each alarm until
+        // that is known done: never holding up its activation or its other calls.
+        const wakes = CB.waking(built.wake);
+        yield* wakes.activated;
         return {
           start: runner.start,
           cancel: runner.cancel,
@@ -178,7 +193,7 @@ export const implementation = <Rq>(bindings: Effect.Effect<RP.Bindings, never, R
           confirm: runner.confirm,
           reconcile: runner.reconcile,
           destroy: runner.destroy,
-          alarm: () => runner.alarm,
+          alarm: () => Effect.andThen(wakes.alarm, runner.alarm),
         } satisfies JobRunnerShape;
       });
     }),

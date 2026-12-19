@@ -1203,6 +1203,7 @@ const EVENTS: Record<Exclude<R.Event["_tag"], "Start">, Make> = {
   UpdateSent: ev.sent,
   StartSent: (j) => ({ _tag: "StartSent", ...id(j) }),
   ContainerStarted: (j) => ({ _tag: "ContainerStarted", ...id(j) }),
+  StartRefused: (j) => ({ _tag: "StartRefused", ...id(j) }),
   RunsDestroyed: (j) => ({ _tag: "RunsDestroyed", ...id(j) }),
   BranchUpdated: ev.updated,
   BranchUpdateFailed: ev.updateFailed,
@@ -1221,6 +1222,8 @@ const box = (name: string) => ({
   StartSent: `${name}:booting []`,
   ContainerStarted: `${name}:booting []`,
   NotStarted: "Stopping [StopContainer CheckContainer]",
+  // The platform's word, later, that a start never ran: started again.
+  StartRefused: `${name}:booting [StartContainer]`,
   // Its container's word that it has its spec: the JobBox's from the mailbox, a Publisher's own.
   [name === "Running" ? "SpecFetched" : "PublisherFetched"]: `${name}:working []`,
   ContainerStatus: `${name}:booting []`,

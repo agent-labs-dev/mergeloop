@@ -266,6 +266,35 @@ describe("the runner's object, from outside", () => {
     }),
   );
 
+  it.effect(
+    "starts a run again on the platform's later word that it never ran, while it boots; never after",
+    () =>
+      Effect.gen(function* () {
+        const m = memory();
+        const f = fakes();
+        const runner = yield* JR.make(m.storage, m.alarm, f.ports);
+        yield* runner.start(request());
+        yield* runner.settled;
+        const starts = () => f.log.filter((l) => l.startsWith("start jobbox")).length;
+        expect(starts()).toBe(1);
+        // Another attempt's, or another run's: nothing.
+        yield* runner.startRefused(2, 1);
+        yield* runner.startRefused(1, 9);
+        yield* runner.settled;
+        expect(starts()).toBe(1);
+        // The run's own, while it boots: started again.
+        yield* runner.startRefused(1, 1);
+        yield* runner.settled;
+        expect(starts()).toBe(2);
+        expect(yield* runner.status).toMatchObject({ state: "Running:booting" });
+        // Once its spec is fetched, the run is up: a late word changes nothing.
+        yield* runner.spec({ attempt: 1, run: 1 });
+        yield* runner.startRefused(1, 1);
+        yield* runner.settled;
+        expect(starts()).toBe(2);
+      }),
+  );
+
   it.effect("delivers the files' refusal, and publishes nothing", () =>
     Effect.gen(function* () {
       const m = memory();

@@ -401,3 +401,69 @@ describe("the box as the object wakes, beside the port's other work", () => {
       }),
   );
 });
+
+describe("the wake as the object runs it", () => {
+  /** A wake that answers what it is given each time, counting its runs. */
+  const scripted = (answers: Array<Effect.Effect<JR.Answer<boolean>>>) => {
+    const s = { runs: 0 };
+    const wake = Effect.suspend(() => {
+      const next = answers[s.runs] ?? Effect.succeed(JR.Did(false));
+      s.runs += 1;
+      return next;
+    });
+    return { s, wake };
+  };
+  const turn = Effect.sleep(5);
+
+  it.live("never holds up the object's activation, a wake that never ends included", () =>
+    Effect.gen(function* () {
+      const { s, wake } = scripted([Effect.never]);
+      const w = CB.waking(wake);
+      expect((yield* Effect.timeoutOption(w.activated, 50))._tag).toBe("Some");
+      yield* turn;
+      expect(s.runs).toBe(1);
+    }),
+  );
+
+  it.live("is begun again at the alarm after an unknown or a failure; not after it is known", () =>
+    Effect.gen(function* () {
+      const { s, wake } = scripted([
+        Effect.succeed(JR.Unknown),
+        Effect.die("a defect"),
+        Effect.succeed(JR.Did(true)),
+      ]);
+      const w = CB.waking(wake);
+      yield* w.activated;
+      yield* turn;
+      yield* w.alarm;
+      yield* turn;
+      yield* w.alarm;
+      yield* turn;
+      expect(s.runs).toBe(3);
+      yield* w.alarm;
+      yield* turn;
+      expect(s.runs).toBe(3);
+    }),
+  );
+
+  it.live("is begun once at a time: an alarm while one runs begins none", () =>
+    Effect.gen(function* () {
+      const go = yield* Deferred.make<void>();
+      const { s, wake } = scripted([
+        Effect.as(Deferred.await(go), JR.Unknown as JR.Answer<boolean>),
+        Effect.succeed(JR.Did(false)),
+      ]);
+      const w = CB.waking(wake);
+      yield* w.activated;
+      yield* turn;
+      yield* w.alarm;
+      yield* turn;
+      expect(s.runs).toBe(1);
+      yield* Deferred.succeed(go, undefined);
+      yield* turn;
+      yield* w.alarm;
+      yield* turn;
+      expect(s.runs).toBe(2);
+    }),
+  );
+});

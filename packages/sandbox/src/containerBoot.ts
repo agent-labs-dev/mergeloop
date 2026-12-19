@@ -99,3 +99,42 @@ const refreshed = (deps: CP.Deps) =>
     yield* handle.setInactivityTimeout(start.inactivityTimeoutMs);
     return JR.Did(true) as JR.Answer<boolean>;
   });
+
+/**
+ * The wake as the object runs it: begun as the object activates, which it never holds up, and
+ * begun again at each alarm until it answers other than unknown (a failure, a defect included, is
+ * unknown). One at a time: one begun while another runs is not begun. Each is bounded as `woken`
+ * is, and the object answers its other calls meanwhile.
+ */
+export const waking = (wake: Effect.Effect<JR.Answer<boolean>>) => {
+  let owed = true;
+  let running = false;
+  const begun = Effect.suspend(() => {
+    if (!owed || running) return Effect.void;
+    running = true;
+    return Effect.asVoid(
+      Effect.forkDetach(
+        wake.pipe(
+          Effect.map((a) => a._tag === "Unknown"),
+          Effect.catchCause(() => Effect.succeed(true)),
+          Effect.flatMap((again) =>
+            Effect.sync(() => {
+              owed = again;
+            }),
+          ),
+          Effect.ensuring(
+            Effect.sync(() => {
+              running = false;
+            }),
+          ),
+        ),
+      ),
+    );
+  });
+  return {
+    /** As the object activates. */
+    activated: begun,
+    /** At each alarm: again, if the last answered unknown. */
+    alarm: begun,
+  };
+};

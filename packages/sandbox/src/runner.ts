@@ -292,6 +292,11 @@ export type Event =
    * them started it; the run, and any start of it in flight, was destroyed.
    */
   | ({ readonly _tag: "StartSent" | "ContainerStarted" | "RunsDestroyed" } & OfRun)
+  /**
+   * The platform reported, after a start of the run answered, that the container never ran: its
+   * start is issued again while the run boots, bounded by its boot deadline as every start is.
+   */
+  | ({ readonly _tag: "StartRefused" } & OfRun)
   /** The job's files at done, as checked: its output, or why they were refused. */
   | ({ readonly _tag: "Done"; readonly result: Result } & OfRun)
   | ({ readonly _tag: "Prepared"; readonly report: PrepareReport } & OfRun)
@@ -342,6 +347,7 @@ const box = (
     "StartSent",
     "ContainerStarted",
     "NotStarted",
+    "StartRefused",
     fetched,
     "ContainerStatus",
     "Alarm",
@@ -902,6 +908,15 @@ const transition = (job: Job | undefined, e: Event, now: number): Out => {
             p.fetched || p.ending !== undefined ? { ...answered, aliveAt: job.checks } : answered,
         });
       if (e._tag === "Cancel") return finish(job, fail("Cancelled"), now, p);
+      // Taken only while it boots: its spec not fetched, its run not ending.
+      if (e._tag === "StartRefused")
+        return out(job, {
+          _tag: "StartContainer",
+          attempt: job.attempt,
+          run: p.run,
+          container: CONTAINER[p._tag],
+          inactivityTimeoutMs: JOB_CEILING_MS,
+        });
       if (e._tag === "NotStarted")
         return p.fetched || p.ending !== undefined
           ? out({ ...job, phase: answered })

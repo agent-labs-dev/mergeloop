@@ -758,6 +758,9 @@ export const make = <B extends Mailbox.Body = Mailbox.Body>(
         }),
       cancel: (digest: string) => object.event({ _tag: "Cancel", digest }),
       ack: (attempt: number) => object.event({ _tag: "Ack", attempt }),
+      /** The platform's word, after a start of the run answered, that its container never ran. */
+      startRefused: (attempt: number, run: number) =>
+        object.event({ _tag: "StartRefused", attempt, run }),
       /** The record as it is stored. */
       job: object.job,
       /** The job's state, and the digest of the request it holds, for whoever asked for it. */

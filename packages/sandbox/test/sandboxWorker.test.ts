@@ -359,13 +359,13 @@ describe("the runner object's ports, as the Worker builds them", () => {
             }),
         },
         containers: { get: Effect.succeed(undefined), update: () => Effect.die("no") },
+        startRefused: () => Effect.void,
       };
-      const ports = yield* Effect.provideService(
-        RP.make(bindings, () => Effect.die("no gate here"))(own),
-        RuntimeContext,
-        {} as never,
-      );
-      return { ports, asked, sent, acquires, mints, key: () => key };
+      const made = RP.make(bindings, () => Effect.die("no gate here"));
+      // The wake is unknown until the ports it is over are built.
+      const wakeBefore = yield* made.wake;
+      const ports = yield* Effect.provideService(made.ports(own), RuntimeContext, {} as never);
+      return { ports, wake: made.wake, wakeBefore, asked, sent, acquires, mints, key: () => key };
     });
 
   it.effect("are each the one built for it, with no check of done's given", () =>
@@ -407,6 +407,10 @@ describe("the runner object's ports, as the Worker builds them", () => {
       expect(yield* b.ports.slots.acquire(1, 0)).toEqual(JR.Unknown);
       expect((yield* b.ports.credentials.mint("read"))._tag).toBe("DidNot");
       expect([b.acquires, b.mints]).toEqual([[], []]);
+      // The wake is unknown until the ports are built; then it is the wake over them: no record,
+      // the box left alone.
+      expect(b.wakeBefore).toEqual(JR.Unknown);
+      expect(yield* b.wake).toEqual(JR.Did(false));
     }),
   );
 });

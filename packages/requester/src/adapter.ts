@@ -33,10 +33,8 @@ import {
   SandboxNotYet,
 } from "@mergeloop/queue";
 import { Front } from "@mergeloop/sandbox";
-import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
-import * as Exit from "effect/Exit";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { askCounted, mayMergeOf, notYet, UNANSWERED } from "./ask.ts";
@@ -318,12 +316,9 @@ export const make = (deps: Deps) => {
           }),
       };
       const tried = yield* Effect.exit(unheld(job, runs));
-      // This start's own ask settles its own count (`askCounted`): only a start that asked nothing
-      // and is not still being taken leaves an earlier ask's count to take back.
-      const stillTaken =
-        Exit.isFailure(tried) &&
-        Option.exists(Cause.findErrorOption(tried.cause), (e) => e instanceof SandboxNotYet);
-      if (!askedHere && !stillTaken)
+      // This start's own ask settles its own count (`askCounted`), and is the only way it is still
+      // being taken: one that asked nothing leaves an earlier ask's count to take back.
+      if (!askedHere)
         yield* Effect.forEach(
           VARIANTS,
           (v) =>

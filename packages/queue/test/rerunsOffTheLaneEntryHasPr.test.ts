@@ -426,7 +426,7 @@ describe("the step after every pass, on a row no lane holds", () => {
         yield* run.tick();
         expect(yield* rerunRows).toHaveLength(1);
         // Pushed to and read behind: no lane holds it, and its row ends for its new head.
-        run.gh.state.push(pr(1));
+        run.gh.state.push(pr(1), "pr-1-v1");
         run.gh.state.pr(pr(1)).stack = Option.some({ number: pr(20), baseRefName: "main" });
         run.gh.state.stacks.set(pr(20), []);
         yield* TestClock.adjust("10 seconds");
@@ -457,7 +457,7 @@ describe("the step after every pass, GitHub's limit met by the tick", () => {
 
   /** PR 1 pushed to and read behind: no lane holds it, and its row needs no GitHub call. */
   const pushedBehind = (s: State) => {
-    s.push(pr(1));
+    s.push(pr(1), "pr-1-v1");
     s.pr(pr(1)).stack = Option.some({ number: pr(20), baseRefName: "main" });
     s.stacks.set(pr(20), []);
   };

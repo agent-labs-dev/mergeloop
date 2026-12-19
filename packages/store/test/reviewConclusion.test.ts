@@ -692,11 +692,13 @@ describe("the worker's own end, concluded under its claim", () => {
         yield* store.concludeReview(p.id, { kind: "claim", claim: p.claim }, ended(failed), T0 + 2),
       ).toBe(false);
       expect((yield* seen(p.id)).row).toMatchObject({ status: "pending", post_due: 0 });
-      // Ended by its own worker, under the same claim.
+      // Ended by its own worker: asked under the claim the review has now, which its end moved on.
       const e = yield* claimed("e".repeat(40), 8 as PrNumber);
       yield* store.finishReview(e.id, e.claim, done("approved"), T0 + 1);
+      const now = Option.getOrThrow(yield* store.review(e.id)).claim;
+      expect(now).toBe(e.claim + 1);
       expect(
-        yield* store.concludeReview(e.id, { kind: "claim", claim: e.claim }, ended(failed), T0 + 2),
+        yield* store.concludeReview(e.id, { kind: "claim", claim: now }, ended(failed), T0 + 2),
       ).toBe(false);
       expect((yield* seen(e.id, 8 as PrNumber)).row).toMatchObject({
         status: "approved",
@@ -771,10 +773,12 @@ describe("the conclusion's bounds", () => {
   it.effect("drops no review that ended as stale, its claim matching", () =>
     Effect.gen(function* () {
       const store = yield* ReviewStore;
-      // Ended by its own worker: its claim is the one it had.
+      // Ended by its own worker: asked under the claim the review has now, which its end moved on.
       const r = yield* claimed();
       yield* store.finishReview(r.id, r.claim, done("approved"), T0 + 1);
-      expect(yield* store.staleReview(r.id, r.claim, T0 + 2)).toBe(false);
+      const now = Option.getOrThrow(yield* store.review(r.id)).claim;
+      expect(now).toBe(r.claim + 1);
+      expect(yield* store.staleReview(r.id, now, T0 + 2)).toBe(false);
       expect((yield* seen(r.id)).row).toMatchObject({ status: "approved", updated_at: T0 + 1 });
     }).pipe(Effect.provide(Stores)),
   );

@@ -279,7 +279,9 @@ describe("the isolate's bound on request bodies", () => {
       const shell = bodyOf(w.access.model).replace('"hi"', '"PAD"');
       const whole = shell.replace("PAD", "x".repeat(big - text(shell).length + 3));
       const second = Effect.runFork(w.served(call(w.access.token, whole, text(whole).length)));
-      yield* turn(100);
+      // Room for it never comes while the first holds its own: a second of waiting reaches no
+      // provider. With a bound of its own, it would.
+      for (let i = 0; i < 100 && sent.length === 0; i++) yield* turn(10);
       expect(sent).toEqual([]);
       hangUp.abort();
       for (const f of [first, second])

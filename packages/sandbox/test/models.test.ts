@@ -210,6 +210,29 @@ describe("a call through the proxy", () => {
 });
 
 describe("an answer the proxy makes", () => {
+  it.effect("for a request already given up, is handed on with no body", () =>
+    Effect.gen(function* () {
+      const proxy = Models.make({
+        credential: () => Effect.succeed(null),
+        fetch: () => Promise.reject(new Error("no provider here")),
+        waitUntil: Effect.succeed(() => {}),
+      });
+      const gone = new AbortController();
+      gone.abort();
+      const runner = {
+        proxyAccess: () => Effect.succeed(undefined),
+      } as unknown as Models.Runner;
+      const response = yield* proxy(
+        Effect.succeed(runner),
+        { key: "k", nonce: "1/1" } as unknown as Rows.Props,
+        new Request("http://models.mergeloop.internal/anthropic/v1/messages", {
+          signal: gone.signal,
+        }),
+      );
+      expect(response.body).toBe(null);
+    }),
+  );
+
   it("after its request was given up, is let go of; before, handed on whole", async () => {
     const answer = () => {
       const s = { cancelled: false };

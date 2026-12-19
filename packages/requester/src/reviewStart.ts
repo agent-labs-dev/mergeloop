@@ -70,8 +70,12 @@ export class ClaimOver extends Schema.TaggedError<ClaimOver>()("ClaimOver", {
   reason: Schema.String,
 }) {}
 
-/** Why a start fails for now: the runner gave up telling its own attempt's run. */
-export const RUNNER_GAVE_UP = "the job runner gave up telling this attempt's run: it runs again";
+/**
+ * Why a start fails for now: the runner gave up telling its own attempt's run. The worker tries
+ * the review again while it has attempts left, as for any failure for now, and else ends it.
+ */
+export const RUNNER_GAVE_UP =
+  "the job runner gave up telling this attempt's run, so its result never came";
 
 /** The runner's state of a run it gave up telling. */
 const UNDELIVERABLE = "Undeliverable";

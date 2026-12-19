@@ -347,8 +347,11 @@ export const worker = (deps: WorkerDeps) => {
       const claimed = yield* store.claimReview(LEASE_MS, now);
       if (Option.isNone(claimed)) return { kind: "none" } as const;
       const r = claimed.value;
+      // A claim that ended, or an end a delivery handed on meanwhile, drops nothing: said as lost.
       const stale = () =>
-        Effect.as(store.staleReview(r.id, r.claim, now), { kind: "stale", review: r } as const);
+        Effect.map(store.staleReview(r.id, r.claim, now), (wrote) =>
+          wrote ? ({ kind: "stale", review: r } as const) : ({ kind: "lost", review: r } as const),
+        );
       const pulled = yield* outside(r, now, deps.pull(r.number));
       if (!pulled.ok) return pulled.t;
       const pull = pulled.a;

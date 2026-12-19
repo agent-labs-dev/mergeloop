@@ -5,14 +5,13 @@
 //
 // What it comes to, as the Rust's run of a review reads a job's end: a head that moved drops the
 // review for its newer head (stale); a failure outside the PR, or a provider that would not run
-// the agent, runs it again later while it has attempts left (`retries`); anything else (its
-// findings, a limit it reached, a failure past its attempts) is the conclusion's to judge, post
-// and say, handed on with the delivery kept on the attempt's row. One transaction concludes the
+// the agent, runs it again later while it has attempts left; anything else (its findings, a
+// limit it reached, a failure past its attempts) is the conclusion's to judge, post and say, handed on with the delivery kept on the attempt's row. One transaction concludes the
 // attempt and does that to the review, before the requester acks the delivery.
 import type { DeliveryEnd, DeliveryTaken, ReviewStore } from "@mergeloop/store";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
-import { ATTEMPTS, NO_KEY, RETRY_AFTER_MS } from "./Worker.ts";
+import { ATTEMPTS, RETRY_AFTER_MS } from "./Worker.ts";
 
 /** What a delivered review attempt came to, as the review's requester reads it. */
 export type DeliveredEnd =
@@ -27,12 +26,11 @@ export const endOf = (d: DeliveredEnd): DeliveryEnd => {
   switch (d.kind) {
     case "outdated":
       return { kind: "stale" };
+    // Every failure of a run is retried by its text alone: a missing key is caught before a run
+    // starts, as the Rust's was, and no failure a run delivers is told apart by what it says.
     case "unavailable":
     case "failed":
-      // A missing key is the workspace's to fix: running again gives the same answer.
-      return d.why.startsWith(NO_KEY)
-        ? { kind: "conclude" }
-        : { kind: "retry", error: d.why, after: RETRY_AFTER_MS, below: ATTEMPTS };
+      return { kind: "retry", error: d.why, after: RETRY_AFTER_MS, below: ATTEMPTS };
     case "reviewed":
     case "ranOut":
       return { kind: "conclude" };

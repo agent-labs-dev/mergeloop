@@ -1082,13 +1082,33 @@ describe("a runner's notice, read over the port", () => {
         expect(yield* rows(moved.id)).toEqual([row]);
         // Its findings: the end handed to the conclusion, the review left running for it.
         const found = yield* sent(2, output());
-        const withFindings = { ...found.told, review: { summary: "s", findings: [] } };
+        // Its spend and events kept with it, as the runner told them.
+        const metered = { calls: 3, cost: "0.42" };
+        const events = [{ kind: "reviewed", message: "two findings" }];
+        const withFindings = {
+          ...found.told,
+          review: { summary: "s", findings: [] },
+          ran: { outcome: { type: "done" as const }, events },
+          metered: metered as never,
+        };
         const f = over({ _tag: "Delivered", delivered: withFindings }, true, "", reviews);
         expect(yield* f.notice(found.notice)).toBe("acked");
         expect(Option.getOrThrow(yield* store.review(found.id)).status).toBe("running");
-        expect(Option.getOrThrow(yield* store.deliveryDue(found.id)).delivery).toContain(
-          '"kind":"reviewed"',
-        );
+        const kept = JSON.parse(Option.getOrThrow(yield* store.deliveryDue(found.id)).delivery);
+        expect(kept).toMatchObject({ ended: { kind: "reviewed" }, metered, events });
+        // An answer's delivery is not taken yet: its take fails, nothing acked, nothing written.
+        const asked = yield* sent(4, output());
+        const answerId = `a/4/${asked.id}/q1/1`;
+        const answer = {
+          ...asked.told,
+          who: { ...asked.told.who, requesterId: answerId },
+          request: { ...asked.told.request, task: "answer", requesterId: answerId } as never,
+        };
+        const a = over({ _tag: "Delivered", delivered: answer }, true, "", reviews);
+        const notice = Sender.encode({ who: answer.who, attempt: 1 });
+        expect(Exit.isFailure(yield* Effect.exit(a.notice(notice)))).toBe(true);
+        expect(a.asked).toEqual(["result 1"]);
+        expect((yield* rows(asked.id)).map((r) => r.concluded_at)).toEqual([null]);
         // No such attempt recorded: acked and dropped in one log line, nothing written.
         const none = yield* sent(3, failure("HeadMoved"), false);
         const logs: Array<string> = [];

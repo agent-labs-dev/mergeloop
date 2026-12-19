@@ -383,8 +383,8 @@ export class ReviewStore extends Context.Service<
       now: number,
     ) => Effect.Effect<Option.Option<ReviewRecord>, StoreError>;
     /**
-     * Ends a running review with what the agent found. False if it is no longer running, or the
-     * worker no longer holds `claim`.
+     * Ends a running review with what the agent found. False if it is no longer running, the
+     * worker no longer holds `claim`, or a delivery handed its end to the conclusion.
      */
     readonly finishReview: (
       id: number,
@@ -394,7 +394,8 @@ export class ReviewStore extends Context.Service<
     ) => Effect.Effect<boolean, StoreError>;
     /**
      * Puts a running review back to wait `after` milliseconds, once more, for an error outside the
-     * PR, an attempt spent. False if it is no longer running, or the worker no longer holds `claim`.
+     * PR, an attempt spent. False if it is no longer running, the worker no longer holds `claim`,
+     * or a delivery handed its end to the conclusion.
      */
     readonly retryReview: (
       id: number,
@@ -413,12 +414,15 @@ export class ReviewStore extends Context.Service<
       after: number,
       now: number,
     ) => Effect.Effect<boolean, StoreError>;
-    /** The PR moved on before the review finished. */
+    /**
+     * The PR moved on before the review finished. False if the worker no longer holds `claim`, or
+     * a delivery handed its end to the conclusion.
+     */
     readonly staleReview: (
       id: number,
       claim: number,
       now: number,
-    ) => Effect.Effect<void, StoreError>;
+    ) => Effect.Effect<boolean, StoreError>;
     /** Lets go of every review and question a worker took, and ends those claims: how many. */
     readonly releaseReviews: (now: number) => Effect.Effect<number, StoreError>;
     /**
@@ -860,7 +864,7 @@ export class ReviewStore extends Context.Service<
                       refused = ${bit(done.refused)}, ran_out = ${ranOut},
                       claimed_at = NULL, retry_at = NULL, updated_at = ${now},
                       asked_at = CASE WHEN ${done.status} IN ('asks', 'failed') THEN ${now} END
-                    WHERE id = ${id} AND status = 'running' AND claim = ${claim}
+                    WHERE id = ${id} AND status = 'running' AND claim = ${claim} AND ${noEndDue}
                     RETURNING id`,
                 );
                 if (finished) yield* writeFindings(id, done.findings);
@@ -880,7 +884,7 @@ export class ReviewStore extends Context.Service<
                   sql<{ id: number }>`UPDATE reviews SET status = 'pending', error = ${error},
                       attempts = attempts + 1, claimed_at = NULL, retry_at = ${now + after},
                       updated_at = ${now}
-                    WHERE id = ${id} AND status = 'running' AND claim = ${claim}
+                    WHERE id = ${id} AND status = 'running' AND claim = ${claim} AND ${noEndDue}
                     RETURNING id`,
                   one,
                 ),
@@ -894,7 +898,7 @@ export class ReviewStore extends Context.Service<
             const rows = yield* sql<{ id: number }>`UPDATE reviews
               SET status = 'pending', claimed_at = NULL, retry_at = ${now + after},
                   updated_at = ${now}
-              WHERE id = ${id} AND status = 'running' AND claim = ${claim}
+              WHERE id = ${id} AND status = 'running' AND claim = ${claim} AND ${noEndDue}
               RETURNING id`;
             return one(rows);
           }).pipe(wrap("let a review wait")),
@@ -903,8 +907,11 @@ export class ReviewStore extends Context.Service<
           Effect.gen(function* () {
             yield* naturals({ id, now });
             yield* integers({ claim });
-            yield* sql`UPDATE reviews SET status = 'stale', claimed_at = NULL, updated_at = ${now}
-              WHERE id = ${id} AND claim = ${claim}`;
+            const rows = yield* sql`UPDATE reviews
+              SET status = 'stale', claimed_at = NULL, updated_at = ${now}
+              WHERE id = ${id} AND claim = ${claim} AND ${noEndDue}
+              RETURNING id`;
+            return one(rows);
           }).pipe(wrap("stale a review")),
 
         releaseReviews: (now) =>
@@ -1022,15 +1029,15 @@ export class ReviewStore extends Context.Service<
         attemptDelivered: (at, head, delivery, end, now) =>
           Effect.gen(function* () {
             yield* attemptArgs(at, { now, ...(end.kind === "retry" ? { after: end.after } : {}) });
+            if (end.kind === "retry") yield* integers({ below: end.below }, 1);
             return yield* sql.withTransaction(
               Effect.gen(function* () {
-                yield* fits("review_attempts", { delivery }, { where: attemptWhere(at) });
-                if (end.kind === "retry")
-                  yield* fits("reviews", { error: end.error }, review(at.review));
                 const [row] = yield* sql<{ concluded_at: number | null }>`SELECT concluded_at
                   FROM review_attempts WHERE ${attemptWhere(at)}`;
                 if (row === undefined) return "not awaited" as const;
                 if (row.concluded_at !== null) return "replayed" as const;
+                // Bounded only where it is written: an answer that writes nothing is never refused.
+                yield* fits("review_attempts", { delivery }, { where: attemptWhere(at) });
                 // Its review still waits on a run of this head, no other delivery's end due.
                 const [open] = yield* sql<{ attempts: number }>`SELECT attempts FROM reviews
                   WHERE id = ${at.review} AND status IN ('pending', 'running')
@@ -1046,11 +1053,13 @@ export class ReviewStore extends Context.Service<
                 if (taken === "stale")
                   yield* sql`UPDATE reviews SET status = 'stale', claimed_at = NULL,
                     updated_at = ${now} WHERE id = ${at.review}`;
-                if (taken === "retried" && end.kind === "retry")
+                if (taken === "retried" && end.kind === "retry") {
+                  yield* fits("reviews", { error: end.error }, review(at.review));
                   yield* sql`UPDATE reviews SET status = 'pending', error = ${end.error},
                       attempts = attempts + 1, claimed_at = NULL,
                       retry_at = ${now + end.after}, updated_at = ${now}
                     WHERE id = ${at.review}`;
+                }
                 yield* sql`UPDATE review_attempts
                   SET concluded_at = max(${now}, awaited_at), delivery = ${delivery},
                       conclusion_due = ${bit(taken === "due")}

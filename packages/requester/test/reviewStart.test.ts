@@ -6,6 +6,7 @@
 // after the count, the record, the send and the runner's acceptance, replayed: one run, one count.
 import { describe, expect, it } from "@effect/vitest";
 import { Review } from "@mergeloop/core";
+import { Job } from "@mergeloop/sandbox";
 import { PR } from "@mergeloop/sandbox/testing";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -173,6 +174,19 @@ const world = (kind: keyof typeof KINDS) => {
     of,
     seed,
   };
+};
+
+/** The runner holding `named`'s run as it holds `like`, given up telling it. */
+const givenUp = async (runner: FakeRunner, like: ReturnType<typeof onlyRun>, named: Named) => {
+  const key = await Effect.runPromise(
+    Job.keyOf({
+      requesterTag: REVIEW_TAG,
+      installationId: HERE.installationId,
+      repoId: HERE.repoId,
+      requesterId: reviewIdOf(named),
+    }),
+  );
+  runner.held.set(key, { ...like, key, state: "Undeliverable" });
 };
 
 /** The one run the fake runner holds. */
@@ -346,6 +360,31 @@ for (const kind of ["review", "answer"] as const)
         2,
       ]);
       expect([w.isAwaited(), w.isAwaited(w.of(2).named)]).toEqual([false, true]);
+    });
+
+    it("concludes every earlier run the runner gave up telling, and settles one never reached beside them", async () => {
+      // Attempts 1 and 2 given up: both concluded, neither taken back, attempt 3 sent.
+      const w = world(kind);
+      expect(Exit.isSuccess(await w.start())).toBe(true);
+      const first = onlyRun(w.runner);
+      first.state = "Undeliverable";
+      w.seed(2);
+      await givenUp(w.runner, first, w.of(2).named);
+      expect(Exit.isSuccess(await w.start({ attempt: 3 }))).toBe(true);
+      expect([w.concluded, w.back, w.runner.began]).toEqual([
+        [w.rid, reviewIdOf(w.of(2).named)],
+        [],
+        2,
+      ]);
+      // Attempt 1 given up, attempt 2 never reached: 1 concluded, 2 taken back, 3 sent.
+      const m = world(kind);
+      expect(Exit.isSuccess(await m.start())).toBe(true);
+      onlyRun(m.runner).state = "Undeliverable";
+      m.seed(2);
+      expect(Exit.isSuccess(await m.start({ attempt: 3 }))).toBe(true);
+      expect([m.concluded, m.back, m.isAwaited(m.of(2).named), m.isAwaited(m.of(3).named)]).toEqual(
+        [[m.rid], [`${m.of(2).key} not held`], false, true],
+      );
     });
 
     it("whose own run the runner gave up telling: concluded, and fails for now to run anew", async () => {

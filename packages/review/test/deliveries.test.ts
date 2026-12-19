@@ -27,8 +27,9 @@ describe("what a review's delivery comes to", () => {
       [{ kind: "outdated" }, { kind: "stale" }],
       [{ kind: "failed", why: "502" }, retry("502")],
       [{ kind: "unavailable", why: "overloaded" }, retry("overloaded")],
-      [{ kind: "failed", why: `${NO_KEY} in the workspace's settings` }, { kind: "conclude" }],
-      [{ kind: "unavailable", why: `${NO_KEY} for it` }, { kind: "conclude" }],
+      // A run's failure is retried whatever it says: a missing key is caught before a run.
+      [{ kind: "failed", why: `${NO_KEY} in it` }, retry(`${NO_KEY} in it`)],
+      [{ kind: "unavailable", why: `${NO_KEY} for it` }, retry(`${NO_KEY} for it`)],
       [{ kind: "reviewed" }, { kind: "conclude" }],
       [{ kind: "ranOut", why: "time" }, { kind: "conclude" }],
     ];

@@ -86,9 +86,9 @@ const DONE = { outcome: { type: "done" as const }, events: [] };
 const OUTPUT = { summary: "Nothing holds it.", findings: [] };
 
 /**
- * The review worker's store, faked as the port's contract has it: each call one step, which keeps
- * the delivery's spend and events once per attempt, then concludes the attempt if it is still
- * awaited.
+ * The review worker's store, faked as the port's contract has it: each call one step, which
+ * writes nothing for an attempt not awaited, and otherwise concludes it, keeping the delivery's
+ * spend and events once per attempt.
  */
 const fakeStore = () => {
   const open = new Set<string>();

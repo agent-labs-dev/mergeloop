@@ -401,7 +401,8 @@ const ATTEMPT_DELIVERY_DDL = [
   `ALTER TABLE review_attempts ADD COLUMN conclusion_due INTEGER NOT NULL DEFAULT 0
     CHECK (conclusion_due IN (0, 1)
       AND (conclusion_due = 0 OR (kind = 'review' AND delivery IS NOT NULL)))`,
-  "CREATE INDEX review_attempts_due ON review_attempts (review) WHERE conclusion_due = 1",
+  // One end due per review, kept by SQLite itself.
+  "CREATE UNIQUE INDEX review_attempts_due ON review_attempts (review) WHERE conclusion_due = 1",
 ];
 
 /** By `<id>_<name>`, as `Migrator.fromRecord` reads them: no files, so a Durable Object can run them. */

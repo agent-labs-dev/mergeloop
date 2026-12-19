@@ -516,8 +516,9 @@ export class ReviewStore extends Context.Service<
       now: number,
     ) => Effect.Effect<DeliveryTaken, StoreError>;
     /**
-     * The reviews ended whose post to GitHub is still owed, by id. A post owed is of one end: a
-     * door that takes a review out of its end (an author's retry, a stale, a revive) settles it.
+     * The reviews ended whose post to GitHub is still owed, by id. A post owed is of one end, and
+     * only a review that ended owes one (SQLite keeps it): the one door that takes a review out
+     * of its end, an author's retry, settles it in the same write.
      */
     readonly postsDue: Effect.Effect<ReadonlyArray<number>, StoreError>;
     /** The ends a delivery handed to the conclusion, oldest first: what the conclusion drains. */
@@ -917,7 +918,7 @@ export class ReviewStore extends Context.Service<
                     (number, head_sha, diff_id, since_head, created_at, updated_at)
                   VALUES (${pr}, ${head}, ${nullable(diffId)}, ${nullable(since)}, ${now}, ${now})
                   ON CONFLICT (number, head_sha) DO UPDATE
-                  SET status = 'pending', claimed_at = NULL, updated_at = ${now}, post_due = 0,
+                  SET status = 'pending', claimed_at = NULL, updated_at = ${now},
                       diff_id = COALESCE(excluded.diff_id, reviews.diff_id)
                   WHERE reviews.status = 'stale'`;
                 const found = yield* select(sql`number = ${pr} AND head_sha = ${head}`, "id").pipe(
@@ -979,8 +980,7 @@ export class ReviewStore extends Context.Service<
             );
           }).pipe(wrap("finish a review")),
 
-        postsDue: sql<{ id: number }>`SELECT id FROM reviews
-          WHERE post_due = 1 AND status IN ('approved', 'changes', 'asks', 'failed') ORDER BY id`.pipe(
+        postsDue: sql<{ id: number }>`SELECT id FROM reviews WHERE post_due = 1 ORDER BY id`.pipe(
           Effect.map((rows) => rows.map((row) => row.id)),
           wrap("list the posts owed"),
         ),
@@ -1018,7 +1018,7 @@ export class ReviewStore extends Context.Service<
                   end.kind === "stale"
                     ? one(
                         yield* sql`UPDATE reviews
-                          SET status = 'stale', claimed_at = NULL, updated_at = ${now}, post_due = 0
+                          SET status = 'stale', claimed_at = NULL, updated_at = ${now}
                           WHERE id = ${id} AND ${holds} RETURNING id`,
                       )
                     : yield* endRow(id, holds, end.done, now, true);
@@ -1070,7 +1070,7 @@ export class ReviewStore extends Context.Service<
             yield* naturals({ id, now });
             yield* integers({ claim });
             const rows = yield* sql`UPDATE reviews
-              SET status = 'stale', claimed_at = NULL, updated_at = ${now}, post_due = 0
+              SET status = 'stale', claimed_at = NULL, updated_at = ${now}
               WHERE id = ${id} AND claim = ${claim} AND status IN ('pending', 'running')
                 AND ${noEndDue}
               RETURNING id`;
@@ -1215,7 +1215,7 @@ export class ReviewStore extends Context.Service<
                         : "due";
                 if (taken === "stale")
                   yield* sql`UPDATE reviews SET status = 'stale', claimed_at = NULL,
-                    updated_at = ${now}, post_due = 0 WHERE id = ${at.review}`;
+                    updated_at = ${now} WHERE id = ${at.review}`;
                 if (taken === "retried" && end.kind === "retry") {
                   yield* fits("reviews", { error: end.error }, review(at.review));
                   yield* sql`UPDATE reviews SET status = 'pending', error = ${end.error},

@@ -146,6 +146,15 @@ describe("the ends a delivery handed to the conclusion", () => {
     }).pipe(Effect.provide(Stores)),
   );
 
+  it.effect("are listed by review where delivered at the same time", () =>
+    Effect.gen(function* () {
+      const store = yield* ReviewStore;
+      const a = yield* due(HEAD, 53 as PrNumber, T0 + 4);
+      const b = yield* due("b".repeat(40), 54 as PrNumber, T0 + 4);
+      expect((yield* store.endsDue).map((e) => e.review)).toEqual([a.id, b.id]);
+    }).pipe(Effect.provide(Stores)),
+  );
+
   it.effect(
     "hold a later review of the same PR from its claim until concluded; another PR's runs",
     () =>
@@ -555,6 +564,29 @@ describe("a post owed", () => {
 });
 
 describe("the conclusion's bounds", () => {
+  it.effect("drops no review that ended as stale, its claim matching", () =>
+    Effect.gen(function* () {
+      const store = yield* ReviewStore;
+      // Ended by its own worker: its claim is the one it had.
+      const r = yield* claimed();
+      yield* store.finishReview(r.id, r.claim, done("approved"), T0 + 1);
+      expect(yield* store.staleReview(r.id, r.claim, T0 + 2)).toBe(false);
+      expect((yield* seen(r.id)).row).toMatchObject({ status: "approved", updated_at: T0 + 1 });
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("ends no review with a status that is no end, by the worker either", () =>
+    Effect.gen(function* () {
+      const store = yield* ReviewStore;
+      const r = yield* claimed();
+      for (const status of ["pending", "running", "stale"] as const)
+        expect(
+          (yield* Effect.exit(store.finishReview(r.id, r.claim, done(status), T0 + 1)))._tag,
+        ).toBe("Failure");
+      expect((yield* seen(r.id)).row).toMatchObject({ status: "running", claim: 1 });
+    }).pipe(Effect.provide(Stores)),
+  );
+
   it.effect("refuses an end that is no end, a review id, a time or a claim that is none", () =>
     Effect.gen(function* () {
       const store = yield* ReviewStore;

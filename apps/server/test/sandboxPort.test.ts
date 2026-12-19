@@ -334,6 +334,10 @@ describe("a queue job by what its request names", () => {
         Option.some(["R/main/2/1/0", true]),
       );
       expect(Option.isNone(yield* jobNamed(store)(named(3, 1, 0)))).toBe(true);
+      // Its deadline is its row's, which the adapter judges a late delivery by.
+      expect(Option.map(yield* jobNamed(store)(named(2, 1, 0)), (j) => j.deadline)).toEqual(
+        Option.some(113),
+      );
     }).pipe(Effect.provide(stores)),
   );
 

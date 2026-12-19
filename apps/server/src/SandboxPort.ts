@@ -181,6 +181,7 @@ export const jobNamed =
           spec: row.spec as SandboxJob,
           open: Option.isNone(row.result),
           startedAt: row.startedAt,
+          deadline: row.deadline,
         };
       }
       return Option.fromNullishOr(found);

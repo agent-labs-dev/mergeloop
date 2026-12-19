@@ -78,8 +78,11 @@ describe("review 5 G4: hang-up while reading slow non-2xx error body", () => {
           pull(c) {
             return new Promise<void>((resolve) => {
               unblock = () => {
-                c.enqueue(text("{}"));
-                c.close();
+                // Its stream may have been cancelled by then, as a call's abort cancels it.
+                try {
+                  c.enqueue(text("{}"));
+                  c.close();
+                } catch {}
                 resolve();
               };
             });

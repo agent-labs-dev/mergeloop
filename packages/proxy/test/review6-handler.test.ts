@@ -158,8 +158,11 @@ describe("review 6 H9: hang-up during slow non-2xx records no outcome after hand
             pull(c) {
               return new Promise<void>((resolve) => {
                 unblock = () => {
-                  c.enqueue(text("{}"));
-                  c.close();
+                  // Its stream may have been cancelled by then, as a call's abort cancels it.
+                  try {
+                    c.enqueue(text("{}"));
+                    c.close();
+                  } catch {}
                   resolve();
                 };
               });

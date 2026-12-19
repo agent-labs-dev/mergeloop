@@ -2116,8 +2116,10 @@ export const tickStep = (
       // A trunk that runs a job syncs its other entries, from the read that wrote their labels,
       // as the Rust's `sync_lane` does: the run's own entries are its run's.
       const running = Option.isSome(yield* q.run(trunk));
+      // The entries its sync set aside: let go of past its share, or their labels refused.
+      const aside: Array<PrNumber> = [];
       const ran = yield* Effect.result(
-        running ? syncRunning(repo, read, trunk, p) : tickLane(repo, read, trunk, p),
+        running ? syncRunning(repo, read, trunk, p, aside) : tickLane(repo, read, trunk, p, aside),
       );
       if (Result.isSuccess(ran)) {
         const limited = yield* p.commit(Option.none());
@@ -2145,7 +2147,13 @@ export const tickStep = (
               trunk,
               synced,
               units: us,
-              entries: new Map(lane.entries.map((e) => [e.number, new Set(Lane.prs(e))])),
+              // Less the entries the sync set aside: let go of past its share, or its labels
+              // refused. On their way out of the lane this tick, they hold no rerun's PR.
+              entries: new Map(
+                lane.entries
+                  .filter((e) => !aside.includes(e.number))
+                  .map((e) => [e.number, new Set(Lane.prs(e))]),
+              ),
               gettingReady: new Set(
                 lane.entries
                   .filter((e) => e.state.kind === "held" && Hold.ofPrep(e.state.hold))
@@ -2263,11 +2271,12 @@ const syncRunning = (
   read: RepoRead,
   trunk: string,
   p: Pending,
+  asideOut: Array<PrNumber>,
 ): Effect.Effect<readonly [boolean, boolean], LoopError, LoopEnv> =>
   Effect.gen(function* () {
     if (Option.isSome(read.planUnread)) return yield* read.planUnread.value;
     const lane = laneFor(read, trunk);
-    const [, more] = yield* syncLane(
+    const [, more, aside] = yield* syncLane(
       repo,
       read,
       trunk,
@@ -2277,6 +2286,7 @@ const syncRunning = (
       p,
       true,
     );
+    asideOut.push(...aside);
     return [more, true] as const;
   });
 
@@ -2289,6 +2299,7 @@ const tickLane = (
   read: RepoRead,
   trunk: string,
   p: Pending,
+  asideOut: Array<PrNumber>,
 ): Effect.Effect<readonly [boolean, boolean], LoopError, LoopEnv> =>
   Effect.gen(function* () {
     // A plan that could not be read holds nothing and merges nothing: the trunk tries again.
@@ -2314,6 +2325,7 @@ const tickLane = (
     }
     const [synced, more, aside] = yield* syncLane(repo, read, trunk, lane, us, kept, p, true);
     lane = synced;
+    asideOut.push(...aside);
     // Its entry is still the lane's active one, of a read the refusal was newer than: no job is
     // chosen from it. The next tick, at once, reads the PR again.
     if (kept.length > 0) return [true, true] as const;

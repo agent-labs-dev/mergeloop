@@ -112,6 +112,7 @@ const REASONS: ReadonlyArray<V1.HoldReasonView> = [
   "review_failed",
   "review_changes",
   "unresolved_threads",
+  "other_queue",
 ];
 
 /** The first `{name}` left in `text`, a placeholder no one filled. */

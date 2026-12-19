@@ -43,10 +43,12 @@ const THE_SCRIPTS_ANSWER_AT_ONCE =
 const THE_SCRIPTS_RESULT = "through the adapter, a job's result is the runner's, not the script's";
 
 /**
- * The script's own sandbox refusing a stop: through the adapter, a stop is taken when the runner's
- * cancel arrives, which the adapter's own tests hold.
+ * The script's own sandbox refusing a stop, then taking it: through the adapter, a stop is taken
+ * only once the runner says the job stopped, and a job the script lost never says so. The
+ * adapter's own tests hold when a stop is taken.
  */
-const THE_SCRIPTS_STOP = "through the adapter, a stop is taken when the runner's cancel arrives";
+const THE_SCRIPTS_STOP =
+  "through the adapter, a stop is taken only once the runner says the job stopped, which a lost job never does";
 
 const DIFFER = new Map([
   ["a job not yet taken waits while the gate holds, and is not asked again", THE_SCRIPTS_NOT_YET],
@@ -91,15 +93,14 @@ const DIFFER = new Map([
     THE_SCRIPTS_ANSWER_AT_ONCE,
   ],
   [
-    "is asked again to stop until the sandbox takes it, and its PR gets no job meanwhile",
-    THE_SCRIPTS_STOP,
-  ],
-  ["whose stop is never taken lets go of its PR at the job's deadline", THE_SCRIPTS_STOP],
-  [
     "is to the millisecond: a job lost is not taken for lost a millisecond before",
     THE_RUNNERS_DEADLINE,
   ],
   ["passed before the sandbox took the job says it could not start", THE_SCRIPTS_NOT_YET],
+  [
+    "is asked again to stop until the sandbox takes it, and its PR gets no job meanwhile",
+    THE_SCRIPTS_STOP,
+  ],
 ]);
 
 beforeEach((ctx) => {

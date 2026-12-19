@@ -3,7 +3,7 @@
 // job's deadline at the latest. And the deadlines a job beside the lane ends at, to the millisecond.
 import { describe, expect, it } from "@effect/vitest";
 import type { PrNumber } from "@mergeloop/core";
-import { GettingReady, QueueConfig } from "@mergeloop/queue";
+import { GettingReady, Loop, QueueConfig, Sandbox } from "@mergeloop/queue";
 import { QueueStore } from "@mergeloop/store";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -42,6 +42,9 @@ describe("a job beside the lane whose PR left", () => {
           yield* run.tick();
           expect(run.rebase.cancelled, "asked again, and taken").toEqual([job, job]);
           expect(yield* stopping).toEqual([]);
+          // Its PR let go: the tick goes on at once.
+          const tick = (yield* (yield* QueueStore).wakeups).find((w) => w.key === Loop.TICK);
+          expect(tick?.at).toBe(yield* Effect.clockWith((c) => c.currentTimeMillis));
           expect(run.rebase.started, "no job while it may still run").toHaveLength(1);
         }),
         run.layer,
@@ -59,8 +62,9 @@ describe("a job beside the lane whose PR left", () => {
         run.gh.state.pr(1 as PrNumber).labels = [];
         yield* run.tick();
         expect(yield* stopping).toHaveLength(1);
-        const timeout = (yield* QueueConfig).jobTimeout;
-        yield* TestClock.adjust(Duration.sum(timeout, Duration.minutes(1)));
+        // Past its deadline: the queue's time-out, or the sandbox's own wait where that is longer.
+        const timeout = Duration.toMillis((yield* QueueConfig).jobTimeout);
+        yield* TestClock.adjust(Math.max(timeout, (yield* Sandbox).waitsMs ?? 0) + 60_000);
         yield* run.tick();
         expect(yield* stopping).toEqual([]);
       }),

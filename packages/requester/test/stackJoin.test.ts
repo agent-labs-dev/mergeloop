@@ -139,6 +139,24 @@ describe("a stack's rebase, through the queue's adapter", () => {
     }),
   );
 
+  it.effect(
+    "a stop is taken once the layer in flight stopped: not while its cancel did not reach the runner, nor before",
+    () =>
+      Effect.gen(function* () {
+        const w = world();
+        yield* w.adapter.sandbox.start(stack());
+        yield* told(w, 1, out(C1));
+        const stop = Effect.suspend(() => w.adapter.sandbox.stop?.(ID) ?? Effect.succeed(true));
+        w.runner.cancelsLost = 1;
+        expect(yield* stop, "the cancel lost").toBe(false);
+        expect(w.records.get(ID)?.stop?.layer).toBe(2);
+        expect(yield* stop, "asked, not yet stopped").toBe(false);
+        w.runner.delivery(rid(2), out(C2), null, METERED);
+        expect(yield* stop, "stopped").toBe(true);
+        expect(w.records.get(ID)?.stop).toBeNull();
+      }),
+  );
+
   it.effect("the sweep, through the adapter, cancels the run of a job the queue closed", () =>
     Effect.gen(function* () {
       const w = world();

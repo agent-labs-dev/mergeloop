@@ -83,14 +83,34 @@ export const world = (o: Options = {}) => {
   ]);
   const log: Array<string> = [];
   /** Whether the stack left the queue, as GitHub reads its PRs: closed. */
-  const queue = { left: false };
-  /** A layer's PR as GitHub reads it: open on the layer below, the top labeled, until it left. */
+  /**
+   * The stack as GitHub has it now: closed (`left`), a layer's label off, its base moved, out of the
+   * stack, or gone, and the stack's layers if they changed.
+   */
+  const queue = {
+    left: false,
+    unlabeled: new Set<number>(),
+    bases: new Map<number, string>(),
+    unstacked: new Set<number>(),
+    gone: new Set<number>(),
+    layers: undefined as ReadonlyArray<number> | undefined,
+  };
+  /** A layer's PR as GitHub reads it: open on the layer below, in the stack, labeled. */
   const pullRequest = (_: unknown, number: number) =>
-    Effect.succeed({
-      state: queue.left ? "CLOSED" : "OPEN",
-      baseRefName: number === 1 ? "main" : `pr-${number - 1}`,
-      labels: ["mergeloop"],
-    } as never);
+    queue.gone.has(number)
+      ? Effect.fail(new GitHubNotFound({ what: `#${number}` }))
+      : Effect.succeed({
+          number,
+          state: queue.left ? "CLOSED" : "OPEN",
+          isCrossRepository: false,
+          headRefName: `pr-${number}`,
+          baseRefName: queue.bases.get(number) ?? (number === 1 ? "main" : `pr-${number - 1}`),
+          stack: queue.unstacked.has(number)
+            ? Option.none()
+            : Option.some({ number: 1, baseRefName: queue.bases.get(1) ?? "main" }),
+          labels: queue.unlabeled.has(number) ? [] : ["mergeloop"],
+        } as never);
+  const stackLayers = () => Effect.succeed((queue.layers ?? [1, 2, 3]) as never);
   /** Deletes GitHub refuses, by ref: how many times more. */
   const refusing = new Map<string, number>();
   const records = new Map<string, StackRecord>();
@@ -176,7 +196,7 @@ export const world = (o: Options = {}) => {
   const endDeps: EndDeps = {
     repo: REPO,
     repoNodeId: Effect.succeed("R"),
-    github: { branchSha: (_, name) => branchOf(name), pullRequest },
+    github: { branchSha: (_, name) => branchOf(name), pullRequest, stackLayers },
     git: {
       setTitle: (_, pr, title) =>
         act(
@@ -375,7 +395,7 @@ export const world = (o: Options = {}) => {
     runner: front,
     lock,
     stacks: runDeps.records,
-    github: { ...runDeps.github, pullRequest },
+    github: { ...runDeps.github, pullRequest, stackLayers },
     // A stack's run moves branches only by the one update (`endDeps.git`), never one alone.
     gitData: {
       ...runDeps.gitData,

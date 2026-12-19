@@ -111,6 +111,8 @@ const world = (
     rulesFail?: boolean;
     /** The PR left the queue: GitHub reads it closed. */
     left?: boolean;
+    /** How else GitHub reads the PR now: its label off, retargeted, a layer of a stack, or gone. */
+    now?: "unlabeled" | "retargeted" | "stacked" | "gone";
     /** The trunk's head as GitHub has it now, if not where the job was asked. */
     trunkNow?: string;
     /** The queue fails to extend a job this many times, as a step that dies before it does. */
@@ -167,12 +169,22 @@ const world = (
     },
     github: {
       // The PR as GitHub reads it: open on the trunk and labeled, unless the test says it left.
-      pullRequest: () =>
-        Effect.succeed({
-          state: o.left === true ? "CLOSED" : "OPEN",
-          baseRefName: "main",
-          labels: ["mergeloop"],
-        } as never),
+      pullRequest: (_, number) =>
+        o.now === "gone"
+          ? Effect.fail(new GitHubNotFound({ what: `#${number}` }))
+          : Effect.succeed({
+              number,
+              state: o.left === true ? "CLOSED" : "OPEN",
+              isCrossRepository: false,
+              headRefName: `pr-${number}`,
+              baseRefName: o.now === "retargeted" ? "release" : "main",
+              stack:
+                o.now === "stacked"
+                  ? Option.some({ number: 9, baseRefName: "main" })
+                  : Option.none(),
+              labels: o.now === "unlabeled" ? [] : ["mergeloop"],
+            } as never),
+      stackLayers: () => Effect.die("a PR not stacked reads no stack"),
       behind: (_, base, head) =>
         (o.unrelated ?? []).includes(`${base}..${head}`)
           ? Effect.fail(new GitHubNotFound({ what: "compare" }))
@@ -1365,16 +1377,42 @@ describe("a fix beside the lane that proposes a title", () => {
       });
     }
   });
+
+  it("sets none on a PR no longer queued as asked: unlabeled, retargeted, stacked or gone", async () => {
+    for (const now of ["unlabeled", "retargeted", "stacked", "gone"] as const) {
+      const w = world({ behind: [], now });
+      await w.open(beside(fixJob()));
+      const why = `${RETITLED}feat: what the PR does`;
+      await run(take(w, w.runner.delivery(RID, failure("Unfinished"), unfinished("failed", why))));
+      expect(w.titles, now).toEqual([]);
+      expect(w.finished.at(-1)?.[1], now).toMatchObject({ event: { kind: "HeadMoved" } });
+    }
+  });
 });
 
 describe("a stop the queue asks of a job", () => {
-  it("is taken once every cancel reached the runner, and not while one did not", async () => {
+  const stopOf = (w: ReturnType<typeof world>) => () =>
+    run(Effect.suspend(() => w.adapter.sandbox.stop?.(ID) ?? Effect.succeed(true)));
+
+  it("is taken once the runner says it stopped: not while a cancel did not reach it, nor before", async () => {
     const w = world();
     await w.open(rebaseJob());
-    const stop = () =>
-      run(Effect.suspend(() => w.adapter.sandbox.stop?.(ID) ?? Effect.succeed(true)));
+    const stop = stopOf(w);
     w.runner.cancelsLost = 1;
+    expect(await stop(), "the cancel lost").toBe(false);
+    expect(await stop(), "asked, not yet stopped").toBe(false);
+    w.runner.delivery(RID, failure("Unfinished"));
+    expect(await stop(), "ended").toBe(true);
+  });
+
+  it("is not taken while the request is in a phase that takes no cancel, until it ends", async () => {
+    const w = world();
+    w.runner.startsIn = "Accepting";
+    await notYetOf(w.open(rebaseJob()));
+    const stop = stopOf(w);
     expect(await stop()).toBe(false);
+    expect(await stop()).toBe(false);
+    w.runner.rollsBack(RID);
     expect(await stop()).toBe(true);
   });
 });

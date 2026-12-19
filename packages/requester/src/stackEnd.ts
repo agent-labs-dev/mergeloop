@@ -143,7 +143,7 @@ export const failedOf = (job: SandboxJob, o: Failed): JobResult => {
 export interface EndDeps {
   readonly repo: RepoName;
   readonly repoNodeId: Effect.Effect<string, unknown>;
-  readonly github: Pick<GitHub["Service"], "branchSha" | "pullRequest">;
+  readonly github: Pick<GitHub["Service"], "branchSha" | "pullRequest" | "stackLayers">;
   readonly git: Pick<GitData["Service"], "updateBranches" | "setTitle">;
   readonly history: History;
   /** The queue's `jobFinished`. */

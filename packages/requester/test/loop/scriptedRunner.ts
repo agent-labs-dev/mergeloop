@@ -756,6 +756,21 @@ const through = (run: Run) => {
             bypassed.has(id) ? Effect.void : adapter.sandbox.cancel(id),
           ),
         ),
+      stop: (id: string) =>
+        Effect.andThen(
+          Effect.sync(() => {
+            const j = jobs.get(id);
+            if (j !== undefined) j.open = false;
+          }),
+          // The script's own, as the script answers it; else the adapter's, on what the runner
+          // says, with the script's record of what the queue asked to stop.
+          bypassed.has(id)
+            ? run.rebase.stop(id)
+            : Effect.andThen(
+                run.rebase.cancel(id),
+                adapter.sandbox.stop?.(id) ?? Effect.succeed(true),
+              ),
+        ),
       waitsMs: adapter.sandbox.waitsMs,
     },
   };

@@ -646,6 +646,8 @@ export const beside = (
           const one = new Pending(`${b.key}/beside:${b.trunk}/${row.id}`, b.now);
           one.dropJob(row.id);
           yield* one.commit(Option.none());
+          // Its PR let go: the tick goes on at once, for the job it may now have.
+          ended = true;
         }
         continue;
       }
@@ -658,12 +660,7 @@ export const beside = (
       // row in its place holds the PR while the stop is asked, again at each tick if need be.
       if (queuedAsAsked(b, job.asked, job.number) === undefined) {
         const one = new Pending(`${b.key}/beside:${b.trunk}/${job.id}/left`, b.now);
-        const left: JobResult = {
-          kind: "error",
-          reason: "its PR left the queue",
-          agentUnavailable: null,
-        };
-        one.finishJob(job.id, left, false);
+        // Its row gone, any later result of it finds none, and is refused.
         one.dropJob(job.id);
         one.addJob({
           id: `${job.id}/stopping`,

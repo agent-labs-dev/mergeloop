@@ -579,6 +579,29 @@ describe("the alarm's own next alarm", () => {
     }),
   );
 
+  it.effect("claims no review with the switch on: the review worker runs nowhere yet", () =>
+    Effect.gen(function* () {
+      const review = yield* objectWith({ sandbox: "true", runners: true }, (obj) =>
+        Effect.gen(function* () {
+          const reviews = Context.get(
+            (fixture.store as { context: Context.Context<Store.ReviewStore> }).context,
+            Store.ReviewStore,
+          );
+          const r = yield* reviews.startReview(
+            1 as never,
+            "h".repeat(40),
+            Option.none(),
+            Option.none(),
+            0,
+          );
+          yield* obj.alarm();
+          return Option.getOrThrow(yield* reviews.review(r.id));
+        }),
+      );
+      expect([review.status, review.claim, review.attempts]).toEqual(["pending", 0, 0]);
+    }),
+  );
+
   it.effect("writes a stack's record through its door, only over the version read", () =>
     Effect.gen(function* () {
       const written = yield* objectWith({ sandbox: "true", runners: true }, (obj) =>

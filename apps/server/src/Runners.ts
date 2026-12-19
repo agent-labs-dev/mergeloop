@@ -42,3 +42,14 @@ export const runnersUnlessDev = Effect.gen(function* () {
   // it by reference, and plans after it.
   return Option.some(yield* JobRunnerObject.from(Cloudflare.Worker.ref(Sandbox)));
 }).pipe(Effect.orDie);
+
+/**
+ * The runners a repo's alarm asks for jobs: where the switch is on, the stack binds them, and no
+ * dev stack's test answers the sandbox's calls from its fakes; else none, and the queue's sandbox
+ * is none, as before.
+ */
+export const runnersFor = <N>(
+  on: boolean,
+  runners: Option.Option<N>,
+  faked: boolean,
+): Option.Option<N> => (on && !faked ? runners : Option.none());

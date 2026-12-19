@@ -79,10 +79,13 @@ vi.mock("../src/QueueEnv.ts", async (original) => {
       creds: { id: 1, pem: (await import("effect/Redacted")).make("test") },
       webhookSecret: true,
     }),
-    appGitHub: () =>
+    appClients: () =>
       Effect.succeed({
-        ...failingGitHub(7, "unexpected real GitHub method"),
-        branchSha: () => Effect.succeed("app-sha"),
+        github: {
+          ...failingGitHub(7, "unexpected real GitHub method"),
+          branchSha: () => Effect.succeed("app-sha"),
+        },
+        gitData: {} as never,
       }),
     queueEnv: (_held: unknown, given: Given) => {
       captured.given = given;

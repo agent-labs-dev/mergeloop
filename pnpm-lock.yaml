@@ -236,12 +236,18 @@ importers:
       '@mergeloop/mcp':
         specifier: workspace:*
         version: link:../../packages/mcp
+      '@mergeloop/protocol':
+        specifier: workspace:*
+        version: link:../../packages/protocol
       '@mergeloop/proxy':
         specifier: workspace:*
         version: link:../../packages/proxy
       '@mergeloop/queue':
         specifier: workspace:*
         version: link:../../packages/queue
+      '@mergeloop/requester':
+        specifier: workspace:*
+        version: link:../../packages/requester
       '@mergeloop/review':
         specifier: workspace:*
         version: link:../../packages/review

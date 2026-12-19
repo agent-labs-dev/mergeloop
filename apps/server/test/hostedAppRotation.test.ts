@@ -80,10 +80,10 @@ vi.mock("../src/QueueEnv.ts", async (original) => {
   return {
     ...actual,
     readApp: Effect.sync(() => fixture.app as AppNow),
-    appGitHub: (app: AppNow) =>
+    appClients: (app: AppNow) =>
       Effect.sync(() => {
         fixture.keys.push(Redacted.value(app.creds.pem));
-        return {} as GitHub["Service"];
+        return { github: {} as GitHub["Service"], gitData: {} as never };
       }),
     // No external step runs: this test observes the client selected before the steps.
     queueEnv: () => actual.doorEnv,

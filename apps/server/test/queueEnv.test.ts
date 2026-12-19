@@ -2,6 +2,7 @@
 // honest "off" where it gates nothing, or a refusal where the Rust would check before it acts and
 // this deployment cannot. Never a pass. GitHub is the App's, read fresh; webhooks counted on only
 // where GitHub delivers them.
+
 import { generateKeyPairSync } from "node:crypto";
 import * as SqliteClient from "@effect/sql-sqlite-node/SqliteClient";
 import { describe, expect, it } from "@effect/vitest";
@@ -21,6 +22,7 @@ import {
   Sandbox,
   Workspace,
 } from "@mergeloop/queue";
+import type { RunCounts } from "@mergeloop/requester";
 import * as Store from "@mergeloop/store";
 import { Scope, SecretRowsError, Vault } from "@mergeloop/vault";
 import { Billing as BillingStore, History, Settings, Workspaces } from "@mergeloop/workspace";
@@ -40,6 +42,8 @@ import {
   appGitHub,
   type BillingSetup,
   billingSetup,
+  nodeIdKept,
+  nodeIdOf,
   queueEnv,
   readApp,
   runCountsOf,
@@ -221,8 +225,54 @@ describe("the queue's world in a repository's object", () => {
       const refused = yield* Effect.flip(sandbox.start({} as never));
       expect(refused._tag).toBe("NotPorted");
       expect(refused._tag === "NotPorted" && refused.feature).toBe("sandbox");
+      expect(refused._tag === "NotPorted" && refused.where).toBe("this deployment has no sandbox");
     }).pipe(Effect.provide(env())),
   );
+
+  it.effect("startsJobsOnTheRunnersPortOverTheReposBillingAndStillRefusesTheReview", () => {
+    const started: Array<string> = [];
+    const port = (runs: RunCounts) =>
+      Sandbox.of({
+        start: (job) =>
+          Effect.gen(function* () {
+            started.push(job.id);
+            yield* Effect.orDie(runs.counted(`run of ${job.id}`, false)) as Effect.Effect<void>;
+            return undefined;
+          }),
+        cancel: () => Effect.void,
+      });
+    // Billing on: the port's count is the repo's own, read back from its plans.
+    const plans = plansOf({});
+    const w: World = { plans };
+    return Effect.gen(function* () {
+      yield* (yield* Sandbox).start({ id: "j1" } as never);
+      expect(started).toEqual(["j1"]);
+      expect(yield* plans.fairUseSince(7, "job", 0)).toBe(1);
+      const review = yield* Effect.result(
+        (yield* ReviewGate).hold(
+          repoWith(Option.some(true)),
+          false,
+          [[1 as never, "h", 0]],
+          "main",
+          NO_STEP,
+          [],
+        ),
+      );
+      expect(Result.isFailure(review) && (review.failure as { feature?: string }).feature).toBe(
+        "review",
+      );
+    }).pipe(
+      Effect.provide(
+        queueEnv(held, {
+          github: failingGitHub(7, "no call expected"),
+          webhooks: false,
+          billing: "on",
+          publicUrl: "https://mergeloop.test",
+          port,
+        }).pipe(Layer.provide(around(w)), Layer.provideMerge(objectStores)),
+      ),
+    );
+  });
 
   it.effect("startsJobsOnTheSandboxItIsGivenOnADevStack", () => {
     const started: Array<string> = [];
@@ -772,4 +822,55 @@ describe("an alarm's cap on requests to GitHub", () => {
       expect(new Set(seen)).toEqual(new Set([7]));
     }).pipe(Effect.scoped);
   });
+});
+
+describe("a repository's node id, as the App reads it", () => {
+  it.effect("is GitHub's REST record's node_id, read by the repository's id, else it fails", () =>
+    Effect.gen(function* () {
+      const asked: Array<string> = [];
+      const apiOf = (json: unknown) =>
+        ({
+          rest: (method: string, path: string) =>
+            Effect.sync(() => {
+              asked.push(`${method} ${path}`);
+              return json;
+            }),
+        }) as never;
+      expect(yield* nodeIdOf(apiOf({ id: 42, node_id: "R_kgDOfake" }), 42)).toBe("R_kgDOfake");
+      expect(asked).toEqual(["GET /repositories/42"]);
+      // Another repository's record, or one without a node id, is no answer.
+      for (const json of [
+        { id: 99, node_id: "R_other" },
+        { node_id: "R_kgDOfake" },
+        { id: 42 },
+        { id: 42, node_id: "" },
+        { id: 42, node_id: 7 },
+        null,
+      ])
+        expect((yield* Effect.flip(nodeIdOf(apiOf(json), 42)))._tag).toBe("GitHubFailed");
+    }),
+  );
+
+  it.effect("is read once while it is kept, and a failed read is read again", () =>
+    Effect.gen(function* () {
+      const known = new Map<number, string>();
+      let reads = 0;
+      const read = Effect.suspend(() => {
+        reads += 1;
+        return reads === 1 ? Effect.fail("down" as const) : Effect.succeed("R_kgDOfake");
+      });
+      expect(yield* Effect.flip(nodeIdKept(known, 42, read))).toBe("down");
+      expect(yield* nodeIdKept(known, 42, read)).toBe("R_kgDOfake");
+      expect(yield* nodeIdKept(known, 42, read)).toBe("R_kgDOfake");
+      expect(reads).toBe(2);
+      // Another repository's is its own.
+      expect(yield* nodeIdKept(known, 43, Effect.succeed("R_other"))).toBe("R_other");
+      expect(known).toEqual(
+        new Map([
+          [42, "R_kgDOfake"],
+          [43, "R_other"],
+        ]),
+      );
+    }),
+  );
 });

@@ -308,22 +308,24 @@ describe("a finding about the whole PR", () => {
     ]);
   });
 
-  it("past the titles that fit, leaves the rest out, and still requests changes", () => {
-    const pad = (n: number) => `Finding ${n} `.padEnd(Review.TITLE_CHARS, "x");
-    const many = Array.from({ length: 200 }, (_, n) =>
-      judged(`w${n}`, pad(n), { sent_back: true, file: null, finding: "y".repeat(3_000) }),
+  it("past the titles that fit, leaves the rest out, a shorter one after them too, and still requests changes", () => {
+    const title = (n: number, width: number) =>
+      `F${String(n).padStart(3, "0")} `.padEnd(width, "x");
+    const line = (width: number) => [...byTitle(title(0, width))].length;
+    // A width whose lines leave room enough after them for a short finding whole.
+    const least = [...inBody(judged("x", "Short whole", { sent_back: true, file: null }))].length;
+    const width = Array.from({ length: 200 }, (_, k) => 100 + k).find(
+      (w) => ROOM % line(w) >= least,
     );
-    const i = noFiles(...many);
-    const titles: Array<string> = [];
-    let used = 0;
-    for (const f of many) {
-      const t = byTitle(Review.clip(f.finding.title, Review.TITLE_CHARS));
-      if (used + [...t].length > ROOM) break;
-      titles.push(t);
-      used += [...t].length;
-    }
-    expect(titles.length).toBeGreaterThan(0);
-    expect(titles.length).toBeLessThan(200);
+    if (width === undefined) throw new Error("no width");
+    const fit = Math.floor(ROOM / line(width));
+    const long = Array.from({ length: fit + 1 }, (_, n) =>
+      judged(`w${n}`, title(n, width), { sent_back: true, file: null, finding: "y".repeat(3_000) }),
+    );
+    // Whole, it fits what the titles leave: left out all the same, after the one that did not fit.
+    const short = sized("Short whole", ROOM % line(width));
+    const i = noFiles(...long, short);
+    const titles = long.slice(0, fit).map((f) => byTitle(f.finding.title));
     expect(planPost(i)).toEqual([review(fitBefore(said(i), `${titles.join("")}${TAIL}`))]);
   });
 

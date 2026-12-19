@@ -959,3 +959,116 @@ describe("ReviewStore", () => {
     }).pipe(Effect.provide(Stores)),
   );
 });
+
+describe("ReviewStore's record of the attempts sent", () => {
+  /** A review claimed once, and the attempt of that claim. */
+  const claimed = Effect.gen(function* () {
+    const store = yield* ReviewStore;
+    const r = yield* store.startReview(7, "h", Option.none(), Option.none(), T0);
+    const held = Option.getOrThrow(yield* store.claimReview(STALE, T0));
+    return {
+      store,
+      r,
+      claim: held.claim,
+      at: { review: r.id, kind: "review", attempt: held.claim } as const,
+    };
+  });
+
+  it.effect("recordsAnAttemptOnceUnderItsClaimKeepingItsFirstTime", () =>
+    Effect.gen(function* () {
+      const { store, r, at } = yield* claimed;
+      expect(yield* store.isAttemptAwaited(at)).toBe(false);
+      expect(yield* store.attemptAwaited(at, T0 + 1)).toBe(true);
+      // Replayed: nothing new, its first time kept.
+      expect(yield* store.attemptAwaited(at, T0 + 9)).toBe(true);
+      expect(yield* store.attemptsAwaiting(r.id)).toEqual([{ attempt: at, awaitedAt: T0 + 1 }]);
+      expect(yield* store.isAttemptAwaited(at)).toBe(true);
+      // Another claim's attempt, or none while the review does not run: not recorded.
+      expect(yield* store.attemptAwaited({ ...at, attempt: at.attempt + 1 }, T0 + 2)).toBe(false);
+      yield* store.staleReview(r.id, at.attempt, T0 + 3);
+      expect(yield* store.attemptAwaited({ ...at, attempt: at.attempt }, T0 + 4)).toBe(true);
+      const after = yield* store.startReview(8, "h", Option.none(), Option.none(), T0);
+      expect(
+        yield* store.attemptAwaited({ review: after.id, kind: "review", attempt: 1 }, T0 + 4),
+      ).toBe(false);
+      expect(yield* store.attemptsAwaiting(after.id)).toEqual([]);
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("forgetsAnAttemptOnlyUnderTheClaimThatSettlesItAndNeverOneConcluded", () =>
+    Effect.gen(function* () {
+      const { store, r, at, claim } = yield* claimed;
+      yield* store.attemptAwaited(at, T0 + 1);
+      expect(yield* store.attemptForgotten(at, claim + 1)).toBe(false);
+      expect(yield* store.attemptForgotten(at, claim)).toBe(true);
+      expect(yield* store.attemptForgotten(at, claim)).toBe(false);
+      expect(yield* store.attemptsAwaiting(r.id)).toEqual([]);
+      // One a delivery concluded is never forgotten.
+      yield* store.attemptAwaited(at, T0 + 2);
+      expect(yield* store.attemptConcluded(at, T0 + 3)).toBe(true);
+      expect(yield* store.attemptForgotten(at, claim)).toBe(false);
+      expect(yield* exec("SELECT concluded_at FROM review_attempts")).toEqual([
+        { concluded_at: T0 + 3 },
+      ]);
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("concludesAnAttemptOnceWhateverBecameOfItsClaim", () =>
+    Effect.gen(function* () {
+      const { store, r, at } = yield* claimed;
+      yield* store.attemptAwaited(at, T0 + 1);
+      // Its review no longer running: its delivery still concludes it, once.
+      yield* store.staleReview(r.id, at.attempt, T0 + 2);
+      expect(yield* store.attemptConcluded(at, T0 + 3)).toBe(true);
+      expect(yield* store.attemptConcluded(at, T0 + 4)).toBe(false);
+      expect([yield* store.isAttemptAwaited(at), yield* store.attemptsAwaiting(r.id)]).toEqual([
+        false,
+        [],
+      ]);
+      expect(yield* store.attemptConcluded({ ...at, attempt: 9 }, T0 + 5)).toBe(false);
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("listsTheAttemptsAwaitingOldestFirstAnAnswersAmongThem", () =>
+    Effect.gen(function* () {
+      const store = yield* ReviewStore;
+      const r = yield* store.startReview(7, "h", Option.none(), Option.none(), T0);
+      const first = Option.getOrThrow(yield* store.claimReview(STALE, T0));
+      const one = { review: r.id, kind: "review", attempt: first.claim } as const;
+      yield* store.attemptAwaited(one, T0 + 1);
+      // Its claim lost: taken again past the lease, and attempted again.
+      const second = Option.getOrThrow(yield* store.claimReview(STALE, T0 + STALE));
+      const two = { review: r.id, kind: "review", attempt: second.claim } as const;
+      yield* store.attemptAwaited(two, T0 + STALE + 1);
+      const q = yield* store.addQuestion(r.id, "f1", "why?", "mona", T0);
+      const answer = { review: r.id, kind: "answer", question: q.id, attempt: 1 } as const;
+      expect(yield* store.attemptAwaited(answer, T0 + STALE + 2)).toBe(true);
+      expect(yield* store.attemptsAwaiting(r.id)).toEqual([
+        { attempt: one, awaitedAt: T0 + 1 },
+        { attempt: two, awaitedAt: T0 + STALE + 1 },
+        { attempt: answer, awaitedAt: T0 + STALE + 2 },
+      ]);
+      // An answer's attempt of a question answered, or of none, is not recorded.
+      yield* exec("UPDATE review_questions SET error = 'it failed' WHERE id = ?", q.id);
+      expect(yield* store.attemptAwaited({ ...answer, attempt: 2 }, T0 + STALE + 3)).toBe(false);
+      expect(yield* store.attemptAwaited({ ...answer, question: "q9" }, T0 + STALE + 3)).toBe(
+        false,
+      );
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("refusesAnAttemptThatIsNone", () =>
+    Effect.gen(function* () {
+      const { store, at } = yield* claimed;
+      for (const bad of [
+        store.attemptAwaited({ ...at, attempt: 0 }, T0),
+        store.attemptAwaited({ ...at, review: -1 }, T0),
+        store.attemptAwaited({ ...at, attempt: 1.5 }, T0),
+        store.attemptAwaited(at, -1),
+        store.attemptAwaited({ review: at.review, kind: "answer", question: "", attempt: 1 }, T0),
+        store.attemptForgotten(at, 0),
+      ])
+        expect((yield* Effect.flip(bad))._tag).toBe("StoreError");
+    }).pipe(Effect.provide(Stores)),
+  );
+});

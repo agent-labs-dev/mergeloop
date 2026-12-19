@@ -13,12 +13,26 @@
 //
 // Every write is the store's, fenced by the claim: one made after its review was claimed again,
 // or ended, writes nothing. Nothing here runs a review yet: the worker is woken in a later step.
-import type { PrNumber, RepoConfig, ReviewSettings } from "@mergeloop/core";
-import { describeGitHub, isGitHubError } from "@mergeloop/github";
+import { type PrNumber, Provider, RepoConfig, Review, type ReviewSettings } from "@mergeloop/core";
+import {
+  describeGitHub,
+  GitHubRateLimited,
+  isBudgetExceeded,
+  isGitHubError,
+} from "@mergeloop/github";
 import type { ReviewDone, ReviewRecord, ReviewStore } from "@mergeloop/store";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
-import { ended, refused } from "./Decide.ts";
+import * as Schema from "effect/Schema";
+import {
+  answeredBefore,
+  budgetOf,
+  carried,
+  type Earlier,
+  ended,
+  refused,
+  sentBackBefore,
+} from "./Decide.ts";
 
 /** How many runs may fail on errors outside the PR before a human reviews it instead. */
 export const ATTEMPTS = 3;
@@ -39,6 +53,9 @@ export const retries = (attempts: number, why: string): boolean =>
 export interface PullNow {
   readonly head: string;
   readonly fork: boolean;
+  /** The branch it is based on, and the trunk it merges into: the same, but for a stack's layer. */
+  readonly base: string;
+  readonly trunk: string;
   /** Every file the PR changes. */
   readonly changedFiles: number;
 }
@@ -56,8 +73,34 @@ export type Told =
       readonly bars: ReviewSettings.ReviewSettings;
     };
 
+/** A thread of MergeLoop's on the PR, as the run's request reads it. */
+export interface ThreadRead {
+  readonly resolved: boolean;
+  /** Its first comment, which holds the finding's mark. */
+  readonly body: string;
+  readonly reply: Option.Option<{ readonly body: string }>;
+}
+
 export interface WorkerDeps {
-  readonly store: Pick<ReviewStore["Service"], "claimReview" | "staleReview" | "retryReview">;
+  readonly place: {
+    readonly installationId: number;
+    readonly repoId: number;
+    readonly publicUrl: string;
+  };
+  /** The repo, `owner/name`. */
+  readonly repo: string;
+  readonly store: Pick<
+    ReviewStore["Service"],
+    "claimReview" | "staleReview" | "retryReview" | "reviewsOf"
+  >;
+  /** MergeLoop's threads on the PR. */
+  readonly threads: (pr: PrNumber) => Effect.Effect<ReadonlyArray<ThreadRead>, unknown>;
+  /** A branch's head. */
+  readonly headOf: (branch: string) => Effect.Effect<string, unknown>;
+  /** The workspace's credential for `provider`'s models: none, a key, or a plan's login. */
+  readonly credential: (
+    provider: Provider.Provider,
+  ) => Effect.Effect<Option.Option<{ readonly onPlan: boolean }>, unknown>;
   readonly pull: (pr: PrNumber) => Effect.Effect<PullNow, unknown>;
   /** In the Rust's order: the repo's settings, whether the PR is told to merge, the bars. */
   readonly told: (pr: PrNumber, now: PullNow) => Effect.Effect<Told, unknown>;
@@ -79,7 +122,52 @@ export interface WorkerDeps {
 export interface Unreviewed {
   readonly why: string;
   readonly refused: boolean;
+  /** A limit its run's budget reached, on an earlier head: a run on it reaches it again. */
+  readonly ranOut?: Review.RanOut;
 }
+
+/** The reviews of earlier heads a run goes on from, newest first: the Rust's `earlier_reviews`. */
+export const earlierOf = (r: ReviewRecord, all: ReadonlyArray<ReviewRecord>): Array<ReviewRecord> =>
+  all.filter(
+    (e) =>
+      e.id !== r.id &&
+      e.headSha !== r.headSha &&
+      e.status !== "pending" &&
+      e.status !== "running" &&
+      e.status !== "stale",
+  );
+
+/**
+ * What the last review sent back, each with its thread's last reply, unless MergeLoop wrote it,
+ * and whether the thread is resolved, and the head it was of: the Rust's `earlier`.
+ */
+export const sentBackOf = (
+  earlier: ReadonlyArray<Earlier>,
+  threads: ReadonlyArray<ThreadRead>,
+): { readonly reviewed: string | null; readonly sentBack: ReadonlyArray<Review.SentBack> } =>
+  Option.match(sentBackBefore(earlier), {
+    onNone: () => ({ reviewed: null, sentBack: [] }),
+    onSome: (last) => ({
+      reviewed: last.head,
+      sentBack: last.findings.map((finding) => {
+        const title = Review.threadTitle(finding.title);
+        const t = threads.find((t) => Option.getOrUndefined(Review.findingTitle(t.body)) === title);
+        const reply = Option.getOrUndefined(
+          Option.flatMap(Option.fromNullishOr(t), (t) => t.reply),
+        );
+        return {
+          finding,
+          reply:
+            reply === undefined || Review.REPLY_MARKS.some((m) => reply.body.includes(m))
+              ? ""
+              : reply.body,
+          resolved: t?.resolved ?? false,
+        };
+      }),
+    }),
+  });
+
+const encodeSettings = Schema.encodeSync(RepoConfig.RepoSettings);
 
 /** What the take of a review came to. */
 export type Taken =
@@ -96,6 +184,40 @@ export type Taken =
       readonly pull: PullNow;
       readonly told: Extract<Told, { readonly requested: true }>;
       readonly files: number;
+    };
+
+/**
+ * What a review's run is asked from: the review requester's `ReviewAsk`, which the object hands
+ * on to its starts (a type the server checks the two against).
+ */
+export interface RunAsk {
+  readonly place: WorkerDeps["place"];
+  readonly repo: string;
+  readonly pr: number;
+  readonly review: number;
+  readonly attempt: number;
+  readonly head: string;
+  readonly trunk: string;
+  readonly onto: string;
+  readonly below: string | null;
+  readonly fork: boolean;
+  readonly settings: unknown;
+  readonly onPlan: boolean;
+  readonly depth: ReviewSettings.Depth;
+  readonly since: string | null;
+  readonly reviewed: string | null;
+  readonly answered: ReadonlyArray<Review.Answered>;
+  readonly sentBack: ReadonlyArray<Review.SentBack>;
+  readonly files: number;
+}
+
+/** Taken as far as its run's ask: the run's request facts, or why there is no run. */
+export type Prepared =
+  | Exclude<Taken, { readonly kind: "ready" }>
+  | {
+      readonly kind: "asking";
+      readonly review: ReviewRecord;
+      readonly ask: RunAsk;
     };
 
 /** The most of a failure's text a review keeps: a store's row holds it whole. */
@@ -146,6 +268,22 @@ export const worker = (deps: WorkerDeps) => {
       onSuccess: (a) => Effect.succeed({ ok: true, a } as const),
     });
 
+  /**
+   * A step of a review's run that failed outside the PR: tried again later while it has attempts
+   * left, else handed to the conclusion with its error, as the Rust's run's failure is.
+   */
+  const runError = (r: ReviewRecord, why: string, now: number) =>
+    retries(r.attempts, why)
+      ? Effect.as(store.retryReview(r.id, r.claim, why, RETRY_AFTER_MS, now), {
+          kind: "retried",
+          review: r,
+        } as const)
+      : Effect.succeed({
+          kind: "unreviewed",
+          review: r,
+          unreviewed: { why, refused: false },
+        } as const);
+
   /** Claims the next review due at `now`, and takes it as far as its run. */
   const take = (now: number): Effect.Effect<Taken, unknown> =>
     Effect.gen(function* () {
@@ -178,16 +316,91 @@ export const worker = (deps: WorkerDeps) => {
           review: r,
           unreviewed: { why: refusal.value, refused: true },
         } as const;
-      if (counted._tag === "Failure") {
-        const why = said(counted.failure);
-        // Out of attempts: the conclusion ends it with the error, as the Rust's does.
-        if (!retries(r.attempts, why))
-          return { kind: "unreviewed", review: r, unreviewed: { why, refused: false } } as const;
-        yield* store.retryReview(r.id, r.claim, why, RETRY_AFTER_MS, now);
-        return { kind: "retried", review: r } as const;
-      }
+      if (counted._tag === "Failure") return yield* runError(r, said(counted.failure), now);
       return { kind: "ready", review: r, pull, told, files: counted.success } as const;
     });
 
-  return { take };
+  /**
+   * MergeLoop's threads on the PR, for the run's request. Unlike the Rust, on purpose: GitHub's
+   * rate limit, or the calls' budget, spent fails the read as the run's other reads fail (tried
+   * again, then handed on), so the run is never asked with the author's replies erased by a limit.
+   * Only a plain failure, or none found, is no threads, said once.
+   */
+  const threadsOf = (r: ReviewRecord) =>
+    Effect.catch(deps.threads(r.number), (e: unknown) =>
+      e instanceof GitHubRateLimited || isBudgetExceeded(e)
+        ? Effect.fail(e)
+        : Effect.as(
+            Effect.logWarning("the review goes on without MergeLoop's threads on the PR").pipe(
+              Effect.annotateLogs({ review: r.id, why: said(e) }),
+            ),
+            [] as ReadonlyArray<ThreadRead>,
+          ),
+    );
+
+  /**
+   * What a ready review's run goes on from, in the Rust's order: the earlier heads' reviews, their
+   * threads (`threadsOf`), the base's head, and the workspace's credential. No
+   * credential, or a limit an earlier head's run reached on this very budget: no run.
+   */
+  const prepare = (t: Extract<Taken, { readonly kind: "ready" }>, now: number) =>
+    Effect.gen(function* () {
+      const r = t.review;
+      const { settings, bars } = t.told;
+      const [provider, model] = RepoConfig.agentModel(settings.agent, "review");
+      const read = yield* Effect.result(
+        Effect.all({
+          earlier: Effect.map(store.reviewsOf(r.number, Number.MAX_SAFE_INTEGER), (all) =>
+            earlierOf(r, all),
+          ),
+          threads: threadsOf(r),
+          onto: deps.headOf(t.pull.base),
+          credential: deps.credential(provider),
+        }),
+      );
+      if (read._tag === "Failure") return yield* runError(r, said(read.failure), now);
+      const { earlier, threads, onto, credential } = read.success;
+      const unreviewed = (u: Unreviewed): Prepared => ({
+        kind: "unreviewed",
+        review: r,
+        unreviewed: u,
+      });
+      if (Option.isNone(credential))
+        return unreviewed({
+          why: `${NO_KEY} in the workspace's settings for ${Provider.name(provider)}: the agent cannot review.`,
+          refused: false,
+        });
+      const budget = budgetOf(
+        { provider, model, effort: settings.agent.effort, depth: bars.depth },
+        t.files,
+      );
+      const spent = carried(earlier, budget);
+      if (Option.isSome(spent))
+        return unreviewed({ why: spent.value.why, refused: false, ranOut: spent.value.ranOut });
+      const { reviewed, sentBack } = sentBackOf(earlier, threads);
+      const ask: RunAsk = {
+        place: deps.place,
+        repo: deps.repo,
+        pr: r.number,
+        review: r.id,
+        // Each claim of a review is its own attempt, by its own id.
+        attempt: r.claim,
+        head: r.headSha,
+        trunk: t.pull.trunk,
+        onto,
+        below: t.pull.base === t.pull.trunk ? null : t.pull.base,
+        fork: t.pull.fork,
+        settings: encodeSettings(settings),
+        onPlan: credential.value.onPlan,
+        depth: bars.depth,
+        since: Option.getOrNull(r.sinceHead),
+        reviewed,
+        answered: answeredBefore(earlier),
+        sentBack,
+        files: t.files,
+      };
+      return { kind: "asking", review: r, ask } satisfies Prepared;
+    });
+
+  return { take, prepare };
 };

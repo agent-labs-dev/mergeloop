@@ -4,15 +4,25 @@
 // refusals, which its conclusion ends.
 import * as SqliteClient from "@effect/sql-sqlite-node/SqliteClient";
 import { describe, expect, it } from "@effect/vitest";
-import type { PrNumber } from "@mergeloop/core";
-import { GitHubFailed, GitHubNotFound, GitHubRateLimited } from "@mergeloop/github";
+import { type PrNumber, RepoConfig, Review, ReviewSettings } from "@mergeloop/core";
+import {
+  GitHubBudgetExceeded,
+  GitHubFailed,
+  GitHubNotFound,
+  GitHubRateLimited,
+} from "@mergeloop/github";
+import { defaultSettings } from "@mergeloop/queue";
 import * as Store from "@mergeloop/store";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
+import { budgetOf } from "../src/Decide.ts";
 import {
   ATTEMPTS,
+  earlierOf,
   LEASE_MS,
   NO_KEY,
   NOT_STARTED,
@@ -21,6 +31,8 @@ import {
   retries,
   SAID_MAX,
   said,
+  sentBackOf,
+  type ThreadRead,
   worker,
 } from "../src/Worker.ts";
 
@@ -28,6 +40,10 @@ const stores = Store.layer.pipe(Layer.provideMerge(SqliteClient.layer({ filename
 const PR = 7 as PrNumber;
 const HEAD = "h".repeat(40);
 const T0 = 1_000_000;
+const SETTINGS = defaultSettings();
+const BARS = ReviewSettings.DEFAULT_SETTINGS;
+const PLACE = { installationId: 7, repoId: 42, publicUrl: "https://mergeloop.example.com" };
+const ONTO = "o".repeat(40);
 
 /** GitHub and the repo as the worker reads them, each read failing while `fails` names it. */
 const world = (
@@ -37,6 +53,8 @@ const world = (
     files?: number;
     /** The activity's write fails. */
     recordFails?: boolean;
+    credential?: Option.Option<{ onPlan: boolean }>;
+    threads?: ReadonlyArray<ThreadRead>;
   } = {},
 ) => {
   const fails = new Set<string>();
@@ -60,16 +78,32 @@ const world = (
           : repo,
       );
       return worker({
-        store,
-        pull: () => read("pull", { head: HEAD, fork: false, changedFiles: 12, ...o.pull }),
+        place: PLACE,
+        repo: "o/r",
+        store: {
+          ...store,
+          reviewsOf: (pr, limit) =>
+            Effect.andThen(
+              Effect.sync(() => void reads.push("earlier")),
+              store.reviewsOf(pr, limit),
+            ),
+        },
+        pull: () =>
+          read("pull", {
+            head: HEAD,
+            fork: false,
+            changedFiles: 12,
+            base: "main",
+            trunk: "main",
+            ...o.pull,
+          }),
         told: () =>
           o.requested === false
             ? read("told", { requested: false } as const)
-            : read("told", {
-                requested: true,
-                settings: "settings" as never,
-                bars: "bars" as never,
-              } as const),
+            : read("told", { requested: true, settings: SETTINGS, bars: BARS } as const),
+        threads: () => read("threads", o.threads ?? []),
+        headOf: (branch) => read(`head of ${branch}`, ONTO),
+        credential: () => read("credential", o.credential ?? Option.some({ onPlan: false })),
         filesChanged: (base, head) => read(`files ${base}..${head}`, o.files ?? 3),
         failed: (r, done, [kind, message], now) =>
           end(r.id, r.claim, done, now, { pr: r.number, kind, message, key: `review:${r.id}` }),
@@ -348,4 +382,359 @@ describe("the worker's bounds, as the Rust's", () => {
       expect((yield* (yield* w.deps(store)).take(T0)).kind).toBe("retried");
     }).pipe(Effect.provide(stores)),
   );
+});
+
+/** The budget a review of `files` runs on, with the default settings and bars. */
+const budget = (files: number) => {
+  const [provider, model] = RepoConfig.agentModel(SETTINGS.agent, "review");
+  return budgetOf({ provider, model, effort: SETTINGS.agent.effort, depth: BARS.depth }, files);
+};
+
+/** A finished review of an earlier head, as it ended. */
+const finished = (head: string, done: Partial<Store.ReviewDone>, answers?: Store.ReviewAnswers) =>
+  Effect.gen(function* () {
+    const store = yield* Store.ReviewStore;
+    yield* store.startReview(PR, head, Option.none(), Option.none(), T0 - 10);
+    const r = Option.getOrThrow(yield* store.claimReview(LEASE_MS, T0 - 10));
+    yield* store.finishReview(
+      r.id,
+      r.claim,
+      {
+        status: "failed",
+        error: Option.some("it failed"),
+        refused: false,
+        ranOut: Option.none(),
+        summary: "",
+        findings: [],
+        asked: [],
+        ...done,
+      },
+      T0 - 10,
+    );
+    if (answers !== undefined) yield* store.answerReview(r.id, answers, T0 - 10);
+  });
+
+/** Takes the next review, and prepares its run where it is ready. */
+const prepared = (w: ReturnType<typeof world>, store: Store.ReviewStore["Service"], now = T0) =>
+  Effect.gen(function* () {
+    const deps = yield* w.deps(store);
+    const t = yield* deps.take(now);
+    return t.kind === "ready" ? yield* deps.prepare(t, now) : t;
+  });
+
+describe("what a ready review's run is asked from", () => {
+  it.effect("is asked from the PR as read, the base's head, and its own claim as its attempt", () =>
+    Effect.gen(function* () {
+      const w = world({ credential: Option.some({ onPlan: true }) });
+      const { store, r } = yield* started(Option.some("s".repeat(40)));
+      const p = yield* prepared(w, store);
+      expect(p).toMatchObject({
+        kind: "asking",
+        ask: {
+          place: PLACE,
+          repo: "o/r",
+          pr: PR,
+          review: r.id,
+          attempt: 1,
+          head: HEAD,
+          trunk: "main",
+          onto: ONTO,
+          below: null,
+          fork: false,
+          onPlan: true,
+          depth: BARS.depth,
+          since: "s".repeat(40),
+          reviewed: null,
+          answered: [],
+          sentBack: [],
+          files: 3,
+        },
+      });
+      expect(w.reads).toEqual([
+        "pull",
+        "told",
+        `files ${"s".repeat(40)}..${HEAD}`,
+        "earlier",
+        "threads",
+        "head of main",
+        "credential",
+      ]);
+    }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect("of a stack's layer, reads the branch below it as its base", () =>
+    Effect.gen(function* () {
+      const w = world({ pull: { base: "below" } });
+      const { store } = yield* started();
+      expect(yield* prepared(w, store)).toMatchObject({
+        kind: "asking",
+        ask: { trunk: "main", below: "below", onto: ONTO },
+      });
+      expect(w.reads).toContain("head of below");
+    }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect("is none without a key for its model: not run, nothing counted, never retried", () =>
+    Effect.gen(function* () {
+      const w = world({ credential: Option.none() });
+      const { store, r } = yield* started();
+      expect(yield* prepared(w, store)).toMatchObject({
+        kind: "unreviewed",
+        unreviewed: {
+          refused: false,
+          why: expect.stringMatching(
+            new RegExp(
+              `^${NO_KEY} in the workspace's settings for .*: the agent cannot review\\.$`,
+            ),
+          ),
+        },
+      });
+      expect(Option.getOrThrow(yield* store.review(r.id)).status).toBe("running");
+    }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect(
+    "aReviewThatReachesALimitFailsOnceAndALaterHeadOnTheSameBudgetFailsWithoutRunning",
+    () =>
+      Effect.gen(function* () {
+        // The earlier head's run went over its turns on the very budget this head runs on.
+        const ranOut: Review.RanOut = { limit: "turns", budget: budget(12) };
+        yield* finished("e".repeat(40), { ranOut: Option.some(ranOut) });
+        const w = world();
+        const store = yield* Store.ReviewStore;
+        yield* store.startReview(PR, HEAD, Option.none(), Option.none(), T0);
+        expect(yield* prepared(w, store)).toMatchObject({
+          kind: "unreviewed",
+          unreviewed: { refused: false, ranOut, why: expect.stringContaining("on eeeeeeeeeeee;") },
+        });
+        // On the same PR, against the same earlier head: one file more is another budget, and
+        // runs; a later head of the same size does not.
+        const thirteen = "d".repeat(40);
+        yield* store.startReview(PR, thirteen, Option.none(), Option.none(), T0);
+        const more = world({ pull: { head: thirteen, changedFiles: 13 } });
+        expect((yield* prepared(more, store)).kind).toBe("asking");
+        const twelve = "c".repeat(40);
+        yield* store.startReview(PR, twelve, Option.none(), Option.none(), T0);
+        const same = world({ pull: { head: twelve, changedFiles: 12 } });
+        expect((yield* prepared(same, store)).kind).toBe("unreviewed");
+      }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect("tries its reads again as the take's, and hands one that keeps failing on", () =>
+    Effect.gen(function* () {
+      for (const failing of ["head of main", "credential"]) {
+        const w = world();
+        w.fails.add(failing);
+        const store = yield* Store.ReviewStore;
+        const r = yield* store.startReview(
+          (failing === "credential" ? 20 : 21) as PrNumber,
+          HEAD,
+          Option.none(),
+          Option.none(),
+          T0,
+        );
+        let now = T0;
+        for (let i = 1; i < ATTEMPTS; i++) {
+          expect((yield* prepared(w, store, now)).kind, failing).toBe("retried");
+          now += RETRY_AFTER_MS;
+        }
+        expect(yield* prepared(w, store, now), failing).toMatchObject({
+          kind: "unreviewed",
+          review: { id: r.id },
+          unreviewed: { refused: false, why: `${failing} failed` },
+        });
+      }
+    }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect("goes on without the threads where GitHub cannot read them, and says so once", () =>
+    Effect.gen(function* () {
+      const store = yield* Store.ReviewStore;
+      for (const [pr, e] of [
+        [60, new Error("lost")],
+        [61, new GitHubNotFound({ what: "pull 61" })],
+      ] as const) {
+        const w = world();
+        w.fails.add("threads");
+        w.failing.set("threads", e);
+        const r = yield* store.startReview(pr as PrNumber, HEAD, Option.none(), Option.none(), T0);
+        const logs: Array<string> = [];
+        const p = yield* prepared(w, store).pipe(
+          Effect.provide(
+            Logger.layer([Logger.make((l) => void logs.push(Logger.formatLogFmt.log(l)))]),
+          ),
+        );
+        expect(p.kind).toBe("asking");
+        const warned = logs.filter((l) => l.includes("level=WARN"));
+        expect(warned).toHaveLength(1);
+        expect(warned[0]).toContain(`review=${r.id}`);
+      }
+    }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect(
+    "differs from the Rust on purpose: a limit on the threads' read fails it as the other reads fail",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* Store.ReviewStore;
+        for (const [pr, e, why] of [
+          [
+            62,
+            new GitHubRateLimited({ until: DateTime.makeUnsafe(0) }),
+            "GitHub's API rate limit is used up",
+          ],
+          [63, new GitHubBudgetExceeded(100), "the call's budget of 100 HTTP requests is spent"],
+        ] as const) {
+          const w = world();
+          w.fails.add("threads");
+          w.failing.set("threads", e);
+          yield* store.startReview(pr as PrNumber, HEAD, Option.none(), Option.none(), T0);
+          let now = T0;
+          for (let i = 1; i < ATTEMPTS; i++) {
+            expect((yield* prepared(w, store, now)).kind, why).toBe("retried");
+            now += RETRY_AFTER_MS;
+          }
+          expect(yield* prepared(w, store, now), why).toMatchObject({
+            kind: "unreviewed",
+            unreviewed: { refused: false, why },
+          });
+        }
+      }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect("hands on the base's head that keeps failing with GitHub's own reason", () =>
+    Effect.gen(function* () {
+      const w = world();
+      w.fails.add("head of main");
+      w.failing.set("head of main", new GitHubFailed({ reason: "502 Bad Gateway" }));
+      const store = yield* Store.ReviewStore;
+      yield* store.startReview(64 as PrNumber, HEAD, Option.none(), Option.none(), T0);
+      let now = T0;
+      for (let i = 1; i < ATTEMPTS; i++) {
+        yield* prepared(w, store, now);
+        now += RETRY_AFTER_MS;
+      }
+      expect(yield* prepared(w, store, now)).toMatchObject({
+        kind: "unreviewed",
+        unreviewed: { why: "502 Bad Gateway" },
+      });
+    }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect(
+    "tells the run what humans answered before and what was sent back, with every earlier review read",
+    () =>
+      Effect.gen(function* () {
+        const judgedOf = Schema.decodeUnknownSync(Review.Judged);
+        const f = (id: string, title: string, o: { asked?: boolean; sent_back?: boolean }) =>
+          judgedOf({
+            id,
+            title,
+            file: "a.ts",
+            line: 3,
+            confidence: 90,
+            lean: "change",
+            finding: "f",
+            asked: o.asked ?? false,
+            sent_back: o.sent_back ?? false,
+            bar: 90,
+          });
+        const asked = f("fa", "Answered one", { asked: true });
+        const sent = f("fd", "Sent back one", { sent_back: true });
+        // The oldest answered, two failed after it, the newest sent back.
+        yield* finished(
+          "a".repeat(40),
+          { status: "asks", error: Option.none(), findings: [asked] },
+          {
+            status: "approved",
+            answers: new Map([["fa", { call: "fine" } as const]]),
+            by: "mona",
+            note: "",
+          },
+        );
+        yield* finished("b".repeat(40), {});
+        yield* finished("c".repeat(40), {});
+        yield* finished("e".repeat(40), {
+          status: "changes",
+          error: Option.none(),
+          findings: [sent],
+        });
+        const w = world({
+          threads: [
+            {
+              resolved: true,
+              body: `${Review.FINDING_MARKS[0]}${Review.threadTitle("Sent back one")} -->`,
+              reply: Option.some({ body: "fixed it" }),
+            },
+          ],
+        });
+        const { store } = yield* started();
+        expect(yield* prepared(w, store)).toMatchObject({
+          kind: "asking",
+          ask: {
+            answered: [{ finding: asked.finding, answer: { call: "fine" }, by: "mona" }],
+            sentBack: [{ finding: sent.finding, reply: "fixed it", resolved: true }],
+            reviewed: "e".repeat(40),
+            settings: Schema.encodeSync(RepoConfig.RepoSettings)(SETTINGS),
+          },
+        });
+      }).pipe(Effect.provide(stores)),
+  );
+});
+
+describe("the earlier reviews a run goes on from", () => {
+  it("are the PR's finished reviews of other heads, newest first, as the Rust's", () => {
+    const rec = (id: number, headSha: string, status: string) =>
+      ({ id, headSha, status }) as unknown as Store.ReviewRecord;
+    const self = rec(9, HEAD, "running");
+    const all = [
+      self,
+      rec(8, HEAD, "failed"),
+      rec(7, "a", "pending"),
+      rec(6, "b", "running"),
+      rec(5, "c", "stale"),
+      rec(4, "d", "changes"),
+      rec(3, "e", "failed"),
+      rec(2, "f", "approved"),
+    ];
+    expect(earlierOf(self, all).map((e) => e.id)).toEqual([4, 3, 2]);
+  });
+});
+
+describe("what the last review sent back, as the run is told it", () => {
+  const finding = (title: string): Review.Finding =>
+    ({ id: title, title }) as unknown as Review.Finding;
+  const thread = (title: string, reply: string | undefined, resolved: boolean): ThreadRead => ({
+    resolved,
+    body: `${Review.FINDING_MARKS[0]}${Review.threadTitle(title)} -->`,
+    reply: Option.fromNullishOr(reply === undefined ? undefined : { body: reply }),
+  });
+  const earlier = [
+    {
+      headSha: "e".repeat(40),
+      ranOut: Option.none(),
+      answeredBy: Option.none(),
+      answers: new Map(),
+      findings: ["Retry Loop", "Leak", "Quiet"].map((t) => ({
+        finding: finding(t),
+        sent_back: true,
+        asked: false,
+      })),
+    },
+  ] as never;
+
+  it("pairs each with its thread by title: the author's last reply, never MergeLoop's own", () => {
+    const told = sentBackOf(earlier, [
+      thread("Retry Loop", "fixed it", true),
+      thread("Leak", `${Review.REPLY_MARKS[0]} still holds`, false),
+      thread("Quiet", `${Review.REPLY_MARKS[1]} still holds, said as before`, false),
+    ]);
+    expect(told.reviewed).toBe("e".repeat(40));
+    expect(told.sentBack.map((b) => [b.finding.title, b.reply, b.resolved])).toEqual([
+      ["Retry Loop", "fixed it", true],
+      ["Leak", "", false],
+      ["Quiet", "", false],
+    ]);
+    expect(sentBackOf([], [])).toEqual({ reviewed: null, sentBack: [] });
+  });
 });

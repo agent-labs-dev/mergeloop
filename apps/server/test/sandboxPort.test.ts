@@ -16,6 +16,7 @@ import {
   requesterIdOf,
   StartUnanswered,
 } from "@mergeloop/requester";
+import type { RunAsk } from "@mergeloop/review";
 import { Job, JobRunner, Sender } from "@mergeloop/sandbox";
 import { harness } from "@mergeloop/sandbox/testing";
 import * as Store from "@mergeloop/store";
@@ -211,6 +212,15 @@ const portWith = (
 };
 
 describe("a review's run, over the object's port", () => {
+  it("is asked from the worker's ask as it is, by type: the requester's own, exactly", () => {
+    // The same type both ways, every member and whether it is optional: either gaining a member,
+    // or narrowing one, fails the typecheck here.
+    type Same<A, B> =
+      (<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2 ? true : false;
+    const same: Same<RunAsk, ReviewRequests.ReviewAsk> = true;
+    expect(same).toBe(true);
+  });
+
   const review: ReviewRequests.ReviewAsk = {
     place: PLACE,
     repo: "o/r",

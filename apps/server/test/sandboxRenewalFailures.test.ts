@@ -34,8 +34,8 @@ type Answer =
   | { readonly status: number; readonly body: string }
   | { readonly _tag: "lost" }
   | { readonly _tag: "hang" }
-  /** Granted, after `secs` of the test's clock. */
-  | { readonly _tag: "slow"; readonly secs: number };
+  /** Granted, after `secs` of the test's clock: a token good until `exp`, an hour by default. */
+  | { readonly _tag: "slow"; readonly secs: number; readonly exp?: number };
 
 const json = (status: number, body: unknown): Answer => ({ status, body: JSON.stringify(body) });
 
@@ -55,7 +55,17 @@ const providerOf = (answers: Array<Answer>) => {
       if ("_tag" in a && a._tag === "hang") return yield* Effect.never;
       if ("_tag" in a && a._tag === "slow") {
         yield* Effect.sleep(`${a.secs} seconds`);
-        const granted = GRANTED as { status: number; body: string };
+        const granted = (
+          a.exp === undefined
+            ? GRANTED
+            : json(200, {
+                access_token: jwt({
+                  exp: a.exp,
+                  "https://api.openai.com/auth": { chatgpt_account_id: "acct" },
+                }),
+                refresh_token: "rt_next",
+              })
+        ) as { status: number; body: string };
         return HttpClientResponse.fromWeb(
           request,
           new Response(granted.body, {
@@ -322,7 +332,7 @@ describe("the provider's refusal of a refresh token", () => {
 });
 
 describe("the vault's reads of a call during the back-off", () => {
-  it.effect("are the isolate's, the writer's, and the one under its lock: no more", () =>
+  it.effect("are the isolate's and the writer's under its lock: no more", () =>
     Effect.gen(function* () {
       const vault = yield* started("rt_reads");
       let reads = 0;
@@ -339,7 +349,28 @@ describe("the vault's reads of a call during the back-off", () => {
       reads = 0;
       expect((yield* ask)._tag).toBe("Failure");
       expect(provider.sent).toHaveLength(1);
-      expect(reads).toBe(3);
+      expect(reads).toBe(2);
+    }).pipe(Effect.provide(KEYS), Effect.scoped),
+  );
+
+  it.effect("are the same two for a refresh token the provider refused, remembered", () =>
+    Effect.gen(function* () {
+      const vault = yield* started("rt_refused_reads");
+      let reads = 0;
+      const counting = Vault.of({
+        ...vault,
+        get: (scope, name) => {
+          reads++;
+          return vault.get(scope, name);
+        },
+      });
+      const provider = providerOf([json(400, { error: "invalid_grant" })]);
+      const ask = yield* worldOf(counting, provider.client);
+      expect(JSON.stringify(yield* ask)).toContain(SIGN_IN);
+      reads = 0;
+      expect(JSON.stringify(yield* ask)).toContain(SIGN_IN);
+      expect(provider.sent).toHaveLength(1);
+      expect(reads).toBe(2);
     }).pipe(Effect.provide(KEYS), Effect.scoped),
   );
 });
@@ -374,6 +405,41 @@ describe("the writer's clock, across the provider's call", () => {
       expect(exit._tag).toBe("Failure");
       expect(JSON.stringify(exit)).toContain(UNREACHED);
       expect(FALLBACK_MIN_SECS).toBe(60);
+    }).pipe(Effect.provide(KEYS), Effect.scoped),
+  );
+
+  it.effect("hands out a token with exactly the minute left, and not one with a second less", () =>
+    Effect.gen(function* () {
+      for (const [exp, handed] of [
+        [10 + FALLBACK_MIN_SECS, true],
+        [10 + FALLBACK_MIN_SECS - 1, false],
+      ] as const) {
+        const vault = yield* startedUntil(exp, `rt_edge_${exp}`);
+        const provider = providerOf([json(503, {})]);
+        const ask = yield* worldOf(vault, provider.client);
+        // The renewal that failed, then a call within its back-off: both judged the same.
+        for (const exit of [yield* ask, yield* ask]) {
+          expect(exit._tag, `${exp}`).toBe(handed ? "Success" : "Failure");
+          if (!handed) expect(JSON.stringify(exit)).toContain(UNREACHED);
+        }
+        expect(provider.sent).toHaveLength(1);
+      }
+    }).pipe(Effect.provide(KEYS), Effect.scoped),
+  );
+
+  it.effect("never hands out a renewed token already expired when the provider answered", () =>
+    Effect.gen(function* () {
+      // Asked at 10 s, answered at 20 s, inside the call's timeout, with a token good until 15 s.
+      const vault = yield* started("rt_late");
+      const provider = providerOf([{ _tag: "slow", secs: 10, exp: 15 }]);
+      const ask = yield* worldOf(vault, provider.client);
+      const call = yield* Effect.forkChild(ask);
+      while (call.pollUnsafe() === undefined) yield* TestClock.adjust("1 second");
+      const exit = yield* Fiber.join(call);
+      expect(exit._tag).toBe("Failure");
+      // As the Rust's: a renewed login that cannot be used is the workspace's to sign in again.
+      expect(JSON.stringify(exit)).toContain(SIGN_IN);
+      expect(provider.sent).toHaveLength(1);
     }).pipe(Effect.provide(KEYS), Effect.scoped),
   );
 

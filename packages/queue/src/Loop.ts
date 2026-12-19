@@ -2508,6 +2508,9 @@ const syncLane = (
           kind = "enqueued";
           message = "added to the queue";
           said = Option.some(ENQUEUED);
+          // A note is of one queueing, on one trunk: one from before, or from another lane's, is
+          // not this merge's. A refusal is of a head, and stays.
+          for (const n of prsOf(number)) p.forgetFlakes(n);
           break;
         }
         case "dequeued": {
@@ -2577,6 +2580,8 @@ const syncLane = (
       }
       if (joined.length > 0) {
         recordAll(p, joined, "enqueued", "added to the queue");
+        // A layer joining brings no note of another queueing, as one enqueued.
+        for (const n of joined) p.forgetFlakes(n);
         // The stack's own comment covers its layers before; a layer new to it says it joined.
         const said = standing(e.state, gate);
         if (Option.isSome(said)) joinedComments.push([joined, said.value]);
@@ -3317,11 +3322,15 @@ const judge = (
   c: Ctx,
   now: Unit,
   ejecting = false,
+  /** Set once it decides the job ends: what fails after is the ending's, not a read's. */
+  deciding?: { value: boolean },
 ): Effect.Effect<Result.Result<Unit, StepResult>, LoopError, LoopEnv> =>
   Effect.gen(function* () {
     const gh = yield* GitHub;
-    const ended = (outcome: Outcome) =>
-      Effect.map(finish(c, Option.some(now), outcome), (r) => Result.fail(r));
+    const ended = (outcome: Outcome) => {
+      if (deciding !== undefined) deciding.value = true;
+      return Effect.map(finish(c, Option.some(now), outcome), (r) => Result.fail(r));
+    };
     // The merge whose intent is recorded may have landed, its answer lost: it is that merge, and
     // is never asked for again. GitHub may still show the PR open for a moment.
     const merge = Option.getOrUndefined(c.lane.merging);
@@ -3400,9 +3409,34 @@ const judge = (
     return Result.succeed(now);
   });
 
+/**
+ * The screen of a step that waits on a rerun GitHub was asked for. A read of it that fails as
+ * `GitHubFailed` (the alarm's budget spent included) decides nothing: the step polls again in place,
+ * within the wait from the ask, and a read that fails past it ends the wait as a rerun that never
+ * started. Only what the screen decides from a read (the PR gone, retargeted, reshaped or pushed
+ * to) ends the job; a rate limit, or a PR not found, goes on as from any step.
+ */
+const screenAwaitingRerun = (
+  c: Ctx,
+  asked: { readonly head: string; readonly at: number },
+): Effect.Effect<Result.Result<Unit, StepResult>, LoopError, LoopEnv> =>
+  Effect.gen(function* () {
+    const deciding = { value: false };
+    const read = yield* Effect.result(
+      Effect.flatMap(readUnit(c), (now) => judge(c, now, false, deciding)),
+    );
+    if (Result.isSuccess(read)) return read.success;
+    const e = read.failure;
+    if (deciding.value || e._tag !== "GitHubFailed") return yield* Effect.fail(e);
+    return Result.fail(yield* rerunRetry(c, Option.none(), asked.head, asked.at, e));
+  });
+
 const iterate = (c: Ctx): Effect.Effect<StepResult, LoopError, LoopEnv> =>
   Effect.gen(function* () {
-    const screened = yield* screen(c);
+    // Every way out of the wait forgets its ask: one recorded is the wait's.
+    const awaited = c.job.phase.kind === "Rerunning" ? c.run.rerunAsked : undefined;
+    const screened =
+      awaited === undefined ? yield* screen(c) : yield* screenAwaitingRerun(c, awaited);
     if (Result.isFailure(screened)) return screened.failure;
     const now = screened.success;
     const phase = c.job.phase;
@@ -3616,9 +3650,8 @@ const rerunning = (
       ...(stored?.kind === "job" ? stored : c.run),
       rerunAsked: asked,
     } satisfies JobRun);
+    // Guards no job's row, so it stands, or fails the step, which asks nothing.
     yield* writing.commit(Option.none());
-    // Not written: GitHub is not asked, and the next step tries again.
-    if (!writing.stood) return save(c, { waiting: { kind: "poll" } }, c.p.now + ms(RERUN_POLL));
     c.run = { ...c.run, rerunAsked: asked };
     return yield* rerunAsk(c, now, phase, head, asked.at, true);
   });
@@ -3640,7 +3673,7 @@ const rerunNeverStarted = () =>
 /** A failed GitHub call of the rerun: polled again, until the wait from the ask is past. */
 const rerunRetry = (
   c: Ctx,
-  now: Unit,
+  now: Option.Option<Unit>,
   head: string,
   at: number,
   e: GitHubFailed | GitHubNotFound,
@@ -3671,7 +3704,8 @@ const rerunAsk = (
     let runs = phase.runs;
     if (!first) {
       const listed = yield* rerunCall(gh.checks(c.repo, head));
-      if (Result.isFailure(listed)) return yield* rerunRetry(c, now, head, at, listed.failure);
+      if (Result.isFailure(listed))
+        return yield* rerunRetry(c, Option.some(now), head, at, listed.failure);
       const still = new Set(listed.success.reruns.values());
       runs = runs.filter((run) => still.has(run));
     }
@@ -3688,12 +3722,12 @@ const rerunAsk = (
       if (Result.isFailure(outcome)) {
         // The runs already started are recorded: the replay asks only those still listed.
         if (jobs.length > 0) yield* Flakes.ranAgain(c.p, prs, head, jobs);
-        return yield* rerunRetry(c, now, head, at, outcome.failure);
+        return yield* rerunRetry(c, Option.some(now), head, at, outcome.failure);
       }
       const answer = outcome.success;
       // Only a first ask knows no rerun of its own is going: a later one's doubt is the wait's.
       if (answer.kind === "refused" || (answer.kind === "inDoubt" && first)) {
-        return yield* rerunFailed(c, now, head, answer.reason);
+        return yield* rerunFailed(c, Option.some(now), head, answer.reason);
       }
       // Started, or a later ask's doubt, which the wait reads as running: its jobs ran again.
       jobs.push(...failed);
@@ -3713,13 +3747,14 @@ const rerunWait = (
 ): Effect.Effect<StepResult, LoopError, LoopEnv> =>
   Effect.gen(function* () {
     const checks = yield* rerunCall((yield* GitHub).checks(c.repo, head));
-    if (Result.isFailure(checks)) return yield* rerunRetry(c, now, head, at, checks.failure);
+    if (Result.isFailure(checks))
+      return yield* rerunRetry(c, Option.some(now), head, at, checks.failure);
     if (![...checks.success.reruns.values()].some((run) => phase.runs.includes(run))) {
       c.run = { ...c.run, publishedAt: c.p.now, rerunAsked: undefined };
       return yield* step(c, Option.some(now), { kind: "ChecksRerun" });
     }
     if (c.p.now - at >= ms(RERUN_STARTS_WITHIN)) {
-      return yield* rerunFailed(c, now, head, rerunNeverStarted());
+      return yield* rerunFailed(c, Option.some(now), head, rerunNeverStarted());
     }
     return save(c, { waiting: { kind: "poll" } }, c.p.now + ms(RERUN_POLL));
   });
@@ -3730,15 +3765,21 @@ const rerunWait = (
  */
 const rerunFailed = (
   c: Ctx,
-  now: Unit,
+  now: Option.Option<Unit>,
   head: string,
   why: string,
 ): Effect.Effect<StepResult, LoopError, LoopEnv> =>
   Effect.gen(function* () {
-    Flakes.refusedRerun(c.p, now.layers[c.run.failing]?.number ?? now.number, head);
-    recordAll(c.p, unitPrs(now), "rerun-failed", why);
+    // With no read of the unit, as the job holds it: the same PRs, which a read that showed them
+    // changed would have ended the job for.
+    const layers = Option.match(now, {
+      onNone: () => c.run.unit.layers.map((l) => l.number),
+      onSome: unitPrs,
+    });
+    Flakes.refusedRerun(c.p, layers[c.run.failing] ?? c.run.unit.number, head);
+    recordAll(c.p, layers, "rerun-failed", why);
     c.run = { ...c.run, rerunAsked: undefined };
-    return yield* step(c, Option.some(now), { kind: "RerunFailed", reason: why });
+    return yield* step(c, now, { kind: "RerunFailed", reason: why });
   });
 
 /**

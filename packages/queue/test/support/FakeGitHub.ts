@@ -6,6 +6,7 @@ import type { CheckFailure, PrNumber, RepoConfig } from "@mergeloop/core";
 import {
   Checks,
   GitHub,
+  GitHubBudgetExceeded,
   type GitHubError,
   GitHubFailed,
   GitHubNotFound,
@@ -247,6 +248,8 @@ export class State {
   failNext: Array<string> = [];
   /** The next call of each name is answered not found, naming no PR: the repo itself gone. */
   notFoundNext: Array<string> = [];
+  /** The next call of each name finds the alarm's budget of requests spent, and sends nothing. */
+  budgetNext: Array<string> = [];
   /** New: the next merge fails with a 502, after GitHub merged it or before. */
   mergeFails: Option.Option<"before" | "after"> = Option.none();
 
@@ -923,6 +926,11 @@ export class Fake {
           if (gone >= 0) {
             s.notFoundNext.splice(gone, 1);
             return notFound(`repo, at ${name}`);
+          }
+          const spent = s.budgetNext.indexOf(name);
+          if (spent >= 0) {
+            s.budgetNext.splice(spent, 1);
+            return Effect.fail(new GitHubBudgetExceeded(800));
           }
           const once = s.failNext.indexOf(name);
           if (once >= 0) {

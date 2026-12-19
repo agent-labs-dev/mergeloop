@@ -84,9 +84,11 @@ const outcome = (deliver: boolean) =>
         yield* run.tick();
         yield* TestClock.adjust(Duration.minutes(1));
         if (deliver) {
-          // Recorded on the job's row, past every write of the rerun's step.
-          const row = yield* q.job(job as string);
-          expect(Option.isSome(row) && Option.isSome(row.value.result)).toBe(true);
+          // Recorded on the job's row, past every write of the rerun's step, its deadline the
+          // last one delivered.
+          const row = Option.getOrThrow(yield* q.job(job as string));
+          expect(Option.isSome(row.result)).toBe(true);
+          expect(row.deadline).toBe(seen.extended.at(-1)?.[1]);
         }
         yield* run.tick();
         if (deliver) seen.taken = Option.isNone(yield* q.job(job as string));

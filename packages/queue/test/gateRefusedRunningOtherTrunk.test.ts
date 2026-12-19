@@ -51,10 +51,12 @@ for (const cut of [false, true])
         yield* run.quiet();
         expect(run.rebase.started).toHaveLength(1);
         if (cut) expect(run.evictions).toBe(1);
+        // Main lets PR 1 go as its job sees it moved, an exit of main's enqueue that says nothing;
+        // then release takes the stack, as a PR is in one lane at a time, and ejects it.
         expect({
           exits: (yield* run.exits()).filter(([n]) => n === 1).map(([, k]) => k),
           removals: run.commentsOn(1).filter((c) => c.startsWith("Left the queue")),
-        }).toEqual({ exits: ["ejected"], removals: [] });
+        }).toEqual({ exits: ["dequeued", "ejected"], removals: [] });
       }),
       run.layer,
     );

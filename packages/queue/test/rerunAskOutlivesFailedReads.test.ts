@@ -268,4 +268,70 @@ describe("a rerun asked for outlives a read that fails", () => {
       );
     },
   );
+
+  it.effect(
+    "a stack's reads failing past the wait end it on each layer, the refusal its lower one's",
+    () => {
+      const run = Run.onTheLane(
+        new Fake((s) => {
+          s.addStack(10 as PrNumber, [1, 2] as Array<PrNumber>, [1, 2] as Array<PrNumber>);
+          s.required = ["ci"];
+          s.actions = true;
+          s.checks.set("ci", "Passed");
+          s.checksOn.set("pr-1-r1", new Map([["ci", "Failed"]]));
+          s.rerunNeverStarts = true;
+        }),
+      );
+      rebases(run);
+      failPrReadsThrough(run, 120_000);
+      return Effect.provide(
+        Effect.gen(function* () {
+          yield* run.tick();
+          expect(yield* run.messages(one, "rerun-failed")).toEqual([NEVER_STARTED]);
+          expect(yield* run.messages(2 as PrNumber, "rerun-failed")).toEqual([NEVER_STARTED]);
+          const refused = (yield* run.flakes()).filter((f) => f.kind === "refused");
+          expect(refused.map((f) => [f.pr, f.head])).toEqual([[1, "pr-1-r1"]]);
+        }),
+        run.layer,
+      );
+    },
+  );
+
+  it.effect(
+    "the alarm's budget spent as the wait ends defers the fix to another alarm, and spends no rebase",
+    () => {
+      const run = failing((s) => {
+        s.rerunNeverStarts = true;
+      });
+      const rebased = rebases(run);
+      // The alarm at the wait's end finds its budget spent at its read, and again at the next step's.
+      let asked: number | undefined;
+      let spent = 0;
+      run.onCall = (_, name) =>
+        Effect.map(Clock.currentTimeMillis, (now) => {
+          if (name === "rerunFailedJobs") asked ??= now;
+          if (
+            asked !== undefined &&
+            name === "pullRequest" &&
+            now - asked === 120_000 &&
+            spent < 2
+          ) {
+            spent += 1;
+            run.gh.state.budgetNext.push("pullRequest");
+          }
+        });
+      return Effect.provide(
+        Effect.gen(function* () {
+          yield* run.tryTick();
+          yield* run.tick();
+          expect(spent).toBe(2);
+          expect(calls(run, "rerunFailedJobs")).toBe(1);
+          expect(yield* run.messages(one, "rerun-failed")).toEqual([NEVER_STARTED]);
+          expect(rebased()).toBe(1);
+          expect(run.rebase.fixes).toEqual([["ci"]]);
+        }),
+        run.layer,
+      );
+    },
+  );
 });

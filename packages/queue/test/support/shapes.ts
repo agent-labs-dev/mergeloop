@@ -138,6 +138,10 @@ const extended = (): Array<Shape> => {
     },
     {
       name: "extended: a PR queued on release joining the stack on main, a fork layer joining it",
+      // Main takes the stack only once release lets PR 4 go, a tick later, as a PR is in one lane
+      // at a time. A cut in that longer run leaves the outbox's wakeup armed with nothing left to
+      // deliver, which its next alarm disarms (`OUTBOX_WAKEUP`).
+      gap: "outboxWakeup",
       make: make(
         ["release"],
         (s) => {

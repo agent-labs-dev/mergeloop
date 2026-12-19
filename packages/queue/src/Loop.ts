@@ -189,6 +189,7 @@ import {
   type GitHubFailed,
   type GitHubNotFound,
   type GitHubRateLimited,
+  isBudgetExceeded,
   PullRequest,
 } from "@mergeloop/github";
 import { FORK_FAILURES, QueueStore, RepoStore, type StoreError } from "@mergeloop/store";
@@ -617,10 +618,21 @@ const trunks = (read: RepoRead): Array<string> => {
   return [read.snap.defaultBranch, ...[...others].sort()];
 };
 
+/**
+ * The units the read gives `trunk`'s lane: none of whose PRs another lane holds, as an entry or a
+ * layer of one. A PR is in one lane at a time. A unit another lane holds a PR of waits for that lane
+ * to let it go, as its next sync does, or the end of its running job; one this lane held leaves it
+ * meanwhile, so no two lanes wait on each other. The Rust's `units_into` asks only of the PR
+ * itself: its lanes ran one job at a time and read the repo again after each. A layer still
+ * settling is in no unit at all (`readRepo`).
+ */
 const unitsInto = (read: RepoRead, trunk: string): Array<Unit> => {
-  const elsewhere = (n: PrNumber) =>
-    read.lanes.some(([t, lane]) => t !== trunk && lane.entries.some((e) => e.number === n));
-  return read.units.filter((u) => laneOf(read, u.base) === trunk && !elsewhere(u.number));
+  const elsewhere = new Set(
+    read.lanes.flatMap(([t, lane]) => (t === trunk ? [] : lane.entries.flatMap(Lane.prs))),
+  );
+  return read.units.filter(
+    (u) => laneOf(read, u.base) === trunk && !unitPrs(u).some((n) => elsewhere.has(n)),
+  );
 };
 
 /**
@@ -4870,6 +4882,12 @@ export const laneFailed = (
     }
     // Nor could the reviews: the same, as the Rust's review store and the queue's are one.
     if (error._tag === "ReviewUnavailable") {
+      p.arm(laneKey(trunk), p.now + poll);
+      return true;
+    }
+    // The alarm's budget of GitHub requests is spent, no answer of GitHub's: the run is kept as it
+    // is, and the lane steps again at the next poll, in another alarm.
+    if (isBudgetExceeded(error)) {
       p.arm(laneKey(trunk), p.now + poll);
       return true;
     }

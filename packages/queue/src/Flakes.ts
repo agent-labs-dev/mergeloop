@@ -6,7 +6,8 @@
 //
 // The Rust kept all of it in its process. Here it is in the store (`flakes`), written with the step
 // that decides it, so an object that sleeps between a rerun and its checks keeps it. Keyed by PR,
-// not by lane: a PR is in one lane at a time, and a refusal follows it to another.
+// not by lane: a PR is in one lane at a time, as no lane takes in a unit with a PR another lane
+// holds (`unitsInto`), and a refusal follows it to another.
 import type { PrNumber } from "@mergeloop/core";
 import { Checks } from "@mergeloop/github";
 import type { QueueStore, StoreError } from "@mergeloop/store";

@@ -1,6 +1,8 @@
-// A note of what ran again is of one queueing, on one trunk: a PR queued again, or onto another
-// trunk, merges with none of the notes it earned before. What GitHub refused to run again stays,
-// being of a head, whichever trunk the PR is queued onto.
+// A PR is in one lane at a time: a lane takes no unit with a PR another lane holds, as an entry or
+// a layer of one, until that lane lets it go. The Rust's `units_into` asked only of the PR itself,
+// as its lanes ran one job at a time; this differs on purpose. And a note of what ran again is of
+// one queueing: a PR queued again, or onto another trunk, merges with none of the notes it earned
+// before. What GitHub refused to run again stays, being of a head, whichever trunk it is queued on.
 import { describe, expect, it } from "@effect/vitest";
 import type { PrNumber } from "@mergeloop/core";
 import * as Duration from "effect/Duration";
@@ -14,7 +16,7 @@ const pr = (n: number) => n as PrNumber;
 
 describe("a rerun's notes are of one queueing", () => {
   it.effect(
-    "a layer taken off a stack on release and onto main merges with no note from release",
+    "a layer taken off a stack on release waits for release to let it go, then merges on main with no note from release, differing from the Rust on purpose",
     () => {
       const run = Run.onTheLane(
         new Fake((s) => {
@@ -46,10 +48,16 @@ describe("a rerun's notes are of one queueing", () => {
           run.gh.state.mergePending = 0;
           yield* TestClock.adjust(Duration.seconds(15));
           yield* run.tick();
-          // Main takes PR 1 at once, as the Rust's `units_into` does, which asks only whether
-          // another lane holds PR 1 itself, not the stack it was a layer of: main's lane, ticked
-          // first, merges it while release's still holds the stack, which then merges PR 2 alone.
-          expect(run.merged()).toEqual([1, 2]);
+          // Release still holds the stack, PR 1 a layer of it: main takes nothing, release merges
+          // PR 2 and lets PR 1 go.
+          expect(run.merged()).toEqual([2]);
+          expect((yield* run.kinds(pr(1))).filter((k) => k === "enqueued")).toHaveLength(1);
+          yield* TestClock.adjust(Duration.minutes(1));
+          yield* run.tick();
+          expect(run.merged()).toEqual([2, 1]);
+          expect(run.commentsOn(1).filter((c) => c.startsWith("Merged as "))).toEqual([
+            "Merged as merge-1.",
+          ]);
           expect(run.gh.state.reran).toEqual(["pr-1-r1"]);
           const merged = run.commentsOn(1).find((c) => c.startsWith("Merged as ")) ?? "";
           expect(merged).not.toContain("likely flaky");

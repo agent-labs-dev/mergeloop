@@ -155,26 +155,26 @@ export const heldAfter = (
 ): number | null =>
   keepEarlier(at, pending !== null && (pending > now || setWhileRunning) ? pending : null);
 
-/** Whether `at` is to be set, `pending` standing: only when it differs. */
+/** Whether `at` is to be set: only when it differs from the pending alarm. */
 export const setsAlarm = (at: number | null, pending: number | null): at is number =>
   at !== null && at !== pending;
 
 /**
- * The alarm a job's fact calls for: as `alarmFor`, but a wake-up the queue has due already is set
- * at `now`, never left at a pending time past. A pending alarm at `now` may be the running one,
- * whose own time the platform refuses to set again: the wake-up then goes a millisecond on.
+ * The alarm a job's fact calls for: the queue's next wake-up, never at or before now, or a pending
+ * alarm only while it is later than now (one at or before now may be the running alarm's own).
+ * The queue's next being later means nothing runs before it, so an overdue alarm may give way.
  */
 export const alarmForFact = (
   on: boolean,
   next: Option.Option<number>,
   pending: number | null,
   now: number,
-): number | null =>
-  on && Option.isSome(next) && next.value <= now
-    ? pending === now
-      ? now + 1
-      : now
-    : alarmFor(on, next, pending);
+): number | null => {
+  if (!on || Option.isNone(next)) return pending;
+  const live = pending !== null && pending > now ? pending : null;
+  const wanted = Math.max(next.value, now + 1);
+  return live === null ? wanted : Math.min(live, wanted);
+};
 
 /**
  * A job's fact and the alarm it calls for, in one transaction, as a delivery's are: an object

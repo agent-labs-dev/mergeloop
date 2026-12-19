@@ -21,6 +21,7 @@ import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
+import { TestClock } from "effect/testing";
 import { vi } from "vitest";
 import {
   delivered,
@@ -51,6 +52,8 @@ const fixture = vi.hoisted(() => ({
   ownKey: "",
   /** Run while the alarm runs, its run then failing; none for a run as the door's. */
   during: undefined as Effect.Effect<unknown> | undefined,
+  /** Run as the alarm's run ends, after it read the queue's next wake-up, before its own end. */
+  afterRan: undefined as Effect.Effect<unknown, unknown> | undefined,
   /** Every time the object set its alarm at, in order. */
   sets: [] as Array<number>,
   starts: [] as Array<boolean | undefined>,
@@ -140,6 +143,11 @@ vi.mock("../src/QueueEnv.ts", async (original) => {
       fixture.given.push({ port: given.port !== undefined, billing: given.billing });
       // What the test asks to happen while the alarm runs, and whether its run then fails.
       const during = fixture.during;
+      const afterRan = fixture.afterRan;
+      if (afterRan !== undefined)
+        return Layer.effectDiscard(Effect.addFinalizer(() => Effect.orDie(afterRan))).pipe(
+          Layer.provideMerge(actual.doorEnv),
+        );
       if (during === undefined) return actual.doorEnv;
       return Layer.effectDiscard(
         Effect.andThen(during, Effect.die(new Error("the alarm's run failed"))),
@@ -402,6 +410,33 @@ describe("the alarm's own next alarm", () => {
     }),
   );
 
+  it.effect("keeps a delivery's later wake-up that came after it read the queue's next", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(1_000);
+      fixture.alarm = 1_000;
+      const result = yield* objectWith(ALARMED, (obj) =>
+        Effect.gen(function* () {
+          // GitHub's rate limit holds the queue until a minute on: what wakes it is later.
+          yield* (fixture.store as { store: Store.RepoStore["Service"] }).store.setMeta(
+            "rate_limit_until",
+            "60000",
+          );
+          fixture.sets = [];
+          // The alarm has read the queue's next (none); a delivery then wakes the queue.
+          fixture.afterRan = Effect.andThen(
+            TestClock.setTime(1_100),
+            obj.deliver(Schema.encodeSync(DoorMessage)(QUIET)),
+          );
+          yield* obj.alarm();
+          fixture.afterRan = undefined;
+          return { at: fixture.alarm, sets: fixture.sets };
+        }),
+      );
+      // Its own, past, stood for nothing later: the wake-up is set when the queue may run.
+      expect(result).toEqual({ at: 60_000, sets: [60_000] });
+    }),
+  );
+
   it.effect("drops its own alarm, though a wake-up was set before it began", () =>
     Effect.gen(function* () {
       fixture.alarm = null;
@@ -460,6 +495,49 @@ describe("the alarm's own next alarm", () => {
       expect(result.alarm).toBe(1);
       expect(fixture.sets).not.toContain(0);
     }),
+  );
+
+  it.effect(
+    "keeps a job's fact's later wake-up that came after the alarm read the queue's next",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(1_000);
+        fixture.alarm = 1_000;
+        fixture.told = "delivered";
+        fixture.ownKey = yield* Job.keyOf(DELIVERED.who);
+        const result = yield* objectWith({ sandbox: "true", runners: true }, (obj) =>
+          Effect.gen(function* () {
+            const repo = (fixture.store as { store: Store.RepoStore["Service"] }).store;
+            const store = Context.get(
+              (fixture.store as { context: Context.Context<Store.QueueStore> }).context,
+              Store.QueueStore,
+            );
+            // GitHub's rate limit holds the queue until a minute on: what wakes it is later.
+            yield* repo.setMeta("rate_limit_until", "60000");
+            yield* Effect.orDie(
+              repo.transaction(
+                store.addJob({
+                  id: "R_node/main/1/1/0",
+                  trunk: "main",
+                  pr: 1,
+                  spec: { ...rebaseJob(), id: "R_node/main/1/1/0" },
+                  startedAt: 1_000,
+                  deadline: 3_600_000,
+                }),
+              ),
+            );
+            fixture.sets = [];
+            // The alarm has read the queue's next; the job's end is then taken, its fact waking it.
+            fixture.afterRan = Effect.andThen(TestClock.setTime(1_100), obj.notice(NOTICE));
+            yield* obj.alarm();
+            fixture.afterRan = undefined;
+            const row = Option.getOrThrow(yield* Effect.orDie(store.job("R_node/main/1/1/0")));
+            return { at: fixture.alarm, sets: fixture.sets, finished: Option.isSome(row.result) };
+          }),
+        );
+        fixture.told = "gone";
+        expect(result).toEqual({ at: 60_000, sets: [60_000], finished: true });
+      }),
   );
 
   it.effect("records on a job's row what its runner is about to be asked, through its door", () =>

@@ -40,7 +40,7 @@ import { forwardedGitHub, forwardedSandbox, seamsFor } from "./DevSeams.ts";
 import { decode } from "./DevWire.ts";
 import {
   alarmAfter,
-  alarmFor,
+  alarmForFact,
   detail,
   FAILING_AFTER,
   FAILURES,
@@ -53,6 +53,7 @@ import {
   queueSwitchAtRuntime,
   type Ran,
   ranAlarm,
+  setsAlarm,
 } from "./Hosted.ts";
 import { failureTagOf } from "./Notices.ts";
 import { publicUrlAtRuntime } from "./PublicUrl.ts";
@@ -653,8 +654,9 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
                 Effect.gen(function* () {
                   const next = yield* queue.nextAlarm;
                   const pending = yield* alarms.get;
-                  const at = alarmFor(yield* switchOn, next, pending);
-                  if (at !== null && at !== pending) yield* alarms.set(at);
+                  const now = yield* Clock.currentTimeMillis;
+                  const at = alarmForFact(yield* switchOn, next, pending, now);
+                  if (setsAlarm(at, pending, now)) yield* alarms.set(at);
                 }),
               ),
             ),
@@ -777,21 +779,7 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
           ),
         /** A job's result, as the sandbox would report it (`DevWire`-encoded). */
         devJobFinished: (id: string, result: unknown) =>
-          seamsOnly(
-            withDoorQueue((queue) =>
-              Effect.gen(function* () {
-                yield* queue.jobFinished(id, decode(result) as JobResult);
-                const next = yield* queue.nextAlarm;
-                yield* store.transaction(
-                  Effect.gen(function* () {
-                    const pending = yield* alarms.get;
-                    const at = alarmFor(yield* switchOn, next, pending);
-                    if (at !== null && at !== pending) yield* alarms.set(at);
-                  }),
-                );
-              }),
-            ),
-          ),
+          seamsOnly(jobFact((queue) => queue.jobFinished(id, decode(result) as JobResult))),
         /** Drops the object's memory, as an eviction does: its storage stays. */
         devEvict: () =>
           seamsOnly(

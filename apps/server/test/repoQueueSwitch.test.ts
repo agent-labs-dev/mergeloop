@@ -6,7 +6,7 @@ import * as SqliteClient from "@effect/sql-sqlite-node/SqliteClient";
 import { describe, expect, it } from "@effect/vitest";
 import { RepoName } from "@mergeloop/core";
 import type { GitHub } from "@mergeloop/github";
-import { Sender } from "@mergeloop/sandbox";
+import { Job, Sender } from "@mergeloop/sandbox";
 import * as Store from "@mergeloop/store";
 import { SecretRows } from "@mergeloop/vault";
 import { Projection, Workspaces } from "@mergeloop/workspace";
@@ -41,6 +41,8 @@ const fixture = vi.hoisted(() => ({
   asked: [] as Array<string>,
   /** What each runner tells of its job's end: gone, a delivery, or a failure to answer. */
   told: "gone" as "gone" | "delivered" | "fails",
+  /** The delivered request's own runner's key: the one that holds its attempt. */
+  ownKey: "",
   /** Run while the alarm runs, its run then failing; none for a run as the door's. */
   during: undefined as Effect.Effect<unknown> | undefined,
   starts: [] as Array<boolean | undefined>,
@@ -174,7 +176,7 @@ const objectWith = <A>(
       // Each runner has no job's end to tell (gone): what reached it is what was asked of it.
       fixture.runners = o.runners
         ? {
-            getByName: () => ({
+            getByName: (key: string) => ({
               result: (attempt: number) =>
                 Effect.suspend(() => {
                   fixture.asked.push(`result ${attempt}`);
@@ -186,7 +188,13 @@ const objectWith = <A>(
                       : { _tag: "Gone" },
                   );
                 }),
-              status: () => Effect.succeed(undefined),
+              // A delivered job's attempt, as the runner tells it is ending: the one awaited.
+              status: () =>
+                Effect.succeed(
+                  fixture.told === "delivered" && key === fixture.ownKey
+                    ? { attempt: 1, digest: DELIVERED.digest, state: "Notifying" }
+                    : undefined,
+                ),
               start: () => Effect.die("no job starts here"),
               cancel: () => Effect.void,
               ack: (attempt: number) =>
@@ -361,6 +369,47 @@ describe("the alarm's own next alarm", () => {
       );
       // Its own, at now, is not kept: the failed run's first retry is the next alarm.
       expect(at).toBe(RETRY_FIRST_MS);
+    }),
+  );
+
+  it.effect("keeps a fact's wake-up set while it ran, at the very time the alarm fired at", () =>
+    Effect.gen(function* () {
+      // The alarm fires on time: it stands at now (the test's clock, 0) as it runs.
+      fixture.alarm = 0;
+      fixture.told = "delivered";
+      fixture.ownKey = yield* Job.keyOf(DELIVERED.who);
+      const result = yield* objectWith({ sandbox: "true", runners: true }, (obj) =>
+        Effect.gen(function* () {
+          // The delivered job is one of the object's own, its row open, the lane waiting on it.
+          const store = Context.get(
+            (fixture.store as { context: Context.Context<Store.QueueStore> }).context,
+            Store.QueueStore,
+          );
+          yield* Effect.orDie(
+            (fixture.store as { store: Store.RepoStore["Service"] }).store.transaction(
+              store.addJob({
+                id: "R_node/main/1/1/0",
+                trunk: "main",
+                pr: 1,
+                spec: { ...rebaseJob(), id: "R_node/main/1/1/0" },
+                startedAt: 0,
+                deadline: 3_600_000,
+              }),
+            ),
+          );
+          // While it runs, the job's end is taken: its fact wakes the lane, due now.
+          fixture.during = Effect.orDie(obj.notice(NOTICE));
+          yield* obj.alarm();
+          fixture.during = undefined;
+          const row = Option.getOrThrow(yield* Effect.orDie(store.job("R_node/main/1/1/0")));
+          return { alarm: fixture.alarm, finished: Option.isSome(row.result) };
+        }),
+      );
+      fixture.told = "gone";
+      // The job's end went into the queue (`jobFinished`), and its wake-up stands at now, not
+      // the failed run's retry a minute out.
+      expect(result.finished).toBe(true);
+      expect(result.alarm).toBe(0);
     }),
   );
 });

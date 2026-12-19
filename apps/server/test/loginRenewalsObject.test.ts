@@ -354,6 +354,11 @@ describe("the login writer object, through Alchemy's bridge and RPC stub", () =>
       ["7", 8],
       ["not-an-id", 8],
       ["0", 0],
+      // Names `Number` reads as the id, but no writer's name: only its id's own digits name it.
+      ["008", 8],
+      ["8.0", 8],
+      [" 8", 8],
+      ["0x8", 8],
     ] as const) {
       const answer = await Effect.runPromise(namespace.getByName(name).renew(asked));
       expect(answer).toMatchObject({ _tag: "Failed", kind: "read" });

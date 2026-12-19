@@ -37,7 +37,7 @@ import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-import { askCounted, heldOf, mayMergeOf } from "./ask.ts";
+import { askCounted, heldOf, mayMergeOf, notYet } from "./ask.ts";
 import { dropped } from "./consumer.ts";
 import {
   ACCEPTING,

@@ -147,6 +147,8 @@ describe("a fork PR", () => {
         yield* run.tick();
         const kinds = yield* run.kinds(1);
         expect(kinds).not.toContain("held");
+        // The lane runs its failed job again, which fails again: no fix for a fork.
+        expect(run.gh.state.reran).toHaveLength(1);
         expect(run.labels(1)).toEqual([FAILED]);
         expect(run.rebase.rebases).toBeLessThanOrEqual(1);
       }),

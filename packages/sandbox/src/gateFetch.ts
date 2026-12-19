@@ -25,8 +25,10 @@
 //   signal says by the time it is logged.
 // - A request interrupted cancels its body, stops the work it started, and waits for that work to
 //   end and run its finalizers, at most `STOP_WAIT_MS`; past that it ends all the same, and says
-//   which stage did not. Nothing is waited on past that bound: a request's body, on every path,
-//   has its cancel started and never waited on.
+//   which stage did not. A container's hang-up waits on the work it stops no longer than that
+//   either: work that will not yield is left to end, and lets go of what it makes itself. Nothing is
+//   waited on past that bound: a request's body, on every path, has its cancel started and never
+//   waited on.
 // - An answer the mailbox, the proxy or the internet makes as the request is stopped is handed on,
 //   not lost: their work is stopped a timer's turn after the signal, and an interrupted request
 //   cancels any answer its work gives, within its bound. Work is not begun once the request is
@@ -35,7 +37,7 @@ import { type Custody, Gate, Rows, Send } from "@mergeloop/gate";
 import * as Cause from "effect/Cause";
 import type * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
-import type * as Exit from "effect/Exit";
+import * as Exit from "effect/Exit";
 import type * as Mailbox from "./mailbox.ts";
 import * as MailboxHttp from "./mailboxHttp.ts";
 
@@ -74,6 +76,8 @@ interface Call<R> {
   readonly props: Rows.Props;
   readonly context: Context.Context<R>;
   readonly signal: AbortSignal;
+  /** The container's own hang-up: the request's signal alone. */
+  readonly hungUp: AbortSignal;
   /** The stage of its work under way, or last under way. */
   readonly at: { stage: Stage };
 }
@@ -166,8 +170,14 @@ export const make = <E, R>(deps: Deps<E, R>) => {
         // An interruption pending as the effect makes its answer would lose that answer, unseen:
         // given a turn first, an answer made as the signal aborts is returned.
         let timer: ReturnType<typeof setTimeout> | undefined;
+        let bound: ReturnType<typeof setTimeout> | undefined;
         const stop = () => {
           timer = setTimeout(() => fiber.interruptUnsafe(), 0);
+          // After a hang-up, work that will not yield is waited on no longer than the stop bound:
+          // the request ends as interrupted, and the work, left to end, lets go of what it makes
+          // itself. An interrupted request's own stop bounds it otherwise, and says so.
+          if (call.hungUp.aborted)
+            bound = setTimeout(() => resolve(Exit.interrupt()), deps.stopWaitMs ?? STOP_WAIT_MS);
         };
         call.signal.addEventListener("abort", stop, { once: true });
         // The effect begins as it is forked: a signal it aborted then was before the listener.
@@ -175,6 +185,7 @@ export const make = <E, R>(deps: Deps<E, R>) => {
         fiber.addObserver((ended) => {
           call.signal.removeEventListener("abort", stop);
           clearTimeout(timer);
+          clearTimeout(bound);
           resolve(ended);
         });
       });
@@ -313,6 +324,7 @@ export const make = <E, R>(deps: Deps<E, R>) => {
           props: p,
           context,
           signal: AbortSignal.any([request.signal, interrupted.signal]),
+          hungUp: request.signal,
           at: { stage: "gate" },
         };
         const sent = send(p, request, call);

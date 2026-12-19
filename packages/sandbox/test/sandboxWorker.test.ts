@@ -500,6 +500,26 @@ describe("the runner object's ports, as the Worker builds them", () => {
     }),
   );
 
+  it.effect("start a run's container over the job the object holds, and none without one", () =>
+    Effect.gen(function* () {
+      const start = {
+        _tag: "StartContainer",
+        container: "jobbox",
+        attempt: 1,
+        run: 1,
+        inactivityTimeoutMs: 90_000,
+      } as const;
+      const running = { ...jobOf(), phase: { _tag: "Running", run: 1 } } as unknown as R.Job;
+      const held = yield* built(running);
+      // The record is on the run: the platform's client is asked what runs.
+      yield* held.ports.containers.start(start);
+      expect(held.asked).toContain("inspect");
+      const none = yield* built(undefined);
+      expect(yield* none.ports.containers.start(start)).toEqual(JR.DidNot());
+      expect(none.asked).toEqual([]);
+    }),
+  );
+
   it.effect("read the job the object holds: holding none, they ask nothing", () =>
     Effect.gen(function* () {
       const b = yield* built(undefined);

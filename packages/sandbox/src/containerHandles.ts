@@ -114,6 +114,8 @@ export const make = (deps: Deps) =>
       /** A watch of the container this start brought up, reporting for it alone. */
       const watched = (refused: () => Effect.Effect<void>) =>
         Effect.gen(function* () {
+          // Any watch the container already has is ended first: one watch a container.
+          yield* unwatched(id);
           const watch: Watch = {};
           watches.set(id, watch);
           // Defence in depth: an ended watch is stopped as well, and never reports.
@@ -161,15 +163,24 @@ export const make = (deps: Deps) =>
                   ),
                 ),
               );
-              // Up now, and it was not before: this start brought it up, so it is watched first.
-              const up = yield* Effect.orElseSucceed(run(client.running), () => false);
-              if (up) yield* watched(refused);
-              if (tried._tag === "Success")
-                return tried.value._tag === "Some" || up ? "started" : ("noInstance" as CP.Started);
-              const e = tried.cause.reasons.find((r) => r._tag === "Fail")?.error as
-                | { readonly _tag: string }
-                | undefined;
+              const e =
+                tried._tag === "Failure"
+                  ? (tried.cause.reasons.find((r) => r._tag === "Fail")?.error as
+                      | { readonly _tag: string }
+                      | undefined)
+                  : undefined;
               const answered = e === undefined ? undefined : refusal(e);
+              // Up now, and it was not before: this start brought it up, so it is watched first.
+              // A try the platform refused brought nothing up, whatever runs now.
+              const now = yield* Effect.exit(run(client.running));
+              const up = now._tag === "Success" && now.value;
+              if (up && answered === undefined) yield* watched(refused);
+              if (tried._tag === "Success") {
+                if (tried.value._tag === "Some" || up) return "started" as CP.Started;
+                // Past the bound, "did not start" only when nothing is read running.
+                if (now._tag === "Failure") return yield* Effect.failCause(now.cause);
+                return "noInstance" as CP.Started;
+              }
               return answered === undefined ? yield* Effect.failCause(tried.cause) : answered;
             }),
           ),

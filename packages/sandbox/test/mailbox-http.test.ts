@@ -5,6 +5,8 @@ import { describe, expect, it } from "@effect/vitest";
 import { Publisher } from "@mergeloop/protocol";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
+import * as Logger from "effect/Logger";
+import * as References from "effect/References";
 import { TestClock } from "effect/testing";
 import * as GF from "../src/gateFetch.ts";
 import * as JR from "../src/JobRunner.ts";
@@ -791,70 +793,104 @@ describe("the mailbox over HTTP", () => {
     }),
   );
 
-  for (const late of ["as the gate gives it up"] as const)
-    it.live(
-      `through the gate fetch, cancels a part's stream read back after the container hung up (${late})`,
-      () =>
-        Effect.gen(function* () {
-          const s = { cancelled: false, reads: 0 };
-          const asked = Promise.withResolvers<void>();
-          const answer = Promise.withResolvers<void>();
-          const part = {
-            _tag: "Part",
-            key: { attempt: 1, run: 1, name: "result.bundle", seq: 0 },
-            part: { name: "result.bundle", seq: 0, length: 1, sha256: "a".repeat(64) },
+  /** A gate over a runner whose part read is a call to it: it answers when `answer` says. */
+  const partGate = (answer: Promise<void>) => {
+    const s = { cancelled: false, reads: 0 };
+    const asked = Promise.withResolvers<void>();
+    const part = {
+      _tag: "Part",
+      key: { attempt: 1, run: 1, name: "result.bundle", seq: 0 },
+      part: { name: "result.bundle", seq: 0, length: 1, sha256: "a".repeat(64) },
+    };
+    const runner = {
+      grant: () => Effect.succeed({ _tag: "Pass" }),
+      responseBytes: () => Effect.succeed(true),
+      denied: () => Effect.succeed(true),
+      publisher: () => Effect.succeed(part),
+      publisherMay: () => Effect.succeed(undefined),
+      // The object's read, as a call to it is: interruptible, answering when it answers.
+      readStream: () =>
+        Effect.tryPromise(async () => {
+          s.reads += 1;
+          asked.resolve();
+          await answer;
+          return {
+            length: 1,
+            stream: new ReadableStream<Uint8Array>({
+              cancel: () => {
+                s.cancelled = true;
+              },
+            }),
           };
-          const runner = {
-            grant: () => Effect.succeed({ _tag: "Pass" }),
-            responseBytes: () => Effect.succeed(true),
-            denied: () => Effect.succeed(true),
-            publisher: () => Effect.succeed(part),
-            publisherMay: () => Effect.succeed(undefined),
-            // The object's read, as a call to it is: it answers when it answers.
-            readStream: () =>
-              Effect.promise(async () => {
-                s.reads += 1;
-                asked.resolve();
-                await answer.promise;
-                return {
-                  length: 1,
-                  stream: new ReadableStream<Uint8Array>({
-                    cancel: () => {
-                      s.cancelled = true;
-                    },
-                  }),
-                };
-              }),
-          } as unknown as GF.Runner<never>;
-          const gate = GF.make<never, never>({
-            runner: () => Effect.succeed(runner),
-            models: () => Effect.die("not asked"),
-            fetch: () => Promise.reject(new Error("no internet here")),
-            stopWaitMs: 50,
-          });
-          const hangUp = new AbortController();
-          const serving = yield* Effect.forkChild(
-            gate(
-              props({
-                role: "publisher",
-                phase: "publishing",
-                host: "artifacts.mergeloop.internal",
-              }),
-              new Request("http://artifacts.mergeloop.internal/jobs/self/bundle/0", {
-                signal: hangUp.signal,
-              }),
-            ),
-          );
-          yield* Effect.promise(() => asked.promise);
-          hangUp.abort();
-          // A timer's turn: the gate gives up the work; then the call answers.
-          yield* Effect.promise(() => new Promise((r) => setTimeout(r, 5)));
-          answer.resolve();
-          yield* Effect.promise(() => new Promise((r) => setTimeout(r, 20)));
-          yield* Fiber.await(serving);
-          expect([s.reads, s.cancelled]).toEqual([1, true]);
         }),
+    } as unknown as GF.Runner<never>;
+    const gate = GF.make<never, never>({
+      runner: () => Effect.succeed(runner),
+      models: () => Effect.die("not asked"),
+      fetch: () => Promise.reject(new Error("no internet here")),
+      stopWaitMs: 50,
+    });
+    const hangUp = new AbortController();
+    const served = gate(
+      props({ role: "publisher", phase: "publishing", host: "artifacts.mergeloop.internal" }),
+      new Request("http://artifacts.mergeloop.internal/jobs/self/bundle/0", {
+        signal: hangUp.signal,
+      }),
     );
+    return { s, asked: asked.promise, hangUp, served };
+  };
+  const turn = (ms: number) => Effect.promise(() => new Promise((r) => setTimeout(r, ms)));
+
+  it.live(
+    "through the gate fetch, cancels a part's stream read back after the container hung up",
+    () =>
+      Effect.gen(function* () {
+        const answer = Promise.withResolvers<void>();
+        const g = partGate(answer.promise);
+        const serving = yield* Effect.forkChild(g.served);
+        yield* Effect.promise(() => g.asked);
+        g.hangUp.abort();
+        // A timer's turn: the gate gives up the work; then the call answers.
+        yield* turn(5);
+        answer.resolve();
+        yield* turn(20);
+        yield* Fiber.await(serving);
+        expect([g.s.reads, g.s.cancelled]).toEqual([1, true]);
+      }),
+  );
+
+  it.live(
+    "through the gate fetch, ends within the stop bound after a hang-up, a part's read never answering",
+    () =>
+      Effect.gen(function* () {
+        const logs: Array<string> = [];
+        const capture = Logger.make((o) => {
+          logs.push(Logger.formatLogFmt.log(o));
+        });
+        const answer = Promise.withResolvers<void>();
+        const g = partGate(answer.promise);
+        const serving = yield* Effect.forkChild(
+          g.served.pipe(
+            Effect.provideService(References.MinimumLogLevel, "All"),
+            Effect.provide(Logger.layer([capture])),
+          ),
+        );
+        yield* Effect.promise(() => g.asked);
+        g.hangUp.abort();
+        // The bound is 50 ms: the request ends well within ten times that.
+        const ended = yield* Effect.timeoutOption(Fiber.await(serving), 500);
+        expect(ended._tag).toBe("Some");
+        // A hang-up, as such: a bare 502, its line a debug one, none an error.
+        const exit = ended._tag === "Some" ? ended.value : undefined;
+        expect(exit?._tag === "Success" ? exit.value.status : undefined).toBe(502);
+        expect(logs.some((l) => l.includes("level=DEBUG"))).toBe(true);
+        expect(logs.filter((l) => l.includes("level=ERROR"))).toEqual([]);
+        // The read answers only after the bound: what it hands back is let go of all the same.
+        answer.resolve();
+        yield* turn(20);
+        expect([g.s.reads, g.s.cancelled]).toEqual([1, true]);
+      }),
+  );
 
   it.effect("asks for no part's stream once the request is given up", () =>
     Effect.gen(function* () {

@@ -624,21 +624,48 @@ const trunks = (read: RepoRead): Array<string> => {
   return [read.snap.defaultBranch, ...[...others].sort()];
 };
 
+/** Whether the entry waits for another lane to let a PR go (`contestedInto`). */
+const heldForAnother = (e: Lane.Entry): boolean =>
+  e.state.kind === "held" && e.state.hold.kind === "other_queue";
+
+/** Each PR another lane than `trunk`'s holds, with that lane's trunk. */
+const elsewhereOf = (read: RepoRead, trunk: string): Map<PrNumber, string> =>
+  new Map(
+    read.lanes.flatMap(([t, lane]) =>
+      t === trunk ? [] : lane.entries.flatMap((e) => Lane.prs(e).map((n) => [n, t] as const)),
+    ),
+  );
+
 /**
  * The units the read gives `trunk`'s lane: none of whose PRs another lane holds, as an entry or a
  * layer of one. A PR is in one lane at a time. A unit another lane holds a PR of waits for that lane
- * to let it go, as its next sync does, or the end of its running job; one this lane held leaves it
- * meanwhile, so no two lanes wait on each other. The Rust's `units_into` asks only of the PR
- * itself: its lanes ran one job at a time and read the repo again after each. A layer still
- * settling is in no unit at all (`readRepo`).
+ * to let it go, as its next sync does, or the end of its running job (`contestedInto`). The Rust's
+ * `units_into` asks only of the PR itself: its lanes ran one job at a time and read the repo again
+ * after each. A layer still settling is in no unit at all (`readRepo`).
  */
 const unitsInto = (read: RepoRead, trunk: string): Array<Unit> => {
-  const elsewhere = new Set(
-    read.lanes.flatMap(([t, lane]) => (t === trunk ? [] : lane.entries.flatMap(Lane.prs))),
-  );
+  const elsewhere = elsewhereOf(read, trunk);
   return read.units.filter(
     (u) => laneOf(read, u.base) === trunk && !unitPrs(u).some((n) => elsewhere.has(n)),
   );
+};
+
+/**
+ * The units of `trunk`'s lane another lane holds a PR of, each with that PR and its lane's trunk.
+ * One this lane has an entry of keeps it, held, until that lane lets the PR go: it keeps its place,
+ * and is not queued again. It holds only the layers no other lane holds, so a PR is in one lane's
+ * entries at a time, and the lanes sync one after another, each reading the lanes as the one before
+ * committed them: of two waiting stacks that want each other's PR, the earlier lane's is held, and
+ * the later one, its PR given up, goes on.
+ */
+const contestedInto = (read: RepoRead, trunk: string): Array<readonly [Unit, PrNumber, string]> => {
+  const elsewhere = elsewhereOf(read, trunk);
+  return read.units.flatMap((u) => {
+    if (laneOf(read, u.base) !== trunk) return [];
+    const n = unitPrs(u).find((n) => elsewhere.has(n));
+    const there = n === undefined ? undefined : elsewhere.get(n);
+    return n === undefined || there === undefined ? [] : [[u, n, there] as const];
+  });
 };
 
 /**
@@ -2481,6 +2508,33 @@ const syncLane = (
     for (const e of lane0.entries.filter((e) => running.includes(e.number))) {
       candidates.push({ ...stay(e), hold: Option.none() });
     }
+    const held: Array<readonly [PrNumber, Array<PrNumber>]> = [];
+    const elsewhere = elsewhereOf(read, trunk);
+    for (const [unit, n, there] of contestedInto(read, trunk)) {
+      const e = lane0.entries.find((e) => e.number === unit.number);
+      if (e === undefined || candidates.some((c) => c.number === e.number)) continue;
+      // Held as the read shows the unit, less a layer another lane holds. An entry left with none
+      // of its layers is the unit no more, and leaves.
+      const layers = unit.layers.filter((l) => !elsewhere.has(l.number));
+      if (unit.stacked && layers.length === 0) continue;
+      const stack: Array<Lane.LayerSummary> = [];
+      if (unit.stacked) {
+        for (const pr of layers) {
+          const layer = yield* builders.summary(pr.number, PullRequest.summary(pr));
+          stack.push(Lane.layerSummary(pr.number, layer));
+        }
+      }
+      candidates.push({
+        ...stay(e),
+        hold: Option.some({ kind: "other_queue", trunk: there, number: n }),
+        summary: { ...e.summary, stack },
+        layers: unit.stacked ? layers.map((l) => l.number) : [],
+        labeled: unit.stacked
+          ? layers.filter((pr) => PullRequest.hasLabel(pr, labels.trigger)).map((pr) => pr.number)
+          : [],
+      });
+      held.push([unit.number, unit.stacked ? layers.map((l) => l.number) : [unit.number]]);
+    }
     const leaving = lane0.entries.filter(
       (e) => !running.includes(e.number) && !candidates.some((c) => c.number === e.number),
     );
@@ -2495,6 +2549,7 @@ const syncLane = (
       lane0.entries.map((e) => [e.number, Lane.prs(e)]),
     );
     for (const u of us) prsOf0.set(u.number, unitPrs(u));
+    for (const [n, prs] of held) prsOf0.set(n, prs);
     const prsOf = (n: PrNumber): Array<PrNumber> => prsOf0.get(n) ?? [n];
     // A unit this sync did not take in as it read it (leaving, left to the tick, its labels
     // refused, set aside) is shown nothing of its review in this step: `GateStep.afterCommit`.
@@ -2513,6 +2568,7 @@ const syncLane = (
       let kind: string;
       let message: string;
       let said: Option.Option<string>;
+      let on: ReadonlyArray<PrNumber> | undefined;
       switch (change.kind) {
         case "enqueued": {
           const unit = us.find((u) => u.number === change.number);
@@ -2548,7 +2604,10 @@ const syncLane = (
           number = change.number;
           kind = "held";
           message = Hold.display(reason);
-          if (Option.isSome(gate) && Hold.equals(gate.value.reason, reason)) {
+          // The queue's own move: nothing for its author to do, and nothing said.
+          if (reason.kind === "other_queue") {
+            said = Option.none();
+          } else if (Option.isSome(gate) && Hold.equals(gate.value.reason, reason)) {
             said = Option.some(gate.value.comment);
           } else if (
             Hold.ofReview(reason) &&
@@ -2567,11 +2626,17 @@ const syncLane = (
           number = change.number;
           kind = "released";
           message = "can merge again";
-          said = Option.some("No longer on hold. Waiting in its place in the queue.");
+          const was = lane0.entries.find((e) => e.number === number);
+          said =
+            was !== undefined && heldForAnother(was)
+              ? Option.none()
+              : Option.some("No longer on hold. Waiting in its place in the queue.");
+          // Of the PRs it held: one let in only now joins it (below), never held.
+          if (was !== undefined) on = Lane.prs(was).filter((n) => prsOf(number).includes(n));
           break;
         }
       }
-      recordAll(p, prsOf(number), kind, message);
+      recordAll(p, on ?? prsOf(number), kind, message);
       if (Option.isSome(said)) {
         const i = comments.findIndex(([n]) => n === number);
         if (i >= 0) comments.splice(i, 1);

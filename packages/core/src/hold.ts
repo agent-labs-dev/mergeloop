@@ -59,6 +59,11 @@ export type Hold =
    * or the repo asks.
    */
   | { readonly kind: "unresolved_threads"; readonly count: number }
+  /**
+   * PR `number` of it is in `trunk`'s queue: it keeps its place until that queue lets the PR go.
+   * The queue's own move, not the Rust's: no comment says it.
+   */
+  | { readonly kind: "other_queue"; readonly trunk: string; readonly number: PrNumber }
   /** A layer of the stack is not ready. */
   | { readonly kind: "layer"; readonly number: PrNumber; readonly hold: Hold };
 
@@ -95,6 +100,7 @@ export const Hold: Schema.Codec<Hold, HoldEncoded> = Schema.Union([
   unit("review_failed"),
   unit("review_changes"),
   Schema.Struct({ kind: Schema.Literal("unresolved_threads"), count: U32 }),
+  Schema.Struct({ kind: Schema.Literal("other_queue"), trunk: Schema.String, number: PrNumber }),
   Schema.Struct({
     kind: Schema.Literal("layer"),
     number: PrNumber,
@@ -131,6 +137,7 @@ export const ofReview = (hold: Hold): boolean => {
     case "no_queue":
     case "no_subscription":
     case "fair_use_limit":
+    case "other_queue":
       return false;
     case "layer":
       throw new Error("innermost is no layer");
@@ -208,6 +215,8 @@ export const display = (hold: Hold): string => {
       return hold.count === 1
         ? "1 review comment is unresolved: resolve it to go on"
         : `${hold.count} review comments are unresolved: resolve them to go on`;
+    case "other_queue":
+      return `#${hold.number} is in \`${hold.trunk}\`'s queue: it waits there, and keeps its place here until that queue lets it go`;
     case "layer":
       return `#${hold.number} is not ready: ${display(hold.hold)}`;
   }

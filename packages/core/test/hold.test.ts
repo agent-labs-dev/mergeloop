@@ -7,6 +7,14 @@ const toJson = (hold: Hold.Hold): string => JSON.stringify(Schema.encodeSync(Hol
 const fromJson = (json: string): Hold.Hold => Schema.decodeUnknownSync(Hold.Hold)(JSON.parse(json));
 
 describe("hold", () => {
+  it("anotherQueueSaysWhichPrAndWhere", () => {
+    const hold: Hold.Hold = { kind: "other_queue", trunk: "release", number: 1 };
+    expect(Hold.display(hold)).toBe(
+      "#1 is in `release`'s queue: it waits there, and keeps its place here until that queue lets it go",
+    );
+    expect(Hold.ofReview(hold) || Hold.ofPrep(hold)).toBe(false);
+  });
+
   it("aLayerSaysWhichAndWhy", () => {
     const hold: Hold.Hold = { kind: "layer", number: 7, hold: { kind: "draft" } };
     expect(Hold.display(hold)).toBe("#7 is not ready: the PR is a draft");
@@ -58,6 +66,10 @@ describe("hold", () => {
       [{ kind: "reviewing" }, `{"kind":"reviewing"}`],
       [{ kind: "review_asks" }, `{"kind":"review_asks"}`],
       [{ kind: "review_failed" }, `{"kind":"review_failed"}`],
+      [
+        { kind: "other_queue", trunk: "release", number: 1 },
+        `{"kind":"other_queue","trunk":"release","number":1}`,
+      ],
       [{ kind: "review_changes" }, `{"kind":"review_changes"}`],
       [{ kind: "unresolved_threads", count: 2 }, `{"kind":"unresolved_threads","count":2}`],
       [

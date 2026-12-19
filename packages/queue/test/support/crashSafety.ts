@@ -1035,8 +1035,9 @@ export const scenarios: ReadonlyArray<Scenario> = [
         expect(run.gh.state.branches.get("release")).toBe("merge-2");
       }),
   },
-  // A PR is in one lane at a time: a layer taken off a stack on release, and onto main, while
-  // release rebases the stack, waits for release to let it go before main takes it.
+  // A PR is in one lane at a time: a layer taken off a stack on release, and into stack 20 on
+  // main, while the stack waits on release, waits for release to let it go. Main holds stack 20 in
+  // its place meanwhile: it is never dequeued, nor queued again.
   {
     name: "aLayerMovedToAnotherTrunkWaitsForItsStacksLane",
     lanes: true,
@@ -1045,34 +1046,119 @@ export const scenarios: ReadonlyArray<Scenario> = [
         new Fake((s) => {
           s.addBranch("release");
           s.config = Option.some("version: 1\nbranches: [release]\n");
+          // PRs 5 and 6 head their lanes; the stacks wait behind them.
+          s.addPr(5);
+          s.addPr(6);
+          s.pr(6).baseRefName = "release";
+          for (const n of [5, 6]) s.pr(n).labels = [TRIGGER, PRIORITY];
+          s.addStack(10, [1, 2], [1, 2]);
+          s.pr(1).baseRefName = "release";
+          for (const n of [1, 2])
+            s.pr(n).stack = Option.some({ number: 10, baseRefName: "release" });
+          s.addStack(20, [3], [3]);
+        }),
+      );
+      // Each merge moves a trunk under the stack still queued there: more rebases than the
+      // script allows by default.
+      run.rebase.maxRebases = 20;
+      run.rebase.custom = (job, gh) => {
+        rebaseOnly(run)(job.task);
+        const result = run.rebase.rebase(job, "resolve");
+        let moved = false;
+        // As release rebases PR 6, stack 10 waiting: once, as GitHub has it. Its job takes
+        // minutes, so main reads the move while release still holds #1 in stack 10, whatever tick
+        // a cut delays, and no job of either stack runs across it.
+        if (job.number === 6 && gh.state.pr(1).baseRefName === "release") {
+          moved = true;
+          const s = gh.state;
+          s.pr(1).stack = Option.some({ number: 20, baseRefName: "main" });
+          s.pr(1).baseRefName = "main";
+          s.stacks.set(10, [2]);
+          s.pr(2).baseRefName = "release";
+          s.stacks.set(20, [1, 3]);
+          s.pr(3).baseRefName = s.pr(1).headRefName;
+        }
+        return moved ? { result, after: Duration.minutes(5) } : { result };
+      };
+      return run;
+    },
+    check: (run) =>
+      Effect.gen(function* () {
+        expect([...run.merged()].sort()).toEqual([1, 2, 3, 5, 6]);
+        // Each merged once, and nothing is said of it after: no lane acted on it beside another.
+        for (const n of [1, 2, 3]) {
+          const said = run.commentsOn(n);
+          expect(said.filter((c) => c.startsWith("Merged as "))).toHaveLength(1);
+          expect(said.at(-1)).toMatch(/^Merged as /);
+        }
+        const kinds = yield* run.kinds(3);
+        expect(kinds.filter((k) => k === "dequeued")).toEqual([]);
+        expect(kinds.filter((k) => k === "enqueued")).toHaveLength(1);
+      }),
+  },
+  // Two waiting stacks that each come to want a PR the other's lane holds: the lanes sync one
+  // after another, so one is held and the other goes on, whatever pass a cut falls in.
+  {
+    name: "twoWaitingStacksWantingEachOthersPrOneIsHeld",
+    lanes: true,
+    make: () => {
+      const run = Run.new(
+        new Fake((s) => {
+          s.addBranch("release");
+          s.config = Option.some("version: 1\nbranches: [release]\n");
+          // PRs 5 and 6 head their lanes; the stacks wait behind them.
+          s.addPr(5);
+          s.addPr(6);
+          s.pr(6).baseRefName = "release";
+          for (const n of [5, 6]) s.pr(n).labels = [TRIGGER, PRIORITY];
+          s.addStack(20, [3, 4], [3, 4]);
+          for (const n of [3, 4]) s.pr(n).stack = Option.some({ number: 20, baseRefName: "main" });
           s.addStack(10, [1, 2], [1, 2]);
           s.pr(1).baseRefName = "release";
           for (const n of [1, 2])
             s.pr(n).stack = Option.some({ number: 10, baseRefName: "release" });
         }),
       );
+      // Each merge moves a trunk under the stack still queued there: more rebases than the
+      // script allows by default.
+      run.rebase.maxRebases = 20;
       run.rebase.custom = (job, gh) => {
         rebaseOnly(run)(job.task);
         const result = run.rebase.rebase(job, "resolve");
-        if (run.rebase.rebases === 1) {
+        let moved = false;
+        // As release rebases PR 6, the stacks both waiting: once, as GitHub has it. Its job takes
+        // minutes, so main reads the swap while release still holds #2 in stack 10, whatever tick
+        // a cut delays, and no job of either stack runs across it.
+        if (job.number === 6 && gh.state.stacks.get(10)?.includes(2) === true) {
+          moved = true;
           const s = gh.state;
-          s.pr(1).stack = Option.none();
-          s.pr(1).baseRefName = "main";
-          s.stacks.set(10, [2]);
-          s.pr(2).baseRefName = "release";
+          s.stacks.set(20, [3, 2]);
+          s.stacks.set(10, [1, 4]);
+          s.pr(2).stack = Option.some({ number: 20, baseRefName: "main" });
+          s.pr(2).baseRefName = s.pr(3).headRefName;
+          s.pr(4).stack = Option.some({ number: 10, baseRefName: "release" });
+          s.pr(4).baseRefName = s.pr(1).headRefName;
         }
-        return { result };
+        return moved ? { result, after: Duration.minutes(5) } : { result };
       };
       return run;
     },
     check: (run) =>
-      Effect.sync(() => {
-        expect([...run.merged()].sort()).toEqual([1, 2]);
-        // Each merged once, and nothing is said of it after: no lane acted on it beside another.
-        for (const n of [1, 2]) {
+      Effect.gen(function* () {
+        expect([...run.merged()].sort((a, b) => a - b)).toEqual([1, 2, 3, 4, 5, 6]);
+        for (const n of [1, 2, 3, 4]) {
           const said = run.commentsOn(n);
           expect(said.filter((c) => c.startsWith("Merged as "))).toHaveLength(1);
-          expect(said.at(-1)).toMatch(/^Merged as /);
+          // Nothing said of the hold.
+          expect(said.filter((c) => c.startsWith("On hold"))).toEqual([]);
+        }
+        // Neither stack leaves its lane: its first layer never does. Each layer that moved leaves
+        // the lane it was in, then joins the other's, once.
+        for (const n of [1, 3])
+          expect((yield* run.kinds(n)).filter((k) => k === "dequeued")).toEqual([]);
+        for (const n of [2, 4]) {
+          const moves = (yield* run.kinds(n)).filter((k) => k === "dequeued" || k === "enqueued");
+          expect(moves).toEqual(["enqueued", "dequeued", "enqueued"]);
         }
       }),
   },

@@ -5,6 +5,7 @@ export * from "./jobLock.ts";
 export * from "./request.ts";
 export * from "./result.ts";
 export * as ReviewRequests from "./review.ts";
+export * from "./reviewStart.ts";
 export * from "./reviewTake.ts";
 export * from "./stack.ts";
 export { type StackOutcome, type StackRecord, settled } from "./stackMachine.ts";

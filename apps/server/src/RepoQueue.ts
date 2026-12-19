@@ -84,7 +84,7 @@ import {
   WOKE_AT,
 } from "./QueueStore.ts";
 import { runnersFor, runnersUnlessDev, sandboxSwitchAtRuntime } from "./Runners.ts";
-import { noticeOver, portOf, type RunnerNamespace } from "./SandboxPort.ts";
+import { noReviewWorker, noticeOver, portOf, type RunnerNamespace } from "./SandboxPort.ts";
 import { secretKeyAtRuntime } from "./Secrets.ts";
 import { storesOn } from "./Services.ts";
 
@@ -385,6 +385,7 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
             extended: (id, until) => inActivation(jobFact((queue) => queue.jobExtended(id, until))),
             asked: (id, requesterId) =>
               inActivation(withDoorQueue((queue) => queue.jobAsked(id, requesterId))),
+            reviews: noReviewWorker,
             stackWritten: (id, version, next) =>
               inActivation(withDoorQueue((queue) => queue.stackRecordWritten(id, version, next))),
             events: (pr, events, key) =>

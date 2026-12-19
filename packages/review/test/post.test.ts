@@ -257,6 +257,18 @@ describe("a finding about the whole PR", () => {
     expect(threadedAmong([whole], i.threads)).toEqual([]);
   });
 
+  it("asked about, on a PR with no files: the summary says where it is", () => {
+    const ask = judged("f6", "Is the whole design intended", { asked: true, file: null });
+    const i = noFiles(ask);
+    expect(said(i)).toContain(
+      "It asks a human about 1, each in a thread on its line, or below where it is about the whole PR, as this PR has no file to start a thread on.",
+    );
+    expect(planPost(i)).toEqual([
+      { ...review(`${said(i)}${inBody(ask)}${TAIL}`), verdict: "COMMENT" },
+      dismiss,
+    ]);
+  });
+
   it("goes in whole when it fills the room exactly, the summary taking none, and by its title one over", () => {
     const exact = noFiles(sized("The PR as a whole", ROOM));
     const [f] = exact.review.findings;

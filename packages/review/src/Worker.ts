@@ -56,6 +56,8 @@ export interface PullNow {
   /** The branch it is based on, and the trunk it merges into: the same, but for a stack's layer. */
   readonly base: string;
   readonly trunk: string;
+  /** Its repository is private: its runs are counted as a private repo's. */
+  readonly private: boolean;
   /** Every file the PR changes. */
   readonly changedFiles: number;
 }
@@ -97,6 +99,11 @@ export interface WorkerDeps {
   readonly threads: (pr: PrNumber) => Effect.Effect<ReadonlyArray<ThreadRead>, unknown>;
   /** A branch's head. */
   readonly headOf: (branch: string) => Effect.Effect<string, unknown>;
+  /**
+   * The run asked of the job runner through the review's requester (`reviewStarts`), the repo
+   * private or not, as it answered.
+   */
+  readonly start: (ask: RunAsk, isPrivate: boolean) => Effect.Effect<StartAnswer, unknown>;
   /** The workspace's credential for `provider`'s models: none, a key, or a plan's login. */
   readonly credential: (
     provider: Provider.Provider,
@@ -211,6 +218,15 @@ export interface RunAsk {
   readonly files: number;
 }
 
+/**
+ * What a run's start came to, as the port says the requester's answer: started, or attached to a
+ * run of the review the runner holds; not yet (still being taken, its answer lost, or the runner
+ * unable to say); refused for good (a request the runner never takes); or failed for now.
+ */
+export type StartAnswer =
+  | { readonly kind: "started" }
+  | { readonly kind: "not yet" | "refused" | "for now"; readonly why: string };
+
 /** Taken as far as its run's ask: the run's request facts, or why there is no run. */
 export type Prepared =
   | Exclude<Taken, { readonly kind: "ready" }>
@@ -218,7 +234,13 @@ export type Prepared =
       readonly kind: "asking";
       readonly review: ReviewRecord;
       readonly ask: RunAsk;
+      readonly private: boolean;
     };
+
+/** Taken as far as its run's start: started, and its review claimed for that run's delivery. */
+export type Started =
+  | Exclude<Prepared, { readonly kind: "asking" }>
+  | { readonly kind: "started"; readonly review: ReviewRecord };
 
 /** The most of a failure's text a review keeps: a store's row holds it whole. */
 export const SAID_MAX = 4_000;
@@ -399,8 +421,30 @@ export const worker = (deps: WorkerDeps) => {
         sentBack,
         files: t.files,
       };
-      return { kind: "asking", review: r, ask } satisfies Prepared;
+      return { kind: "asking", review: r, ask, private: t.pull.private } satisfies Prepared;
     });
 
-  return { take, prepare };
+  /**
+   * Starts the run of a review asked for, through the review's requester. Started, or attached:
+   * the review stays claimed for that run's delivery. Not yet, or failed for now: tried again as
+   * the take's reads are, then handed on. Refused for good: handed to the conclusion, never tried
+   * again.
+   */
+  const start = (p: Extract<Prepared, { readonly kind: "asking" }>, now: number) =>
+    Effect.gen(function* () {
+      const r = p.review;
+      const answered = yield* Effect.result(deps.start(p.ask, p.private));
+      if (answered._tag === "Failure") return yield* runError(r, said(answered.failure), now);
+      const a = answered.success;
+      if (a.kind === "started") return { kind: "started", review: r } satisfies Started;
+      if (a.kind === "refused")
+        return {
+          kind: "unreviewed",
+          review: r,
+          unreviewed: { why: a.why, refused: false },
+        } satisfies Started;
+      return yield* runError(r, a.why, now);
+    });
+
+  return { take, prepare, start };
 };

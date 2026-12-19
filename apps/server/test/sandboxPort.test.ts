@@ -16,7 +16,7 @@ import {
   requesterIdOf,
   StartUnanswered,
 } from "@mergeloop/requester";
-import type { RunAsk } from "@mergeloop/review";
+import { type RunAsk, reviewAttemptsOf } from "@mergeloop/review";
 import { Job, JobRunner, Sender } from "@mergeloop/sandbox";
 import { harness } from "@mergeloop/sandbox/testing";
 import * as Store from "@mergeloop/store";
@@ -246,6 +246,8 @@ describe("a review's run, over the object's port", () => {
   const recording = {
     awaited: () => Effect.void,
     isAwaited: () => Effect.succeed(false),
+    awaiting: () => Effect.succeed([]),
+    forgotten: () => Effect.void,
     store: noReviewWorker.store,
   };
   const answer = (): ReviewRequests.AnswerAsk => ({
@@ -263,6 +265,60 @@ describe("a review's run, over the object's port", () => {
     text: "why?",
     sentBack: false,
   });
+
+  it.effect("is not yet where the runner cannot say and the port's record has it awaited", () =>
+    Effect.gen(function* () {
+      // The record given to the port says this attempt was sent: the runner out of reach, not yet.
+      const recorded = portWith({
+        down: { on: true },
+        reviews: { ...recording, isAwaited: () => Effect.succeed(true) },
+      });
+      expect(yield* recorded.port.review.startFor(review, false)).toMatchObject({
+        kind: "not yet",
+      });
+      // Never sent: the runner not reached, for now.
+      const fresh = portWith({ down: { on: true }, reviews: recording });
+      expect(yield* fresh.port.review.startFor(review, false)).toMatchObject({ kind: "for now" });
+      expect([recorded.counted, fresh.counted]).toEqual([[], []]);
+      // A request the runner never takes: refused for good.
+      expect(
+        yield* portWith({ reviews: recording }).port.review.startFor(
+          { ...review, onPlan: true },
+          false,
+        ),
+      ).toMatchObject({ kind: "refused" });
+    }),
+  );
+
+  it.effect(
+    "records its run in the review's store before it is sent; a later claim attaches to it",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* Store.ReviewStore;
+        const r = yield* store.startReview(
+          1 as never,
+          "a".repeat(40),
+          Option.none(),
+          Option.none(),
+          0,
+        );
+        const first = Option.getOrThrow(yield* store.claimReview(600_000, 0));
+        const t = portWith({
+          reviews: { ...reviewAttemptsOf(store), store: noReviewWorker.store },
+        });
+        const ask = { ...review, review: r.id, attempt: first.claim };
+        expect(yield* t.port.review.startFor(ask, false)).toEqual({ kind: "started" });
+        const one = { review: r.id, kind: "review", attempt: first.claim } as const;
+        expect(yield* store.isAttemptAwaited(one)).toBe(true);
+        // Claimed again past its lease: the runner holds attempt 1's run, which attempt 2 attaches to.
+        const second = Option.getOrThrow(yield* store.claimReview(600_000, 600_000));
+        expect(yield* t.port.review.startFor({ ...ask, attempt: second.claim }, false)).toEqual({
+          kind: "started",
+        });
+        expect(t.counted).toEqual([`R r/1/${r.id}/${first.claim}`]);
+        expect(yield* store.attemptsAwaiting(r.id)).toEqual([{ attempt: one, awaitedAt: 0 }]);
+      }).pipe(Effect.provide(jobStores)),
+  );
 
   it.effect("is counted as the queue's runs are, and none is started where the switch is off", () =>
     Effect.gen(function* () {
@@ -737,6 +793,8 @@ describe("a runner's notice, read over the port", () => {
         const store: typeof noReviewWorker = {
           awaited: () => Effect.void,
           isAwaited: () => Effect.succeed(true),
+          awaiting: () => Effect.succeed([]),
+          forgotten: () => Effect.void,
           store: {
             reviewed: (n) =>
               Effect.as(
@@ -768,6 +826,8 @@ describe("a runner's notice, read over the port", () => {
         const spy: typeof noReviewWorker = {
           awaited: () => Effect.void,
           isAwaited: () => Effect.succeed(false),
+          awaiting: () => Effect.succeed([]),
+          forgotten: () => Effect.void,
           store: {
             reviewed: (n) =>
               Effect.as(

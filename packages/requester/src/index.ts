@@ -1,4 +1,5 @@
 export * from "./adapter.ts";
+export { RequestRefused } from "./ask.ts";
 export * from "./consumer.ts";
 export * from "./contract.ts";
 export * from "./jobLock.ts";

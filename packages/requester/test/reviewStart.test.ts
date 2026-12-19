@@ -12,7 +12,7 @@ import * as Exit from "effect/Exit";
 import * as Schema from "effect/Schema";
 import { runKeyOf } from "../src/request.ts";
 import { type Named, REVIEW_TAG, type ReviewAsk, reviewIdOf } from "../src/review.ts";
-import { reviewStarts } from "../src/reviewStart.ts";
+import { EARLIER_ATTEMPT_KEPT, reviewStarts } from "../src/reviewStart.ts";
 import { FakeRunner } from "./fakeRunner.ts";
 import { PLACE, settings, TRUNK_SHA } from "./support.ts";
 
@@ -70,7 +70,14 @@ const world = (kind: keyof typeof KINDS) => {
   const { named } = KINDS[kind];
   const rid = reviewIdOf(named);
   const key = runKeyOf(NODE, rid);
-  const o = { awaitedFails: false, countFails: false, takeBackFails: false };
+  const o = {
+    awaitedFails: false,
+    countFails: false,
+    takeBackFails: false,
+    /** The take-back of this key fails, alone. */
+    takeBackFailsOf: undefined as string | undefined,
+    forgetFails: false,
+  };
   /** The counts that stand, by key, as billing counts once per key. */
   const standing = new Set<string>();
   const counted: Array<string> = [];
@@ -90,7 +97,7 @@ const world = (kind: keyof typeof KINDS) => {
               steps.push(`counted sent=${sent()}`);
             }),
       takenBack: (run, _, why) =>
-        o.takeBackFails
+        o.takeBackFails || o.takeBackFailsOf === run
           ? Effect.fail(new Error("the plan's store is down"))
           : Effect.sync(() => {
               back.push(`${run} ${why}`);
@@ -107,10 +114,31 @@ const world = (kind: keyof typeof KINDS) => {
             steps.push(`awaited ${requesterId ?? "none"} sent=${sent()}`);
           }),
     isAwaited: (n) => Effect.sync(() => awaited.has(JSON.stringify(n))),
+    // The same run's attempts awaited: its review's, or its question's.
+    awaiting: (n) =>
+      Effect.sync(() =>
+        [...awaited.keys()]
+          .map((k) => JSON.parse(k) as Named)
+          .filter((e) => JSON.stringify({ ...e, attempt: n.attempt }) === JSON.stringify(n))
+          // This attempt among them: the start keeps it out of the earlier ones itself.
+          .sort((a, b) => a.attempt - b.attempt),
+      ),
+    forgotten: (e) =>
+      o.forgetFails
+        ? Effect.fail(new Error("the review's row cannot be written"))
+        : Effect.sync(() => {
+            awaited.delete(JSON.stringify(e));
+            steps.push(`forgot ${reviewIdOf(e)}`);
+          }),
   });
   const start = (a: Partial<ReviewAsk> = {}) => Effect.runPromiseExit(KINDS[kind].start(starts, a));
-  const isAwaited = () => awaited.has(JSON.stringify(named));
-  return { runner, o, standing, counted, back, steps, start, rid, key, isAwaited };
+  const isAwaited = (n: Named = named) => awaited.has(JSON.stringify(n));
+  /** Attempt `attempt` of the same run: its name, and its key. */
+  const of = (attempt: number) => {
+    const n = { ...named, attempt } as Named;
+    return { named: n, key: runKeyOf(NODE, reviewIdOf(n)) };
+  };
+  return { runner, o, standing, counted, back, steps, start, rid, key, isAwaited, of };
 };
 
 const notYet = (exit: Exit.Exit<unknown, unknown>) =>
@@ -248,6 +276,94 @@ for (const kind of ["review", "answer"] as const)
       ]);
     });
 
+    it("a later attempt attaches to an earlier one the runner holds, counting nothing more", async () => {
+      const w = world(kind);
+      w.runner.answersLost = true;
+      expect(notYet(await w.start())).toBe(true);
+      w.runner.answersLost = false;
+      // Claimed again: attempt 2, the runner holding attempt 1's run.
+      expect(Exit.isSuccess(await w.start({ attempt: 2 }))).toBe(true);
+      expect([w.counted, w.runner.began, w.back, w.isAwaited(w.of(2).named)]).toEqual([
+        [w.key],
+        1,
+        [],
+        false,
+      ]);
+    });
+
+    it("a later attempt settles an earlier one never reached, then is counted, recorded and sent", async () => {
+      const w = world(kind);
+      w.runner.startsLost = 1;
+      expect(notYet(await w.start())).toBe(true);
+      expect(Exit.isSuccess(await w.start({ attempt: 2 }))).toBe(true);
+      const two = w.of(2);
+      expect(w.back).toEqual([`${w.key} not held`]);
+      expect([[...w.standing], w.isAwaited(), w.isAwaited(two.named), w.runner.began]).toEqual([
+        [two.key],
+        false,
+        true,
+        1,
+      ]);
+      expect(w.steps.slice(-3)).toEqual([
+        `forgot ${w.rid}`,
+        "counted sent=1",
+        `awaited ${reviewIdOf(two.named)} sent=1`,
+      ]);
+    });
+
+    it("a later attempt asks nothing while an earlier one's count cannot go, its record kept", async () => {
+      const w = world(kind);
+      w.runner.startsLost = 1;
+      expect(notYet(await w.start())).toBe(true);
+      w.o.takeBackFailsOf = w.key;
+      const exit = await w.start({ attempt: 2 });
+      expect(JSON.stringify(exit)).toContain(EARLIER_ATTEMPT_KEPT);
+      expect([[...w.standing], w.isAwaited(), w.counted]).toEqual([[w.key], true, [w.key]]);
+      expect(w.runner.calls.filter((c) => c === `start ${reviewIdOf(w.of(2).named)}`)).toEqual([]);
+    });
+
+    it("a later attempt is not yet where the runner cannot say, or still takes, an earlier one", async () => {
+      for (const how of ["cannot say", "still taking"] as const) {
+        const w = world(kind);
+        if (how === "still taking") w.runner.startsIn = "Accepting";
+        else w.runner.startsLost = 1;
+        expect(notYet(await w.start()), how).toBe(true);
+        w.runner.down = how === "cannot say";
+        expect(notYet(await w.start({ attempt: 2 })), how).toBe(true);
+        expect([w.counted, w.back, w.isAwaited()], how).toEqual([[w.key], [], true]);
+      }
+    });
+
+    it("cut between an earlier attempt's take-back and its record's end: replayed, it goes once", async () => {
+      const w = world(kind);
+      w.runner.startsLost = 1;
+      expect(notYet(await w.start())).toBe(true);
+      w.o.forgetFails = true;
+      expect(Exit.isFailure(await w.start({ attempt: 2 }))).toBe(true);
+      // Its count back, its record kept: nothing counted or sent for attempt 2.
+      expect([[...w.standing], w.isAwaited(), w.counted]).toEqual([[], true, [w.key]]);
+      w.o.forgetFails = false;
+      expect(Exit.isSuccess(await w.start({ attempt: 2 }))).toBe(true);
+      const two = w.of(2);
+      expect([[...w.standing], w.isAwaited(), w.runner.began]).toEqual([[two.key], false, 1]);
+    });
+
+    it("cut after an earlier attempt went, before the next is counted: replayed, counted once", async () => {
+      const w = world(kind);
+      w.runner.startsLost = 1;
+      expect(notYet(await w.start())).toBe(true);
+      w.o.countFails = true;
+      expect(Exit.isFailure(await w.start({ attempt: 2 }))).toBe(true);
+      expect([[...w.standing], w.isAwaited()]).toEqual([[], false]);
+      w.o.countFails = false;
+      expect(Exit.isSuccess(await w.start({ attempt: 2 }))).toBe(true);
+      expect([[...w.standing], w.back, w.runner.began]).toEqual([
+        [w.of(2).key],
+        [`${w.key} not held`],
+        1,
+      ]);
+    });
+
     it("still being taken: not yet, its count kept, nothing asked twice", async () => {
       const w = world(kind);
       w.runner.startsIn = "Accepting";
@@ -266,6 +382,8 @@ describe("a review's starts", () => {
         repoNodeId: Effect.succeed(NODE),
         awaited: () => Effect.void,
         isAwaited: () => Effect.succeed(false),
+        awaiting: () => Effect.succeed([]),
+        forgotten: () => Effect.void,
       }),
     ).toThrow();
   });

@@ -13,9 +13,10 @@
 // A run's key is the repository's node id and the request's id (`runKeyOf`), as a queue job's
 // begins with that node id: unique in the installation billing counts by.
 import * as Effect from "effect/Effect";
-import { askCounted, heldOf, RequestRefused } from "./ask.ts";
+import { askCounted, heldOf, notYet, RequestRefused } from "./ask.ts";
 import type { RunnerPort } from "./contract.ts";
 import type { RunCounts } from "./queueJob.ts";
+import { runKeyOf } from "./request.ts";
 import {
   type AnswerAsk,
   answerRequest,
@@ -23,6 +24,7 @@ import {
   type Named,
   REVIEW_TAG,
   type ReviewAsk,
+  reviewIdOf,
   reviewRequest,
 } from "./review.ts";
 
@@ -40,7 +42,20 @@ export interface ReviewStartDeps {
   readonly awaited: (named: Named, requesterId: string | undefined) => Effect.Effect<void, unknown>;
   /** Whether the store records attempt `named` as awaited: a start of it was sent before. */
   readonly isAwaited: (named: Named) => Effect.Effect<boolean, unknown>;
+  /**
+   * The earlier attempts of `named`'s review (or question) the store records as awaited, no
+   * delivery having concluded them: oldest first.
+   */
+  readonly awaiting: (named: Named) => Effect.Effect<ReadonlyArray<Named>, unknown>;
+  /**
+   * The store forgets earlier attempt `earlier`, its count taken back, under the start of `by`:
+   * called only once that take-back succeeded.
+   */
+  readonly forgotten: (earlier: Named, by: Named) => Effect.Effect<void, unknown>;
 }
+
+/** Why a start asks nothing yet: an earlier attempt's count cannot be taken back yet. */
+export const EARLIER_ATTEMPT_KEPT = "an earlier attempt's count could not be taken back yet";
 
 /** The review requester's starts: a review's attempt, and an answer's. */
 export const reviewStarts = (deps: ReviewStartDeps) => {
@@ -51,16 +66,29 @@ export const reviewStarts = (deps: ReviewStartDeps) => {
       if (built._tag === "Unbuildable")
         return Effect.fail(new RequestRefused({ reason: built.why }));
       const { request } = built;
-      const job = {
+      const jobOf = (requesterId: string) => ({
         installationId: request.installationId,
         repoId: request.repoId,
-        requesterId: request.requesterId,
-      };
+        requesterId,
+      });
       return Effect.gen(function* () {
-        // The runs this start may attach to: its own attempt's.
+        // The runs this start may attach to: its own attempt's, and each earlier one's awaited.
         const asked = yield* deps.isAwaited(named);
-        if (yield* heldOf(deps.runner, [job], asked)) return undefined;
+        const earlier = (yield* deps.awaiting(named)).filter(
+          (e) => reviewIdOf(e) !== request.requesterId,
+        );
+        const runs = [request.requesterId, ...earlier.map(reviewIdOf)].map(jobOf);
+        if (yield* heldOf(deps.runner, runs, asked || earlier.length > 0)) return undefined;
         const repo = yield* deps.repoNodeId;
+        // None held: each earlier attempt never reached the runner. Its count goes first, and its
+        // record only once it has; one that cannot go yet asks nothing now.
+        for (const e of earlier) {
+          const back = yield* Effect.result(
+            deps.runs.takenBack(runKeyOf(repo, reviewIdOf(e)), isPrivate, "not held"),
+          );
+          if (back._tag === "Failure") return yield* Effect.fail(notYet(EARLIER_ATTEMPT_KEPT));
+          yield* deps.forgotten(e, named);
+        }
         return yield* askCounted(deps.runner, deps.runs, repo, isPrivate, request, (requesterId) =>
           deps.awaited(named, requesterId),
         );

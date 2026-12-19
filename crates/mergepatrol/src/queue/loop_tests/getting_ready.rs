@@ -1922,13 +1922,14 @@ async fn a_push_while_a_review_waits_or_runs_drops_it_for_the_new_head() {
 }
 
 #[tokio::test]
-async fn a_review_that_reaches_a_limit_fails_once_and_its_next_head_does_not_run_again() {
+async fn a_review_that_reaches_a_limit_fails_once_and_only_over_turns_carries_to_its_next_head() {
     for limit in [Limit::Time, Limit::Turns] {
         let world = World::one_pr("feature.txt", "other.txt").await;
         world.review_on();
         world.tick().await;
         match limit {
-            Limit::Time => *world.agent.agent_times_out.lock().unwrap() = 1,
+            // Twice: the next head runs, and runs out on its own.
+            Limit::Time => *world.agent.agent_times_out.lock().unwrap() = 2,
             Limit::Turns => *world.agent.over_turns.lock().unwrap() = 1,
         }
         let settings = world.ctx.config.repo_defaults.clone();
@@ -1963,20 +1964,31 @@ async fn a_review_that_reaches_a_limit_fails_once_and_its_next_head_does_not_run
         assert_eq!(first.ran_out.as_ref().map(|r| r.limit), Some(limit));
         assert_eq!(world.tasks().len(), 1, "{limit:?}: one run, no retry");
 
-        // The author pushes: the same budget would reach the same limit, so no agent runs.
         let second = run(author_pushes(&world)).await;
-        assert_eq!(second.status, ReviewStatus::Failed, "{limit:?}");
-        assert_eq!(second.ran_out, first.ran_out, "{limit:?}");
-        assert!(
-            second.error.as_deref().unwrap().contains("same budget"),
-            "{limit:?}: {:?}",
-            second.error
-        );
-        assert_eq!(
-            world.tasks().len(),
-            1,
-            "{limit:?}: the new head ran nothing"
-        );
+        match limit {
+            // How long a run takes is not the PR's alone: the new head runs once.
+            Limit::Time => {
+                assert_eq!(world.tasks().len(), 2, "the new head ran");
+                assert_eq!(second.status, ReviewStatus::Failed);
+                assert_eq!(second.ran_out, first.ran_out);
+                assert!(
+                    !second.error.as_deref().unwrap().contains("same budget"),
+                    "{:?}",
+                    second.error
+                );
+            }
+            // The same turns on the same files reach the same limit, so no agent runs.
+            Limit::Turns => {
+                assert_eq!(second.status, ReviewStatus::Failed);
+                assert_eq!(second.ran_out, first.ran_out);
+                assert!(
+                    second.error.as_deref().unwrap().contains("same budget"),
+                    "{:?}",
+                    second.error
+                );
+                assert_eq!(world.tasks().len(), 1, "the new head ran nothing");
+            }
+        }
     }
 }
 

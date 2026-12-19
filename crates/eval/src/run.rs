@@ -20,10 +20,10 @@ use crate::case::Case;
 use crate::score::{CaseRun, Reviewed};
 
 /// The resolver's limits, as the queue gives a review.
-const TIMEOUT: Duration = Duration::from_secs(15 * 60);
+const TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const MAX_TURNS: u32 = 100;
 /// Longer than the resolver's and its evidence's own limits, as the orchestrator's.
-const JOB_TIMEOUT: Duration = Duration::from_secs(40 * 60);
+const JOB_TIMEOUT: Duration = Duration::from_secs(80 * 60);
 
 /// Which agent reviews, and how hard: what a repo's `agent:` and `review.depth` config set.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -273,7 +273,7 @@ mod tests {
         );
         let r = s.resolver;
         assert_eq!((r.model.as_str(), r.effort.as_str()), ("m", "high"));
-        assert_eq!((r.timeout_secs, r.max_turns), (15 * 60, 100));
+        assert_eq!((r.timeout_secs, r.max_turns), (30 * 60, 100));
         assert_eq!(r.api.unwrap().token, "job-token");
     }
 

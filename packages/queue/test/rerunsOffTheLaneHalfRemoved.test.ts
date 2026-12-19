@@ -1,7 +1,7 @@
 // A rerun's row for a layer of a stack held for another lane, whose label its author took off:
-// the stack's removal waits half done, its entry kept in its lane, so the row is judged in its
-// lane. At its deadline it is refused once, as GitHub never started the jobs; no fix starts, as
-// the stack leaves the queue once the other lane lets its PR go, and nothing is asked again.
+// the stack's removal waits half done, its entry kept in its lane, on its way out of the queue. The
+// row is out of its lane: at its deadline it is dropped silently, nothing refused; no fix starts,
+// as the stack leaves the queue once the other lane lets its PR go, and nothing is asked again.
 import { expect, it } from "@effect/vitest";
 import type { PrNumber } from "@mergeloop/core";
 import { GettingReady } from "@mergeloop/queue";
@@ -24,7 +24,7 @@ const rerunRows = Effect.map(
   (rows) => rows.filter((r) => r.id.includes("/rerun/")),
 );
 
-it.effect("a held stack's layer, its label off, at its deadline: refused once, no fix", () => {
+it.effect("a held stack's layer, its label off, at its deadline: dropped silently, no fix", () => {
   const run = Run.new(
     new Fake((s) => {
       s.config = Option.some("version: 1\nbranches: [release]\n");
@@ -76,12 +76,8 @@ it.effect("a held stack's layer, its label off, at its deadline: refused once, n
       s.pr(3).labels = [];
       yield* tick("20 seconds");
       expect(yield* rerunRows).toEqual([]);
-      expect(yield* run.messages(3, "rerun-failed")).toEqual([
-        "GitHub did not start the failed jobs again within 2 minutes",
-      ]);
-      expect((yield* run.flakes()).filter((f) => f.kind === "refused").map((f) => f.pr)).toEqual([
-        3,
-      ]);
+      expect(yield* run.messages(3, "rerun-failed")).toEqual([]);
+      expect((yield* run.flakes()).filter((f) => f.kind === "refused")).toEqual([]);
       // Release lets PR 1 go; the removal ends, and nothing more is asked or fixed.
       for (let i = 0; i < 20 && !run.merged().includes(2); i++) yield* tick("1 minute");
       for (let i = 0; i < 3; i++) yield* tick("1 minute");
@@ -95,7 +91,6 @@ it.effect("a held stack's layer, its label off, at its deadline: refused once, n
         "held",
         "rerunning",
         "held",
-        "rerun-failed",
         "dequeued",
       ]);
       expect(run.commentsOn(pr(3))).toEqual([GETTING_READY, LEFT]);

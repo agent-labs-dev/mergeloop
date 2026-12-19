@@ -7,9 +7,11 @@ import { describe, expect, it } from "@effect/vitest";
 import { ModelCredentials, REFRESH_REFUSALS, RENEWAL_BACKOFF_SECS } from "@mergeloop/handlers";
 import { CHATGPT_LOGIN, Scope, SecretRows, Vault } from "@mergeloop/vault";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import { HttpClient, HttpClientError, HttpClientResponse } from "effect/http";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
 import { TestClock } from "effect/testing";
 import { jwt } from "../../../packages/handlers/test/fixtures/providers/cases.ts";
@@ -165,6 +167,79 @@ describe("a renewal that fails for now", () => {
       failing = false;
       expect((yield* ask)._tag).toBe("Success");
       expect(provider.sent).toHaveLength(1);
+    }).pipe(Effect.provide(KEYS), Effect.scoped),
+  );
+});
+
+describe("a renewal that fails for now, its login still valid", () => {
+  /** The token handed out by a call that succeeded. */
+  const tokenOf = (exit: Exit.Exit<Option.Option<unknown>, unknown>) =>
+    Exit.isSuccess(exit) && Option.isSome(exit.value)
+      ? Redacted.value((exit.value.value as { accessToken: Redacted.Redacted<string> }).accessToken)
+      : undefined;
+
+  it.effect("hands out the token still valid, and backs off before asking again", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(10_000);
+      const vault = yield* Vault;
+      // Valid for an hour: due for renewal, but usable meanwhile.
+      const valid = jwt({
+        exp: 3_610,
+        "https://api.openai.com/auth": { chatgpt_account_id: "acct" },
+      });
+      yield* vault.setWithHint(
+        SCOPE,
+        CHATGPT_LOGIN,
+        JSON.stringify({
+          access_token: valid,
+          refresh_token: "rt_valid",
+          account_id: "acct",
+          email: null,
+          expires_at: 3_610,
+        }),
+        "acct",
+      );
+      const provider = providerOf([json(503, {})]);
+      const ask = yield* worldOf(vault, provider.client);
+      expect(tokenOf(yield* ask)).toBe(valid);
+      expect(provider.sent).toHaveLength(1);
+      // Backing off: the same token, the provider not asked.
+      yield* TestClock.adjust(`${RENEWAL_BACKOFF_SECS - 1} seconds`);
+      expect(tokenOf(yield* ask)).toBe(valid);
+      expect(provider.sent).toHaveLength(1);
+      // Past it, asked again: renewed.
+      yield* TestClock.adjust("1 second");
+      const renewed = tokenOf(yield* ask);
+      expect(renewed).toBeDefined();
+      expect(renewed).not.toBe(valid);
+      expect(provider.sent).toHaveLength(2);
+    }).pipe(Effect.provide(KEYS), Effect.scoped),
+  );
+
+  it.effect("is no such failure when the provider refuses the refresh token: it fails", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(10_000);
+      const vault = yield* Vault;
+      yield* vault.setWithHint(
+        SCOPE,
+        CHATGPT_LOGIN,
+        JSON.stringify({
+          access_token: jwt({
+            exp: 3_610,
+            "https://api.openai.com/auth": { chatgpt_account_id: "acct" },
+          }),
+          refresh_token: "rt_refused",
+          account_id: "acct",
+          email: null,
+          expires_at: 3_610,
+        }),
+        "acct",
+      );
+      const provider = providerOf([json(400, { error: "invalid_grant" })]);
+      const ask = yield* worldOf(vault, provider.client);
+      const exit = yield* ask;
+      expect(exit._tag).toBe("Failure");
+      expect(JSON.stringify(exit)).toContain("sign in again");
     }).pipe(Effect.provide(KEYS), Effect.scoped),
   );
 });

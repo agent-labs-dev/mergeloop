@@ -22,6 +22,7 @@ import * as Option from "effect/Option";
 import {
   DELIVERY_MARGIN_MS,
   type Deps,
+  EARLIER_KEPT,
   JOB_WAIT_MS,
   make,
   noKey,
@@ -935,20 +936,39 @@ describe("a job's fair-use count", () => {
     expect(w.runner.calls.filter((c) => c.startsWith("start"))).toEqual([]);
   });
 
-  it("records the earlier variant again where its take-back fails as the new one is refused", async () => {
+  it("asks nothing new while the earlier variant's count cannot be taken back: not yet, the row keeping it", async () => {
     const behind = [`${BASE}..${HEAD}`];
-    const w = world({ behind, takeBackFailsOf: runKeyOf(ID, BEFORE_FIX) });
+    const o = { behind, takeBackFailsOf: runKeyOf(ID, BEFORE_FIX) as string | undefined };
+    const w = world(o);
     const job = fixJob();
     w.record(job);
     w.runner.startsLost = 1;
     expect(JSON.stringify(await w.start(job))).toContain("SandboxNotYet");
-    // Replayed as the plain fix, refused for now: its own count goes, the rebase's cannot.
+    // Replayed as the plain fix: the rebase's count is to go first, and cannot yet.
     behind.length = 0;
-    w.runner.refusing = "AtCapacity";
-    expect(Exit.isFailure(await w.start(job))).toBe(true);
-    expect(w.takenBack).toEqual([[runKeyOf(ID, RID), "refused"]]);
-    // The row records the rebase's ask again, for a later start to take back.
+    const exit = await w.start(job);
+    expect(JSON.stringify(exit)).toContain("SandboxNotYet");
+    expect(JSON.stringify(exit)).toContain(EARLIER_KEPT);
+    expect(w.counted.map(([k]) => k)).toEqual([runKeyOf(ID, BEFORE_FIX)]);
+    expect(w.runner.calls.filter((c) => c === `start ${RID}`)).toEqual([]);
     expect(w.jobs.get(ID)?.asked).toBe(BEFORE_FIX);
+    // Once it can: the rebase's count back first, then the fix counted, asked and recorded.
+    o.takeBackFailsOf = undefined;
+    expect(Exit.isSuccess(await w.start(job))).toBe(true);
+    expect(w.takenBack).toEqual([[runKeyOf(ID, BEFORE_FIX), "not held"]]);
+    expect(w.counted.map(([k]) => k)).toEqual([runKeyOf(ID, BEFORE_FIX), runKeyOf(ID, RID)]);
+    expect(w.jobs.get(ID)?.asked).toBe(RID);
+  });
+
+  it("is taken back once where the same request's replay cannot record its ask", async () => {
+    const o = { askedFails: false };
+    const w = world(o);
+    w.record(rebaseJob());
+    w.runner.startsLost = 1;
+    expect(JSON.stringify(await w.start(rebaseJob()))).toContain("SandboxNotYet");
+    o.askedFails = true;
+    expect(Exit.isFailure(await w.start(rebaseJob()))).toBe(true);
+    expect(w.takenBack).toEqual([[runKeyOf(ID, RID), "refused"]]);
   });
 
   it("is kept as its job ends where one of its runners cannot say what it holds", async () => {

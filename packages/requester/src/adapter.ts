@@ -144,9 +144,18 @@ export interface Deps {
 
 const decodeSettings = Schema.decodeUnknownSync(RepoConfig.RepoSettings);
 
-/** What a start records of the request it is about to ask: none where nothing was sent after all. */
-type Mark = (requesterId: string | undefined) => Effect.Effect<void, unknown>;
-const noMark: Mark = () => Effect.void;
+/**
+ * What a start records of the request it is about to ask (none where nothing was sent after all),
+ * and the counts it asks by, where not the deployment's own.
+ */
+interface Mark {
+  readonly record: (requesterId: string | undefined) => Effect.Effect<void, unknown>;
+  readonly runs?: RunCounts;
+}
+const noMark: Mark = { record: () => Effect.void };
+
+/** Why a start asks nothing yet: the count of a request asked before it cannot be taken back yet. */
+export const EARLIER_KEPT = "an earlier request's count could not be taken back yet";
 
 /** Why a rebase whose next step is a merge of the trunk in ends instead, the switch off. */
 export const NO_MERGE_RETRY =
@@ -237,7 +246,7 @@ export const make = (deps: Deps) => {
    * spec, written before the spec said, counts as public.
    */
   const asked = (job: SandboxJob, request: Front.Asked, mark: Mark = noMark) =>
-    askCounted(runner, deps.runs, job.id, job.private ?? false, request, mark);
+    askCounted(runner, mark.runs ?? deps.runs, job.id, job.private ?? false, request, mark.record);
 
   /** The request queue job `id`'s runner was last asked, as its row records it: none if none. */
   const earlierOf = (id: string) => {
@@ -339,19 +348,48 @@ export const make = (deps: Deps) => {
       // What the row records now, and the last request this start recorded on it.
       let now: string | undefined;
       let sent: string | undefined;
-      const mark: Mark = (requesterId) =>
-        Effect.andThen(
-          deps.asked(job.id, requesterId),
-          Effect.sync(() => {
-            now = requesterId;
-            if (requesterId !== undefined) sent = requesterId;
-          }),
-        );
+      // Whether the earlier request's count is back: taken back before another is counted.
+      let settled = false;
+      const earlierRun = earlier === undefined ? undefined : runKeyOf(job.id, earlier);
+      const mark: Mark = {
+        record: (requesterId) =>
+          Effect.andThen(
+            deps.asked(job.id, requesterId),
+            Effect.sync(() => {
+              now = requesterId;
+              if (requesterId !== undefined) sent = requesterId;
+            }),
+          ),
+        runs: {
+          // Another request is counted only once the earlier one's count is back: one that cannot
+          // be taken back yet asks nothing now, and the row keeps it, for the start to come again.
+          counted: (run, isPrivate) =>
+            earlierRun === undefined || settled || run === earlierRun
+              ? deps.runs.counted(run, isPrivate)
+              : Effect.andThen(notHeld(job.id, earlier as string, job.private ?? false), (back) =>
+                  back
+                    ? Effect.andThen(
+                        Effect.sync(() => {
+                          settled = true;
+                        }),
+                        deps.runs.counted(run, isPrivate),
+                      )
+                    : Effect.fail(notYet(EARLIER_KEPT)),
+                ),
+          // The earlier request's own, taken back by its ask: back once, never again here.
+          takenBack: (run, isPrivate, why) =>
+            Effect.tap(deps.runs.takenBack(run, isPrivate, why), () =>
+              Effect.sync(() => {
+                if (run === earlierRun) settled = true;
+              }),
+            ),
+        },
+      };
       const tried = yield* Effect.exit(unheld(job, mark));
       // A request asked before and not again now never reached the runner: its count goes, once.
       // The same request asked again and refused had it taken back by its own ask already.
       if (earlier !== undefined && earlier !== now && earlier !== sent) {
-        const back = yield* notHeld(job.id, earlier, job.private ?? false);
+        const back = settled || (yield* notHeld(job.id, earlier, job.private ?? false));
         // Where nothing is asked now, the row records the request until its count is taken back,
         // so a later start takes it back still.
         const recorded = sent === undefined ? earlier : undefined;

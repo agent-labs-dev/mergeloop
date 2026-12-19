@@ -43,7 +43,15 @@ import {
 const REPO = Option.getOrThrow(RepoName.parse("o/r"));
 
 /** Real runners in memory, one per key, each behind the object binding's shape. */
-const runnersInMemory = (o: { readonly answersLost?: { n: number } } = {}) => {
+const runnersInMemory = (
+  o: {
+    readonly answersLost?: { n: number };
+    /** Starts lost on the way there, the runner never asked, while any are to be lost. */
+    readonly startsLost?: { n: number };
+    /** While on, no runner can be reached. */
+    readonly down?: { on: boolean };
+  } = {},
+) => {
   const made = new Map<string, ReturnType<RunnerNamespace["getByName"]>>();
   const real = new Map<string, Effect.Success<ReturnType<typeof JobRunner.make>>>();
   const keys: Array<string> = [];
@@ -55,15 +63,28 @@ const runnersInMemory = (o: { readonly answersLost?: { n: number } } = {}) => {
       const h = harness();
       const runner = Effect.runSync(JobRunner.make(h.storage, h.alarm, h.ports));
       real.set(key, runner);
+      const reachable = <A, E>(e: Effect.Effect<A, E>): Effect.Effect<A, E | Error> =>
+        Effect.suspend((): Effect.Effect<A, E | Error> =>
+          o.down?.on === true ? Effect.fail(new Error("the runner cannot be reached")) : e,
+        );
       const shape = {
         // The runner takes the start; its answer is lost on the way back while any are to be lost.
         start: (input: unknown) =>
-          Effect.flatMap(runner.start(input as never), (reply) => {
-            if (o.answersLost === undefined || o.answersLost.n === 0) return Effect.succeed(reply);
-            o.answersLost.n -= 1;
-            return Effect.fail(new Error("the connection was reset"));
-          }),
-        status: () => runner.status,
+          reachable(
+            Effect.suspend(() => {
+              if (o.startsLost !== undefined && o.startsLost.n > 0) {
+                o.startsLost.n -= 1;
+                return Effect.fail(new Error("the connection was reset before it was sent"));
+              }
+              return Effect.flatMap(runner.start(input as never), (reply) => {
+                if (o.answersLost === undefined || o.answersLost.n === 0)
+                  return Effect.succeed(reply);
+                o.answersLost.n -= 1;
+                return Effect.fail(new Error("the connection was reset"));
+              });
+            }),
+          ),
+        status: () => reachable(runner.status),
         cancel: runner.cancel,
         ack: runner.ack,
         result: runner.result,
@@ -90,17 +111,30 @@ const portWith = (
     behind?: boolean;
     runners?: RunnerNamespace;
     answersLost?: { n: number };
+    startsLost?: { n: number };
+    down?: { on: boolean };
+    /** While on, the PR's head is not the one the job named. */
+    moved?: { on: boolean };
   } = {},
 ) => {
   const counted: Array<string> = [];
   const r = runnersInMemory({
     ...(o.answersLost === undefined ? {} : { answersLost: o.answersLost }),
+    ...(o.startsLost === undefined ? {} : { startsLost: o.startsLost }),
+    ...(o.down === undefined ? {} : { down: o.down }),
   });
+  const github = githubOf(o.behind ?? true);
   const port = portOf({
     place: PLACE,
     repo: REPO,
     runners: o.runners ?? r.namespace,
-    github: githubOf(o.behind ?? true),
+    github: {
+      ...github,
+      branchSha: (repo: unknown, branch: string) =>
+        o.moved?.on === true && branch !== "main"
+          ? Effect.succeed("b".repeat(40))
+          : github.branchSha(repo as never, branch),
+    } as GitHub["Service"],
     gitData: {} as GitData["Service"],
     repoNodeId: Effect.succeed("R"),
     events: () => Effect.die("not asked here"),
@@ -116,7 +150,17 @@ const portWith = (
     extended: () => Effect.die("not asked here"),
     lock: memoryJobLock(),
   });
-  return { port, counted, keys: r.keys, made: r.made };
+  /** The counts that stand: each counted, less those taken back. */
+  const standing = () => {
+    const now = new Set<string>();
+    for (const c of counted) {
+      const back = /^back (.*) [a-z ]+$/.exec(c);
+      if (back === null) now.add(c);
+      else for (const k of now) if (c.startsWith(`back ${k} `)) now.delete(k);
+    }
+    return [...now];
+  };
+  return { port, counted, standing, keys: r.keys, made: r.made };
 };
 
 describe("the runners' sandbox", () => {
@@ -161,6 +205,54 @@ describe("the runners' sandbox", () => {
       }),
   );
 
+  it.effect("stays not yet while the runner cannot say whether it holds a start sent", () =>
+    Effect.gen(function* () {
+      const down = { on: false };
+      const t = portWith({ answersLost: { n: 1 }, down });
+      const job = rebaseJob();
+      expect((yield* Effect.flip(t.port.sandbox.start(job)))._tag).toBe("SandboxNotYet");
+      // An outage longer than the queue's poll: each replay is not yet, never an error.
+      down.on = true;
+      for (let i = 0; i < 3; i++)
+        expect((yield* Effect.flip(t.port.sandbox.start(job)))._tag).toBe("SandboxNotYet");
+      // The outage over, the replay attaches: one job, one count, nothing taken back.
+      down.on = false;
+      expect(yield* t.port.sandbox.start(job)).toBeUndefined();
+      expect(t.counted).toHaveLength(1);
+    }),
+  );
+
+  it.effect(
+    "takes back the count of a start the runner never had, once a replay asks nothing",
+    () =>
+      Effect.gen(function* () {
+        const moved = { on: false };
+        const t = portWith({ startsLost: { n: 1 }, moved });
+        const job = rebaseJob();
+        // Counted, then lost before the runner had it: not known, so not yet.
+        expect((yield* Effect.flip(t.port.sandbox.start(job)))._tag).toBe("SandboxNotYet");
+        expect(t.counted).toHaveLength(1);
+        const [run] = t.counted;
+        // Replayed, the runner holds nothing, and the head has moved: asked nothing, count back.
+        moved.on = true;
+        expect(yield* t.port.sandbox.start(job)).toMatchObject({
+          kind: "event",
+          event: { kind: "HeadMoved" },
+        });
+        expect(t.counted).toContain(`back ${run} not held`);
+      }),
+  );
+
+  it.effect("keeps the count of a start the runner holds, and of one it is still taking", () =>
+    Effect.gen(function* () {
+      const t = portWith();
+      const job = rebaseJob();
+      expect(yield* t.port.sandbox.start(job)).toBeUndefined();
+      expect(yield* t.port.sandbox.start(job)).toBeUndefined();
+      expect(t.counted.filter((c) => c.startsWith("back"))).toEqual([]);
+    }),
+  );
+
   it.effect("answers a stacked job not ported, asking nothing", () =>
     Effect.gen(function* () {
       const t = portWith();
@@ -176,8 +268,9 @@ describe("the runners' sandbox", () => {
       const t = portWith({ hasKey: false, behind: false });
       const result = yield* t.port.sandbox.start(fixJob());
       expect(result).toMatchObject({ kind: "event", event: { kind: "FixFailed" } });
-      // Nothing asked of the runner: no run counted.
-      expect(t.counted).toEqual([]);
+      // Nothing asked of the runner: no run counted, and none stands.
+      expect(t.counted.filter((c) => !c.startsWith("back"))).toEqual([]);
+      expect(t.standing()).toEqual([]);
     }),
   );
 });
@@ -579,11 +672,11 @@ describe("a runner's notice, read over the port", () => {
     Effect.gen(function* () {
       const t = yield* realOver(false);
       const before = [...t.r.keys];
-      const counts = t.counted.length;
+      const counts = t.counted.filter((c) => !c.startsWith("back")).length;
       const other = { ...rebaseJob(), id: "R/main/2/1/0", number: 2 } as typeof job;
       const e = yield* Effect.flip(t.port.sandbox.start(other));
       expect(e._tag).toBe("SandboxError");
-      expect(t.counted).toHaveLength(counts);
+      expect(t.counted.filter((c) => !c.startsWith("back"))).toHaveLength(counts);
       // Looked at, maybe (whether it holds the job), but never asked to start it.
       for (const k of t.r.keys.slice(before.length))
         expect(yield* t.r.real.get(k)?.status ?? Effect.succeed(undefined)).toBeUndefined();

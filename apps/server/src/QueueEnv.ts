@@ -283,12 +283,13 @@ export const runCountsOf = <
   readonly takenBack: (
     run: string,
     isPrivate: boolean,
-    why: "not run" | "refused",
+    why: "not run" | "refused" | "not held",
   ) => Effect.Effect<void, unknown>;
 } => ({
   counted: (run, isPrivate) => jobStarted(isPrivate, run),
   takenBack: (run, isPrivate, why) =>
-    why === "refused" ? jobRefused(isPrivate, run) : jobEnded(isPrivate, run),
+    // Refused, or never held: nothing ran, so the count goes. Not run: as the proxy's record says.
+    why === "not run" ? jobEnded(isPrivate, run) : jobRefused(isPrivate, run),
 });
 
 /** A store's failure as a reason, with what caused it, for the step's log. */

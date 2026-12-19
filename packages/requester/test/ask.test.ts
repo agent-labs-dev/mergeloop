@@ -6,8 +6,8 @@ import { SandboxError, SandboxNotYet } from "@mergeloop/queue";
 import type { Runner } from "@mergeloop/sandbox";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
-import { ask, REFUSED } from "../src/ask.ts";
-import type { RunnerPort } from "../src/contract.ts";
+import { ask, REFUSED, UNANSWERED } from "../src/ask.ts";
+import { type RunnerPort, RunnerUnavailable, StartUnanswered } from "../src/contract.ts";
 import { FIRST, rebaseRequest } from "../src/request.ts";
 import { PLACE, rebaseJob, TRUNK_SHA } from "./support.ts";
 
@@ -42,5 +42,21 @@ describe("a start's answer, as the queue reads it", () => {
         Exit.fail(new SandboxError({ reason: REFUSED.AtCapacity })),
       );
     }),
+  );
+
+  it.effect(
+    "sent and never answered: not yet, as it may have been taken; unreached: as it is",
+    () =>
+      Effect.gen(function* () {
+        const failing = (e: StartUnanswered | RunnerUnavailable): RunnerPort => ({
+          ...answering({ _tag: "IdReused" }),
+          start: () => Effect.fail(e),
+        });
+        expect(
+          yield* Effect.exit(ask(failing(new StartUnanswered({ reason: "reset" })), request)),
+        ).toEqual(Exit.fail(new SandboxNotYet({ reason: UNANSWERED })));
+        const unreached = new RunnerUnavailable({ reason: "no binding" });
+        expect(yield* Effect.exit(ask(failing(unreached), request))).toEqual(Exit.fail(unreached));
+      }),
   );
 });

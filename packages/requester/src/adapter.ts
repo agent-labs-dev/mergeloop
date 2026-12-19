@@ -33,11 +33,13 @@ import {
   SandboxNotYet,
 } from "@mergeloop/queue";
 import { Front } from "@mergeloop/sandbox";
+import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-import { askCounted, mayMergeOf, notYet } from "./ask.ts";
+import { askCounted, mayMergeOf, notYet, UNANSWERED } from "./ask.ts";
 import { dropped } from "./consumer.ts";
 import {
   ACCEPTING,
@@ -45,6 +47,7 @@ import {
   type JobOf,
   ownedBy,
   type RunnerPort,
+  RunnerUnavailable,
   type Taken,
   type Who,
 } from "./contract.ts";
@@ -281,8 +284,47 @@ export const make = (deps: Deps) => {
         return yield* recheck(job).pipe(Effect.mapError(transient("the re-check's commit")));
       if (pr.isCrossRepository)
         return yield* new NotPorted({ feature: "sandbox", where: "a job on a PR from a fork" });
-      if (yield* held(job.id).pipe(Effect.mapError(kept("the runner could not be asked"))))
-        return undefined;
+      // A runner that cannot say whether it holds the job may hold it: a start sent before, whose
+      // answer never came, is not known here once the object has been evicted. Not yet, then, until
+      // the job's deadline: never a second job beside the first.
+      const holds = yield* held(job.id).pipe(
+        Effect.catchIf(
+          (e) => e instanceof RunnerUnavailable,
+          () => Effect.fail(notYet(UNANSWERED)),
+        ),
+        Effect.mapError(kept("the runner could not be asked")),
+      );
+      if (holds) return undefined;
+      // The runner holds none of the job's runs. One that then asks nothing, or whose ask the
+      // runner did not take, leaves no run: a count an earlier ask of it took, its answer lost, is
+      // taken back. One still being taken (not yet) keeps it.
+      const tried = yield* Effect.exit(unheld(job));
+      const taken = Exit.isSuccess(tried)
+        ? tried.value === undefined
+        : Option.exists(Cause.findErrorOption(tried.cause), (e) => e instanceof SandboxNotYet);
+      if (!taken)
+        yield* Effect.forEach(
+          VARIANTS,
+          (v) =>
+            Effect.ignore(
+              deps.runs.takenBack(
+                runKeyOf(job.id, requesterIdOf(job.id, v)),
+                job.private ?? false,
+                "not held",
+              ),
+            ),
+          { discard: true },
+        );
+      return yield* tried;
+    });
+
+  /**
+   * One PR's rebase or fix of queue job `job`, the runner holding none of its runs: what it reads
+   * first, then its ask, or the answer that it needs none.
+   */
+  const unheld = (job: Exclude<SandboxJob, { readonly task: "recheck" }>) =>
+    Effect.gen(function* () {
+      const pr = layerOf(job);
       if (job.task === "rebase")
         return yield* rebase(job, FIRST).pipe(Effect.mapError(kept("the rebase's start")));
       // As the Rust's `fix_and_publish`: the head first, then the trunk, then the key.

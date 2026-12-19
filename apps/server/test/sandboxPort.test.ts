@@ -4,13 +4,13 @@
 
 import * as SqliteClient from "@effect/sql-sqlite-node/SqliteClient";
 import { describe, expect, it } from "@effect/vitest";
-import { RepoName } from "@mergeloop/core";
+import { RepoName, Review } from "@mergeloop/core";
 import type { GitData, GitHub } from "@mergeloop/github";
 import {
   FIRST,
   memoryJobLock,
   NO_MERGE_RETRY,
-  type ReviewRequests,
+  ReviewRequests,
   RunnerUnavailable,
   rebaseRequest,
   requesterIdOf,
@@ -24,6 +24,7 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 import { begun } from "../../../packages/requester/src/stackMachine.ts";
 import {
   delivered,
@@ -231,20 +232,50 @@ describe("a review's run, over the object's port", () => {
     files: 3,
   };
 
+  /** The review worker's side, recording an attempt as awaited and taking nothing delivered. */
+  const recording = {
+    awaited: () => Effect.void,
+    isAwaited: () => Effect.succeed(false),
+    store: noReviewWorker.store,
+  };
+  const answer = (): ReviewRequests.AnswerAsk => ({
+    ...review,
+    question: "q1",
+    finding: Schema.decodeUnknownSync(Review.Finding)({
+      id: "f1",
+      title: "Retry loop has no cap",
+      file: "src/retry.ts",
+      line: 42,
+      confidence: 90,
+      lean: "change",
+      finding: "The loop retries forever.",
+    }),
+    text: "why?",
+    sentBack: false,
+  });
+
   it.effect("is counted as the queue's runs are, and none is started where the switch is off", () =>
     Effect.gen(function* () {
-      const on = portWith({ reviews: { awaited: () => Effect.void, store: noReviewWorker.store } });
+      const on = portWith({ reviews: recording });
       expect(Exit.isSuccess(yield* Effect.exit(on.port.review.starts.review(review, false)))).toBe(
         true,
       );
-      expect(on.counted).toEqual(["R r/1/12/1"]);
-      const off = portWith({
-        starts: false,
-        reviews: { awaited: () => Effect.void, store: noReviewWorker.store },
-      });
-      const exit = yield* Effect.exit(off.port.review.starts.review(review, false));
-      expect(Exit.isFailure(exit)).toBe(true);
-      expect([off.counted, off.made.size]).toEqual([[], 0]);
+      expect(
+        Exit.isSuccess(yield* Effect.exit(on.port.review.starts.answer(answer(), false))),
+      ).toBe(true);
+      expect(on.counted).toEqual(["R r/1/12/1", "R a/1/12/q1/1"]);
+      const off = portWith({ starts: false, reviews: recording });
+      for (const asked of [
+        off.port.review.starts.review(review, false),
+        off.port.review.starts.answer(answer(), false),
+      ])
+        expect(Exit.isFailure(yield* Effect.exit(asked))).toBe(true);
+      // Asked whether they hold it, as reads; none started, nothing counted.
+      expect(off.counted).toEqual([]);
+      for (const runner of off.made.values())
+        expect(
+          yield* Effect.orDie(runner.status() as Effect.Effect<unknown, unknown>),
+        ).toBeUndefined();
     }),
   );
 });
@@ -666,12 +697,67 @@ describe("a runner's notice, read over the port", () => {
   };
 
   it.effect(
+    "hands a delivered review to the review worker's store, acked; unacked where none takes it",
+    () =>
+      Effect.gen(function* () {
+        const built = ReviewRequests.reviewRequest({
+          place: PLACE,
+          repo: "o/r",
+          pr: 1,
+          review: 12,
+          attempt: 1,
+          head: "a".repeat(40),
+          trunk: "main",
+          onto: TRUNK_SHA,
+          below: null,
+          fork: false,
+          settings: settings({ model: "claude-x" }),
+          onPlan: false,
+          depth: "standard",
+          since: null,
+          reviewed: null,
+          answered: [],
+          sentBack: [],
+          files: 3,
+        });
+        if (built._tag !== "Request") throw new Error(built.why);
+        const told = delivered(built.request, output(), null, "review");
+        const notice = Sender.encode({ who: told.who, attempt: told.attempt });
+        const taken: Array<string> = [];
+        const store: typeof noReviewWorker = {
+          awaited: () => Effect.void,
+          isAwaited: () => Effect.succeed(true),
+          store: {
+            reviewed: (n) =>
+              Effect.as(
+                Effect.sync(() => void taken.push(n.kind)),
+                "concluded",
+              ),
+            answered: (n) =>
+              Effect.as(
+                Effect.sync(() => void taken.push(n.kind)),
+                "concluded",
+              ),
+          },
+        };
+        const given = over({ _tag: "Delivered", delivered: told }, true, "", store);
+        expect(yield* given.notice(notice)).toBe("acked");
+        expect([taken, given.asked]).toEqual([["review"], ["result 1", "ack 1"]]);
+        // The worker that does not run yet takes none: the take fails, nothing acked.
+        const none = over({ _tag: "Delivered", delivered: told }, true, "");
+        expect(Exit.isFailure(yield* Effect.exit(none.notice(notice)))).toBe(true);
+        expect(none.asked).toEqual(["result 1"]);
+      }),
+  );
+
+  it.effect(
     "hands a review's notice to the review's consumer alone, and a job's to the job's",
     () =>
       Effect.gen(function* () {
         const taken: Array<string> = [];
         const spy: typeof noReviewWorker = {
           awaited: () => Effect.void,
+          isAwaited: () => Effect.succeed(false),
           store: {
             reviewed: (n) =>
               Effect.as(

@@ -5,9 +5,35 @@ import { Checks, type GitHub } from "@mergeloop/github";
 import { SandboxError, type SandboxJob, SandboxNotYet } from "@mergeloop/queue";
 import type { Front } from "@mergeloop/sandbox";
 import * as Effect from "effect/Effect";
-import type { RunnerPort } from "./contract.ts";
+import { ACCEPTING, type RunnerPort, RunnerUnavailable } from "./contract.ts";
 import type { RunCounts } from "./queueJob.ts";
 import { runKeyOf } from "./request.ts";
+
+/**
+ * Whether the runner holds one of `jobs`, which a replayed start attaches to rather than asking
+ * anything again: the one-PR job's runs, or a review's attempt. One it is still accepting may yet
+ * go through or roll back, which the runner knows within its stale window: not yet. A runner that
+ * cannot say, where one of them was asked before (`asked`: a start sent, its answer maybe lost),
+ * may hold it: not yet, never a second run beside it. One never asked is the runner not reached,
+ * as any start's.
+ */
+export const heldOf = (
+  runner: Pick<RunnerPort, "status">,
+  jobs: ReadonlyArray<Front.JobOf>,
+  asked: boolean,
+) =>
+  Effect.flatMap(
+    Effect.forEach(jobs, (job) => runner.status(job)),
+    (all): Effect.Effect<boolean, SandboxNotYet> =>
+      all.some((s) => s !== undefined && ACCEPTING.has(s.state))
+        ? Effect.fail(notYet())
+        : Effect.succeed(all.some((s) => s !== undefined)),
+  ).pipe(
+    Effect.catchIf(
+      (e) => e instanceof RunnerUnavailable && asked,
+      () => Effect.fail(notYet(UNANSWERED)),
+    ),
+  );
 
 /** Why the runner refused a start for now, as a person reads it. */
 export const REFUSED = {

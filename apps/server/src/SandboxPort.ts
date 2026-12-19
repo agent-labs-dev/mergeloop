@@ -247,6 +247,7 @@ export interface PortDeps {
   /** The review worker's side of a review's run: its attempt awaited, and its delivery taken. */
   readonly reviews: {
     readonly awaited: ReviewStartDeps["awaited"];
+    readonly isAwaited: ReviewStartDeps["isAwaited"];
     readonly store: ReviewStore;
   };
   /** One step of a queue job's at a time: the object's own, kept across its alarms. */
@@ -311,6 +312,7 @@ export const portOf = (deps: PortDeps) => {
       runs,
       repoNodeId: deps.repoNodeId,
       awaited: deps.reviews.awaited,
+      isAwaited: deps.reviews.isAwaited,
     }),
     consumer: reviewConsumer({ place: deps.place, runner: reviewFront, store: deps.reviews.store }),
   };
@@ -323,6 +325,7 @@ export const portOf = (deps: PortDeps) => {
  */
 export const noReviewWorker: PortDeps["reviews"] = {
   awaited: () => Effect.fail(new Error("the review worker does not run yet")),
+  isAwaited: () => Effect.fail(new Error("the review worker does not run yet")),
   store: {
     reviewed: () => Effect.fail(new Error("the review worker does not run yet")),
     answered: () => Effect.fail(new Error("the review worker does not run yet")),

@@ -37,7 +37,7 @@ import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-import { askCounted, mayMergeOf, notYet, UNANSWERED } from "./ask.ts";
+import { askCounted, heldOf, mayMergeOf } from "./ask.ts";
 import { dropped } from "./consumer.ts";
 import {
   ACCEPTING,
@@ -45,7 +45,6 @@ import {
   type JobOf,
   ownedBy,
   type RunnerPort,
-  RunnerUnavailable,
   type Taken,
   type Who,
 } from "./contract.ts";
@@ -221,20 +220,6 @@ export const make = (deps: Deps) => {
   });
 
   /**
-   * Whether the runner holds a request of queue job `id` it will deliver: a replayed start attaches
-   * to it. One it is still accepting may yet go through or roll back, which the runner knows
-   * within its stale window: neither attached nor started again, the start is asked again later.
-   */
-  const held = (id: string) =>
-    Effect.flatMap(
-      Effect.forEach(VARIANTS, (v) => runner.status(jobNamed(id, v))),
-      (all) =>
-        all.some((s) => s !== undefined && ACCEPTING.has(s.state))
-          ? Effect.fail(notYet())
-          : Effect.succeed(all.some((s) => s !== undefined)),
-    );
-
-  /**
    * Whether the credential for `task`'s provider is a ChatGPT login. A fork's job, which would
    * have none, is not ported (`start`): it never asks.
    */
@@ -335,13 +320,11 @@ export const make = (deps: Deps) => {
       // A runner that cannot say whether it holds a job it was asked may hold it: not yet, the same
       // job, until its deadline, never a second job beside the first. One never asked is the
       // runner not reached, as any start's.
-      const holds = yield* held(job.id).pipe(
-        Effect.catchIf(
-          (e) => e instanceof RunnerUnavailable && earlier !== undefined,
-          () => Effect.fail(notYet(UNANSWERED)),
-        ),
-        Effect.mapError(kept("the runner could not be asked")),
-      );
+      const holds = yield* heldOf(
+        runner,
+        VARIANTS.map((v) => jobNamed(job.id, v)),
+        earlier !== undefined,
+      ).pipe(Effect.mapError(kept("the runner could not be asked")));
       if (holds) return undefined;
       // The runner holds none of the job's runs. What this start asks, if anything, its row records
       // first (`asked`), and its own ask settles its own count (`askCounted`).

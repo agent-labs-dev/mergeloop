@@ -1,11 +1,15 @@
-// The review requester's start of a run (`reviewStarts`), over the fake runner reached through the
-// review's front: counted first, then recorded as awaited, then sent, by the queue's own rules
-// (`askCounted`). Each way a start ends, and a cut after the count, after the record and after the
-// send, replayed under the same id: one run, one count's key, never a second run.
+// The review requester's start of a run (`reviewStarts`), a review's and an answer's alike, over
+// the fake runner reached through the review's front. The runner is asked first whether it holds
+// the attempt: held, the start attaches, counting and sending nothing; where it cannot say while
+// the attempt is awaited, not yet, nothing taken back. Only where it holds none is the run
+// counted, then recorded as awaited, then sent (`askCounted`). Each ending of a start, and a cut
+// after the count, the record, the send and the runner's acceptance, replayed: one run, one count.
 import { describe, expect, it } from "@effect/vitest";
+import { Review } from "@mergeloop/core";
 import { PR } from "@mergeloop/sandbox/testing";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Schema from "effect/Schema";
 import { runKeyOf } from "../src/request.ts";
 import { type Named, REVIEW_TAG, type ReviewAsk, reviewIdOf } from "../src/review.ts";
 import { reviewStarts } from "../src/reviewStart.ts";
@@ -36,118 +40,232 @@ const ask = (o: Partial<ReviewAsk> = {}): ReviewAsk => ({
   files: 9,
   ...o,
 });
-const NAMED: Named = { kind: "review", pr: PR.number, review: 12, attempt: 1 };
-const RID = reviewIdOf(NAMED);
-const KEY = runKeyOf(NODE, RID);
+const finding = Schema.decodeUnknownSync(Review.Finding)({
+  id: "f1",
+  title: "Retry loop has no cap",
+  file: "src/retry.ts",
+  line: 42,
+  confidence: 90,
+  lean: "change",
+  finding: "The loop retries forever.",
+});
 
-/** The review's starts over the fake runner; what was counted, taken back and awaited, in order. */
-const world = (o: { awaitedFails?: boolean; countFails?: boolean } = {}) => {
+/** A review's start and an answer's, and the attempt each is of. */
+const KINDS = {
+  review: {
+    named: { kind: "review", pr: PR.number, review: 12, attempt: 1 } as Named,
+    start: (s: ReturnType<typeof reviewStarts>, o: Partial<ReviewAsk> = {}) =>
+      s.review(ask(o), false),
+  },
+  answer: {
+    named: { kind: "answer", pr: PR.number, review: 12, question: "q1", attempt: 1 } as Named,
+    start: (s: ReturnType<typeof reviewStarts>, o: Partial<ReviewAsk> = {}) =>
+      s.answer({ ...ask(o), question: "q1", finding, text: "why?", sentBack: false }, false),
+  },
+} as const;
+
+/** The starts over the fake runner; what is counted and recorded as awaited, as billing has it. */
+const world = (kind: keyof typeof KINDS) => {
   const runner = new FakeRunner([], REVIEW_TAG);
-  /** Each step, with how many runner calls came before it. */
+  const { named } = KINDS[kind];
+  const rid = reviewIdOf(named);
+  const key = runKeyOf(NODE, rid);
+  const o = { awaitedFails: false, countFails: false, takeBackFails: false };
+  /** The counts that stand, by key, as billing counts once per key. */
+  const standing = new Set<string>();
+  const counted: Array<string> = [];
+  const back: Array<string> = [];
+  const awaited = new Map<string, string>();
   const steps: Array<string> = [];
-  const at = () => runner.calls.filter((c) => c.startsWith("start")).length;
+  const sent = () => runner.calls.filter((c) => c.startsWith("start")).length;
   const starts = reviewStarts({
     runner: runner.port,
     runs: {
-      counted: (run, isPrivate) =>
-        o.countFails === true
+      counted: (run) =>
+        o.countFails
           ? Effect.fail(new Error("the plan's store is down"))
-          : Effect.sync(() => void steps.push(`counted ${run} ${isPrivate} sent=${at()}`)),
-      takenBack: (run, _, why) => Effect.sync(() => void steps.push(`back ${run} ${why}`)),
+          : Effect.sync(() => {
+              counted.push(run);
+              standing.add(run);
+              steps.push(`counted sent=${sent()}`);
+            }),
+      takenBack: (run, _, why) =>
+        o.takeBackFails
+          ? Effect.fail(new Error("the plan's store is down"))
+          : Effect.sync(() => {
+              back.push(`${run} ${why}`);
+              standing.delete(run);
+            }),
     },
     repoNodeId: Effect.succeed(NODE),
-    awaited: (named, requesterId) =>
-      o.awaitedFails === true
+    awaited: (n, requesterId) =>
+      o.awaitedFails
         ? Effect.fail(new Error("the review's row cannot be written"))
-        : Effect.sync(
-            () =>
-              void steps.push(
-                `awaited ${JSON.stringify(named)} ${requesterId ?? "none"} sent=${at()}`,
-              ),
-          ),
+        : Effect.sync(() => {
+            if (requesterId === undefined) awaited.delete(JSON.stringify(n));
+            else awaited.set(JSON.stringify(n), requesterId);
+            steps.push(`awaited ${requesterId ?? "none"} sent=${sent()}`);
+          }),
+    isAwaited: (n) => Effect.sync(() => awaited.has(JSON.stringify(n))),
   });
-  const start = (a: ReviewAsk = ask()) => Effect.runPromiseExit(starts.review(a, false));
-  return { runner, steps, start };
+  const start = (a: Partial<ReviewAsk> = {}) => Effect.runPromiseExit(KINDS[kind].start(starts, a));
+  const isAwaited = () => awaited.has(JSON.stringify(named));
+  return { runner, o, standing, counted, back, steps, start, rid, key, isAwaited };
 };
 
-describe("a review's run, started", () => {
-  it("is counted, then recorded as awaited, then sent, by its run's key", async () => {
-    const w = world();
-    expect(Exit.isSuccess(await w.start())).toBe(true);
-    expect(w.steps).toEqual([
-      `counted ${KEY} false sent=0`,
-      `awaited ${JSON.stringify(NAMED)} ${RID} sent=0`,
-    ]);
-    expect(w.runner.began).toBe(1);
-  });
+const notYet = (exit: Exit.Exit<unknown, unknown>) =>
+  JSON.stringify(exit).includes("SandboxNotYet");
 
-  it("takes its count back, and is awaited no more, where it certainly never began", async () => {
-    for (const how of ["refused for now", "refused as a request", "not found"] as const) {
-      const w = world();
-      if (how === "refused for now") w.runner.refusing = "AtCapacity";
-      w.runner.invalid = how === "refused as a request";
-      w.runner.startsUnreached = how === "not found";
-      const exit = await w.start();
-      expect(Exit.isFailure(exit), how).toBe(true);
-      expect(w.steps.slice(2), how).toEqual([
-        `back ${KEY} refused`,
-        `awaited ${JSON.stringify(NAMED)} none sent=${how === "refused for now" ? 1 : 0}`,
+for (const kind of ["review", "answer"] as const)
+  describe(`${kind}'s run, started`, () => {
+    it("is counted, then recorded as awaited, then sent, by its run's key", async () => {
+      const w = world(kind);
+      expect(Exit.isSuccess(await w.start())).toBe(true);
+      expect(w.steps).toEqual(["counted sent=0", `awaited ${w.rid} sent=0`]);
+      expect([w.counted, w.runner.began, w.isAwaited()]).toEqual([[w.key], 1, true]);
+    });
+
+    it("takes its count back, awaited no more, where it certainly never began", async () => {
+      for (const how of [
+        "at capacity",
+        "GitHub unavailable",
+        "refused as a request",
+        "not found",
+      ]) {
+        const w = world(kind);
+        if (how === "at capacity") w.runner.refusing = "AtCapacity";
+        if (how === "GitHub unavailable") w.runner.refusing = "GitHubUnavailable";
+        w.runner.invalid = how === "refused as a request";
+        w.runner.startsUnreached = how === "not found";
+        expect(Exit.isFailure(await w.start()), how).toBe(true);
+        expect([w.back, [...w.standing], w.isAwaited()], how).toEqual([
+          [`${w.key} refused`],
+          [],
+          false,
+        ]);
+      }
+    });
+
+    it("keeps its count and its record where the take-back fails", async () => {
+      const w = world(kind);
+      w.runner.refusing = "AtCapacity";
+      w.o.takeBackFails = true;
+      expect(Exit.isFailure(await w.start())).toBe(true);
+      expect([[...w.standing], w.isAwaited()]).toEqual([[w.key], true]);
+    });
+
+    it("asks nothing for a request the runner would not take, nor for a runner never asked that cannot be reached", async () => {
+      // A plan for another provider's model is none the runner takes.
+      const unbuildable = world(kind);
+      const exit = await unbuildable.start({ onPlan: true });
+      expect(JSON.stringify(exit)).toContain("not what the job runner takes");
+      const down = world(kind);
+      down.runner.down = true;
+      expect(JSON.stringify(await down.start())).toContain("RunnerUnavailable");
+      for (const w of [unbuildable, down])
+        expect([w.counted, w.steps, w.runner.calls.filter((c) => c.startsWith("start"))]).toEqual([
+          [],
+          [],
+          [],
+        ]);
+    });
+
+    it("fails, never throws, on what is no request at all", async () => {
+      const w = world(kind);
+      const exit = await w.start({ attempt: -1 });
+      expect(Exit.isFailure(exit)).toBe(true);
+      expect(w.counted).toEqual([]);
+    });
+
+    it("asks nothing where it cannot be counted, and takes its count back where its record cannot be written", async () => {
+      const uncounted = world(kind);
+      uncounted.o.countFails = true;
+      expect(Exit.isFailure(await uncounted.start())).toBe(true);
+      const unrecorded = world(kind);
+      unrecorded.o.awaitedFails = true;
+      expect(Exit.isFailure(await unrecorded.start())).toBe(true);
+      expect([unrecorded.back, [...unrecorded.standing]]).toEqual([
+        [`${unrecorded.key} refused`],
+        [],
       ]);
-    }
-  });
+      for (const w of [uncounted, unrecorded])
+        expect(w.runner.calls.filter((c) => c.startsWith("start"))).toEqual([]);
+    });
 
-  it("asks nothing, counting and recording nothing, for a request the runner would not take", async () => {
-    const w = world();
-    // A plan for another provider's model is none the runner takes.
-    const exit = await w.start(ask({ onPlan: true }));
-    expect(Exit.isFailure(exit)).toBe(true);
-    expect(JSON.stringify(exit)).toContain("not what the job runner takes");
-    expect([w.steps, w.runner.calls]).toEqual([[], []]);
-  });
+    it("cut after its record, never reached: asked again under its id, one run, never taken back", async () => {
+      const w = world(kind);
+      w.runner.startsLost = 1;
+      expect(notYet(await w.start())).toBe(true);
+      expect(Exit.isSuccess(await w.start())).toBe(true);
+      expect([w.back, [...w.standing], w.runner.began, w.isAwaited()]).toEqual([
+        [],
+        [w.key],
+        1,
+        true,
+      ]);
+    });
 
-  it("asks nothing where it cannot be counted", async () => {
-    const w = world({ countFails: true });
-    expect(Exit.isFailure(await w.start())).toBe(true);
-    expect([w.steps, w.runner.calls.filter((c) => c.startsWith("start"))]).toEqual([[], []]);
-  });
-
-  it("cut after its count, its record not written: its count goes, and nothing is sent", async () => {
-    const w = world({ awaitedFails: true });
-    expect(Exit.isFailure(await w.start())).toBe(true);
-    expect(w.steps).toEqual([`counted ${KEY} false sent=0`, `back ${KEY} refused`]);
-    expect(w.runner.calls.filter((c) => c.startsWith("start"))).toEqual([]);
-  });
-
-  it("cut after its record, or after it was sent: asked again under its id, one run", async () => {
-    for (const cut of ["recorded, never reached", "sent, its answer lost"] as const) {
-      const w = world();
-      if (cut === "recorded, never reached") w.runner.startsLost = 1;
-      else w.runner.answersLost = true;
-      expect(JSON.stringify(await w.start()), cut).toContain("SandboxNotYet");
+    it("cut after the runner took it, its answer lost: attached, counted and sent once", async () => {
+      const w = world(kind);
+      w.runner.answersLost = true;
+      expect(notYet(await w.start())).toBe(true);
       w.runner.answersLost = false;
-      expect(Exit.isSuccess(await w.start()), cut).toBe(true);
-      // Kept, never taken back; the same run's key each time; the runner began it once.
-      expect(
-        w.steps.filter((s) => s.startsWith("back")),
-        cut,
-      ).toEqual([]);
-      expect(
-        w.steps
-          .filter((s) => s.startsWith("counted"))
-          .map((s) => `${s.split(" ")[1]} ${s.split(" ")[2]}`),
-        cut,
-      ).toEqual([`${NODE} ${RID}`, `${NODE} ${RID}`]);
-      expect(w.runner.began, cut).toBe(1);
-    }
+      expect(Exit.isSuccess(await w.start())).toBe(true);
+      expect([w.counted, w.runner.began, w.back]).toEqual([[w.key], 1, []]);
+    });
+
+    it("its answer lost, then the runner out of reach: not yet, its count and its record kept", async () => {
+      const w = world(kind);
+      w.runner.answersLost = true;
+      expect(notYet(await w.start())).toBe(true);
+      w.runner.answersLost = false;
+      w.runner.down = true;
+      expect(notYet(await w.start())).toBe(true);
+      expect([[...w.standing], w.isAwaited(), w.runner.began, w.back]).toEqual([
+        [w.key],
+        true,
+        1,
+        [],
+      ]);
+      // Reached again: it attaches to the run, counting nothing more.
+      w.runner.down = false;
+      expect(Exit.isSuccess(await w.start())).toBe(true);
+      expect([w.counted, w.runner.began]).toEqual([[w.key], 1]);
+    });
+
+    it("its answer lost, then its record unwritable: attached, its count kept", async () => {
+      const w = world(kind);
+      w.runner.answersLost = true;
+      expect(notYet(await w.start())).toBe(true);
+      w.runner.answersLost = false;
+      w.o.awaitedFails = true;
+      expect(Exit.isSuccess(await w.start())).toBe(true);
+      expect([[...w.standing], w.back, w.runner.began, w.isAwaited()]).toEqual([
+        [w.key],
+        [],
+        1,
+        true,
+      ]);
+    });
+
+    it("still being taken: not yet, its count kept, nothing asked twice", async () => {
+      const w = world(kind);
+      w.runner.startsIn = "Accepting";
+      expect(notYet(await w.start())).toBe(true);
+      expect(notYet(await w.start())).toBe(true);
+      expect([w.counted, w.runner.began, w.back]).toEqual([[w.key], 1, []]);
+    });
   });
 
-  it("is the review's alone: built over another front, it refuses", () => {
+describe("a review's starts", () => {
+  it("are the review's alone: built over another front, they refuse", () => {
     expect(() =>
       reviewStarts({
         runner: new FakeRunner([]).port,
         runs: { counted: () => Effect.void, takenBack: () => Effect.void },
         repoNodeId: Effect.succeed(NODE),
         awaited: () => Effect.void,
+        isAwaited: () => Effect.succeed(false),
       }),
     ).toThrow();
   });

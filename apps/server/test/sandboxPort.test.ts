@@ -10,6 +10,7 @@ import {
   FIRST,
   memoryJobLock,
   NO_MERGE_RETRY,
+  type ReviewRequests,
   RunnerUnavailable,
   rebaseRequest,
   requesterIdOf,
@@ -20,6 +21,7 @@ import { harness } from "@mergeloop/sandbox/testing";
 import * as Store from "@mergeloop/store";
 
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import { begun } from "../../../packages/requester/src/stackMachine.ts";
@@ -31,6 +33,7 @@ import {
   PLACE,
   rebaseJob,
   rebaseOf,
+  settings,
   TRUNK_SHA,
 } from "../../../packages/requester/test/support.ts";
 import {
@@ -38,6 +41,7 @@ import {
   historyOf,
   jobNamed,
   NO_STARTS,
+  noReviewWorker,
   noticeOver,
   portOf,
   type RunnerNamespace,
@@ -120,6 +124,10 @@ const portWith = (
     down?: { on: boolean };
     /** While on, the PR's head is not the one the job named. */
     moved?: { on: boolean };
+    /** Whether a job may start: the switch. */
+    starts?: boolean;
+    /** The review worker's side; by default, none that runs. */
+    reviews?: typeof noReviewWorker;
   } = {},
 ) => {
   const counted: Array<string> = [];
@@ -132,6 +140,7 @@ const portWith = (
   });
   const github = githubOf(o.behind ?? true);
   const port = portOf({
+    ...(o.starts === undefined ? {} : { starts: o.starts }),
     place: PLACE,
     repo: REPO,
     runners: o.runners ?? r.namespace,
@@ -175,6 +184,7 @@ const portWith = (
       }),
     // No stack's run begins here: its record is never written.
     stackWritten: () => Effect.die("no stack's record is written here"),
+    reviews: o.reviews ?? noReviewWorker,
     projection: {} as never,
     hasKey: () => Effect.succeed(o.hasKey ?? true),
     onPlan: () => Effect.succeed(false),
@@ -198,6 +208,46 @@ const portWith = (
   };
   return { port, counted, standing, marks, keys: r.keys, made: r.made };
 };
+
+describe("a review's run, over the object's port", () => {
+  const review: ReviewRequests.ReviewAsk = {
+    place: PLACE,
+    repo: "o/r",
+    pr: 1,
+    review: 12,
+    attempt: 1,
+    head: "a".repeat(40),
+    trunk: "main",
+    onto: TRUNK_SHA,
+    below: null,
+    fork: false,
+    settings: settings({ model: "claude-x" }),
+    onPlan: false,
+    depth: "standard",
+    since: null,
+    reviewed: null,
+    answered: [],
+    sentBack: [],
+    files: 3,
+  };
+
+  it.effect("is counted as the queue's runs are, and none is started where the switch is off", () =>
+    Effect.gen(function* () {
+      const on = portWith({ reviews: { awaited: () => Effect.void, store: noReviewWorker.store } });
+      expect(Exit.isSuccess(yield* Effect.exit(on.port.review.starts.review(review, false)))).toBe(
+        true,
+      );
+      expect(on.counted).toEqual(["R r/1/12/1"]);
+      const off = portWith({
+        starts: false,
+        reviews: { awaited: () => Effect.void, store: noReviewWorker.store },
+      });
+      const exit = yield* Effect.exit(off.port.review.starts.review(review, false));
+      expect(Exit.isFailure(exit)).toBe(true);
+      expect([off.counted, off.made.size]).toEqual([[], 0]);
+    }),
+  );
+});
 
 describe("the runners' sandbox", () => {
   it.effect("asks the runner for one PR's rebase, counted once, by the queue's front", () =>
@@ -541,27 +591,37 @@ describe("a runner's notice, read over the port", () => {
    * A port over the runners, that of the delivery's job telling `told` of every attempt and holding
    * that attempt; the queue holding `job` as `open`.
    */
-  const over = (told: unknown, open: boolean | undefined, ownKey = "") => {
+  const over = (
+    told: unknown,
+    open: boolean | undefined,
+    ownKey = "",
+    reviews: typeof noReviewWorker = noReviewWorker,
+  ) => {
     const asked: Array<string> = [];
     const finished: Array<string> = [];
+    /** The runners reached, by key: the requester's tag first in each. */
+    const keys: Array<string> = [];
     let isOpen = open;
     const runners = {
-      getByName: (key: string) => ({
-        result: (attempt: number) =>
-          Effect.suspend(() => {
-            asked.push(`result ${attempt}`);
-            return told instanceof Error ? Effect.fail(told) : Effect.succeed(told);
-          }),
-        ack: (attempt: number) => Effect.sync(() => void asked.push(`ack ${attempt}`)),
-        status: () =>
-          Effect.succeed(
-            key === ownKey
-              ? { attempt: d.attempt, digest: d.digest, state: "Notifying" }
-              : undefined,
-          ),
-        start: () => Effect.die("not asked here"),
-        cancel: () => Effect.void,
-      }),
+      getByName: (key: string) => {
+        keys.push(key);
+        return {
+          result: (attempt: number) =>
+            Effect.suspend(() => {
+              asked.push(`result ${attempt}`);
+              return told instanceof Error ? Effect.fail(told) : Effect.succeed(told);
+            }),
+          ack: (attempt: number) => Effect.sync(() => void asked.push(`ack ${attempt}`)),
+          status: () =>
+            Effect.succeed(
+              key === ownKey
+                ? { attempt: d.attempt, digest: d.digest, state: "Notifying" }
+                : undefined,
+            ),
+          start: () => Effect.die("not asked here"),
+          cancel: () => Effect.void,
+        };
+      },
     } as unknown as RunnerNamespace;
     const row = () => ({
       id: job.id,
@@ -599,10 +659,47 @@ describe("a runner's notice, read over the port", () => {
       extended: () => Effect.void,
       asked: () => Effect.void,
       stackWritten: () => Effect.die("no stack's record is written here"),
+      reviews,
       lock: memoryJobLock(),
     });
-    return { notice: noticeOver(port), asked, finished };
+    return { notice: noticeOver(port), asked, finished, keys };
   };
+
+  it.effect(
+    "hands a review's notice to the review's consumer alone, and a job's to the job's",
+    () =>
+      Effect.gen(function* () {
+        const taken: Array<string> = [];
+        const spy: typeof noReviewWorker = {
+          awaited: () => Effect.void,
+          store: {
+            reviewed: (n) =>
+              Effect.as(
+                Effect.sync(() => void taken.push(n.kind)),
+                "concluded",
+              ),
+            answered: (n) =>
+              Effect.as(
+                Effect.sync(() => void taken.push(n.kind)),
+                "concluded",
+              ),
+          },
+        };
+        // A review's: read through the review's front, not yet told; the job's take never asked.
+        const review = over({ _tag: "None" }, true, "", spy);
+        const who = { ...d.who, requesterTag: "review", requesterId: "r/1/12/1" };
+        expect(yield* review.notice(Sender.encode({ who, attempt: 1 }))).toBe("left");
+        expect(review.keys).toEqual([yield* Job.keyOf(who)]);
+        expect([review.finished, taken]).toEqual([[], []]);
+        // A job's: taken by the job's consumer, through the queue's front; the review's never asked.
+        const job = over({ _tag: "Delivered", delivered: d }, true, yield* Job.keyOf(d.who), spy);
+        expect(yield* job.notice(text)).toBe("acked");
+        const own = yield* Job.keyOf(d.who);
+        expect(job.keys.length > 0 && job.keys.every((k) => k !== review.keys[0])).toBe(true);
+        expect(job.keys).toContain(own);
+        expect(taken).toEqual([]);
+      }),
+  );
 
   it.effect(
     "takes an open job's result into the queue once, and acks it each time it is told",
@@ -684,6 +781,7 @@ describe("a runner's notice, read over the port", () => {
           extended: () => Effect.void,
           asked: (id, requesterId) => Effect.asVoid(store.markAsked(id, requesterId)),
           stackWritten: () => Effect.die("no stack's record is written here"),
+          reviews: noReviewWorker,
           lock: memoryJobLock(),
           starts: may,
         });
@@ -819,6 +917,7 @@ describe("a rebase's end whose next step is a merge of the trunk in", () => {
         extended: () => Effect.void,
         asked: () => Effect.void,
         stackWritten: () => Effect.die("no stack's record is written here"),
+        reviews: noReviewWorker,
         lock: memoryJobLock(),
         starts,
       });

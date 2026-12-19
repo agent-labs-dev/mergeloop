@@ -35,8 +35,13 @@ import {
   partsOf,
   type QueueJob,
   REQUESTER_TAG,
+  ReviewRequests,
+  type ReviewStartDeps,
+  type ReviewStore,
   type RunCounts,
   RunnerUnavailable,
+  reviewConsumer,
+  reviewStarts,
   type StackRecord,
   type StackRecords,
   StartUnanswered,
@@ -85,8 +90,8 @@ const none = (_: unknown): _ is never => false;
  * (`StartUnanswered`): the runner may hold the job. A result keeps its delivery the runner cannot
  * read whole. Every other failure, a runner not found among them, is the runner not reached.
  */
-export const frontOver = (runners: RunnerNamespace, starts = true) =>
-  Front.make<RunnerUnavailable | StartUnanswered>(REQUESTER_TAG, (key) =>
+export const frontOver = (runners: RunnerNamespace, starts = true, tag = REQUESTER_TAG) =>
+  Front.make<RunnerUnavailable | StartUnanswered>(tag, (key) =>
     Effect.map(Effect.try({ try: () => runners.getByName(key), catch: unreached }), (runner) => ({
       // Sent, a start that fails but by the runner's refusal may still have been taken: unknown.
       // Where no job starts, none is sent: the runner is not asked.
@@ -239,6 +244,11 @@ export interface PortDeps {
     next: { readonly version: number; readonly settled: boolean; readonly record: unknown },
   ) => Effect.Effect<boolean, unknown>;
   readonly extended: (id: string, until: number) => Effect.Effect<void, unknown>;
+  /** The review worker's side of a review's run: its attempt awaited, and its delivery taken. */
+  readonly reviews: {
+    readonly awaited: ReviewStartDeps["awaited"];
+    readonly store: ReviewStore;
+  };
   /** One step of a queue job's at a time: the object's own, kept across its alarms. */
   readonly lock: ReturnType<typeof memoryJobLock>;
   /**
@@ -252,6 +262,10 @@ export interface PortDeps {
 export const portOf = (deps: PortDeps) => {
   const starts = deps.starts ?? true;
   const front = frontOver(deps.runners, starts);
+  // Where no job starts, none is counted either: a count that fails asks nothing.
+  const runs: RunCounts = starts
+    ? deps.runs
+    : { ...deps.runs, counted: () => Effect.fail(new RunnerUnavailable({ reason: NO_STARTS })) };
   const adapter = makeAdapter({
     place: deps.place,
     repo: deps.repo,
@@ -274,10 +288,7 @@ export const portOf = (deps: PortDeps) => {
       events: deps.events,
       projection: deps.projection,
     }),
-    // Where no job starts, none is counted either: a count that fails asks nothing.
-    runs: starts
-      ? deps.runs
-      : { ...deps.runs, counted: () => Effect.fail(new RunnerUnavailable({ reason: NO_STARTS })) },
+    runs,
   });
   const sandbox: Sandbox["Service"] = {
     ...adapter.sandbox,
@@ -291,7 +302,31 @@ export const portOf = (deps: PortDeps) => {
         ? Effect.fail(new NotPorted({ feature: "sandbox", where: "a stack's run" }))
         : adapter.sandbox.start(job),
   };
-  return { sandbox, adapter, front };
+  // The review's own requester over the same runners, kept by the same rules: its runs counted
+  // as the queue's, none started where the switch is off. Nothing starts a review here yet.
+  const reviewFront = frontOver(deps.runners, starts, ReviewRequests.REVIEW_TAG);
+  const review = {
+    starts: reviewStarts({
+      runner: reviewFront,
+      runs,
+      repoNodeId: deps.repoNodeId,
+      awaited: deps.reviews.awaited,
+    }),
+    consumer: reviewConsumer({ place: deps.place, runner: reviewFront, store: deps.reviews.store }),
+  };
+  return { sandbox, adapter, front, review };
+};
+
+/**
+ * The review worker's side, which does not run yet: no review is started, and a delivery of one
+ * fails its take, unacked, for the runner to tell it again once the worker runs.
+ */
+export const noReviewWorker: PortDeps["reviews"] = {
+  awaited: () => Effect.fail(new Error("the review worker does not run yet")),
+  store: {
+    reviewed: () => Effect.fail(new Error("the review worker does not run yet")),
+    answered: () => Effect.fail(new Error("the review worker does not run yet")),
+  },
 };
 
 /**
@@ -306,4 +341,6 @@ export const noticeOver = (port: ReturnType<typeof portOf>) =>
       delivered: port.adapter.delivered,
       started: port.adapter.started,
     }),
+    // A review's notice reaches the review's consumer alone, by its tag.
+    port.review.consumer,
   ]);

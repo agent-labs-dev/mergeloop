@@ -331,6 +331,17 @@ const REQUEST_TYPES = new Set([
   "ManifestRequest",
 ]);
 
+/**
+ * The values of a bound enum the TypeScript has and the Rust has not, on purpose, each with why.
+ * The binding stays as ts-rs generates it from the Rust; each value here must be in the schema and
+ * not in the binding, so the list cannot outlive its reason.
+ */
+const TYPESCRIPT_ONLY: Readonly<Record<string, ReadonlyArray<string>>> = {
+  // A stack another lane holds a PR of waits in its own lane, held, keeping its place. The Rust's
+  // lanes ran one job at a time and read the repo again after each, so none waited on another.
+  HoldReasonView: ["other_queue"],
+};
+
 describe("bindings", () => {
   it("theBoundSchemasAreMostOfTheDashboards", () => {
     // ts-rs binds what the dashboard reads; the rest are the session's, which auth owns.
@@ -359,7 +370,15 @@ describe("bindings", () => {
         const literals = SchemaAST.isUnion(ast)
           ? ast.types.map((t) => (t as SchemaAST.Literal).literal)
           : [(ast as SchemaAST.Literal).literal];
-        expect(literals, name).toEqual(b.values);
+        const ours = TYPESCRIPT_ONLY[name] ?? [];
+        for (const v of ours) {
+          expect(literals, `${name}: ${v}`).toContain(v);
+          expect(b.values, `${name}: ${v}`).not.toContain(v);
+        }
+        expect(
+          literals.filter((l) => !ours.includes(String(l))),
+          name,
+        ).toEqual(b.values);
         return;
       }
       expect(SchemaAST.isObjects(ast), name).toBe(true);

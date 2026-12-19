@@ -18,7 +18,8 @@ import { exec, Stores, T0 } from "./support.ts";
 const LEASE = 600_000;
 const PR = 7 as PrNumber;
 const HEAD = "a".repeat(40);
-const DUE = { kind: "due" } as const;
+/** The end due of attempt 1, the one each `due` below delivers. */
+const DUE = { kind: "due", attempt: 1 } as const;
 const STALE: ConcludeEnd = { kind: "stale" };
 const RAN_OUT: Review.RanOut = {
   limit: "time",
@@ -399,12 +400,13 @@ describe("a review's end due, concluded", () => {
 });
 
 describe("after a conclusion", () => {
-  for (const how of ["ended", "stale"] as const)
+  for (const how of ["ended", "stale", "finished"] as const)
     it.effect(`every door taking the claim the review had says it lost (${how})`, () =>
       Effect.gen(function* () {
         const store = yield* ReviewStore;
         const repo = yield* RepoStore;
-        // A worker took the review again past its lease (claim 2); attempt 1 then delivers.
+        // A worker took the review again past its lease (claim 2); attempt 1 then delivers, and
+        // the review ends: concluded by that delivery, or by the worker under its own claim.
         const r = yield* claimed();
         const first = { review: r.id, kind: "review", attempt: r.claim } as const;
         yield* store.attemptAwaited(first, T0);
@@ -412,11 +414,21 @@ describe("after a conclusion", () => {
         const old = again.claim;
         // The newer claim's own attempt recorded too, so its forget below has a row to find.
         expect(yield* store.attemptAwaited({ ...first, attempt: old }, T0 + LEASE)).toBe(true);
-        expect(
-          yield* store.attemptDelivered(first, HEAD, "{}", { kind: "conclude" }, T0 + LEASE),
-        ).toBe("due");
-        const end = how === "ended" ? ended(done("asks", [], { asked: ["mona"] })) : STALE;
-        expect(yield* store.concludeReview(r.id, DUE, end, T0 + LEASE + 1)).toBe(true);
+        const asks = done("asks", [], { asked: ["mona"] });
+        if (how === "finished")
+          expect(yield* store.finishReview(r.id, old, asks, T0 + LEASE + 1)).toBe(true);
+        else {
+          expect(
+            yield* store.attemptDelivered(first, HEAD, "{}", { kind: "conclude" }, T0 + LEASE),
+          ).toBe("due");
+          const end = how === "ended" ? ended(asks) : STALE;
+          expect(yield* store.concludeReview(r.id, DUE, end, T0 + LEASE + 1)).toBe(true);
+        }
+        // A human's question for the review that asks, which only its current claim answers.
+        const q =
+          how === "stale"
+            ? undefined
+            : yield* store.addQuestion(r.id, "f1", "why?", "mona", T0 + LEASE + 1);
         const before = yield* seen(r.id);
         const at = { review: r.id, kind: "review", attempt: old } as const;
         const failed = done("failed", [], { error: Option.some("x") });
@@ -437,7 +449,7 @@ describe("after a conclusion", () => {
             store.attemptAwaited(at, T0 + LEASE + 2),
             store.attemptHolds(at),
             store.attemptForgotten(at, old),
-            store.answerQuestion(r.id, old, "q1", { answer: "yes" }, T0 + LEASE + 2),
+            store.answerQuestion(r.id, old, q?.id ?? "q1", { answer: "yes" }, T0 + LEASE + 2),
           ]),
         ).toEqual([false, false, false, false, false, false, false, false, false, false, false]);
         expect(yield* seen(r.id)).toEqual(before);
@@ -449,9 +461,196 @@ describe("after a conclusion", () => {
           Option.none(),
           T0 + LEASE + 3,
         );
-        expect(restarted.status).toBe(how === "ended" ? "asks" : "pending");
+        expect(restarted.status).toBe(how === "stale" ? "pending" : "asks");
       }).pipe(Effect.provide(Stores)),
     );
+});
+
+describe("an end due, taken for its own attempt only", () => {
+  it.effect(
+    "is lost where the end it read was concluded and a newer attempt's is due meanwhile",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* ReviewStore;
+        const repo = yield* RepoStore;
+        // Attempts 1 and 2 sent, the review taken again past its lease; attempt 1 fails past its tries.
+        const r = yield* claimed();
+        const one = { review: r.id, kind: "review", attempt: 1 } as const;
+        yield* store.attemptAwaited(one, T0);
+        Option.getOrThrow(yield* store.claimReview(LEASE, T0 + LEASE));
+        const two = { ...one, attempt: 2 } as const;
+        yield* store.attemptAwaited(two, T0 + LEASE);
+        expect(
+          yield* store.attemptDelivered(one, HEAD, "{}", { kind: "conclude" }, T0 + LEASE + 1),
+        ).toBe("due");
+        // A first pass reads attempt 1's end. Meanwhile another concludes it, the author retries,
+        // and attempt 2 delivers its findings.
+        const failed = done("failed", [], { error: Option.some("attempt 1 lost") });
+        const line = (claim: number, message: string) => ({
+          pr: PR,
+          kind: "review-failed",
+          message,
+          key: `review:${r.id}:claim:${claim}`,
+        });
+        expect(
+          yield* concludeSaying(store, repo)(
+            r.id,
+            DUE,
+            ended(failed),
+            T0 + LEASE + 2,
+            line(2, "attempt 1 lost"),
+          ),
+        ).toBe(true);
+        expect(yield* store.retryAuthorReview(r.id, HEAD, 5, T0 + LEASE + 3)).toBe(true);
+        expect(
+          yield* store.attemptDelivered(two, HEAD, "{}", { kind: "conclude" }, T0 + LEASE + 4),
+        ).toBe("due");
+        const before = yield* seen(r.id);
+        // The first pass writes attempt 1's end: lost, and attempt 2's end stays due.
+        expect(
+          yield* concludeSaying(store, repo)(
+            r.id,
+            DUE,
+            ended(failed),
+            T0 + LEASE + 5,
+            line(3, "attempt 1 lost"),
+          ),
+        ).toBe(false);
+        expect(yield* seen(r.id)).toEqual(before);
+        expect(before).toMatchObject({
+          row: { status: "pending", claim: 3, post_due: 0 },
+          attempts: [
+            { attempt: 1, conclusion_due: 0 },
+            { attempt: 2, conclusion_due: 1 },
+          ],
+          activity: ["review-failed: attempt 1 lost"],
+        });
+        // Attempt 2's end is taken for attempt 2.
+        expect(
+          yield* store.concludeReview(
+            r.id,
+            { kind: "due", attempt: 2 },
+            ended(done("approved")),
+            T0 + LEASE + 6,
+          ),
+        ).toBe(true);
+        expect((yield* seen(r.id)).row).toMatchObject({ status: "approved", claim: 4 });
+      }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("takes nothing for an attempt whose end is not the one due, in either order", () =>
+    Effect.gen(function* () {
+      const store = yield* ReviewStore;
+      for (const [delivered, other] of [
+        [2, 1],
+        [1, 2],
+      ] as const) {
+        const pr = (90 + delivered) as PrNumber;
+        const r = yield* claimed("d".repeat(39) + String(delivered), pr);
+        yield* store.attemptAwaited({ review: r.id, kind: "review", attempt: 1 }, T0);
+        Option.getOrThrow(yield* store.claimReview(LEASE, T0 + LEASE));
+        yield* store.attemptAwaited({ review: r.id, kind: "review", attempt: 2 }, T0 + LEASE);
+        const at = { review: r.id, kind: "review", attempt: delivered } as const;
+        expect(
+          yield* store.attemptDelivered(at, r.headSha, "{}", { kind: "conclude" }, T0 + LEASE + 1),
+        ).toBe("due");
+        // Naming the attempt that delivered nothing: nothing written.
+        expect(
+          yield* store.concludeReview(
+            r.id,
+            { kind: "due", attempt: other },
+            ended(done("approved")),
+            T0 + LEASE + 2,
+          ),
+        ).toBe(false);
+        expect(yield* seen(r.id, pr)).toMatchObject({
+          row: { status: "running", claim: 2, post_due: 0 },
+          attempts: [
+            { attempt: 1, conclusion_due: delivered === 1 ? 1 : 0 },
+            { attempt: 2, conclusion_due: delivered === 2 ? 1 : 0 },
+          ],
+        });
+        // Naming the one delivered: concluded, and the other's late delivery changes nothing.
+        expect(
+          yield* store.concludeReview(
+            r.id,
+            { kind: "due", attempt: delivered },
+            ended(done("approved")),
+            T0 + LEASE + 3,
+          ),
+        ).toBe(true);
+        expect(
+          yield* store.attemptDelivered(
+            { ...at, attempt: other },
+            r.headSha,
+            "{}",
+            { kind: "conclude" },
+            T0 + LEASE + 4,
+          ),
+        ).toBe("unchanged");
+        expect((yield* seen(r.id, pr)).row).toMatchObject({ status: "approved", claim: 3 });
+      }
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("refuses an attempt that is none", () =>
+    Effect.gen(function* () {
+      const store = yield* ReviewStore;
+      const r = yield* due();
+      for (const attempt of [0, 1.5])
+        expect(
+          (yield* Effect.exit(store.concludeReview(r.id, { kind: "due", attempt }, STALE, T0 + 2)))
+            ._tag,
+        ).toBe("Failure");
+    }).pipe(Effect.provide(Stores)),
+  );
+});
+
+describe("every end", () => {
+  it.effect(
+    "moves the claim on: a worker's failed end and a late delivery's end are under their own claims",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* ReviewStore;
+        const repo = yield* RepoStore;
+        // Attempt 1 sent; its worker's own read fails past its tries, and it ends failed.
+        const r = yield* claimed();
+        const one = { review: r.id, kind: "review", attempt: 1 } as const;
+        yield* store.attemptAwaited(one, T0);
+        const failed = done("failed", [], { error: Option.some("could not read the PR") });
+        const key = (claim: number) => `review:${r.id}:claim:${claim}`;
+        const before = (yield* seen(r.id)).row?.claim as number;
+        expect(
+          yield* finishReviewSaying(store, repo)(r.id, before, failed, T0 + 1, {
+            pr: PR,
+            kind: "review-failed",
+            message: "could not read the PR",
+            key: key(before),
+          }),
+        ).toBe(true);
+        expect((yield* seen(r.id)).row?.claim).toBe(before + 1);
+        // Its author retries it, and attempt 1's run, still awaited, delivers while it waits.
+        expect(yield* store.retryAuthorReview(r.id, HEAD, 5, T0 + 2)).toBe(true);
+        expect(yield* store.attemptDelivered(one, HEAD, "{}", { kind: "conclude" }, T0 + 3)).toBe(
+          "due",
+        );
+        const now = (yield* seen(r.id)).row?.claim as number;
+        expect(now).not.toBe(before);
+        expect(
+          yield* concludeSaying(store, repo)(r.id, DUE, ended(done("approved")), T0 + 4, {
+            pr: PR,
+            kind: "review-approved",
+            message: "cleared 0 things alone",
+            key: key(now),
+          }),
+        ).toBe(true);
+        // Each end said: neither line kept from the other by a shared key.
+        expect((yield* seen(r.id)).activity).toEqual([
+          "review-failed: could not read the PR",
+          "review-approved: cleared 0 things alone",
+        ]);
+      }).pipe(Effect.provide(Stores)),
+  );
 });
 
 describe("the worker's own end, concluded under its claim", () => {

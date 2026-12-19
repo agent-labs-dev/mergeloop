@@ -328,11 +328,12 @@ export type DeliveryEnd =
 export type DeliveryTaken = "not awaited" | "replayed" | "unchanged" | "stale" | "retried" | "due";
 
 /**
- * Whose end the conclusion writes: the one a delivery handed it (`due`), whatever the review's
- * claim; or the worker's own, under its claim, which yields to an end due (`claim`).
+ * Whose end the conclusion writes: the one a delivery of `attempt` handed it (`due`), taken only
+ * while that attempt's end is the one due, whatever the review's claim; or the worker's own,
+ * under its claim, which yields to an end due (`claim`).
  */
 export type ConcludeBy =
-  | { readonly kind: "due" }
+  | { readonly kind: "due"; readonly attempt: number }
   | { readonly kind: "claim"; readonly claim: number };
 
 /**
@@ -420,8 +421,9 @@ export class ReviewStore extends Context.Service<
       now: number,
     ) => Effect.Effect<Option.Option<ReviewRecord>, StoreError>;
     /**
-     * Ends a running review with what the agent found. False if it is no longer running, the
-     * worker no longer holds `claim`, or a delivery handed its end to the conclusion.
+     * Ends a running review with what the agent found, its claim moved on as every end moves it.
+     * False if it is no longer running, the worker no longer holds `claim`, or a delivery handed
+     * its end to the conclusion.
      */
     readonly finishReview: (
       id: number,
@@ -545,10 +547,11 @@ export class ReviewStore extends Context.Service<
     readonly endsDue: Effect.Effect<ReadonlyArray<EndDue>, StoreError>;
     /**
      * Concludes review `id` in one transaction: only while it is pending or running and holds for
-     * `by` (its end due; or the worker's claim, no end due). Dropped (`stale`) or ended (`done`),
-     * its end due cleared and its claim moved on with it, so no worker holding the claim it had
-     * writes past its end; ended, the earlier reviews' findings it settles are settled and its
-     * post is owed (`post_due`). Whether it concluded it: nothing is written where it did not.
+     * `by` (the end due of that very attempt, the one the conclusion read; or the worker's claim,
+     * no end due). Dropped (`stale`) or ended (`done`), that attempt's end due cleared and its
+     * claim moved on with it, so no worker holding the claim it had writes past its end; ended,
+     * the earlier reviews' findings it settles are settled and its post is owed (`post_due`).
+     * Whether it concluded it: nothing is written where it did not.
      */
     readonly concludeReview: (
       id: number,
@@ -990,13 +993,18 @@ export class ReviewStore extends Context.Service<
             yield* naturals({ id, now });
             yield* integers({ claim });
             return yield* sql.withTransaction(
-              endRow(
-                id,
-                sql`status = 'running' AND claim = ${claim} AND ${noEndDue}`,
-                done,
-                now,
-                false,
-              ),
+              Effect.gen(function* () {
+                const ended = yield* endRow(
+                  id,
+                  sql`status = 'running' AND claim = ${claim} AND ${noEndDue}`,
+                  done,
+                  now,
+                  false,
+                );
+                // Every end moves the claim on: no worker holding the one it had writes past it.
+                if (ended) yield* sql`UPDATE reviews SET claim = claim + 1 WHERE id = ${id}`;
+                return ended;
+              }),
             );
           }).pipe(wrap("finish a review")),
 
@@ -1039,10 +1047,14 @@ export class ReviewStore extends Context.Service<
           Effect.gen(function* () {
             yield* naturals({ id, now });
             if (by.kind === "claim") yield* integers({ claim: by.claim });
-            // Whose end it is: the end due, whatever the claim; or the claim's, no end due.
+            else yield* integers({ attempt: by.attempt }, 1);
+            // Whose end it is: that attempt's end due, whatever the claim; or the claim's, no end due.
+            const dueOf = (attempt: number) => sql`review = ${id} AND kind = 'review'
+              AND question = '' AND attempt = ${attempt} AND conclusion_due = 1`;
             const holds =
               by.kind === "due"
-                ? sql`status IN ('pending', 'running') AND NOT ${noEndDue}`
+                ? sql`status IN ('pending', 'running')
+                    AND EXISTS (SELECT 1 FROM review_attempts WHERE ${dueOf(by.attempt)})`
                 : sql`status = 'running' AND claim = ${by.claim} AND ${noEndDue}`;
             return yield* sql.withTransaction(
               Effect.gen(function* () {
@@ -1057,8 +1069,8 @@ export class ReviewStore extends Context.Service<
                 if (!took) return false;
                 // Its claim moves on: no worker holding the one it had writes past its end.
                 yield* sql`UPDATE reviews SET claim = claim + 1 WHERE id = ${id}`;
-                yield* sql`UPDATE review_attempts SET conclusion_due = 0
-                  WHERE review = ${id} AND conclusion_due = 1`;
+                if (by.kind === "due")
+                  yield* sql`UPDATE review_attempts SET conclusion_due = 0 WHERE ${dueOf(by.attempt)}`;
                 if (end.kind === "done")
                   for (const [earlier, outcomes] of end.settles)
                     yield* settle(earlier, outcomes, now);

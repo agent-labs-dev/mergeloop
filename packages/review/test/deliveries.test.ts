@@ -49,8 +49,8 @@ describe("a delivery kept on its attempt's row", () => {
       suggestion: "s",
     });
     const ended: DeliveredEnd = { kind: "reviewed", output: { summary: "s", findings: [finding] } };
-    const kept = keptOf(ended, "main", { calls: 1 }, [{ kind: "x" }]);
-    expect(keptEnd(kept)).toEqual(Option.some({ ended, trunk: "main" }));
+    const kept = keptOf(ended, "release", { calls: 1 }, [{ kind: "x" }]);
+    expect(keptEnd(kept)).toEqual(Option.some({ ended, trunk: "release" }));
     // No spend written as none, so that it reads back.
     expect(keptEnd(keptOf(ended, "main", undefined, []))).toEqual(
       Option.some({ ended, trunk: "main" }),

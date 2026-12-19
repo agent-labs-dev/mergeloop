@@ -10,5 +10,8 @@ export default defineConfig({
     exclude: sweeps ? configDefaults.exclude : [...configDefaults.exclude, "test/sweeps/**"],
     // A walk sends every route as every caller, each on a fresh, seeded world: seconds each.
     testTimeout: 120_000,
+    // A sweep file runs for minutes and reports once it ends: each test is named as it finishes, so
+    // a run that is stopped at its time limit shows which test it was in.
+    ...(sweeps ? { reporters: ["verbose"] } : {}),
   },
 });

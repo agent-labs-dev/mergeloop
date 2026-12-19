@@ -25,6 +25,11 @@ export interface JobSlotsShape {
   readonly alarm: () => Effect.Effect<void>;
 }
 
+/** A reconcile round of the one object, as the Worker's cron runs it: its report. */
+export const round = (slots: {
+  readonly getByName: (name: string) => Pick<JobSlotsShape, "reconcile">;
+}): Effect.Effect<JobSlots.Report> => Effect.suspend(() => slots.getByName(NAME).reconcile());
+
 export class JobSlotsObject extends Cloudflare.DurableObject<JobSlotsObject, JobSlotsShape>()(
   "JobSlots",
 ) {}

@@ -8,7 +8,8 @@
     ".": "./src/index.ts",
     "./object": "./src/JobSlotsObject.ts",
     "./runner-object": "./src/JobRunnerObject.ts",
-    "./testing": "./src/testing.ts"
+    "./testing": "./src/testing.ts",
+    "./worker": "./src/Worker.ts"
   },
   "scripts": {
     "typecheck": "tsc --noEmit",

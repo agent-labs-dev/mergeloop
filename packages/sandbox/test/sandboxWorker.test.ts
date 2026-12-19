@@ -313,6 +313,9 @@ describe("the object's gate binding", () => {
 });
 
 describe("the runner object's ports, as the Worker builds them", () => {
+  /** The platform's context the object activated in. */
+  const ACTIVATION = { activation: "the object's" } as never;
+
   /** A job the object holds: a rebase of the fixture PR, derived. */
   const jobOf = (): R.Job => {
     const request = requestOf("rebase");
@@ -333,6 +336,7 @@ describe("the runner object's ports, as the Worker builds them", () => {
     Effect.gen(function* () {
       const asked: Array<string> = [];
       const sent: Array<readonly [string, unknown]> = [];
+      const sentIn: Array<unknown> = [];
       const acquires: Array<unknown> = [];
       const mints: Array<readonly [number, Scope | undefined]> = [];
       let key: string | undefined;
@@ -366,10 +370,12 @@ describe("the runner object's ports, as the Worker builds them", () => {
             }).pipe(Effect.flatten),
         } as unknown as App["Service"],
         http: {} as HttpClient.HttpClient,
+        // A send runs in the platform's context: the one the ports were built in.
         queue: {
           send: (body, options) =>
-            Effect.sync(() => {
+            Effect.map(RuntimeContext, (runtime) => {
               sent.push([body, options]);
+              sentIn.push(runtime);
             }),
         },
       };
@@ -396,8 +402,18 @@ describe("the runner object's ports, as the Worker builds them", () => {
       const made = RP.make(bindings, () => Effect.succeed({} as Cloudflare.Fetcher));
       // The wake is unknown until the ports it is over are built.
       const wakeBefore = yield* made.wake;
-      const ports = yield* Effect.provideService(made.ports(own), RuntimeContext, {} as never);
-      return { ports, wake: made.wake, wakeBefore, asked, sent, acquires, mints, key: () => key };
+      const ports = yield* Effect.provideService(made.ports(own), RuntimeContext, ACTIVATION);
+      return {
+        ports,
+        wake: made.wake,
+        wakeBefore,
+        asked,
+        sent,
+        sentIn,
+        acquires,
+        mints,
+        key: () => key,
+      };
     });
 
   it.effect("are each the one built for it, with no check of done's given", () =>
@@ -430,6 +446,7 @@ describe("the runner object's ports, as the Worker builds them", () => {
       const message = { who: { asker: "a" } as never, attempt: 1 };
       expect(yield* ports.deliver(message)).toEqual(JR.Did());
       expect(b.sent).toEqual([[S.encode(message), { contentType: "text" }]]);
+      expect(b.sentIn).toEqual([ACTIVATION]);
     }),
   );
 

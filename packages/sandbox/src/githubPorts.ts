@@ -44,7 +44,8 @@ import * as J from "./job.ts";
 import type * as R from "./runner.ts";
 
 export interface Deps {
-  readonly app: App["Service"];
+  /** The App's mint, all the ports ask of it. */
+  readonly app: Pick<App["Service"], "mint">;
   readonly http: HttpClient.HttpClient;
   /** The job the object holds, if any: the installation and repository every call is about. */
   readonly job: Effect.Effect<R.Job | undefined>;

@@ -11,10 +11,16 @@
 import type { PrNumber } from "@mergeloop/core";
 import { Checks } from "@mergeloop/github";
 import type { QueueStore, StoreError } from "@mergeloop/store";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import type { Pending } from "./Step.ts";
+
+/** How long GitHub may take to show the failed jobs it was asked to run again as running. */
+export const RERUN_STARTS_WITHIN = Duration.minutes(2);
+/** How often to read whether they show as running: the Rust's `RERUN_POLL`. */
+export const RERUN_POLL = Duration.seconds(5);
 
 /** What passing showed of the jobs that ran again on a commit: the PRs it notes, and each job. */
 export interface Passed {
@@ -45,6 +51,10 @@ const reranOn = (p: Pending, n: PrNumber, sha: string): R<Option.Option<typeof J
       decodeJobs(r.body),
     ),
   );
+
+/** Whether GitHub Actions was asked to run some of PR `n`'s failed jobs again on `sha`. */
+export const ranAgainOn = (p: Pending, n: PrNumber, sha: string): R<boolean> =>
+  Effect.map(reranOn(p, n, sha), Option.isSome);
 
 /** GitHub Actions was asked to run `jobs` of the PRs `prs` again on `sha`: added to what was. */
 export const ranAgain = (

@@ -21,11 +21,12 @@ import {
   type JobResult,
   NotPorted,
   type Sandbox,
-  type SandboxError,
+  SandboxError,
   type SandboxJob,
-  type SandboxNotYet,
+  SandboxNotYet,
 } from "@mergeloop/queue";
 import {
+  ClaimOver,
   consumer,
   dispatch,
   type History,
@@ -34,7 +35,9 @@ import {
   type Named,
   partsOf,
   type QueueJob,
+  REFUSED,
   REQUESTER_TAG,
+  RequestRefused,
   ReviewRequests,
   type ReviewStartDeps,
   type ReviewStore,
@@ -47,6 +50,12 @@ import {
   StartUnanswered,
   settled,
 } from "@mergeloop/requester";
+import {
+  AttemptClaimOver,
+  type RunAsk,
+  type reviewDeliveriesOf,
+  type StartAnswer,
+} from "@mergeloop/review";
 import { Front, JobRunner } from "@mergeloop/sandbox";
 import type { JobRunnerShape } from "@mergeloop/sandbox/runner-object";
 import type { QueueStore } from "@mergeloop/store";
@@ -248,6 +257,10 @@ export interface PortDeps {
   readonly reviews: {
     readonly awaited: ReviewStartDeps["awaited"];
     readonly isAwaited: ReviewStartDeps["isAwaited"];
+    readonly awaiting: ReviewStartDeps["awaiting"];
+    readonly forgotten: ReviewStartDeps["forgotten"];
+    readonly holds: ReviewStartDeps["holds"];
+    readonly concluded: ReviewStartDeps["concluded"];
     readonly store: ReviewStore;
   };
   /** One step of a queue job's at a time: the object's own, kept across its alarms. */
@@ -306,14 +319,41 @@ export const portOf = (deps: PortDeps) => {
   // The review's own requester over the same runners, kept by the same rules: its runs counted
   // as the queue's, none started where the switch is off. Nothing starts a review here yet.
   const reviewFront = frontOver(deps.runners, starts, ReviewRequests.REVIEW_TAG);
+  const starts_ = reviewStarts({
+    runner: reviewFront,
+    runs,
+    repoNodeId: deps.repoNodeId,
+    awaited: deps.reviews.awaited,
+    isAwaited: deps.reviews.isAwaited,
+    awaiting: deps.reviews.awaiting,
+    forgotten: deps.reviews.forgotten,
+    holds: deps.reviews.holds,
+    concluded: deps.reviews.concluded,
+  });
   const review = {
-    starts: reviewStarts({
-      runner: reviewFront,
-      runs,
-      repoNodeId: deps.repoNodeId,
-      awaited: deps.reviews.awaited,
-      isAwaited: deps.reviews.isAwaited,
-    }),
+    starts: starts_,
+    /** A review's run started, as the worker reads the requester's answer (`StartAnswer`). */
+    startFor: (ask: RunAsk, isPrivate: boolean): Effect.Effect<StartAnswer, unknown> =>
+      starts_.review(ask, isPrivate).pipe(
+        Effect.as<StartAnswer>({ kind: "started" }),
+        Effect.catch((e: unknown) =>
+          Effect.suspend((): Effect.Effect<StartAnswer, unknown> => {
+            // A start, a record or a forget under a claim that is over: by its tag, as each says it.
+            if (e instanceof ClaimOver || e instanceof AttemptClaimOver)
+              return Effect.succeed({ kind: "lost", why: e.reason });
+            if (e instanceof RequestRefused)
+              return Effect.succeed({ kind: "refused", why: e.reason });
+            if (e instanceof SandboxNotYet)
+              return Effect.succeed({ kind: "not yet", why: e.reason });
+            // The runner refused it for want of room: the review waits for a slot.
+            if (e instanceof SandboxError && e.reason === REFUSED.AtCapacity)
+              return Effect.succeed({ kind: "at capacity", why: e.reason });
+            if (e instanceof SandboxError || e instanceof RunnerUnavailable)
+              return Effect.succeed({ kind: "for now", why: e.reason });
+            return Effect.fail(e);
+          }),
+        ),
+      ),
     consumer: reviewConsumer({ place: deps.place, runner: reviewFront, store: deps.reviews.store }),
   };
   return { sandbox, adapter, front, review };
@@ -326,11 +366,34 @@ export const portOf = (deps: PortDeps) => {
 export const noReviewWorker: PortDeps["reviews"] = {
   awaited: () => Effect.fail(new Error("the review worker does not run yet")),
   isAwaited: () => Effect.fail(new Error("the review worker does not run yet")),
+  awaiting: () => Effect.fail(new Error("the review worker does not run yet")),
+  forgotten: () => Effect.fail(new Error("the review worker does not run yet")),
+  holds: () => Effect.fail(new Error("the review worker does not run yet")),
+  concluded: () => Effect.fail(new Error("the review worker does not run yet")),
   store: {
     reviewed: () => Effect.fail(new Error("the review worker does not run yet")),
     answered: () => Effect.fail(new Error("the review worker does not run yet")),
   },
 };
+
+/**
+ * The review worker's take of its deliveries, as the review's consumer hands them over: a review's
+ * by its attempt's record (`reviewDeliveriesOf`), what it brought kept on that record (its end, its
+ * spend and its events, for the conclusion and billing). An answer's is not taken yet: nothing
+ * starts one, so none is delivered, and one would be left unacked for the runner to tell again.
+ */
+export const reviewDeliveriesOver = (
+  deliveries: ReturnType<typeof reviewDeliveriesOf>,
+): ReviewStore => ({
+  reviewed: (named, ended, d) =>
+    deliveries.reviewed(
+      named,
+      ended,
+      d.request.expectedHead,
+      JSON.stringify({ ended, metered: d.metered, events: d.ran?.events ?? [] }),
+    ),
+  answered: noReviewWorker.store.answered,
+});
 
 /**
  * A runner's notice, as its text, read through the requester's consumer over `port`: its result

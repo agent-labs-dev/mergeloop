@@ -7,11 +7,11 @@
 // id the review makes, of the task the id names (`reviewDeliveryOf`); any other is left unacked
 // ("leave"), for its own requester. The review's own is handed whole to the review worker's store,
 // with what it came to as `review.ts` decides it (`reviewEnded`, `answerEnded`), in one call: the
-// store keeps its spend and events, and concludes it if it still awaits that attempt. Concluded,
-// or not awaited (dropped, as the queue's rule drops one: `dropped`), it is acked; a store that
-// fails fails the take, nothing is acked, and the runner tells it again.
+// store concludes it where it records that attempt as awaited, keeping its spend and events with
+// it. Concluded, or not awaited (dropped, as the queue's rule drops one: `dropped`), it is acked; a
+// store that fails fails the take, nothing is acked, and the runner tells it again.
 //
-// The store's side is the review worker's, which does not run yet: its contract is on the port.
+// The store's side is the review worker's: its contract is here, its take on the port.
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import { type Consumer, consumer, dropped } from "./consumer.ts";
@@ -28,16 +28,17 @@ import {
   reviewEnded,
 } from "./review.ts";
 
-/** What the store made of a delivered attempt: it concluded it, or it awaited it no more. */
+/** What the store made of a delivered attempt: it concluded it, or it records no such attempt. */
 export type Concluded = "concluded" | "not awaited";
 
 /**
  * The review worker's side of a delivery, one call per kind. Each, in one transaction:
- * - records the delivery's spend and events (`metered`, `ran.events`) whatever else it decides,
- *   once per attempt (idempotently, by `named` and the delivery's attempt): a delivery is the
- *   only way they leave the runner, and the ack ends it for ever;
- * - checks that the review or question still awaits this very attempt;
- * - if it does, concludes it, so that no copy of the delivery concludes it again.
+ * - checks that the store records this very attempt as awaited (by `named`, never by the
+ *   review's claim: a run attached to under a later claim delivers under its own attempt);
+ * - if it does, concludes it, keeping the delivery's spend and events (`metered`, `ran.events`)
+ *   with it, so that no copy of the delivery concludes it again, and does to the review or
+ *   question what the delivery comes to;
+ * - if it does not, writes nothing: "not awaited".
  *
  * It answers only once that is durable. What it then posts to GitHub goes out from what it
  * committed, never before.
@@ -83,7 +84,7 @@ export const reviewTake = (deps: ReviewTakeDeps) => {
           ? yield* store.reviewed(named, reviewEnded(d), d)
           : yield* store.answered(named, answerEnded(d), d);
       if (made === "not awaited")
-        return yield* dropped(d, "its review no longer waits on this attempt, its spend kept");
+        return yield* dropped(d, "no attempt of its review is awaited by that name: nothing kept");
       return "ack" as const;
     });
   return { started, delivered };

@@ -38,9 +38,6 @@ describe("loop_tests", () => {
   todo("aBatchWhoseChecksNeverFinishCountsAsFailed", "batches");
   todo("aBatchWhoseRequiredCheckNeverReportsFailsOnceCiIsDone", "batches");
   todo("aBatchWhoseChecksStartAgainAsItsMergeIsAskedForWaitsForThem", "batches");
-  todo("aFailedJobRunsAgainOffTheLaneBeforeAFix", "reruns");
-  todo("withNoFixesLeftAFailedJobStillRunsAgainOffTheLane", "reruns");
-  todo("aRerunGithubRefusedOffTheLaneIsNotAskedAgainOnThatHead", "reruns");
   todo("aPrSaysItJoinedTheQueueWhileItsReviewRuns", "reviews");
   todo("aBatchPrRunsItsChecksWithTheLabelsItsPrsCarry", "batches");
   todo("greenPrsAreTestedTogetherAndMergedWithoutARebase", "batches");

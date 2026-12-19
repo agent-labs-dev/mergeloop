@@ -6,15 +6,18 @@
 // Bound: `MERGELOOP_DEV_ROUTES` as text, `MERGELOOP_SECRET_KEY` as a secret (`Secrets.ts`); the
 // database, the vault's rows on it; the queue the runners tell their results on; the two images,
 // to the runners' object alone (`Images.ts`). Every ten minutes the slots' object runs a round of
-// its reconcile.
+// its reconcile, logged as the Api's runs are (`Runs.ts`).
 import * as Cloudflare from "@alchemy.run/cloudflare";
 import * as SQL from "@alchemy.run/cloudflare/D1/SQL";
 import { InstallationTokens } from "@mergeloop/github";
+import type { ModelCredentials } from "@mergeloop/handlers";
 import * as JobSlotsObject from "@mergeloop/sandbox/object";
 import * as JobRunnerObject from "@mergeloop/sandbox/runner-object";
 import * as SandboxWorker from "@mergeloop/sandbox/worker";
 import { Vault } from "@mergeloop/vault";
 import * as Alchemy from "alchemy";
+import type * as Context from "effect/Context";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import { FetchHttpClient, HttpClient } from "effect/http";
 import * as Layer from "effect/Layer";
@@ -22,6 +25,7 @@ import * as Option from "effect/Option";
 import { Database } from "./Database.ts";
 import { devRoutesAtRuntime } from "./DevRoutes.ts";
 import { IMAGES } from "./Images.ts";
+import { once } from "./Runs.ts";
 import { mintFromVault, modelCredentials, workspaceCredential } from "./SandboxServices.ts";
 import { sandboxBindingsForStack, secretKeyAtRuntime, secretKeyForStack } from "./Secrets.ts";
 import { storesOn } from "./Services.ts";
@@ -29,8 +33,22 @@ import { storesOn } from "./Services.ts";
 /** The queue each runner tells its results on, for the requesters' consumer. */
 export const JobResults = Cloudflare.Queues.Queue("JobResults");
 
-/** The slots' reconcile: every ten minutes, a round over every lease. */
+/** The slots' reconcile: every ten minutes, a round over every lease, within nine. */
 export const SLOTS_CRON = "*/10 * * * *";
+export const SLOTS_LIMIT = Duration.minutes(9);
+
+/**
+ * One round of the slots' reconcile, as the cron runs it: logged with its report (what it
+ * released, kept and abandoned), or with its cause, or stopped at its limit. Alchemy's cron
+ * source swallows a failure, so a round not logged here is not seen (`Runs.ts`).
+ */
+export const slotsRound = (slots: Parameters<typeof JobSlotsObject.round>[0]) =>
+  once("slots-reconcile", JobSlotsObject.round(slots), SLOTS_LIMIT);
+
+/** How long one invocation may compute: a long streamed model call is served within it. */
+export const CPU_MS = 300_000;
+/** The runtime's compatibility date, pinned rather than Alchemy's default of the day. */
+export const COMPATIBILITY_DATE = "2026-11-17";
 
 const stackIsDev = Effect.serviceOption(Alchemy.AlchemyContext).pipe(
   Effect.map((context) => Option.isSome(context) && context.value.dev),
@@ -42,22 +60,18 @@ const secretKey = Effect.gen(function* () {
   return yield* secretKeyAtRuntime;
 });
 
-/**
- * The vault over the database, with the deploy's master keys, and what reads it: the App's mint
- * and the workspaces' model credentials. Built where it is bound: in the Worker's init, and in the
- * runners' object's.
- */
-const vaultServices = Effect.gen(function* () {
-  const sql = yield* SQL.D1(yield* Cloudflare.D1.QueryDatabase(Database));
-  const vault = Vault.layerFromKeys(yield* secretKey).pipe(
-    Layer.provide(storesOn(sql)),
-    Layer.orDie,
-  );
-  const services = Layer.mergeAll(modelCredentials, InstallationTokens.memory()).pipe(
-    Layer.provideMerge(Layer.merge(vault, FetchHttpClient.layer)),
-  );
-  return yield* Layer.build(services);
-}).pipe(Effect.orDie);
+/** The vault over the database, with the deploy's master keys, and what reads it beside it. */
+const overVault = <A, E>(services: Layer.Layer<A, E, Vault | HttpClient.HttpClient>) =>
+  Effect.gen(function* () {
+    const sql = yield* SQL.D1(yield* Cloudflare.D1.QueryDatabase(Database));
+    const vault = Vault.layerFromKeys(yield* secretKey).pipe(
+      Layer.provide(storesOn(sql)),
+      Layer.orDie,
+    );
+    return yield* Layer.build(
+      services.pipe(Layer.provideMerge(Layer.merge(vault, FetchHttpClient.layer))),
+    );
+  }).pipe(Effect.orDie);
 
 /**
  * The Worker: declared before its implementation, so each object it hosts reaches the other as
@@ -69,9 +83,9 @@ export class Sandbox extends Cloudflare.Worker<
   JobRunnerObject.JobRunnerObject | JobSlotsObject.JobSlotsObject
 >()("Sandbox") {}
 
-/** The runners' bindings, bound inside their object: the slots, the App, GitHub and the queue. */
+/** The runners' bindings, bound inside their object: the slots, the App's mint, GitHub, the queue. */
 const runnerBindings = Effect.gen(function* () {
-  const context = yield* vaultServices;
+  const context = yield* overVault(InstallationTokens.memory());
   const github = Effect.gen(function* () {
     return { app: yield* mintFromVault, http: yield* HttpClient.HttpClient };
   });
@@ -82,23 +96,35 @@ const runnerBindings = Effect.gen(function* () {
   };
 });
 
+/** The proxy's credential: the vault's for the installation the props' runner holds, at the call. */
+export const proxyCredential = (
+  runners: SandboxWorker.Installations,
+  context: Context.Context<ModelCredentials>,
+) =>
+  SandboxWorker.credentialOf(runners, (id, provider) =>
+    Effect.provide(workspaceCredential(id, provider), context),
+  );
+
 /** Its props: its bindings, as the plan binds them and as it reads them back, and no address. */
 export const sandboxProps = Effect.gen(function* () {
   const plan = (yield* Alchemy.ALCHEMY_PHASE) === "plan";
   const env = yield* sandboxBindingsForStack(plan ? yield* stackIsDev : yield* devRoutesAtRuntime);
-  return { main: import.meta.url, env, workersDev: false };
+  return {
+    main: import.meta.url,
+    env,
+    workersDev: false,
+    limits: { cpuMs: CPU_MS },
+    compatibility: { date: COMPATIBILITY_DATE },
+  };
 });
 
-export default Sandbox.make(
+const SandboxLive = Sandbox.make(
   sandboxProps,
   Effect.gen(function* () {
     const runners = yield* JobRunnerObject.JobRunnerObject;
     const slots = yield* JobSlotsObject.JobSlotsObject;
-    const context = yield* vaultServices;
-    yield* Cloudflare.Workers.cron(SLOTS_CRON, () => JobSlotsObject.round(slots));
-    const credential = SandboxWorker.credentialOf(runners, (id, provider) =>
-      Effect.provide(workspaceCredential(id, provider), context),
-    );
+    yield* Cloudflare.Workers.cron(SLOTS_CRON, () => slotsRound(slots));
+    const credential = proxyCredential(runners, yield* overVault(modelCredentials));
     return { fetch: SandboxWorker.fetchOf(SandboxWorker.gateOf(runners, { credential })) };
   }).pipe(
     Effect.provide(JobRunnerObject.implementation(runnerBindings, IMAGES)),
@@ -108,3 +134,13 @@ export default Sandbox.make(
     Effect.provide(Cloudflare.Workers.CronEventSourceLive),
   ),
 );
+export default SandboxLive;
+
+/**
+ * The Sandbox in the stack, in a deploy only: its images build with Docker, which a dev stack, and
+ * the tests that run one, does without.
+ */
+export const sandboxUnlessDev = Effect.gen(function* () {
+  const { dev } = yield* Alchemy.AlchemyContext;
+  if (!dev) yield* Sandbox.pipe(Effect.provide(SandboxLive));
+});

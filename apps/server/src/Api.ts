@@ -83,6 +83,8 @@ export default class Api extends Cloudflare.Worker<Api>()(
     const limiter = yield* rateLimits(url);
     const sql = yield* SQL.D1(d1);
     const queues = yield* RepoQueue;
+    // The runners, once the Api binds them (`JobRunnerObject.from(Sandbox)`), are bound outside
+    // dev alone: a dev stack deploys no Sandbox (`sandboxUnlessDev`).
 
     const services = webhookServices.pipe(
       Layer.provideMerge(pullStatusOver(url)),

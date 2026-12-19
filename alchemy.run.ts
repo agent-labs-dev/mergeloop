@@ -4,7 +4,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import Api from "./apps/server/src/Api.ts";
 import { Database } from "./apps/server/src/Database.ts";
-import SandboxLive, { Sandbox } from "./apps/server/src/Sandbox.ts";
+import { sandboxUnlessDev } from "./apps/server/src/Sandbox.ts";
 
 export default Alchemy.Stack(
   "MergeLoop",
@@ -22,10 +22,8 @@ export default Alchemy.Stack(
   Effect.gen(function* () {
     const db = yield* Database;
     const api = yield* Api;
-    // The job sandbox, in a deploy only: its images build with Docker, which a dev stack, and the
-    // tests that run one, does without.
-    const { dev } = yield* Alchemy.AlchemyContext;
-    if (!dev) yield* Sandbox.pipe(Effect.provide(SandboxLive));
+    // The job sandbox, in a deploy only (`sandboxUnlessDev`).
+    yield* sandboxUnlessDev;
     return {
       url: api.url.as<string>(),
       databaseName: db.databaseName,

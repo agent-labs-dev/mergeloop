@@ -54,7 +54,7 @@ const http = Layer.succeed(
   HttpClient.make(() => Effect.die("no request is sent here")),
 );
 
-/** Kept Apps that record each App key asked for, each App's mint recorded by the App's id. */
+/** Kept Apps that record each App key asked for, each App's mint by the App's id and its scope. */
 const keptOf = (keys: Array<string>, mints: Array<string>, build: boolean) =>
   Layer.succeed(
     InstallationTokens,
@@ -65,9 +65,11 @@ const keptOf = (keys: Array<string>, mints: Array<string>, build: boolean) =>
           const app = build ? yield* make : undefined;
           return {
             ...(app as App["Service"]),
-            mint: (id: number) =>
+            mint: (id: number, scope?: unknown) =>
               Effect.sync(() => {
-                mints.push(`${app?.appId ?? "?"} ${id}`);
+                mints.push(
+                  `${app?.appId ?? "?"} ${id}${scope === undefined ? "" : ` ${JSON.stringify(scope)}`}`,
+                );
                 return { token: Redacted.make("fake-token"), expiresAtMs: 1 } as never;
               }),
           };
@@ -106,12 +108,17 @@ describe("the App's mint, as the vault keeps the App", () => {
     }),
   );
 
-  it.effect("mints through the App of the stored id, built from its key", () =>
-    Effect.gen(function* () {
-      const t = mintWith({ text: appJson(41) }, true);
-      yield* (yield* t.mint).mint(7);
-      expect(t.mints).toEqual(["41 7"]);
-    }),
+  it.effect(
+    "mints through the App of the stored id, built from its key, with the scope asked",
+    () =>
+      Effect.gen(function* () {
+        const t = mintWith({ text: appJson(41) }, true);
+        const app = yield* t.mint;
+        yield* app.mint(7);
+        const scope = { repository_ids: [9], permissions: { contents: "read" } } as const;
+        yield* app.mint(7, scope as never);
+        expect(t.mints).toEqual(["41 7", `41 7 ${JSON.stringify(scope)}`]);
+      }),
   );
 
   it.effect("reads the App anew at each call: one replaced is the one minted through", () =>

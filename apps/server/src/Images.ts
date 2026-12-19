@@ -3,43 +3,70 @@
 // each one copies in. Both are Durable Object-managed: the object picks the image and its size at
 // each start (`containerHandles.ts`).
 //
-// A Container's own environment would reach every start of its image, and so the job's agent. These
-// are declared with nothing but where their image comes from, and `declared` refuses anything else
-// at plan: no environment, no build secret or argument, no SSH key.
+// A Container's own environment would reach every start of its image, and so the job's agent. Each
+// is declared through `declared`, which gives Alchemy a new object of three values it checked, and
+// refuses at plan anything else it is handed: any other key (an environment, a build's secrets or
+// arguments, an SSH key, an image), a key it cannot read as a plain value, another scheduling
+// policy, another build context, or a Dockerfile that is not a file of its own image's directory.
+import { fileURLToPath } from "node:url";
 import * as Cloudflare from "@alchemy.run/cloudflare";
 
-/** What a declaration may say: the image's source, and that the object schedules it. */
-const ALLOWED: ReadonlySet<string> = new Set(["schedulingPolicy", "context", "dockerfile"]);
+/**
+ * The build context of both, the images' package: each Dockerfile copies from across it. Anchored
+ * to this file, as Alchemy reads a relative path from the process's working directory.
+ */
+export const CONTEXT = fileURLToPath(new URL("../../../packages/images", import.meta.url));
 
-/** The declaration's keys that would put anything into the container but its image. */
-export const refused = (props: object): ReadonlyArray<string> =>
-  Object.entries(props).flatMap(([key, value]) =>
-    ALLOWED.has(key) || value === undefined ? [] : [key],
-  );
+/** What a declaration may say: that the object schedules it, and its image's source. */
+const ALLOWED: ReadonlyArray<string | symbol> = ["schedulingPolicy", "context", "dockerfile"];
 
-/** `props`, or the plan stopped: a Container of the sandbox declares its image and nothing else. */
-export const declared = <P extends object>(id: string, props: P): P => {
-  const keys = refused(props);
-  if (keys.length > 0) {
-    throw new Error(`Container ${id} declares ${keys.join(", ")}: the sandbox's images take none`);
+/** A declaration as `declared` hands it on: these three values, and nothing else. */
+export interface Declared {
+  readonly schedulingPolicy: "durable_object";
+  readonly context: string;
+  readonly dockerfile: string;
+}
+
+/** Why `props` is not a declaration of image `dir`'s Container: none when it is. */
+export const refusal = (props: unknown, dir: string): string | undefined => {
+  if (
+    typeof props !== "object" ||
+    props === null ||
+    Object.getPrototypeOf(props) !== Object.prototype
+  )
+    return "is not a plain object";
+  const extra = Reflect.ownKeys(props).filter((k) => !ALLOWED.includes(k));
+  if (extra.length > 0) return `declares ${extra.map(String).join(", ")}`;
+  for (const k of ALLOWED) {
+    const d = Object.getOwnPropertyDescriptor(props, k);
+    if (d === undefined || !("value" in d) || !d.enumerable) return `does not declare ${String(k)}`;
   }
-  return props;
+  const { schedulingPolicy, context, dockerfile } = props as Record<string, unknown>;
+  if (schedulingPolicy !== "durable_object") return "is not scheduled by its object";
+  if (context !== CONTEXT) return "is not built from the images' package";
+  if (dockerfile !== `${dir}/Dockerfile`) return `is not built from ${dir}/Dockerfile`;
+  return undefined;
 };
 
-/** The build context of both, the images' package: each Dockerfile copies from across it. */
-const CONTEXT = "packages/images";
+/** The declaration of image `dir`'s Container `id`, or the plan stopped. */
+export const declared = (id: string, dir: string, props: unknown): Declared => {
+  const why = refusal(props, dir);
+  if (why !== undefined)
+    throw new Error(`Container ${id} ${why}: the sandbox's images take nothing else`);
+  return { schedulingPolicy: "durable_object", context: CONTEXT, dockerfile: `${dir}/Dockerfile` };
+};
 
-export const JOBBOX = declared("JobBox", {
+export const JOBBOX = declared("JobBox", "jobbox", {
   schedulingPolicy: "durable_object",
   context: CONTEXT,
   dockerfile: "jobbox/Dockerfile",
-} as const);
+});
 
-export const PUBLISHER = declared("Publisher", {
+export const PUBLISHER = declared("Publisher", "publisher", {
   schedulingPolicy: "durable_object",
   context: CONTEXT,
   dockerfile: "publisher/Dockerfile",
-} as const);
+});
 
 export class JobBox extends Cloudflare.Container<JobBox>()("JobBox", JOBBOX) {}
 

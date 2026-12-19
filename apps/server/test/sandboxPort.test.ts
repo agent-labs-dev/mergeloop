@@ -9,6 +9,7 @@ import type { GitData, GitHub } from "@mergeloop/github";
 import {
   FIRST,
   memoryJobLock,
+  NO_MERGE_RETRY,
   RunnerUnavailable,
   rebaseRequest,
   requesterIdOf,
@@ -23,6 +24,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import {
   delivered,
+  failure,
   fixJob,
   output,
   PLACE,
@@ -64,8 +66,9 @@ const runnersInMemory = (
       const runner = Effect.runSync(JobRunner.make(h.storage, h.alarm, h.ports));
       real.set(key, runner);
       const reachable = <A, E>(e: Effect.Effect<A, E>): Effect.Effect<A, E | Error> =>
-        Effect.suspend((): Effect.Effect<A, E | Error> =>
-          o.down?.on === true ? Effect.fail(new Error("the runner cannot be reached")) : e,
+        Effect.suspend(
+          (): Effect.Effect<A, E | Error> =>
+            o.down?.on === true ? Effect.fail(new Error("the runner cannot be reached")) : e,
         );
       const shape = {
         // The runner takes the start; its answer is lost on the way back while any are to be lost.
@@ -681,5 +684,104 @@ describe("a runner's notice, read over the port", () => {
       for (const k of t.r.keys.slice(before.length))
         expect(yield* t.r.real.get(k)?.status ?? Effect.succeed(undefined)).toBeUndefined();
     }).pipe(Effect.provide(jobStores)),
+  );
+});
+
+describe("a rebase's end whose next step is a merge of the trunk in", () => {
+  // A rebase that may merge ran out of time: its next step is the same rebase, as a merge.
+  const job = rebaseJob();
+  const timedOut = delivered(
+    rebaseOf(job, FIRST, true),
+    failure("DeadlineExceeded", "the rebase ran out of time"),
+  );
+  const text = Sender.encode({ who: timedOut.who, attempt: timedOut.attempt });
+
+  const over = (starts: boolean) =>
+    Effect.gen(function* () {
+      const ownKey = yield* Job.keyOf(timedOut.who);
+      const told: Array<string> = [];
+      const finished: Array<unknown> = [];
+      const runners = {
+        getByName: (key: string) => ({
+          result: () => Effect.succeed({ _tag: "Delivered", delivered: timedOut }),
+          ack: (attempt: number) => Effect.sync(() => void told.push(`ack ${attempt}`)),
+          status: () =>
+            Effect.succeed(
+              key === ownKey
+                ? { attempt: timedOut.attempt, digest: timedOut.digest, state: "Notifying" }
+                : undefined,
+            ),
+          start: () =>
+            Effect.sync(() => {
+              told.push("start");
+              return { _tag: "Accepted", acceptedAt: 0 };
+            }),
+          cancel: () => Effect.void,
+        }),
+      } as unknown as RunnerNamespace;
+      const port = portOf({
+        place: PLACE,
+        repo: REPO,
+        runners,
+        github: githubOf(false),
+        gitData: {} as GitData["Service"],
+        repoNodeId: Effect.succeed("R"),
+        events: (_pr, events) => Effect.sync(() => void told.push(...events.map((e) => e.kind))),
+        queueStore: {
+          jobsOfPr: () =>
+            Effect.succeed([
+              {
+                id: job.id,
+                trunk: "main",
+                pr: 1,
+                spec: job,
+                startedAt: 0,
+                deadline: 0,
+                started: true,
+                result: Option.none(),
+                finishedAt: Option.none(),
+              },
+            ]),
+        } as never,
+        projection: {} as never,
+        hasKey: () => Effect.succeed(true),
+        onPlan: () => Effect.succeed(false),
+        runs: { counted: () => Effect.void, takenBack: () => Effect.void },
+        finished: (_id, result) => Effect.sync(() => void finished.push(result)),
+        extended: () => Effect.void,
+        lock: memoryJobLock(),
+        starts,
+      });
+      return { taken: yield* noticeOver(port)(text), told, finished };
+    });
+
+  it.effect("the switch off: ends the job as a rebase not finished, starts nothing, acks", () =>
+    Effect.gen(function* () {
+      const t = yield* over(false);
+      expect(t.taken).toBe("acked");
+      expect(t.finished).toEqual([
+        {
+          kind: "event",
+          event: {
+            kind: "RebaseFailed",
+            reason: `the rebase ran out of time: ${NO_MERGE_RETRY}`,
+            heads: [timedOut.request.expectedHead],
+          },
+        },
+      ]);
+      // No merge asked, and none told on the PR's history.
+      expect(t.told).not.toContain("start");
+      expect(t.told).not.toContain("merging-base");
+      expect(t.told).toContain("ack 1");
+    }),
+  );
+
+  it.effect("the switch on: tells the merge on the PR's history and asks it", () =>
+    Effect.gen(function* () {
+      const t = yield* over(true);
+      expect(t.told).toContain("merging-base");
+      expect(t.told).toContain("start");
+      expect(t.finished).toEqual([]);
+    }),
   );
 });

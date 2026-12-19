@@ -76,7 +76,7 @@ import {
   settingsUrlOf,
   type Variant,
 } from "./request.ts";
-import { nextOf, noKey, notRun, validTitle } from "./result.ts";
+import { nextOf, noKey, notRun, unfinished, validTitle } from "./result.ts";
 import { stillQueued } from "./stillQueued.ts";
 
 export { noKey } from "./result.ts";
@@ -126,6 +126,12 @@ export interface Deps {
   readonly job: (named: Named) => Effect.Effect<Option.Option<QueueJob>, unknown>;
   /** The queue's `jobFinished`. */
   readonly finished: (id: string, result: JobResult) => Effect.Effect<void, unknown>;
+  /**
+   * Whether a new job may start: not while the deployment's sandbox is switched off, when a
+   * delivery's next job (a merge of the trunk in) ends its job instead. A job started still has
+   * its results taken.
+   */
+  readonly starts?: boolean;
   /** The queue's `jobExtended`: job `id` may take until `until`, in unix milliseconds. */
   readonly extended: (id: string, until: number) => Effect.Effect<void, unknown>;
   readonly history: History;
@@ -134,6 +140,10 @@ export interface Deps {
 }
 
 const decodeSettings = Schema.decodeUnknownSync(RepoConfig.RepoSettings);
+
+/** Why a rebase whose next step is a merge of the trunk in ends instead, the switch off. */
+export const NO_MERGE_RETRY =
+  "merging the trunk in instead needs a new sandbox job, and this deployment starts none now";
 
 /** Every variant a queue job's requests may be. */
 const VARIANTS: ReadonlyArray<Variant> = [
@@ -520,6 +530,15 @@ export const make = (deps: Deps) => {
               reason: "the job timed out",
               agentUnavailable: null,
             });
+            break;
+          }
+          // A merge of the trunk in is a new job, which nothing may start while the deployment's
+          // sandbox is switched off: the rebase ends here, as one that could not be finished.
+          if (deps.starts === false) {
+            yield* deps.finished(
+              id,
+              unfinished(d, named.variant, job.trunk, `${next.reason}: ${NO_MERGE_RETRY}`),
+            );
             break;
           }
           yield* deps.history.record(

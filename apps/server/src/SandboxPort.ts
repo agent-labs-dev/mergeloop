@@ -246,6 +246,7 @@ export const portOf = (deps: PortDeps) => {
     job: jobNamed(deps.queueStore),
     finished: deps.finished,
     extended: deps.extended,
+    starts,
     history: historyOf({
       installationId: deps.place.installationId,
       repoId: deps.place.repoId,

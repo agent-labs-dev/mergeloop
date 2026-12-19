@@ -744,7 +744,7 @@ export const scenarios: ReadonlyArray<Scenario> = [
       // Getting ready on: billing's gate, which this deployment cannot check, begins to refuse a
       // PR held beside the lane, its `ci` failed: while its fix is only asked for, the gate first
       // holding the workspace; or in the tick that would start its fix, which the sandbox has yet
-      // to take. The tick's sync ejects it, and its job goes with it.
+      // to take. The tick's sync ejects it, its job goes with it, and nothing of it starts.
       name,
       apart: true,
       // The outbox's disarm after the ejection's comment cut, with the run quiet: armed, empty.
@@ -797,6 +797,7 @@ export const scenarios: ReadonlyArray<Scenario> = [
           // Nothing of its job is taken after it.
           expect((yield* run.kinds(1)).at(-1)).toBe("ejected");
           expect(run.merged()).toEqual([]);
+          expect(run.rebase.started).toEqual([]);
           expect(yield* (yield* QueueStore).jobsUnder(GettingReady.PREP_KEY)).toEqual([]);
         }),
     }),

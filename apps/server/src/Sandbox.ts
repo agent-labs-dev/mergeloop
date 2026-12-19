@@ -27,8 +27,15 @@ import { Database } from "./Database.ts";
 import { devRoutesAtRuntime } from "./DevRoutes.ts";
 import { IMAGES } from "./Images.ts";
 import { JobResults } from "./JobResults.ts";
+import { LoginRenewals, loginRenewals, writerOf } from "./LoginRenewals.ts";
 import { once } from "./Runs.ts";
-import { mintFromVault, modelCredentials, workspaceCredential } from "./SandboxServices.ts";
+import {
+  LoginWriter,
+  mintFromVault,
+  modelCredentials,
+  workspaceCredential,
+  writerCredentials,
+} from "./SandboxServices.ts";
 import { Sandbox } from "./SandboxTag.ts";
 import { sandboxBindingsForStack, secretKeyAtRuntime, secretKeyForStack } from "./Secrets.ts";
 import { storesOn } from "./Services.ts";
@@ -125,11 +132,19 @@ const SandboxLive = Sandbox.make(
     const runners = yield* JobRunnerObject.JobRunnerObject;
     const slots = yield* JobSlotsObject.JobSlotsObject;
     yield* Cloudflare.Workers.cron(SLOTS_CRON, () => slotsRound(slots));
-    const credential = proxyCredential(runners, yield* overVault(modelCredentials));
+    // A workspace's login, where due, renewed by its one writer (`LoginRenewals.ts`).
+    const writers = yield* LoginRenewals;
+    const credential = proxyCredential(
+      runners,
+      yield* overVault(
+        modelCredentials.pipe(Layer.provide(Layer.succeed(LoginWriter, writerOf(writers)))),
+      ),
+    );
     return { fetch: SandboxWorker.fetchOf(SandboxWorker.gateOf(runners, { credential })) };
   }).pipe(
     Effect.provide(JobRunnerObject.implementation(runnerBindings, IMAGES)),
     Effect.provide(JobSlotsObject.implementation(JobRunnerObject.JobRunnerObject.from(Sandbox))),
+    Effect.provide(loginRenewals(overVault(writerCredentials))),
     Effect.provide(Cloudflare.D1.QueryDatabaseBinding),
     Effect.provide(Cloudflare.Queues.WriteQueueBinding),
     Effect.provide(Cloudflare.Workers.CronEventSourceLive),

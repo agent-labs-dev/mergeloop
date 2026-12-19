@@ -20,16 +20,18 @@
 // over.
 import { Provider } from "@mergeloop/core";
 import { apiKeySecret, CHATGPT_LOGIN, Scope, Vault } from "@mergeloop/vault";
+import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
-import { ModelProviders, StoredLogin } from "./Providers.ts";
+import { ModelProviders, ProviderFailed, RefreshRefused, StoredLogin } from "./Providers.ts";
 
 /** What an access token must still have left when a job gets it: the job cannot renew it. */
 export const FRESH_FOR_SECS = 2 * 60 * 60;
@@ -71,26 +73,24 @@ export class CredentialsFailed extends Data.TaggedError("CredentialsFailed")<{
  * - nothing past that: the vault's compare-and-swap decides between a renewal and the user
  *   signing in again or out, so a lock lost (an evicted object, a deploy) costs at most a
  *   renewal that finds its login replaced and reads the vault again.
- *
- * Or none at all (`never`): a login is used while its access token is valid, and no refresh token
- * is spent.
  */
 export class Renewals extends Context.Service<
   Renewals,
   {
-    /** Whether a login due for renewal is renewed; if not, it is used while it is valid at all. */
-    readonly renews: boolean;
-    readonly exclusive: <A, E, R>(
+    /**
+     * The workspace's login after `renew`, run by the one writer of `scope`'s renewals. A writer
+     * elsewhere (`remote`) runs its own renewal in its place, and answers its login, or its error.
+     */
+    readonly exclusive: <E, R>(
       scope: Scope,
-      renew: Effect.Effect<A, E, R>,
-    ) => Effect.Effect<A, E, R>;
+      renew: Effect.Effect<Option.Option<StoredLogin>, E, R>,
+    ) => Effect.Effect<Option.Option<StoredLogin>, E | RenewalFailed | RefreshRefused, R>;
   }
 >()("@mergeloop/handlers/Renewals") {
   /** One writer per scope within this isolate: for tests, and the port's model. */
   static readonly memory: Layer.Layer<Renewals> = Layer.sync(Renewals, () => {
     const locks = new Map<string, Semaphore.Semaphore>();
     return Renewals.of({
-      renews: true,
       exclusive: (scope, renew) => {
         const k = Scope.key(scope);
         let lock = locks.get(k);
@@ -104,20 +104,134 @@ export class Renewals extends Context.Service<
   });
 
   /**
-   * No renewal: a login is used as it is while its access token is valid, however near its
-   * expiry, and an expired one is a failure that says it has to be renewed. The provider is never
-   * asked, so no refresh token is spent.
+   * The one writer elsewhere, a durable object of `scope`'s, which renews the login itself
+   * (`ModelCredentials.renewedLogin`) and answers what it found (`RenewalAnswer`). A caller's own
+   * renewal is never run here: no refresh token is spent but by that writer. Callers of one scope
+   * in this isolate wait on the one ask in flight.
    */
-  static readonly never: Layer.Layer<Renewals> = Layer.succeed(
-    Renewals,
-    Renewals.of({
-      renews: false,
-      exclusive: () => Effect.die(new Error("these renewals never renew")),
-    }),
-  );
+  static readonly remote = (
+    ask: (scope: Scope) => Effect.Effect<RenewalAnswer, unknown>,
+  ): Layer.Layer<Renewals> =>
+    Layer.sync(Renewals, () => {
+      const inFlight = new Map<
+        string,
+        Effect.Effect<Option.Option<StoredLogin>, RenewalFailed | RefreshRefused>
+      >();
+      return Renewals.of({
+        exclusive: (scope) =>
+          Effect.suspend(() => {
+            const k = Scope.key(scope);
+            const had = inFlight.get(k);
+            if (had !== undefined) return had;
+            const asked = Effect.runSync(
+              Effect.cached(
+                ask(scope).pipe(
+                  Effect.mapError(
+                    () =>
+                      new RenewalFailed({
+                        kind: "read",
+                        message: "the login's writer could not be reached",
+                      }),
+                  ),
+                  Effect.flatMap(fromAnswer),
+                  Effect.ensuring(Effect.sync(() => inFlight.delete(k))),
+                ),
+              ),
+            );
+            inFlight.set(k, asked);
+            return asked;
+          }),
+      });
+    });
 }
 
+/**
+ * What the writer of a workspace's renewals answers: its login after, none, the provider's refusal
+ * of the login's refresh token (`Refused`, which no retry changes), or a failure of this renewal
+ * alone (`Failed`: an outage, a rate limit, the cooldown's "not yet", an answer or a vault that
+ * did not read), which the next call may try past.
+ */
+export type RenewalAnswer =
+  | { readonly _tag: "Login"; readonly json: string }
+  | { readonly _tag: "None" }
+  | { readonly _tag: "Refused"; readonly message: string }
+  | {
+      readonly _tag: "Failed";
+      readonly kind: RenewalFailed["kind"];
+      readonly message: string;
+      readonly transient?: boolean;
+    };
+
+/** A renewal its writer elsewhere could not make, said as that writer's error was. */
+export class RenewalFailed extends Data.TaggedError("RenewalFailed")<{
+  readonly kind: "credentials" | "provider" | "read";
+  readonly message: string;
+  readonly transient?: boolean;
+}> {}
+
+const fromAnswer = (
+  a: RenewalAnswer,
+): Effect.Effect<Option.Option<StoredLogin>, RenewalFailed | RefreshRefused> =>
+  a._tag === "Refused"
+    ? Effect.fail(new RefreshRefused({ message: a.message }))
+    : a._tag === "None"
+      ? Effect.succeed(Option.none())
+      : a._tag === "Login"
+        ? Effect.map(
+            Effect.mapError(
+              decodeLogin(a.json),
+              () => new RenewalFailed({ kind: "read", message: "the renewed login does not read" }),
+            ),
+            Option.some,
+          )
+        : Effect.fail(new RenewalFailed(a));
+
+/** `ModelCredentials.renewedLogin`'s outcome, as the writer answers it over its binding. */
+export const answerOf = <E extends { readonly _tag: string }>(
+  exit: Exit.Exit<Option.Option<StoredLogin>, E>,
+): RenewalAnswer => {
+  if (Exit.isSuccess(exit))
+    return Option.match(exit.value, {
+      onNone: () => ({ _tag: "None" }),
+      onSome: (login) => ({ _tag: "Login", json: JSON.stringify(login) }),
+    });
+  const e = Cause.findErrorOption(exit.cause);
+  if (Option.isSome(e) && e.value._tag === "RefreshRefused")
+    return { _tag: "Refused", message: (e.value as unknown as RefreshRefused).message };
+  if (Option.isSome(e) && e.value._tag === "CredentialsFailed")
+    return {
+      _tag: "Failed",
+      kind: "credentials",
+      message: (e.value as unknown as CredentialsFailed).message,
+    };
+  if (Option.isSome(e) && e.value._tag === "ProviderFailed") {
+    const p = e.value as unknown as ProviderFailed;
+    return {
+      _tag: "Failed",
+      kind: "provider",
+      message: p.message,
+      ...(p.transient === undefined ? {} : { transient: p.transient }),
+    };
+  }
+  return {
+    _tag: "Failed",
+    kind: "read",
+    message: "the workspace's ChatGPT login could not be read",
+  };
+};
+
 const decodeLogin = Schema.decodeUnknownEffect(Schema.fromJsonString(StoredLogin));
+
+/** A writer's error elsewhere, as the error it was there, so it is said the same. */
+const fromRenewal = (e: RenewalFailed) =>
+  e.kind === "credentials"
+    ? new CredentialsFailed({ message: e.message })
+    : e.kind === "provider"
+      ? new ProviderFailed({
+          message: e.message,
+          ...(e.transient === undefined ? {} : { transient: e.transient }),
+        })
+      : e;
 
 export class ModelCredentials extends Context.Service<
   ModelCredentials,
@@ -127,6 +241,14 @@ export class ModelCredentials extends Context.Service<
       scope: Scope,
       provider: Provider.Provider,
     ) => Effect.Effect<Option.Option<ModelCredential>, CredentialsFailed>;
+    /**
+     * The workspace's ChatGPT login as a job may have it, renewed first if the rule says so; none
+     * with none. What the writer of a workspace's renewals runs (`Renewals.remote`), its errors as
+     * they are (`answerOf`).
+     */
+    readonly renewedLogin: (
+      scope: Scope,
+    ) => Effect.Effect<Option.Option<StoredLogin>, { readonly _tag: string }>;
   }
 >()("@mergeloop/handlers/ModelCredentials") {
   static readonly layer: Layer.Layer<ModelCredentials, never, Vault | ModelProviders | Renewals> =
@@ -168,15 +290,7 @@ export class ModelCredentials extends Context.Service<
           Effect.gen(function* () {
             const first = yield* read(scope);
             if (Option.isNone(first)) return Option.none<StoredLogin>();
-            const at = yield* nowSecs;
-            if (usable(first.value.login, at)) return Option.some(first.value.login);
-            if (!renewals.renews)
-              return at < first.value.login.expires_at
-                ? Option.some(first.value.login)
-                : yield* new CredentialsFailed({
-                    message:
-                      "the workspace's ChatGPT login has expired and has to be renewed: sign in again in the dashboard settings",
-                  });
+            if (usable(first.value.login, yield* nowSecs)) return Option.some(first.value.login);
             return yield* renewals.exclusive(
               scope,
               Effect.gen(function* () {
@@ -249,25 +363,29 @@ export class ModelCredentials extends Context.Service<
           );
 
         return ModelCredentials.of({
+          renewedLogin: (scope) => login(scope),
           credential: (scope, provider) =>
             Effect.gen(function* () {
               if (provider === "openai") {
                 const plan = yield* login(scope).pipe(
                   // A login that cannot be used is an error, never the key in its place. Only a
                   // provider's own refusal is said, and nothing of a login that does not read.
+                  Effect.mapError((e) => (e._tag === "RenewalFailed" ? fromRenewal(e) : e)),
                   Effect.mapError((e) =>
                     e._tag === "CredentialsFailed"
                       ? e
-                      : e._tag === "ProviderFailed"
-                        ? e.transient === true
-                          ? new CredentialsFailed({
-                              message:
-                                "OpenAI's sign-in could not be reached to renew the workspace's ChatGPT login",
-                            })
-                          : unusable()
-                        : new CredentialsFailed({
-                            message: "the workspace's ChatGPT login could not be read",
-                          }),
+                      : e._tag === "RefreshRefused"
+                        ? unusable()
+                        : e._tag === "ProviderFailed"
+                          ? e.transient === true
+                            ? new CredentialsFailed({
+                                message:
+                                  "OpenAI's sign-in could not be reached to renew the workspace's ChatGPT login",
+                              })
+                            : unusable()
+                          : new CredentialsFailed({
+                              message: "the workspace's ChatGPT login could not be read",
+                            }),
                   ),
                 );
                 if (Option.isSome(plan)) {

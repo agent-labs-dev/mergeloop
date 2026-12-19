@@ -97,8 +97,9 @@ describe("the objects' namespace", () => {
           readFileSync(new URL(f, dir), "utf8"),
         ),
     );
-    // `SandboxPort.ts` addresses the runners' namespace, the Sandbox's, never the repos'.
-    expect(addressing).toEqual(["RepoQueues.ts", "SandboxPort.ts"]);
+    // `SandboxPort.ts` addresses the runners' namespace, the Sandbox's, never the repos';
+    // `LoginRenewals.ts` the login writers, by installation, never a repo's object.
+    expect(addressing).toEqual(["LoginRenewals.ts", "RepoQueues.ts", "SandboxPort.ts"]);
   });
 });
 

@@ -126,7 +126,8 @@ describe("the post of a review that sends findings back", () => {
   });
 
   it("puts a finding about the whole PR on its first file, and none where it has no file", () => {
-    const whole = judged("f4", "The PR as a whole", { sent_back: true, file: null, line: null });
+    // A line with no file is none, as the Rust's `file.and(line)`.
+    const whole = judged("f4", "The PR as a whole", { sent_back: true, file: null, line: 5 });
     const withFile = input({ findings: [whole] });
     expect(planPost(withFile).steps).toEqual([
       {

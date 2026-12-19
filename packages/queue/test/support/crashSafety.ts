@@ -842,6 +842,46 @@ export const scenarios: ReadonlyArray<Scenario> = [
     }),
   ),
   {
+    // Getting ready on: a PR's required check failed on an Actions run; its failed jobs are asked
+    // to run again beside the lane, and GitHub takes the ask but never starts them. At the row's
+    // deadline the rerun is refused, once; the fix that follows fails, and the PR is ejected.
+    name: "aRerunGitHubNeverStartsIsRefusedOnceAtItsDeadline",
+    // A cut moves when the outbox delivers the getting-ready comment against the rerun's ask.
+    apart: true,
+    make: () => {
+      const run = Run.new(
+        new Fake((s) => {
+          s.required = ["ci"];
+          s.actions = true;
+          s.rerunNeverStarts = true;
+          s.addPr(1);
+          s.checksOn.set(s.head(1), new Map([["ci", "Failed"]]));
+        }),
+      ).jobsBesideTheLane(true);
+      // The fix that follows the refusal runs long; the label comes off meanwhile, and it stops.
+      run.rebase.custom = (job) => ({
+        result: run.rebase.rebase(job, "resolve"),
+        after: Duration.minutes(10),
+      });
+      run.at(3 * MIN, (s) => {
+        s.pr(1).labels = [];
+      });
+      return run;
+    },
+    check: (run) =>
+      Effect.gen(function* () {
+        expect((yield* run.kinds(1)).filter((k) => k === "rerunning")).toHaveLength(1);
+        expect(yield* run.messages(1, "rerun-failed")).toEqual([
+          "GitHub did not start the failed jobs again within 2 minutes",
+        ]);
+        expect((yield* run.flakes()).filter((f) => f.kind === "refused").map((f) => f.pr)).toEqual([
+          1,
+        ]);
+        expect(run.rebase.started).toHaveLength(1);
+        expect(run.merged()).toEqual([]);
+      }),
+  },
+  {
     // Getting ready on: a PR whose fix runs beside the lane is retargeted onto a branch with no
     // queue of its own. It stays in the trunk's lane, held, and no longer merges into the trunk:
     // its run is stopped, and nothing it delivers is taken.

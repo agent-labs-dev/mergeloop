@@ -238,6 +238,28 @@ describe("a finding about the whole PR", () => {
       },
     ]);
   });
+  it("goes in whole only with room left for the review's marks", () => {
+    // Its id's length sets how long the body is with it whole: one character over the room.
+    const at = (n: number) => {
+      const f = judged("x".repeat(n), "The PR as a whole", { sent_back: true, file: null });
+      const i = input({ findings: [f], firstFile: Option.none() });
+      const said = reviewBody(i.mention, i.repo, i.number, i.review);
+      return {
+        i,
+        n: [...`${said}\n\n**\`the whole PR\`**\n${marked(threadBody(f, SHORT))}`].length,
+      };
+    };
+    const per = at(2).n - at(1).n;
+    const room = COMMENT_CHARS - [...`\n\n${REVIEW_MARKS[0]}\n${MARK}`].length;
+    const over = (room + 1 - at(1).n) / per + 1;
+    expect(Number.isInteger(over)).toBe(true);
+    const { i, n } = at(over);
+    expect(n).toBe(room + 1);
+    const [review] = planPost(i);
+    if (review?.kind !== "review") throw new Error("no review");
+    expect(review.body).toContain("**The PR as a whole**: too long to show here with the rest");
+    expect(review.body.endsWith(`\n\n${REVIEW_MARKS[0]}\n${MARK}`)).toBe(true);
+  });
 });
 
 describe("the post of a review that asks, or that approves", () => {

@@ -334,7 +334,9 @@ describe("ReviewStore", () => {
 
       // A review gone stale, as its worker read an older head, is started again.
       const stale = yield* store.startReview(9, "x", Option.none(), Option.none(), now());
-      yield* store.staleReview(stale.id, stale.claim, now());
+      const working = get(yield* store.claimReview(STALE, now()));
+      expect(working.id).toBe(stale.id);
+      expect(yield* store.staleReview(stale.id, working.claim, now())).toBe(true);
       const restarted = yield* store.startReview(9, "x", Option.none(), Option.none(), now());
       expect([restarted.id, restarted.status]).toEqual([stale.id, "pending"]);
 

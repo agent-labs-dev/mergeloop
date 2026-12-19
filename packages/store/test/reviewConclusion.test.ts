@@ -228,7 +228,7 @@ describe("a review's end due, concluded", () => {
           attempts: [{ attempt: 1, concluded_at: T0 + 1, conclusion_due: 0 }],
           findings: ["f1"],
           activity: ["review-sent-back: sent 1 of 1 things back to the author"],
-          posts: [r.id],
+          posts: [{ review: r.id, claim: 2 }],
         });
         // The earlier review's finding settled, in the same commit, at its time.
         const e = Option.getOrThrow(yield* store.review(earlier.id));
@@ -410,6 +410,8 @@ describe("after a conclusion", () => {
         yield* store.attemptAwaited(first, T0);
         const again = Option.getOrThrow(yield* store.claimReview(LEASE, T0 + LEASE));
         const old = again.claim;
+        // The newer claim's own attempt recorded too, so its forget below has a row to find.
+        expect(yield* store.attemptAwaited({ ...first, attempt: old }, T0 + LEASE)).toBe(true);
         expect(
           yield* store.attemptDelivered(first, HEAD, "{}", { kind: "conclude" }, T0 + LEASE),
         ).toBe("due");
@@ -476,7 +478,7 @@ describe("the worker's own end, concluded under its claim", () => {
       expect(yield* seen(r.id)).toMatchObject({
         row: { status: "failed", claim: 2, error: "too large", refused: 1, post_due: 1 },
         activity: ["review-failed: too large"],
-        posts: [r.id],
+        posts: [{ review: r.id, claim: 2 }],
       });
     }).pipe(Effect.provide(Stores)),
   );
@@ -527,7 +529,7 @@ describe("a post owed", () => {
       const r = yield* due();
       const failed = done("failed", [], { error: Option.some("x") });
       yield* store.concludeReview(r.id, DUE, ended(failed), T0 + 2);
-      expect(yield* store.postsDue).toEqual([r.id]);
+      expect(yield* store.postsDue).toEqual([{ review: r.id, claim: 2 }]);
       expect(yield* store.retryAuthorReview(r.id, HEAD, 5, T0 + 3)).toBe(true);
       expect([(yield* seen(r.id)).row?.post_due, yield* store.postsDue]).toEqual([0, []]);
       // Claimed, then dropped: still none owed.
@@ -555,7 +557,10 @@ describe("a post owed", () => {
         // Concluded in the other order: listed by review all the same.
         yield* store.concludeReview(b.id, DUE, ended(done("approved")), T0 + 2);
         yield* store.concludeReview(a.id, DUE, ended(done("approved")), T0 + 3);
-        expect(yield* store.postsDue).toEqual([a.id, b.id]);
+        expect(yield* store.postsDue).toEqual([
+          { review: a.id, claim: 2 },
+          { review: b.id, claim: 2 },
+        ]);
         const p = yield* claimed("p".repeat(40), 63 as PrNumber);
         const owed = yield* Effect.exit(exec("UPDATE reviews SET post_due = 1 WHERE id = ?", p.id));
         expect(owed._tag).toBe("Failure");

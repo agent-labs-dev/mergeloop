@@ -95,8 +95,8 @@ export interface ReviewAnswers {
   readonly answers: Review.Answers;
   readonly by: string;
   readonly note: string;
-  /** `approved` or `changes`. */
-  readonly status: ReviewStatus.ReviewStatus;
+  /** What the human's answer makes of the review. */
+  readonly status: "approved" | "changes";
 }
 
 /** The agent's answer to a question, or why it has none: Rust's `Result<String, String>`. */
@@ -350,6 +350,15 @@ export type ConcludeEnd =
       >;
     };
 
+/**
+ * A post owed, as the post lists them: its review, and the claim its end was written under,
+ * which `postDone` is fenced by.
+ */
+export interface PostDue {
+  readonly review: number;
+  readonly claim: number;
+}
+
 /** An end due, as the conclusion lists them: its review, its attempt, and what it brought. */
 export interface EndDue extends DeliveryDue {
   readonly review: number;
@@ -443,8 +452,9 @@ export class ReviewStore extends Context.Service<
       now: number,
     ) => Effect.Effect<boolean, StoreError>;
     /**
-     * The PR moved on before the review finished: only a review pending or running. False if the
-     * worker no longer holds `claim`, the review ended, or a delivery handed its end on.
+     * The PR moved on before the review finished: only a review its worker runs under `claim`.
+     * False if the worker no longer holds `claim`, the review is not running, or a delivery
+     * handed its end on.
      */
     readonly staleReview: (
       id: number,
@@ -520,7 +530,17 @@ export class ReviewStore extends Context.Service<
      * only a review that ended owes one (SQLite keeps it): the one door that takes a review out
      * of its end, an author's retry, settles it in the same write.
      */
-    readonly postsDue: Effect.Effect<ReadonlyArray<number>, StoreError>;
+    readonly postsDue: Effect.Effect<ReadonlyArray<PostDue>, StoreError>;
+    /**
+     * The post owed for review `id`'s end under `claim` made, or given up for good: no longer
+     * owed. Only for that end: a post owed for a newer end of the review, whose claim moved on,
+     * stays owed. Whether it was owed.
+     */
+    readonly postDone: (
+      id: number,
+      claim: number,
+      now: number,
+    ) => Effect.Effect<boolean, StoreError>;
     /** The ends a delivery handed to the conclusion, oldest first: what the conclusion drains. */
     readonly endsDue: Effect.Effect<ReadonlyArray<EndDue>, StoreError>;
     /**
@@ -980,10 +1000,22 @@ export class ReviewStore extends Context.Service<
             );
           }).pipe(wrap("finish a review")),
 
-        postsDue: sql<{ id: number }>`SELECT id FROM reviews WHERE post_due = 1 ORDER BY id`.pipe(
-          Effect.map((rows) => rows.map((row) => row.id)),
+        postsDue: sql<{ id: number; claim: number }>`SELECT id, claim FROM reviews
+          WHERE post_due = 1 ORDER BY id`.pipe(
+          Effect.map((rows) => rows.map((row): PostDue => ({ review: row.id, claim: row.claim }))),
           wrap("list the posts owed"),
         ),
+
+        postDone: (id, claim, now) =>
+          Effect.gen(function* () {
+            yield* naturals({ id, now });
+            yield* integers({ claim });
+            return one(
+              yield* sql`UPDATE reviews SET post_due = 0, updated_at = ${now}
+                WHERE id = ${id} AND claim = ${claim} AND post_due = 1
+                RETURNING id`,
+            );
+          }).pipe(wrap("settle a post owed")),
 
         endsDue: sql<{ review: number; attempt: number; delivery: string; concluded_at: number }>`
           SELECT d.review, d.attempt, d.delivery, d.concluded_at
@@ -1071,7 +1103,7 @@ export class ReviewStore extends Context.Service<
             yield* integers({ claim });
             const rows = yield* sql`UPDATE reviews
               SET status = 'stale', claimed_at = NULL, updated_at = ${now}
-              WHERE id = ${id} AND claim = ${claim} AND status IN ('pending', 'running')
+              WHERE id = ${id} AND claim = ${claim} AND status = 'running'
                 AND ${noEndDue}
               RETURNING id`;
             return one(rows);
@@ -1235,8 +1267,10 @@ export class ReviewStore extends Context.Service<
           Effect.andThen(
             naturals({ id }),
             sql<{ attempt: number; delivery: string; concluded_at: number }>`
-              SELECT attempt, delivery, concluded_at FROM review_attempts
-              WHERE review = ${id} AND conclusion_due = 1`,
+              SELECT d.attempt, d.delivery, d.concluded_at
+              FROM review_attempts d JOIN reviews r ON r.id = d.review
+              WHERE d.review = ${id} AND d.conclusion_due = 1
+                AND r.status IN ('pending', 'running')`,
           ).pipe(
             Effect.map((rows) =>
               option(
@@ -1298,6 +1332,10 @@ export class ReviewStore extends Context.Service<
                 const [row] = yield* sql`SELECT 1 FROM reviews
                   WHERE id = ${id} AND status IN ('asks', 'failed')`;
                 if (row === undefined) return false;
+                if (a.status !== "approved" && a.status !== "changes")
+                  return yield* new StoreError({
+                    message: `a human's answer does not make ${a.status}`,
+                  });
                 const before = yield* findingsOf(id);
                 const findings = Review.settleAnswers(before, a.answers);
                 yield* fits(

@@ -54,3 +54,22 @@ export const concludeSaying =
         return true;
       }),
     );
+
+/**
+ * The post owed for review `id`'s end under `claim` settled (`postDone`) and, in the same
+ * commit, `said`, if any, recorded where it was owed: as when a post is given up for good, the
+ * PR's activity saying why. Whether it was owed.
+ */
+export const postDoneSaying =
+  (
+    reviews: Pick<ReviewStore["Service"], "postDone">,
+    repo: Pick<RepoStore["Service"], "transaction" | "record">,
+  ) =>
+  (id: number, claim: number, now: number, said: EndSaid | undefined) =>
+    repo.transaction(
+      Effect.gen(function* () {
+        if (!(yield* reviews.postDone(id, claim, now))) return false;
+        if (said !== undefined) yield* repo.record(said.pr, said.kind, said.message, now, said.key);
+        return true;
+      }),
+    );

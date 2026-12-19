@@ -50,6 +50,12 @@ export interface ReviewRecord {
   readonly status: ReviewStatus.ReviewStatus;
   /** Which taking of it this is: a worker's writes count only while it is the latest. */
   readonly claim: number;
+  /**
+   * How many ends it has had: moved on by each end the agent's review writes (a conclusion's, or
+   * its worker's failed end), and by nothing else. A post owed, and the activity line of an end,
+   * name the end by it.
+   */
+  readonly ends: number;
   /** Why the agent could not review: a human reviews the whole PR. */
   readonly error: Option.Option<string>;
   /** The agent does not review this PR at all, so a retry gives the same answer. */
@@ -110,6 +116,7 @@ type Row = {
   diff_id: string | null;
   status: string;
   claim: number;
+  ends: number;
   error: string | null;
   refused: number;
   ran_out: string | null;
@@ -146,7 +153,7 @@ type QuestionRow = typeof QuestionRow.Type;
  * statement: a read is never torn between a review, its findings and its questions. Findings are
  * not aggregated into one value as questions are: 25 of them can pass the 8 MB a value may hold.
  */
-const COLUMNS = `id, number, head_sha, since_head, diff_id, status, claim, error, refused, ran_out,
+const COLUMNS = `id, number, head_sha, since_head, diff_id, status, claim, ends, error, refused, ran_out,
   attempts, summary, asked, answers, answered_by, note, created_at, updated_at,
   asked_at, answered_at,
   (SELECT json_group_array(json_object('position', q.position, 'id', q.id,
@@ -254,6 +261,7 @@ const record = (rows: readonly [Row, ...Array<Row>]): Effect.Effect<ReviewRecord
       diffId: option(row.diff_id),
       status: yield* parseStatus(row.status),
       claim: row.claim,
+      ends: row.ends,
       error: option(row.error),
       refused: row.refused === 1,
       ranOut: row.ran_out === null ? Option.none() : Option.some(yield* decodeRanOut(row.ran_out)),
@@ -352,12 +360,12 @@ export type ConcludeEnd =
     };
 
 /**
- * A post owed, as the post lists them: its review, and the claim its end was written under,
- * which `postDone` is fenced by.
+ * A post owed, as the post lists them: its review, and the end it is owed for (the review's
+ * count of ends when that end was written), which `postDone` is fenced by.
  */
 export interface PostDue {
   readonly review: number;
-  readonly claim: number;
+  readonly end: number;
 }
 
 /** An end due, as the conclusion lists them: its review, its attempt, and what it brought. */
@@ -528,21 +536,17 @@ export class ReviewStore extends Context.Service<
       now: number,
     ) => Effect.Effect<DeliveryTaken, StoreError>;
     /**
-     * The reviews ended whose post to GitHub is still owed, by id. A post owed is of one end, and
-     * only a review that ended owes one (SQLite keeps it): the one door that takes a review out
-     * of its end, an author's retry, settles it in the same write.
+     * The reviews ended whose post to GitHub is still owed, by id, each with the end it is owed
+     * for. A post owed is of one end, and only a review that ended owes one (SQLite keeps it): the
+     * one door that takes a review out of its end, an author's retry, settles it in the same write.
      */
     readonly postsDue: Effect.Effect<ReadonlyArray<PostDue>, StoreError>;
     /**
-     * The post owed for review `id`'s end under `claim` made, or given up for good: no longer
-     * owed. Only for that end: a post owed for a newer end of the review, whose claim moved on,
-     * stays owed. Whether it was owed.
+     * The post owed for review `id`'s end `end` made, or given up for good: no longer owed. Only
+     * for that end: a post owed for a later end of the review stays owed. A question claimed,
+     * answered or released, which moves the review's claim, moves no end. Whether it was owed.
      */
-    readonly postDone: (
-      id: number,
-      claim: number,
-      now: number,
-    ) => Effect.Effect<boolean, StoreError>;
+    readonly postDone: (id: number, end: number, now: number) => Effect.Effect<boolean, StoreError>;
     /** The ends a delivery handed to the conclusion, oldest first: what the conclusion drains. */
     readonly endsDue: Effect.Effect<ReadonlyArray<EndDue>, StoreError>;
     /**
@@ -826,7 +830,7 @@ export class ReviewStore extends Context.Service<
                 refused = ${bit(done.refused)}, ran_out = ${ranOut},
                 claimed_at = NULL, retry_at = NULL, updated_at = ${now},
                 asked_at = CASE WHEN ${done.status} IN ('asks', 'failed') THEN ${now} END,
-                post_due = ${bit(owed)}
+                post_due = ${bit(owed)}, ends = ends + 1
               WHERE id = ${id} AND ${holds}
               RETURNING id`,
           );
@@ -1008,19 +1012,19 @@ export class ReviewStore extends Context.Service<
             );
           }).pipe(wrap("finish a review")),
 
-        postsDue: sql<{ id: number; claim: number }>`SELECT id, claim FROM reviews
+        postsDue: sql<{ id: number; ends: number }>`SELECT id, ends FROM reviews
           WHERE post_due = 1 ORDER BY id`.pipe(
-          Effect.map((rows) => rows.map((row): PostDue => ({ review: row.id, claim: row.claim }))),
+          Effect.map((rows) => rows.map((row): PostDue => ({ review: row.id, end: row.ends }))),
           wrap("list the posts owed"),
         ),
 
-        postDone: (id, claim, now) =>
+        postDone: (id, end, now) =>
           Effect.gen(function* () {
             yield* naturals({ id, now });
-            yield* integers({ claim });
+            yield* integers({ end }, 1);
             return one(
               yield* sql`UPDATE reviews SET post_due = 0, updated_at = ${now}
-                WHERE id = ${id} AND claim = ${claim} AND post_due = 1
+                WHERE id = ${id} AND ends = ${end} AND post_due = 1
                 RETURNING id`,
             );
           }).pipe(wrap("settle a post owed")),
@@ -1338,16 +1342,17 @@ export class ReviewStore extends Context.Service<
         answerReview: (id, a, now) =>
           Effect.gen(function* () {
             yield* naturals({ id, now });
+            // A status that is no answer is refused before the review is looked at, whatever it is.
+            if (a.status !== "approved" && a.status !== "changes")
+              return yield* new StoreError({
+                message: `a human's answer does not make ${a.status}`,
+              });
             const answers = yield* encodeAnswers(a.answers);
             return yield* sql.withTransaction(
               Effect.gen(function* () {
                 const [row] = yield* sql`SELECT 1 FROM reviews
                   WHERE id = ${id} AND status IN ('asks', 'failed')`;
                 if (row === undefined) return false;
-                if (a.status !== "approved" && a.status !== "changes")
-                  return yield* new StoreError({
-                    message: `a human's answer does not make ${a.status}`,
-                  });
                 const before = yield* findingsOf(id);
                 const findings = Review.settleAnswers(before, a.answers);
                 yield* fits(

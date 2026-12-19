@@ -229,7 +229,7 @@ describe("a review's end due, concluded", () => {
           attempts: [{ attempt: 1, concluded_at: T0 + 1, conclusion_due: 0 }],
           findings: ["f1"],
           activity: ["review-sent-back: sent 1 of 1 things back to the author"],
-          posts: [{ review: r.id, claim: 2 }],
+          posts: [{ review: r.id, end: 1 }],
         });
         // The earlier review's finding settled, in the same commit, at its time.
         const e = Option.getOrThrow(yield* store.review(earlier.id));
@@ -677,7 +677,7 @@ describe("the worker's own end, concluded under its claim", () => {
       expect(yield* seen(r.id)).toMatchObject({
         row: { status: "failed", claim: 2, error: "too large", refused: 1, post_due: 1 },
         activity: ["review-failed: too large"],
-        posts: [{ review: r.id, claim: 2 }],
+        posts: [{ review: r.id, end: 1 }],
       });
     }).pipe(Effect.provide(Stores)),
   );
@@ -730,7 +730,7 @@ describe("a post owed", () => {
       const r = yield* due();
       const failed = done("failed", [], { error: Option.some("x") });
       yield* store.concludeReview(r.id, DUE, ended(failed), T0 + 2);
-      expect(yield* store.postsDue).toEqual([{ review: r.id, claim: 2 }]);
+      expect(yield* store.postsDue).toEqual([{ review: r.id, end: 1 }]);
       expect(yield* store.retryAuthorReview(r.id, HEAD, 5, T0 + 3)).toBe(true);
       expect([(yield* seen(r.id)).row?.post_due, yield* store.postsDue]).toEqual([0, []]);
       // Claimed, then dropped: still none owed.
@@ -759,8 +759,8 @@ describe("a post owed", () => {
         yield* store.concludeReview(b.id, DUE, ended(done("approved")), T0 + 2);
         yield* store.concludeReview(a.id, DUE, ended(done("approved")), T0 + 3);
         expect(yield* store.postsDue).toEqual([
-          { review: a.id, claim: 2 },
-          { review: b.id, claim: 2 },
+          { review: a.id, end: 1 },
+          { review: b.id, end: 1 },
         ]);
         const p = yield* claimed("p".repeat(40), 63 as PrNumber);
         const owed = yield* Effect.exit(exec("UPDATE reviews SET post_due = 1 WHERE id = ?", p.id));

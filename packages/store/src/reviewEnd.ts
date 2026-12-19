@@ -12,14 +12,19 @@ export interface EndSaid {
   readonly pr: PrNumber;
   readonly kind: string;
   readonly message: string;
-  /** What keeps it once, however often the commit is replayed. */
+  /**
+   * What keeps it once, however often the commit is replayed: the PR's events keep one line by
+   * key. The caller builds it from the review, the end's count (`ends` as the end makes it, one
+   * past the record's; a post's, as `postsDue` lists it), never the claim, and a prefix that
+   * differs between an end's line and a post's: so a line is never dropped for another's.
+   */
   readonly key: string;
 }
 
 /**
  * Ends review `id` under `claim` with `done` and, in the same commit, records `said`, if any:
  * whether it ended it. A review no longer under that claim, or no longer running, ends nothing and
- * says nothing.
+ * says nothing. `said`'s key names this end by its count (`EndSaid.key`).
  */
 export const finishReviewSaying =
   (
@@ -38,7 +43,8 @@ export const finishReviewSaying =
 /**
  * Concludes review `id` (`concludeReview`) and, in the same commit, records `said`, if any, where
  * it ended it: whether it concluded it. A review dropped as stale says nothing; one the
- * conclusion did not take writes nothing and says nothing.
+ * conclusion did not take writes nothing and says nothing. `said`'s key names this end by its
+ * count (`EndSaid.key`).
  */
 export const concludeSaying =
   (
@@ -56,19 +62,20 @@ export const concludeSaying =
     );
 
 /**
- * The post owed for review `id`'s end under `claim` settled (`postDone`) and, in the same
- * commit, `said`, if any, recorded where it was owed: as when a post is given up for good, the
- * PR's activity saying why. Whether it was owed.
+ * The post owed for review `id`'s end `end` settled (`postDone`) and, in the same commit,
+ * `said`, if any, recorded where it was owed: as when a post is given up for good, the PR's
+ * activity saying why. Whether it was owed. `said`'s key names the end by its count, with a
+ * prefix of its own (`EndSaid.key`), so it never drops the end's line, nor the end's it.
  */
 export const postDoneSaying =
   (
     reviews: Pick<ReviewStore["Service"], "postDone">,
     repo: Pick<RepoStore["Service"], "transaction" | "record">,
   ) =>
-  (id: number, claim: number, now: number, said: EndSaid | undefined) =>
+  (id: number, end: number, now: number, said: EndSaid | undefined) =>
     repo.transaction(
       Effect.gen(function* () {
-        if (!(yield* reviews.postDone(id, claim, now))) return false;
+        if (!(yield* reviews.postDone(id, end, now))) return false;
         if (said !== undefined) yield* repo.record(said.pr, said.kind, said.message, now, said.key);
         return true;
       }),

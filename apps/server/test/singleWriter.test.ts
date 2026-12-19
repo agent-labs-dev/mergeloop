@@ -28,6 +28,7 @@ const TABLES = [
   "merged_recently",
   "job_errors",
   "sticky_comments",
+  "stack_records",
 ];
 // `events` and `exits` are left out: the workspace's projection on D1 has tables of those names,
 // its own to write. The queue's are in the object's SQLite, which nothing outside it reaches.
@@ -50,6 +51,8 @@ const QUEUE_STORE_READS = new Set([
   "stickyComment",
   "forkWait",
   "mergedRecently",
+  "stackRecord",
+  "unsettledStacks",
 ]);
 const REPO_STORE_WRITERS = [
   "saveLane",
@@ -142,6 +145,8 @@ describe("the queue's tables", () => {
       "      sql`DELETE\n FROM sticky_comments`",
       "      sql`delete from fork_waits`",
       '      sql`UPDATE "outbox" SET x = 1`',
+      "      sql`INSERT INTO stack_records VALUES ('x', 1, '{}', 0)`",
+      "      yield* q.writeStackRecord(id, 0, next);",
     ];
     for (const probe of probes) {
       expect(writersIn(`// a file of the RepoStore\n${probe}\n`), probe).toEqual([2]);

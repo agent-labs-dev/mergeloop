@@ -3,6 +3,7 @@ import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import { MAX_ROW_BYTES } from "../src/internal.ts";
+import { QueueStore } from "../src/QueueStore.ts";
 import { ReadCache } from "../src/ReadCache.ts";
 import { RepoStore } from "../src/RepoStore.ts";
 import { QUESTION_CAPS, QUESTIONS_MAX, type ReviewDone, ReviewStore } from "../src/ReviewStore.ts";
@@ -42,6 +43,32 @@ const done = (summary: string): ReviewDone => ({
 });
 
 describe("a write's size", () => {
+  it.effect("countsAStacksRecordWhole: one byte past the bound is refused, the row as it was", () =>
+    Effect.gen(function* () {
+      const q = yield* QueueStore;
+      yield* q.writeStackRecord("j", 0, { version: 1, settled: false, record: "first" });
+      let version = 1;
+      // The record is JSON: a string of n - 2 characters is n bytes.
+      yield* boundary("stack_records", (n) =>
+        Effect.tap(
+          q.writeStackRecord("j", version, {
+            version: version + 1,
+            settled: false,
+            record: text(n - 2),
+          }),
+          (wrote) =>
+            Effect.sync(() => {
+              if (wrote) version += 1;
+            }),
+        ),
+      );
+      // The refusals wrote nothing; the write that fit did.
+      expect(version).toBe(2);
+      const now = Option.getOrThrow(yield* q.stackRecord("j")) as string;
+      expect(now.length).toBeGreaterThan(MiB);
+    }).pipe(Effect.provide(Stores)),
+  );
+
   it.effect("countsTheValuesKeyWhenSavingAGithubValue", () =>
     Effect.gen(function* () {
       const cache = yield* ReadCache;

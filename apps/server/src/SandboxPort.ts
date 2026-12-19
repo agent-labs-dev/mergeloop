@@ -37,8 +37,10 @@ import {
   REQUESTER_TAG,
   type RunCounts,
   RunnerUnavailable,
+  type StackRecord,
   type StackRecords,
   StartUnanswered,
+  settled,
 } from "@mergeloop/requester";
 import { Front, JobRunner } from "@mergeloop/sandbox";
 import type { JobRunnerShape } from "@mergeloop/sandbox/runner-object";
@@ -188,12 +190,21 @@ export const jobNamed =
       return Option.fromNullishOr(found);
     });
 
-/** A stack's records, which this port keeps none of: no stacked job reaches the adapter. */
-const noStacks: StackRecords = {
-  read: () => Effect.succeed(undefined),
-  write: () => Effect.die(new Error("a stack's run is not ported here")),
-  owing: Effect.succeed([]),
-};
+/**
+ * A stack's records in the object's own store, beside its queue jobs' rows: read there, and
+ * written through the queue's door (`written`), each write made only over the version it read. A
+ * record is the run's own JSON, written by it.
+ */
+export const stackRecordsOf = (
+  store: QueueStore["Service"],
+  written: PortDeps["stackWritten"],
+): StackRecords => ({
+  read: (id) =>
+    Effect.map(store.stackRecord(id), (r) => Option.getOrUndefined(r) as StackRecord | undefined),
+  write: (id, version, next) =>
+    written(id, version, { version: next.version, settled: settled(next), record: next }),
+  owing: store.unsettledStacks,
+});
 
 export interface PortDeps {
   readonly place: {
@@ -221,6 +232,12 @@ export interface PortDeps {
   readonly finished: (id: string, result: JobResult) => Effect.Effect<void, unknown>;
   /** The queue's `jobAsked`, through its door: what a job's runner is about to be asked. */
   readonly asked: (id: string, requesterId: string | undefined) => Effect.Effect<void, unknown>;
+  /** The queue's `stackRecordWritten`, through its door: a stack run's record written. */
+  readonly stackWritten: (
+    id: string,
+    version: number,
+    next: { readonly version: number; readonly settled: boolean; readonly record: unknown },
+  ) => Effect.Effect<boolean, unknown>;
   readonly extended: (id: string, until: number) => Effect.Effect<void, unknown>;
   /** One step of a queue job's at a time: the object's own, kept across its alarms. */
   readonly lock: ReturnType<typeof memoryJobLock>;
@@ -243,7 +260,7 @@ export const portOf = (deps: PortDeps) => {
     lock: deps.lock,
     github: deps.github,
     gitData: deps.gitData,
-    stacks: noStacks,
+    stacks: stackRecordsOf(deps.queueStore, deps.stackWritten),
     hasKey: deps.hasKey,
     onPlan: deps.onPlan,
     job: jobNamed(deps.queueStore),

@@ -7,7 +7,7 @@ export * from "./result.ts";
 export * as ReviewRequests from "./review.ts";
 export * from "./reviewTake.ts";
 export * from "./stack.ts";
-export type { StackOutcome, StackRecord } from "./stackMachine.ts";
+export { type StackOutcome, type StackRecord, settled } from "./stackMachine.ts";
 export {
   memoryStackRecords,
   restackRefsOf,

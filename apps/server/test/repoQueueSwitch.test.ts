@@ -46,7 +46,14 @@ const fixture = vi.hoisted(() => ({
   told: "gone" as "gone" | "delivered" | "fails",
   /** The last port's deps, as the object built them. */
   deps: undefined as
-    | { asked: (id: string, r: string | undefined) => Effect.Effect<void, unknown> }
+    | {
+        asked: (id: string, r: string | undefined) => Effect.Effect<void, unknown>;
+        stackWritten: (
+          id: string,
+          version: number,
+          next: { version: number; settled: boolean; record: unknown },
+        ) => Effect.Effect<boolean, unknown>;
+      }
     | undefined,
   /** The delivered request's own runner's key: the one that holds its attempt. */
   ownKey: "",
@@ -569,6 +576,31 @@ describe("the alarm's own next alarm", () => {
         }),
       );
       expect(asked).toEqual(Option.some("q/2/1/0"));
+    }),
+  );
+
+  it.effect("writes a stack's record through its door, only over the version read", () =>
+    Effect.gen(function* () {
+      const written = yield* objectWith({ sandbox: "true", runners: true }, (obj) =>
+        Effect.gen(function* () {
+          const store = Context.get(
+            (fixture.store as { context: Context.Context<Store.QueueStore> }).context,
+            Store.QueueStore,
+          );
+          // A notice builds the object's port: its deps are the object's own.
+          yield* Effect.exit(obj.notice(NOTICE));
+          const deps = fixture.deps;
+          if (deps === undefined) throw new Error("no port built");
+          const next = (version: number) => ({ version, settled: false, record: { version } });
+          const made = [
+            yield* Effect.orDie(deps.stackWritten("R_node/main/3/1/0", 0, next(1))),
+            yield* Effect.orDie(deps.stackWritten("R_node/main/3/1/0", 0, next(1))),
+            yield* Effect.orDie(deps.stackWritten("R_node/main/3/1/0", 1, next(2))),
+          ];
+          return { made, now: yield* Effect.orDie(store.stackRecord("R_node/main/3/1/0")) };
+        }),
+      );
+      expect(written).toEqual({ made: [true, false, true], now: Option.some({ version: 2 }) });
     }),
   );
 });

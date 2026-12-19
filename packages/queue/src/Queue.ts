@@ -188,6 +188,15 @@ export class Queue extends Context.Service<
      * was lost knows the sandbox may hold it, and as which request. A job finished is no matter.
      */
     readonly jobAsked: (id: string, asked: string | undefined) => Effect.Effect<void, StoreError>;
+    /**
+     * Job `id`'s stack run writes its record, only over `version` (0: none yet): whether it did.
+     * The run's own; the queue keeps it beside the job's row.
+     */
+    readonly stackRecordWritten: (
+      id: string,
+      version: number,
+      next: { readonly version: number; readonly settled: boolean; readonly record: unknown },
+    ) => Effect.Effect<boolean, StoreError>;
     /** How many GitHub calls the steps made: what the alarm's budget counts. */
     readonly calls: Effect.Effect<number>;
   }
@@ -492,6 +501,8 @@ export class Queue extends Context.Service<
               );
             }),
           jobAsked: (id, asked) => Effect.asVoid(store.transaction(q.markAsked(id, asked))),
+          stackRecordWritten: (id, version, next) =>
+            store.transaction(q.writeStackRecord(id, version, next)),
           calls: Effect.sync(() => calls),
         });
       }),

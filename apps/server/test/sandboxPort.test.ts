@@ -22,6 +22,7 @@ import * as Store from "@mergeloop/store";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import { begun } from "../../../packages/requester/src/stackMachine.ts";
 import {
   delivered,
   failure,
@@ -40,6 +41,7 @@ import {
   noticeOver,
   portOf,
   type RunnerNamespace,
+  stackRecordsOf,
 } from "../src/SandboxPort.ts";
 
 const REPO = Option.getOrThrow(RepoName.parse("o/r"));
@@ -146,6 +148,8 @@ const portWith = (
     // The queue's rows as far as a start reads them: what each job's runner was last asked.
     queueStore: {
       runs: Effect.succeed([]),
+      // No stack's run begins here: its record is never read.
+      stackRecord: () => Effect.die("no stack's record is read here"),
       jobsUnder: () => Effect.succeed([]),
       jobsOfPr: (pr: number) =>
         Effect.sync(() =>
@@ -169,6 +173,8 @@ const portWith = (
       Effect.sync(() => {
         marks.set(id, requesterId);
       }),
+    // No stack's run begins here: its record is never written.
+    stackWritten: () => Effect.die("no stack's record is written here"),
     projection: {} as never,
     hasKey: () => Effect.succeed(o.hasKey ?? true),
     onPlan: () => Effect.succeed(false),
@@ -283,8 +289,9 @@ describe("the runners' sandbox", () => {
     }),
   );
 
-  it.effect("answers a stacked job not ported, asking nothing", () =>
+  it.effect("answers a stacked job not ported, asking nothing, with the switch on", () =>
     Effect.gen(function* () {
+      // Starts on, as with the switch on: the stack's records are there, and still not used.
       const t = portWith();
       const e = yield* Effect.flip(t.port.sandbox.start({ ...rebaseJob(), stacked: true }));
       expect(e._tag).toBe("NotPorted");
@@ -501,6 +508,30 @@ const jobStores = Layer.mergeAll(Store.layer, Store.QueueStore.layer).pipe(
   Layer.provideMerge(SqliteClient.layer({ filename: ":memory:" })),
 );
 
+describe("a stack's records, in the object's store", () => {
+  it.effect("are read back as written, each over the version read, unsettled until settled", () =>
+    Effect.gen(function* () {
+      const store = yield* Store.QueueStore;
+      const repo = yield* Store.RepoStore;
+      // Written as the queue's door writes it: in a transaction of the object's store.
+      const records = stackRecordsOf(store, (id, version, next) =>
+        repo.transaction(store.writeStackRecord(id, version, next)),
+      );
+      const first = begun([1, 2], ["h1", "h2"], TRUNK_SHA, true);
+      expect(yield* records.read("j")).toBeUndefined();
+      expect(yield* records.write("j", 0, first)).toBe(true);
+      expect(yield* records.read("j")).toEqual(first);
+      expect(yield* records.owing).toEqual(["j"]);
+      // Replayed over the version it read, the write is not made again.
+      expect(yield* records.write("j", 0, first)).toBe(false);
+      const done = { ...first, version: 2, phase: "done" as const };
+      expect(yield* records.write("j", 1, done)).toBe(true);
+      expect(yield* records.read("j")).toEqual(done);
+      expect(yield* records.owing).toEqual([]);
+    }).pipe(Effect.provide(jobStores)),
+  );
+});
+
 describe("a runner's notice, read over the port", () => {
   const job = rebaseJob();
   const d = delivered(rebaseOf(job), output());
@@ -567,6 +598,7 @@ describe("a runner's notice, read over the port", () => {
         }),
       extended: () => Effect.void,
       asked: () => Effect.void,
+      stackWritten: () => Effect.die("no stack's record is written here"),
       lock: memoryJobLock(),
     });
     return { notice: noticeOver(port), asked, finished };
@@ -651,6 +683,7 @@ describe("a runner's notice, read over the port", () => {
             ),
           extended: () => Effect.void,
           asked: (id, requesterId) => Effect.asVoid(store.markAsked(id, requesterId)),
+          stackWritten: () => Effect.die("no stack's record is written here"),
           lock: memoryJobLock(),
           starts: may,
         });
@@ -785,6 +818,7 @@ describe("a rebase's end whose next step is a merge of the trunk in", () => {
         finished: (_id, result) => Effect.sync(() => void finished.push(result)),
         extended: () => Effect.void,
         asked: () => Effect.void,
+        stackWritten: () => Effect.die("no stack's record is written here"),
         lock: memoryJobLock(),
         starts,
       });

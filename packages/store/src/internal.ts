@@ -88,6 +88,7 @@ export const TABLE_COLUMNS = {
   ],
   wakeups: ["key", "at"],
   lane_runs: ["trunk", "run", "version"],
+  stack_records: ["id", "version", "record", "settled"],
   jobs: [
     "id",
     "trunk",

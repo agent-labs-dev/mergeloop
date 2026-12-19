@@ -3,7 +3,6 @@
 // that records what it is asked, and a fake GitHub and slots. A job's run starts its own image;
 // the object's alarm, and a new activation of the same storage, register its intercepts again;
 // and it answers its job's installation.
-import { DatabaseSync } from "node:sqlite";
 import * as Cloudflare from "@alchemy.run/cloudflare";
 import { fromDurableObjectState } from "@alchemy.run/cloudflare/Workers/DurableObjectState";
 import { describe, expect, it } from "@effect/vitest";
@@ -12,52 +11,7 @@ import * as Effect from "effect/Effect";
 import { HttpClient, HttpClientResponse } from "effect/http";
 import * as Redacted from "effect/Redacted";
 import * as JO from "../src/JobRunnerObject.ts";
-import { PR, requestOf } from "../src/testing.ts";
-
-/** A Durable Object's storage, as the object's SQLite client and alarm use it, in memory. */
-const storageOf = () => {
-  const db = new DatabaseSync(":memory:");
-  let alarm: number | null = null;
-  const empty = { columnNames: [] as Array<string>, raw: () => [][Symbol.iterator]() };
-  return {
-    sql: {
-      exec: (q: string, ...params: Array<unknown>) => {
-        const statement = db.prepare(q);
-        const columns = statement.columns().map((c) => c.name);
-        if (columns.length === 0) {
-          statement.run(...(params as Array<never>));
-          return empty;
-        }
-        statement.setReturnArrays(true);
-        const rows = statement.all(...(params as Array<never>)) as unknown as Array<Array<unknown>>;
-        return { columnNames: columns, raw: () => rows[Symbol.iterator]() };
-      },
-    },
-    transaction: async (f: (txn: { rollback(): void }) => Promise<unknown>) => {
-      db.exec("BEGIN");
-      let rolledBack = false;
-      try {
-        const out = await f({
-          rollback: () => {
-            rolledBack = true;
-          },
-        });
-        db.exec(rolledBack ? "ROLLBACK" : "COMMIT");
-        return out;
-      } catch (e) {
-        db.exec("ROLLBACK");
-        throw e;
-      }
-    },
-    getAlarm: async () => alarm,
-    setAlarm: async (at: number) => {
-      alarm = at;
-    },
-    deleteAlarm: async () => {
-      alarm = null;
-    },
-  };
-};
+import { PR, requestOf, durableStorage as storageOf } from "../src/testing.ts";
 
 /** The object's one container: each start's image, each intercept registered. */
 const containerOf = () => {

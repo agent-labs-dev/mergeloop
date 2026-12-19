@@ -1,16 +1,21 @@
 // The Sandbox Worker's own handlers, as Alchemy builds them for workerd, run here over bindings of
 // the test's own: its cron runs one logged round of the slots object's reconcile, and its fetch
 // serves the model proxy with the credential of the installation the props' runner holds.
+import * as Cloudflare from "@alchemy.run/cloudflare";
 import { CloudflareEnvironment } from "@alchemy.run/cloudflare/CloudflareEnvironmentService";
+import { fromDurableObjectState } from "@alchemy.run/cloudflare/Workers/DurableObjectState";
 import {
   fromExecutionContext,
   WorkerExecutionContext,
 } from "@alchemy.run/cloudflare/Workers/WorkerRuntime";
 import { describe, expect, it } from "@effect/vitest";
+import { durableStorage } from "@mergeloop/sandbox/testing";
 import { RuntimeContext } from "alchemy/RuntimeContext";
+import { makeDurableObjectInstance } from "alchemy/Workers/DurableObjectBridge";
 import { getWorkerExport } from "alchemy/Workers/Worker";
 import { workerdBuildOptions } from "alchemy/Workers/Workerd/WorkerBridge";
 import type * as Context from "effect/Context";
+import * as ContextOf from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import SandboxLive from "../src/Sandbox.ts";
@@ -76,21 +81,23 @@ const built = () =>
       },
       JobResults: { send: async () => undefined },
     };
-    const exported = getWorkerExport(
-      {
-        entrypoint: SandboxLive as never,
-        stack: { name: "MergeLoop", stage: "prod" },
-        exportName: "default",
-      },
-      {
-        platform: workerdBuildOptions.platform,
-        env: Effect.succeed(env),
-        extra: (e: Record<string, unknown>) =>
-          Layer.succeed(CloudflareEnvironment, {
-            account: e.ALCHEMY_CLOUDFLARE_ACCOUNT_ID,
-          } as never),
-      } as never,
-    );
+    const exportOf = (exportName: string) =>
+      getWorkerExport(
+        {
+          entrypoint: SandboxLive as never,
+          stack: { name: "MergeLoop", stage: "prod" },
+          exportName,
+        },
+        {
+          platform: workerdBuildOptions.platform,
+          env: Effect.succeed(env),
+          extra: (e: Record<string, unknown>) =>
+            Layer.succeed(CloudflareEnvironment, {
+              account: e.ALCHEMY_CLOUDFLARE_ACCOUNT_ID,
+            } as never),
+        } as never,
+      );
+    const exported = exportOf("default");
     const worker = (yield* Effect.promise(() => exported.build(() => {}))) as {
       export: Record<
         string,
@@ -110,7 +117,33 @@ const built = () =>
         Effect.provideService(RuntimeContext, worker.runtimeContext as never),
       );
     };
-    return { asked, invoke };
+    /** The runners' object, activated as the platform activates one, over storage in memory. */
+    const runnerObject = Effect.promise(async () => {
+      const object = makeDurableObjectInstance({
+        build: exportOf("JobRunner").build,
+        services: ContextOf.make(
+          Cloudflare.DurableObjectState,
+          fromDurableObjectState({
+            id: { toString: () => RUNNER },
+            storage: durableStorage(),
+            container: {
+              running: false,
+              images: { JobBox: "img-jobbox", Publisher: "img-publisher" },
+            },
+            exports: {},
+            blockConcurrencyWhile: (f: () => Promise<unknown>) => f(),
+            waitUntil: () => {},
+          } as never),
+        ),
+        waitUntil: () => {},
+        dispatch: "proxy",
+        gate: (run: () => Promise<unknown>) => run(),
+      } as never) as {
+        instance: Promise<{ instance: Record<string, (...a: Array<unknown>) => unknown> }>;
+      };
+      return (await object.instance).instance;
+    });
+    return { asked, invoke, runnerObject };
   });
 
 describe("the Sandbox Worker's handlers", () => {
@@ -178,6 +211,17 @@ describe("the Sandbox Worker's handlers", () => {
       expect(w.asked).toContain(`runner ${RUNNER} installation`);
       // The workspace keeps none: the proxy refuses the call, sending nothing.
       expect(response.status).toBeGreaterThanOrEqual(400);
+    }),
+  );
+
+  it.live("its runners' object is the one built for it, activated over its own storage", () =>
+    Effect.gen(function* () {
+      const w = yield* built();
+      const object = yield* w.runnerObject;
+      // Its calls are its shape's own: each an Effect of the object's.
+      const installation = object.installation?.() as Effect.Effect<number | undefined>;
+      expect(yield* installation).toBeUndefined();
+      expect(typeof object.start).toBe("function");
     }),
   );
 });

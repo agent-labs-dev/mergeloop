@@ -12,7 +12,7 @@ import * as Exit from "effect/Exit";
 import * as Schema from "effect/Schema";
 import { runKeyOf } from "../src/request.ts";
 import { type Named, REVIEW_TAG, type ReviewAsk, reviewIdOf } from "../src/review.ts";
-import { EARLIER_ATTEMPT_KEPT, reviewStarts } from "../src/reviewStart.ts";
+import { EARLIER_ATTEMPT_KEPT, RUNNER_GAVE_UP, reviewStarts } from "../src/reviewStart.ts";
 import { FakeRunner } from "./fakeRunner.ts";
 import { PLACE, settings, TRUNK_SHA } from "./support.ts";
 
@@ -87,6 +87,8 @@ const world = (kind: keyof typeof KINDS) => {
   const counted: Array<string> = [];
   const back: Array<string> = [];
   const awaited = new Map<string, string>();
+  /** Attempts concluded with nothing delivered, as the store keeps them. */
+  const concluded: Array<string> = [];
   const steps: Array<string> = [];
   const sent = () => runner.calls.filter((c) => c.startsWith("start")).length;
   const starts = reviewStarts({
@@ -135,6 +137,11 @@ const world = (kind: keyof typeof KINDS) => {
             steps.push(`forgot ${reviewIdOf(e)}`);
           }),
     holds: (n) => Effect.sync(() => !o.over.has(n.attempt)),
+    concluded: (n) =>
+      Effect.sync(() => {
+        awaited.delete(JSON.stringify(n));
+        concluded.push(reviewIdOf(n));
+      }),
   });
   const start = (a: Partial<ReviewAsk> = {}) =>
     Effect.runPromiseExit(KINDS[kind].start(starts, a, o.private));
@@ -151,7 +158,28 @@ const world = (kind: keyof typeof KINDS) => {
     counted.push(n.key);
     standing.add(n.key);
   };
-  return { runner, o, standing, counted, back, steps, start, rid, key, isAwaited, of, seed };
+  return {
+    runner,
+    o,
+    standing,
+    counted,
+    back,
+    concluded,
+    steps,
+    start,
+    rid,
+    key,
+    isAwaited,
+    of,
+    seed,
+  };
+};
+
+/** The one run the fake runner holds. */
+const onlyRun = (runner: FakeRunner) => {
+  const [held, ...more] = runner.held.values();
+  if (held === undefined || more.length > 0) throw new Error("not one run held");
+  return held;
 };
 
 const notYet = (exit: Exit.Exit<unknown, unknown>) =>
@@ -300,6 +328,37 @@ for (const kind of ["review", "answer"] as const)
         [w.key],
         1,
         [],
+        false,
+      ]);
+    });
+
+    it("never attaches to an earlier run the runner gave up telling: concluded, its count kept", async () => {
+      const w = world(kind);
+      expect(Exit.isSuccess(await w.start())).toBe(true);
+      // A day of deliveries never acked: the runner gave up telling attempt 1's run.
+      onlyRun(w.runner).state = "Undeliverable";
+      expect(Exit.isSuccess(await w.start({ attempt: 2 }))).toBe(true);
+      // Attempt 1 concluded, its count standing (it ran); attempt 2 counted, recorded and sent.
+      expect([w.concluded, [...w.standing], w.back, w.runner.began]).toEqual([
+        [w.rid],
+        [w.key, w.of(2).key],
+        [],
+        2,
+      ]);
+      expect([w.isAwaited(), w.isAwaited(w.of(2).named)]).toEqual([false, true]);
+    });
+
+    it("whose own run the runner gave up telling: concluded, and fails for now to run anew", async () => {
+      const w = world(kind);
+      expect(Exit.isSuccess(await w.start())).toBe(true);
+      onlyRun(w.runner).state = "Undeliverable";
+      const replayed = await w.start();
+      expect(JSON.stringify(replayed)).toContain(RUNNER_GAVE_UP);
+      expect([w.concluded, w.counted, w.back, w.runner.began, w.isAwaited()]).toEqual([
+        [w.rid],
+        [w.key],
+        [],
+        1,
         false,
       ]);
     });
@@ -458,6 +517,7 @@ describe("a review's starts", () => {
         awaiting: () => Effect.succeed([]),
         forgotten: () => Effect.void,
         holds: () => Effect.succeed(true),
+        concluded: () => Effect.void,
       }),
     ).toThrow();
   });

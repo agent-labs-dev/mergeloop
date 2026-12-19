@@ -50,7 +50,12 @@ import {
   StartUnanswered,
   settled,
 } from "@mergeloop/requester";
-import { AttemptClaimOver, type RunAsk, type StartAnswer } from "@mergeloop/review";
+import {
+  AttemptClaimOver,
+  type RunAsk,
+  type reviewDeliveriesOf,
+  type StartAnswer,
+} from "@mergeloop/review";
 import { Front, JobRunner } from "@mergeloop/sandbox";
 import type { JobRunnerShape } from "@mergeloop/sandbox/runner-object";
 import type { QueueStore } from "@mergeloop/store";
@@ -255,6 +260,7 @@ export interface PortDeps {
     readonly awaiting: ReviewStartDeps["awaiting"];
     readonly forgotten: ReviewStartDeps["forgotten"];
     readonly holds: ReviewStartDeps["holds"];
+    readonly concluded: ReviewStartDeps["concluded"];
     readonly store: ReviewStore;
   };
   /** One step of a queue job's at a time: the object's own, kept across its alarms. */
@@ -322,6 +328,7 @@ export const portOf = (deps: PortDeps) => {
     awaiting: deps.reviews.awaiting,
     forgotten: deps.reviews.forgotten,
     holds: deps.reviews.holds,
+    concluded: deps.reviews.concluded,
   });
   const review = {
     starts: starts_,
@@ -362,11 +369,31 @@ export const noReviewWorker: PortDeps["reviews"] = {
   awaiting: () => Effect.fail(new Error("the review worker does not run yet")),
   forgotten: () => Effect.fail(new Error("the review worker does not run yet")),
   holds: () => Effect.fail(new Error("the review worker does not run yet")),
+  concluded: () => Effect.fail(new Error("the review worker does not run yet")),
   store: {
     reviewed: () => Effect.fail(new Error("the review worker does not run yet")),
     answered: () => Effect.fail(new Error("the review worker does not run yet")),
   },
 };
+
+/**
+ * The review worker's take of its deliveries, as the review's consumer hands them over: a review's
+ * by its attempt's record (`reviewDeliveriesOf`), what it brought kept on that record (its end, its
+ * spend and its events, for the conclusion and billing). An answer's is not taken yet: nothing
+ * starts one, so none is delivered, and one would be left unacked for the runner to tell again.
+ */
+export const reviewDeliveriesOver = (
+  deliveries: ReturnType<typeof reviewDeliveriesOf>,
+): ReviewStore => ({
+  reviewed: (named, ended, d) =>
+    deliveries.reviewed(
+      named,
+      ended,
+      d.request.expectedHead,
+      JSON.stringify({ ended, metered: d.metered, events: d.ran?.events ?? [] }),
+    ),
+  answered: noReviewWorker.store.answered,
+});
 
 /**
  * A runner's notice, as its text, read through the requester's consumer over `port`: its result

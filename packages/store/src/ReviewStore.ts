@@ -303,6 +303,37 @@ export interface AttemptRecord {
   readonly awaitedAt: number;
 }
 
+/**
+ * What a delivered review attempt does to its review, where the review still waits on a run of
+ * its own head: dropped for a newer head of its PR (`stale`); run again `after` milliseconds on
+ * for an error outside the PR, an attempt spent, while its attempts then stay below `below`
+ * (`retry`); else its end handed to the conclusion (`conclude`).
+ */
+export type DeliveryEnd =
+  | { readonly kind: "stale" }
+  | {
+      readonly kind: "retry";
+      readonly error: string;
+      readonly after: number;
+      readonly below: number;
+    }
+  | { readonly kind: "conclude" };
+
+/**
+ * What a delivery's take did: nothing, the attempt never recorded or forgotten (`not awaited`), or
+ * concluded before (`replayed`); else it concluded the attempt and, with it, left the review as it
+ * was (`unchanged`: it had ended, is of another head, or has an end due already), dropped it
+ * (`stale`), put it back to run again (`retried`), or handed its end to the conclusion (`due`).
+ */
+export type DeliveryTaken = "not awaited" | "replayed" | "unchanged" | "stale" | "retried" | "due";
+
+/** A review's end a delivery handed to the conclusion: its attempt, and what it brought. */
+export interface DeliveryDue {
+  readonly attempt: number;
+  readonly delivery: string;
+  readonly concludedAt: number;
+}
+
 export class ReviewStore extends Context.Service<
   ReviewStore,
   {
@@ -438,6 +469,22 @@ export class ReviewStore extends Context.Service<
      * open).
      */
     readonly attemptHolds: (at: ReviewAttempt) => Effect.Effect<boolean, StoreError>;
+    /**
+     * A delivery of review attempt `at`, of `head`, taken in one transaction: only where `at` is
+     * awaited. It concludes `at`, keeping `delivery` (JSON) on its row, and, where the review
+     * still waits on a run of `head` (pending or running) with no end due, does `end` to it. A
+     * review with an end due is claimed by no worker, and no attempt of it holds, until the
+     * conclusion takes it. Nothing is written for an attempt not awaited.
+     */
+    readonly attemptDelivered: (
+      at: Extract<ReviewAttempt, { readonly kind: "review" }>,
+      head: string,
+      delivery: string,
+      end: DeliveryEnd,
+      now: number,
+    ) => Effect.Effect<DeliveryTaken, StoreError>;
+    /** The end of review `review` a delivery handed to the conclusion, if one is due. */
+    readonly deliveryDue: (review: number) => Effect.Effect<Option.Option<DeliveryDue>, StoreError>;
     /** Whether `at` is awaited: recorded, and no delivery concluded it. */
     readonly isAttemptAwaited: (at: ReviewAttempt) => Effect.Effect<boolean, StoreError>;
     /** The attempts of review `review` awaited and not concluded, oldest first. */
@@ -658,6 +705,9 @@ export class ReviewStore extends Context.Service<
 
       /** An attempt's key as its row holds it: no question for a review's own. */
       const keyOf = (at: ReviewAttempt) => ({ question: at.kind === "answer" ? at.question : "" });
+      /** A review (as `reviews`) has no end a delivery handed to the conclusion still due. */
+      const noEndDue = sql`NOT EXISTS (SELECT 1 FROM review_attempts d
+        WHERE d.review = reviews.id AND d.conclusion_due = 1)`;
       const attemptArgs = (at: ReviewAttempt, more: Readonly<Record<string, number>>) =>
         Effect.andThen(
           Effect.andThen(
@@ -669,17 +719,22 @@ export class ReviewStore extends Context.Service<
             : Effect.void,
         );
       /**
-       * Whom an attempt's write is for: a review's, while it runs under `claim`; an answer's,
-       * while its question is open.
+       * Whom an attempt's write is for: a review's, while it runs under `claim` with no end due;
+       * an answer's, while its question is open.
        */
       const fence = (at: ReviewAttempt, claim: number) =>
         at.kind === "review"
           ? sql`EXISTS (SELECT 1 FROM reviews
-              WHERE id = ${at.review} AND status = 'running' AND claim = ${claim})`
+              WHERE id = ${at.review} AND status = 'running' AND claim = ${claim}
+                AND ${noEndDue})`
           : sql`EXISTS (SELECT 1 FROM reviews r JOIN review_questions q ON q.review = r.id
               WHERE r.id = ${at.review} AND r.status IN ('asks', 'changes')
                 AND r.claimed_at IS NOT NULL AND r.claim = ${claim}
                 AND q.id = ${at.question} AND q.answer IS NULL AND q.error IS NULL)`;
+      /** The row of `at`. */
+      const attemptWhere = (at: ReviewAttempt) =>
+        sql`review = ${at.review} AND kind = ${at.kind} AND question = ${keyOf(at).question}
+          AND attempt = ${at.attempt}`;
       /** Whether `at` has a row that holds `also`. */
       const recorded = (at: ReviewAttempt, also: Statement.Fragment) =>
         Effect.map(
@@ -774,8 +829,9 @@ export class ReviewStore extends Context.Service<
                   claimed_at = ${now}, updated_at = ${now}
                 WHERE id = (
                   SELECT id FROM reviews
-                  WHERE (status = 'pending' AND (retry_at IS NULL OR retry_at <= ${now}))
-                     OR (status = 'running' AND claimed_at <= ${now - stale})
+                  WHERE ((status = 'pending' AND (retry_at IS NULL OR retry_at <= ${now}))
+                     OR (status = 'running' AND claimed_at <= ${now - stale}))
+                    AND ${noEndDue}
                   ORDER BY id LIMIT 1
                 )
                 RETURNING id`,
@@ -963,6 +1019,66 @@ export class ReviewStore extends Context.Service<
               RETURNING review`;
             return rows.length === 1;
           }).pipe(wrap("conclude an attempt")),
+        attemptDelivered: (at, head, delivery, end, now) =>
+          Effect.gen(function* () {
+            yield* attemptArgs(at, { now, ...(end.kind === "retry" ? { after: end.after } : {}) });
+            return yield* sql.withTransaction(
+              Effect.gen(function* () {
+                yield* fits("review_attempts", { delivery }, { where: attemptWhere(at) });
+                if (end.kind === "retry")
+                  yield* fits("reviews", { error: end.error }, review(at.review));
+                const [row] = yield* sql<{ concluded_at: number | null }>`SELECT concluded_at
+                  FROM review_attempts WHERE ${attemptWhere(at)}`;
+                if (row === undefined) return "not awaited" as const;
+                if (row.concluded_at !== null) return "replayed" as const;
+                // Its review still waits on a run of this head, no other delivery's end due.
+                const [open] = yield* sql<{ attempts: number }>`SELECT attempts FROM reviews
+                  WHERE id = ${at.review} AND status IN ('pending', 'running')
+                    AND head_sha = ${head} AND ${noEndDue}`;
+                const taken: DeliveryTaken =
+                  open === undefined
+                    ? "unchanged"
+                    : end.kind === "stale"
+                      ? "stale"
+                      : end.kind === "retry" && open.attempts + 1 < end.below
+                        ? "retried"
+                        : "due";
+                if (taken === "stale")
+                  yield* sql`UPDATE reviews SET status = 'stale', claimed_at = NULL,
+                    updated_at = ${now} WHERE id = ${at.review}`;
+                if (taken === "retried" && end.kind === "retry")
+                  yield* sql`UPDATE reviews SET status = 'pending', error = ${end.error},
+                      attempts = attempts + 1, claimed_at = NULL,
+                      retry_at = ${now + end.after}, updated_at = ${now}
+                    WHERE id = ${at.review}`;
+                yield* sql`UPDATE review_attempts
+                  SET concluded_at = max(${now}, awaited_at), delivery = ${delivery},
+                      conclusion_due = ${bit(taken === "due")}
+                  WHERE ${attemptWhere(at)}`;
+                return taken;
+              }),
+            );
+          }).pipe(wrap("take a review attempt's delivery")),
+        deliveryDue: (id) =>
+          Effect.andThen(
+            naturals({ id }),
+            sql<{ attempt: number; delivery: string; concluded_at: number }>`
+              SELECT attempt, delivery, concluded_at FROM review_attempts
+              WHERE review = ${id} AND conclusion_due = 1`,
+          ).pipe(
+            Effect.map((rows) =>
+              option(
+                rows[0] === undefined
+                  ? undefined
+                  : {
+                      attempt: rows[0].attempt,
+                      delivery: rows[0].delivery,
+                      concludedAt: rows[0].concluded_at,
+                    },
+              ),
+            ),
+            wrap("read a review's end due"),
+          ),
         attemptHolds: (at) =>
           Effect.andThen(
             attemptArgs(at, {}),

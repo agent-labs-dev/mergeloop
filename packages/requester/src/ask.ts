@@ -21,19 +21,28 @@ export const heldOf = (
   runner: Pick<RunnerPort, "status">,
   jobs: ReadonlyArray<Front.JobOf>,
   asked: boolean,
+) => Effect.flatMap(statusesOf(runner, jobs, asked), heldIn);
+
+/** What the runner says of each of `jobs`, as `heldOf` reads it: not yet where it cannot say. */
+export const statusesOf = (
+  runner: Pick<RunnerPort, "status">,
+  jobs: ReadonlyArray<Front.JobOf>,
+  asked: boolean,
 ) =>
-  Effect.flatMap(
-    Effect.forEach(jobs, (job) => runner.status(job)),
-    (all): Effect.Effect<boolean, SandboxNotYet> =>
-      all.some((s) => s !== undefined && ACCEPTING.has(s.state))
-        ? Effect.fail(notYet())
-        : Effect.succeed(all.some((s) => s !== undefined)),
-  ).pipe(
+  Effect.forEach(jobs, (job) => runner.status(job)).pipe(
     Effect.catchIf(
       (e) => e instanceof RunnerUnavailable && asked,
       () => Effect.fail(notYet(UNANSWERED)),
     ),
   );
+
+/** Of the runner's answers, whether one is held, as `heldOf` decides it. */
+export const heldIn = (
+  all: ReadonlyArray<Front.Status | undefined>,
+): Effect.Effect<boolean, SandboxNotYet> =>
+  all.some((s) => s !== undefined && ACCEPTING.has(s.state))
+    ? Effect.fail(notYet())
+    : Effect.succeed(all.some((s) => s !== undefined));
 
 /** Why the runner refused a start for now, as a person reads it. */
 export const REFUSED = {

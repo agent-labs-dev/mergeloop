@@ -10,11 +10,17 @@
 // more. A request the runner would not take (`Built`) is not made: nothing is counted, recorded
 // or sent.
 //
+// A run the runner gave up telling (`Undeliverable`: a day of deliveries never acked) has ended,
+// and no delivery of it will come: it is never attached to. Its record is concluded with nothing
+// delivered, its count kept, as it ran. Where it is this start's own attempt, the start fails for
+// now, so the review runs again under a new attempt; an earlier one is passed over.
+//
 // A run's key is the repository's node id and the request's id (`runKeyOf`), as a queue job's
 // begins with that node id: unique in the installation billing counts by.
+import { SandboxError } from "@mergeloop/queue";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
-import { askCounted, heldOf, notYet, RequestRefused } from "./ask.ts";
+import { askCounted, heldIn, notYet, RequestRefused, statusesOf } from "./ask.ts";
 import type { RunnerPort } from "./contract.ts";
 import type { RunCounts } from "./queueJob.ts";
 import { runKeyOf } from "./request.ts";
@@ -55,12 +61,20 @@ export interface ReviewStartDeps {
   readonly forgotten: (earlier: Named, by: Named) => Effect.Effect<void, unknown>;
   /** Whether `named` is still its review's (or its question's) current claim. */
   readonly holds: (named: Named) => Effect.Effect<boolean, unknown>;
+  /** The store concludes attempt `named` with nothing delivered: the runner gave up telling it. */
+  readonly concluded: (named: Named) => Effect.Effect<void, unknown>;
 }
 
 /** A start under a claim that is over: it asked, counted and sent nothing. */
 export class ClaimOver extends Schema.TaggedError<ClaimOver>()("ClaimOver", {
   reason: Schema.String,
 }) {}
+
+/** Why a start fails for now: the runner gave up telling its own attempt's run. */
+export const RUNNER_GAVE_UP = "the job runner gave up telling this attempt's run: it runs again";
+
+/** The runner's state of a run it gave up telling. */
+const UNDELIVERABLE = "Undeliverable";
 
 /** Why a start asks nothing yet: an earlier attempt's count cannot be taken back yet. */
 export const EARLIER_ATTEMPT_KEPT = "an earlier attempt's count could not be taken back yet";
@@ -86,9 +100,18 @@ export const reviewStarts = (deps: ReviewStartDeps) => {
         // The runs this start may attach to: its own attempt's, and each earlier one awaited.
         // Earlier is a lower attempt: a later one is a newer claim's, never this start's to settle.
         const asked = yield* deps.isAwaited(named);
-        const earlier = (yield* deps.awaiting(named)).filter((e) => e.attempt < named.attempt);
-        const runs = [own, ...earlier.map(reviewIdOf)].map(jobOf);
-        if (yield* heldOf(deps.runner, runs, asked || earlier.length > 0)) return undefined;
+        const all = (yield* deps.awaiting(named)).filter((e) => e.attempt < named.attempt);
+        const runs = [own, ...all.map(reviewIdOf)].map(jobOf);
+        const told = yield* statusesOf(deps.runner, runs, asked || all.length > 0);
+        // A run the runner gave up telling is over: its record concluded, never attached to.
+        const gaveUp = (i: number) => told[i]?.state === UNDELIVERABLE;
+        if (gaveUp(0)) {
+          yield* deps.concluded(named);
+          return yield* Effect.fail(new SandboxError({ reason: RUNNER_GAVE_UP }));
+        }
+        for (const [i, e] of all.entries()) if (gaveUp(i + 1)) yield* deps.concluded(e);
+        const earlier = all.filter((_, i) => !gaveUp(i + 1));
+        if (yield* heldIn(told.filter((_, i) => !gaveUp(i)))) return undefined;
         const repo = yield* deps.repoNodeId;
         // None held: each earlier attempt never reached the runner. Its count goes first, and its
         // record only once it has; one that cannot go yet asks nothing now. A count taken back

@@ -93,7 +93,7 @@ const OUTPUT = { summary: "Nothing holds it.", findings: [] };
 const fakeStore = () => {
   const open = new Set<string>();
   const concluded: Array<[Named, ReviewEnded | AnswerEnded]> = [];
-  /** What each attempt spent and told, by its requester id and attempt: kept once. */
+  /** What each attempt awaited spent and told, by its requester id and attempt: kept once. */
   const kept = new Map<string, Pick<Delivered, "metered" | "ran">>();
   const failing = { reviewed: 0, answered: 0 };
   const key = (n: Named) => JSON.stringify(n);
@@ -104,9 +104,10 @@ const fakeStore = () => {
           failing[kind] -= 1;
           return Effect.fail("the repo's object is down");
         }
+        // Not awaited: nothing written, as the store writes nothing for an attempt it never recorded.
+        if (!open.delete(key(n))) return Effect.succeed("not awaited" as const);
         const at = `${d.who.requesterId}:${d.attempt}`;
         if (!kept.has(at)) kept.set(at, { metered: d.metered, ran: d.ran });
-        if (!open.delete(key(n))) return Effect.succeed("not awaited" as const);
         concluded.push([n, ended]);
         return Effect.succeed("concluded" as const);
       });
@@ -184,7 +185,7 @@ describe("the review requester's take of a delivered attempt", () => {
   );
 
   it.effect(
-    "an attempt the review gave up on keeps its spend and is acked, the store not concluding it",
+    "an attempt the review no longer awaits is acked, the store writing nothing of it",
     () =>
       Effect.gen(function* () {
         const w = world();
@@ -193,10 +194,9 @@ describe("the review requester's take of a delivered attempt", () => {
         const consume = dispatch([
           reviewConsumer({ place: HERE, runner: w.review, store: s.store }),
         ]);
-        const d = yield* told(w, job);
+        yield* told(w, job);
         expect(yield* consume(text)).toBe("acked");
-        expect(s.concluded).toEqual([]);
-        expect(s.kept.get("r/5/12/1:1")).toEqual({ metered: d.metered, ran: d.ran });
+        expect([s.concluded, s.kept.size]).toEqual([[], 0]);
         expect((yield* w.review.status(job))?.state).toBe("Delivered");
       }),
   );
@@ -215,7 +215,7 @@ describe("the review requester's take of a delivered attempt", () => {
   );
 
   it.effect(
-    "told before its attempt is awaited, it is acked with its spend kept and never concluded",
+    "told before its attempt is awaited, it is acked and dropped, nothing kept or concluded",
     () =>
       Effect.gen(function* () {
         // The take's half: the store answers it is not awaited. The store's half, recording the
@@ -228,7 +228,7 @@ describe("the review requester's take of a delivered attempt", () => {
         ]);
         expect(yield* consume(text)).toBe("acked");
         s.wait(REVIEW_NAMED);
-        expect([s.concluded, s.kept.size]).toEqual([[], 1]);
+        expect([s.concluded, s.kept.size]).toEqual([[], 0]);
       }),
   );
 

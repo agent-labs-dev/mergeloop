@@ -46,8 +46,9 @@ import {
   FAILURES,
   type Failing,
   type Failure,
+  factWithAlarm,
   handOver,
-  keepEarlier,
+  heldAfter,
   lanesSaying,
   queueSwitchAtRuntime,
   type Ran,
@@ -312,19 +313,16 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
       const withDoorQueue = <A, E, R>(use: (queue: Queue["Service"]) => Effect.Effect<A, E, R>) =>
         withQueue(UNNAMED, doorEnv, use);
 
-      /** A job's fact handed to the queue through its door, and the alarm it calls for set. */
+      /**
+       * A job's fact handed to the queue through its door, and the alarm it calls for set, in one
+       * transaction (`factWithAlarm`).
+       */
       const jobFact = <E>(fact: (queue: Queue["Service"]) => Effect.Effect<void, E>) =>
         withDoorQueue((queue) =>
-          Effect.gen(function* () {
-            yield* fact(queue);
-            const next = yield* queue.nextAlarm;
-            yield* store.transaction(
-              Effect.gen(function* () {
-                const pending = yield* alarms.get;
-                const at = alarmFor(yield* switchOn, next, pending);
-                if (at !== null && at !== pending) yield* alarms.set(at);
-              }),
-            );
+          factWithAlarm(store.transaction, alarms, {
+            fact: fact(queue),
+            on: switchOn,
+            next: queue.nextAlarm,
           }),
         );
 
@@ -476,6 +474,8 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
       const alarm = Semaphore.withPermit(
         alarmLock,
         Effect.gen(function* () {
+          // The time this alarm fired at, as it begins: a pending alarm still at it is its own.
+          const firing = yield* Effect.orElseSucceed(alarms.get, () => null);
           const exit = yield* Effect.exit(runAlarm);
           // What failed outside the steps: the workspace's records, read first, or a defect.
           const ran: Ran = Exit.isSuccess(exit)
@@ -498,9 +498,9 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
               if (Option.isSome(next.failing)) {
                 yield* store.setMeta(FAILING, JSON.stringify(next.failing.value));
               } else if (Option.isSome(was)) yield* store.setMeta(FAILING, "");
-              // A pending alarm at or before now is this one's own: only a later one stands.
+              // A pending alarm still at the time this one fired is its own; any other stands.
               const pending = yield* alarms.get;
-              const at = keepEarlier(next.at, pending !== null && pending > now ? pending : null);
+              const at = heldAfter(next.at, pending, firing, now);
               if (at !== null && at !== pending) yield* alarms.set(at);
               return next.failing;
             }),

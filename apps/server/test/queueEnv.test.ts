@@ -241,10 +241,13 @@ describe("the queue's world in a repository's object", () => {
           }),
         cancel: () => Effect.void,
       });
-    const w: World = {};
+    // Billing on: the port's count is the repo's own, read back from its plans.
+    const plans = plansOf({});
+    const w: World = { plans };
     return Effect.gen(function* () {
       yield* (yield* Sandbox).start({ id: "j1" } as never);
       expect(started).toEqual(["j1"]);
+      expect(yield* plans.fairUseSince(7, "job", 0)).toBe(1);
       const review = yield* Effect.result(
         (yield* ReviewGate).hold(
           repoWith(Option.some(true)),
@@ -263,7 +266,7 @@ describe("the queue's world in a repository's object", () => {
         queueEnv(held, {
           github: failingGitHub(7, "no call expected"),
           webhooks: false,
-          billing: "off",
+          billing: "on",
           publicUrl: "https://mergeloop.test",
           port,
         }).pipe(Layer.provide(around(w)), Layer.provideMerge(objectStores)),

@@ -28,6 +28,7 @@ import type { Views } from "@mergeloop/api/routes";
 import type { Queue } from "@mergeloop/queue";
 import type { DoorMessage } from "@mergeloop/webhooks";
 import * as Cause from "effect/Cause";
+import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Option from "effect/Option";
@@ -140,6 +141,58 @@ export const alarmAfter = (
 /** The alarm to hold: `at`, or an earlier one a delivery set while the alarm ran. */
 export const keepEarlier = (at: number | null, pending: number | null): number | null =>
   at === null ? pending : pending === null ? at : Math.min(at, pending);
+
+/**
+ * The alarm to hold once one has run: `at`, or an earlier one set while it ran. The pending alarm
+ * is the running one's own only while it is the time that alarm fired at (`firing`), read as it
+ * began; one set since stands, a wake-up due at once included.
+ */
+export const heldAfter = (
+  at: number | null,
+  pending: number | null,
+  firing: number | null,
+  now: number,
+): number | null =>
+  keepEarlier(at, pending !== null && (pending > now || pending !== firing) ? pending : null);
+
+/**
+ * The alarm a job's fact calls for: as `alarmFor`, but a wake-up the queue has due already is set
+ * at `now`, never left at a pending time past, which may be the running alarm's own.
+ */
+export const alarmForFact = (
+  on: boolean,
+  next: Option.Option<number>,
+  pending: number | null,
+  now: number,
+): number | null =>
+  on && Option.isSome(next) && next.value <= now ? now : alarmFor(on, next, pending);
+
+/**
+ * A job's fact and the alarm it calls for, in one transaction, as a delivery's are: an object
+ * ended between the two cannot leave the fact without its wake-up.
+ */
+export const factWithAlarm = <E, R, E2, R2>(
+  transaction: <A, E3, R3>(self: Effect.Effect<A, E3, R3>) => Effect.Effect<A, E3 | E2, R3>,
+  alarms: {
+    readonly get: Effect.Effect<number | null, E2, R2>;
+    readonly set: (at: number) => Effect.Effect<void, E2, R2>;
+  },
+  o: {
+    readonly fact: Effect.Effect<void, E, R>;
+    readonly on: Effect.Effect<boolean, E2, R2>;
+    readonly next: Effect.Effect<Option.Option<number>, E2, R2>;
+  },
+) =>
+  transaction(
+    Effect.gen(function* () {
+      yield* o.fact;
+      const next = yield* o.next;
+      const now = yield* Clock.currentTimeMillis;
+      const pending = yield* alarms.get;
+      const at = alarmForFact(yield* o.on, next, pending, now);
+      if (at !== null && at !== pending) yield* alarms.set(at);
+    }),
+  );
 
 /** What `error` says: its tag and message, or its text. */
 const said = (error: unknown): string => {

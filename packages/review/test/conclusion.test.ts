@@ -1,7 +1,7 @@
 // The review worker's conclusion (`Conclusion.ts`), over the real store: each end due, and the
 // worker's own, concluded through `concludeSaying` after the PR is read again. Each test of a
 // conclusion ends with what `seen` reads (the review's row, its end due, its post owed and the
-// PR's activity) and the reads it made, in order.
+// PR's activity) and the reads it made, in order; the one test of `outputOf` alone runs none.
 import * as SqliteClient from "@effect/sql-sqlite-node/SqliteClient";
 import { describe, expect, it } from "@effect/vitest";
 import { type PrNumber, Review, ReviewSettings } from "@mergeloop/core";
@@ -301,6 +301,7 @@ describe("an end due, concluded", () => {
         expect(
           Option.getOrThrow(yield* store.review(held.id)).findings.map((f) => f.outcome),
         ).toEqual([Option.some("fixed")]);
+        expect(w.reads).toEqual(["pull 7", "told 7"]);
         expect((yield* seen(held.id)).at).toBe(T0 + 2);
         expect((yield* seen(other.id)).at).toBe(T0 - 8);
         expect((yield* seen(r.id)).activity).toEqual(["review-approved: cleared 1 things alone"]);
@@ -405,6 +406,8 @@ describe("an end due, concluded", () => {
         expect((yield* w.c.concludeDue(T0 + 3))[0]?.kind).toBe("left due");
         w.fails.set("pull", new GitHubNotFound({ what: "pull 7", pr: 7 }));
         expect(yield* w.c.concludeDue(T0 + 4)).toEqual([{ kind: "stale", review: r.id }]);
+        // One read of the PR each pass, and none further.
+        expect(w.reads).toEqual(["pull", "pull", "pull"]);
         expect(yield* seen(r.id)).toMatchObject({
           status: "stale",
           due: false,
@@ -484,6 +487,35 @@ describe("an end due, concluded", () => {
       }).pipe(Effect.provide(stores)),
   );
 
+  it.effect("warns of an unreadable delivery only once its failed end is taken", () =>
+    Effect.gen(function* () {
+      const logs: Array<string> = [];
+      const logged = Logger.layer([Logger.make((l) => void logs.push(Logger.formatLogFmt.log(l)))]);
+      const warns = () => logs.filter((l) => l.includes("delivery kept could not be read")).length;
+      // A failed read: left due, no warning.
+      const failing = yield* world();
+      failing.fails.set("pull", new Error("pull unavailable"));
+      const r = yield* due('{"something":"else"}', 28 as PrNumber);
+      expect((yield* failing.c.concludeDue(T0 + 2).pipe(Effect.provide(logged)))[0]?.kind).toBe(
+        "left due",
+      );
+      expect(failing.reads).toEqual(["pull"]);
+      // Its PR moved: stale, no warning.
+      const moved = yield* world({ head: "x".repeat(40) });
+      expect(yield* moved.c.concludeDue(T0 + 3).pipe(Effect.provide(logged))).toEqual([
+        { kind: "stale", review: r.id },
+      ]);
+      expect(moved.reads).toEqual(["pull 28"]);
+      expect(yield* seen(r.id)).toMatchObject({
+        status: "stale",
+        due: false,
+        post: 0,
+        activity: [],
+      });
+      expect(warns()).toBe(0);
+    }).pipe(Effect.provide(stores)),
+  );
+
   it.effect("concludes each end due, oldest first", () =>
     Effect.gen(function* () {
       const w = yield* world();
@@ -491,6 +523,8 @@ describe("an end due, concluded", () => {
       const b = yield* due(reviewed(), 22 as PrNumber, { at: T0 + 3 });
       expect((yield* w.c.concludeDue(T0 + 6)).map((o) => o.review)).toEqual([b.id, a.id]);
       expect(w.reads).toEqual(["pull 22", "told 22", "pull 21", "told 21"]);
+      for (const id of [a.id, b.id])
+        expect(yield* seen(id)).toMatchObject({ status: "approved", due: false, post: 1 });
       expect(yield* w.c.concludeDue(T0 + 7)).toEqual([]);
     }).pipe(Effect.provide(stores)),
   );
@@ -524,13 +558,125 @@ describe("an end due, concluded", () => {
                 },
               ),
       });
-      expect(yield* c.concludeDue(T0 + 3)).toEqual([
+      const logs: Array<string> = [];
+      const logged = Logger.layer([Logger.make((l) => void logs.push(Logger.formatLogFmt.log(l)))]);
+      expect(yield* c.concludeDue(T0 + 3).pipe(Effect.provide(logged))).toEqual([
         { kind: "left due", review: a.id, why: "the store is full" },
         { kind: "concluded", review: b.id, status: "approved" },
       ]);
+      expect(w.reads).toEqual(["pull 23", "told 23", "pull 24", "told 24"]);
       expect(yield* seen(a.id)).toEqual(untouched());
       expect(yield* seen(b.id)).toMatchObject({ status: "approved", due: false, post: 1 });
+      // The end left due by the store said once, naming its review.
+      const warned = logs.filter((l) => l.includes("level=WARN"));
+      expect(warned).toHaveLength(1);
+      expect(warned[0]).toContain(`review=${a.id}`);
+      // The first end's read fails; the second is concluded all the same.
+      const r = yield* world();
+      const x = yield* due(reviewed(), 25 as PrNumber, { at: T0 + 4 });
+      const y = yield* due(reviewed(), 26 as PrNumber, { at: T0 + 5 });
+      r.fails.set("pull 25", new Error("pull 25 unavailable"));
+      // The end the store left due above is concluded on this pass, first, as the oldest.
+      expect(yield* r.c.concludeDue(T0 + 6)).toEqual([
+        { kind: "concluded", review: a.id, status: "approved" },
+        { kind: "left due", review: x.id, why: "pull 25 unavailable" },
+        { kind: "concluded", review: y.id, status: "approved" },
+      ]);
+      expect(r.reads).toEqual(["pull 23", "told 23", "pull 25", "pull 26", "told 26"]);
+      expect(yield* seen(x.id)).toEqual(untouched());
+      expect(yield* seen(y.id)).toMatchObject({ status: "approved", due: false, post: 1 });
     }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect("reads the trunk its run was asked against as it was kept", () =>
+    Effect.gen(function* () {
+      // Asked against `release`, the PR still merging into it: concluded, not stale.
+      const w = yield* world({ trunk: "release" });
+      const r = yield* due(reviewed(), 27 as PrNumber, { trunk: "release" });
+      expect(yield* w.c.concludeDue(T0 + 2)).toEqual([
+        { kind: "concluded", review: r.id, status: "approved" },
+      ]);
+      expect(w.reads).toEqual(["pull 27", "told 27"]);
+      expect(yield* seen(r.id)).toMatchObject({ status: "approved", due: false, post: 1 });
+    }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect(
+    "is lost where the end it read was concluded meanwhile and a newer attempt's is due",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* Store.ReviewStore;
+        const repo = yield* Store.RepoStore;
+        // Attempts 1 and 2 sent; attempt 1 fails past its tries, its end due.
+        const s0 = yield* store.startReview(PR, HEAD, Option.none(), Option.none(), T0);
+        Option.getOrThrow(yield* store.claimReview(LEASE, T0));
+        const one = { review: s0.id, kind: "review", attempt: 1 } as const;
+        yield* store.attemptAwaited(one, T0);
+        Option.getOrThrow(yield* store.claimReview(LEASE, T0 + LEASE));
+        const two = { ...one, attempt: 2 } as const;
+        yield* store.attemptAwaited(two, T0 + LEASE);
+        const kept = (d: DeliveredEnd) => keptOf(d, "main", null, []);
+        yield* store.attemptDelivered(
+          one,
+          HEAD,
+          kept({ kind: "failed", why: "attempt 1 lost" }),
+          { kind: "conclude" },
+          T0 + LEASE + 1,
+        );
+        // While a first pass reads the PR, another concludes attempt 1, the author retries, and
+        // attempt 2 delivers its findings.
+        const other = yield* world();
+        const first = yield* world();
+        let interleaved = false;
+        const c = conclusion({
+          store,
+          pull: (pr) =>
+            Effect.gen(function* () {
+              if (!interleaved) {
+                interleaved = true;
+                expect((yield* other.c.concludeDue(T0 + LEASE + 2))[0]).toMatchObject({
+                  kind: "concluded",
+                });
+                expect(yield* store.retryAuthorReview(s0.id, HEAD, 5, T0 + LEASE + 3)).toBe(true);
+                expect(
+                  yield* store.attemptDelivered(
+                    two,
+                    HEAD,
+                    kept(reviewed()),
+                    { kind: "conclude" },
+                    T0 + LEASE + 4,
+                  ),
+                ).toBe("due");
+              }
+              return yield* first.pull(pr);
+            }),
+          told: first.told,
+          asked: () => Effect.succeed(["mona"]),
+          concluded: (r, by, end, line, now) =>
+            Store.concludeSaying(store, repo)(
+              r.id,
+              by,
+              end,
+              now,
+              line && {
+                pr: r.number,
+                kind: line[0],
+                message: line[1],
+                key: `review:${r.id}:claim:${r.claim}`,
+              },
+            ),
+        });
+        // The first pass writes attempt 1's end: lost, nothing written or said.
+        expect(yield* c.concludeDue(T0 + LEASE + 5)).toEqual([{ kind: "lost", review: s0.id }]);
+        expect(first.reads).toEqual(["pull 7", "told 7"]);
+        expect(yield* seen(s0.id)).toMatchObject({
+          status: "pending",
+          due: true,
+          post: 0,
+          activity: ["review-failed: attempt 1 lost"],
+        });
+        expect(Option.getOrThrow(yield* store.deliveryDue(s0.id)).attempt).toBe(2);
+      }).pipe(Effect.provide(stores)),
   );
 
   it("reads a moved head's end, never due, as unreadable", () => {
@@ -643,6 +789,7 @@ describe("the worker's own end, concluded under its claim", () => {
         ranOut: RAN_OUT,
       };
       expect((yield* w.c.concludeOwn(r, carried, T0 + 1)).kind).toBe("concluded");
+      expect(w.reads).toEqual(["pull 7", "told 7", "asked 7 "]);
       expect(yield* seen(r.id)).toMatchObject({
         status: "failed",
         ranOut: true,
@@ -663,6 +810,10 @@ describe("the worker's own end, concluded under its claim", () => {
             kind: "lost",
             review: r.id,
           });
+          const pr = r.number;
+          expect(w.reads).toEqual(
+            "head" in o ? [`pull ${pr}`] : [`pull ${pr}`, `told ${pr}`, `asked ${pr} `],
+          );
           expect(yield* seen(r.id)).toEqual(untouched());
         }
       }).pipe(Effect.provide(stores)),
@@ -678,6 +829,7 @@ describe("the worker's own end, concluded under its claim", () => {
         review: r.id,
         why: "pull unavailable",
       });
+      expect(w.reads).toEqual(["pull"]);
       expect(yield* seen(r.id)).toMatchObject({
         status: "pending",
         attempts: 0,
@@ -703,6 +855,7 @@ describe("the worker's own end, concluded under its claim", () => {
         kind: "lost",
         review: r.id,
       });
+      expect(w.reads).toEqual(["pull"]);
       expect(yield* seen(r.id)).toMatchObject({ status: "running", post: 0, activity: [] });
     }).pipe(Effect.provide(stores)),
   );
@@ -715,6 +868,7 @@ describe("the worker's own end, concluded under its claim", () => {
         kind: "stale",
         review: a.id,
       });
+      expect(moved.reads).toEqual(["pull 61"]);
       expect(yield* seen(a.id)).toMatchObject({ status: "stale", post: 0, activity: [] });
       const gone = yield* world();
       gone.fails.set("pull", new GitHubNotFound({ what: "pull 62", pr: 62 }));
@@ -723,6 +877,7 @@ describe("the worker's own end, concluded under its claim", () => {
         kind: "stale",
         review: b.id,
       });
+      expect(gone.reads).toEqual(["pull"]);
       expect(yield* seen(b.id)).toMatchObject({ status: "stale", post: 0, activity: [] });
     }).pipe(Effect.provide(stores)),
   );
@@ -737,6 +892,7 @@ describe("the worker's own end, concluded under its claim", () => {
         review: r.id,
         until: Option.some(T0 + 9),
       });
+      expect(w.reads).toEqual(["pull"]);
       expect(yield* seen(r.id)).toMatchObject({ status: "pending", attempts: 0, post: 0 });
     }).pipe(Effect.provide(stores)),
   );
@@ -751,6 +907,7 @@ describe("the worker's own end, concluded under its claim", () => {
       expect(yield* store.retryAuthorReview(r.id, HEAD, 5, T0 + 3)).toBe(true);
       const again = Option.getOrThrow(yield* store.claimReview(LEASE, T0 + 3));
       expect((yield* w.c.concludeOwn(again, refusedEnd, T0 + 4)).kind).toBe("concluded");
+      expect(w.reads).toEqual(["pull 7", "told 7", "asked 7 ", "pull 7", "told 7", "asked 7 "]);
       expect((yield* seen(r.id)).activity).toEqual([
         "review-failed: the job did not run: lost",
         "review-failed: This PR is too large",
@@ -815,6 +972,39 @@ describe("a pass of the worker", () => {
     }).pipe(Effect.provide(stores)),
   );
 
+  for (const [label, error, until] of [
+    [
+      "GitHub's rate limit",
+      new GitHubRateLimited({ until: DateTime.makeUnsafe(T0 + 60_000) }),
+      Option.some(T0 + 60_000),
+    ],
+    ["the calls' budget spent", new GitHubBudgetExceeded(50), Option.none()],
+  ] as const)
+    it.effect(`says ${label} on the worker's own end, for the wake to wait it out`, () =>
+      Effect.gen(function* () {
+        const store = yield* Store.ReviewStore;
+        // The take reads the fork's PR; the conclusion's own read of it meets the limit.
+        const take = yield* world({ fork: true });
+        const w = yield* world();
+        w.fails.set("pull", error);
+        const r = yield* store.startReview(75 as PrNumber, HEAD, Option.none(), Option.none(), T0);
+        const started: Array<string> = [];
+        const out = yield* pass(workerOf(store, take, { kind: "started" }, started), w.c)(T0 + 2);
+        expect(out).toMatchObject({
+          due: [],
+          limited: until,
+          own: { kind: "limited", review: r.id, until },
+        });
+        expect([take.reads, w.reads, started]).toEqual([["pull 75", "told 75"], ["pull"], []]);
+        expect(yield* seen(r.id)).toMatchObject({
+          status: "pending",
+          attempts: 0,
+          post: 0,
+          activity: [],
+        });
+      }).pipe(Effect.provide(stores)),
+    );
+
   it.effect("prepares and starts the review it takes, and concludes a refusal for good", () =>
     Effect.gen(function* () {
       const w = yield* world();
@@ -827,6 +1017,7 @@ describe("a pass of the worker", () => {
       };
       const out = yield* pass(workerOf(store, w, refusal, started), w.c)(T0 + 2);
       expect(started).toEqual(["start 73 1"]);
+      expect(w.reads).toEqual(["pull 73", "told 73", "pull 73", "told 73", "asked 73 "]);
       expect(out.ran).toMatchObject({ kind: "unreviewed", review: { id: r.id } });
       expect(out.own).toEqual({ kind: "concluded", review: r.id, status: "failed" });
       expect(yield* seen(r.id)).toMatchObject({
@@ -840,6 +1031,7 @@ describe("a pass of the worker", () => {
       const run = yield* pass(workerOf(store, w, { kind: "started" }, started), w.c)(T0 + 3);
       expect(started).toEqual(["start 73 1", "start 74 1"]);
       expect([run.ran?.kind, run.own]).toEqual(["started", undefined]);
+      expect(w.reads.slice(5)).toEqual(["pull 74", "told 74"]);
       expect(yield* seen(s.id)).toMatchObject({ status: "running", post: 0, activity: [] });
     }).pipe(Effect.provide(stores)),
   );

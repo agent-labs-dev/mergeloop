@@ -57,8 +57,9 @@ export type Concluded =
   /** A read failed, saying why: the worker's own end, its claim given back a minute on. */
   | { readonly kind: "waiting"; readonly review: number; readonly why: string }
   /**
-   * GitHub's rate limit, or the calls' budget spent: nothing written, and the pass goes no
-   * further. When the limit lifts, where GitHub said.
+   * GitHub's rate limit, or the calls' budget spent: no end written (the worker's own end gives
+   * its claim back, as on any failed read), and the pass goes no further. When the limit lifts,
+   * where GitHub said.
    */
   | { readonly kind: "limited"; readonly review: number; readonly until: Option.Option<number> };
 
@@ -189,16 +190,26 @@ export const conclusion = (deps: ConclusionDeps) => {
   ) =>
     Effect.gen(function* () {
       const kept = keptEnd(e.delivery);
-      if (Option.isNone(kept))
-        yield* Effect.logWarning(
-          "a review's delivery kept could not be read: the review ends failed, saying so",
-        ).pipe(Effect.annotateLogs({ review: r.id, attempt: e.attempt }));
       const output: Output = Option.match(kept, {
         onNone: () => ({ kind: "unreviewed", why: UNREADABLE, ranOut: Option.none() }),
         onSome: (k) => outputOf(k.ended),
       });
       const trunk = Option.getOrUndefined(Option.map(kept, (k) => k.trunk));
-      return yield* conclude(r, { kind: "due" }, output, false, now, trunk);
+      // Taken for the attempt whose end it read: one concluded meanwhile, by another, is lost.
+      const out = yield* conclude(
+        r,
+        { kind: "due", attempt: e.attempt },
+        output,
+        false,
+        now,
+        trunk,
+      );
+      // Said once, where the store took the failed end it came to.
+      if (Option.isNone(kept) && out.kind === "concluded")
+        yield* Effect.logWarning(
+          "a review's delivery kept could not be read: the review ended failed, saying so",
+        ).pipe(Effect.annotateLogs({ review: r.id, attempt: e.attempt }));
+      return out;
     });
 
   /**
@@ -215,7 +226,11 @@ export const conclusion = (deps: ConclusionDeps) => {
           ),
         );
         if (one._tag === "Failure") {
-          out.push({ kind: "left due", review: e.review, why: said(one.failure) });
+          const why = said(one.failure);
+          yield* Effect.logWarning("a review's end due could not be concluded: it stays due").pipe(
+            Effect.annotateLogs({ review: e.review, attempt: e.attempt, why }),
+          );
+          out.push({ kind: "left due", review: e.review, why });
           continue;
         }
         if (one.success === undefined) continue;
@@ -259,5 +274,6 @@ export const pass =
         ran.kind === "unreviewed"
           ? yield* c.concludeOwn(ran.review, ran.unreviewed, now)
           : undefined;
-      return { due, limited: undefined, ran, own };
+      // The worker's own end on a limit says so too, for the wake to wait it out.
+      return { due, limited: own?.kind === "limited" ? own.until : undefined, ran, own };
     });

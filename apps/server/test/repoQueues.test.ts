@@ -97,8 +97,7 @@ describe("the objects' namespace", () => {
           readFileSync(new URL(f, dir), "utf8"),
         ),
     );
-    // `LoginRenewals.ts` addresses the login writers, by installation, never a repo's object.
-    expect(addressing).toEqual(["LoginRenewals.ts", "RepoQueues.ts"]);
+    expect(addressing).toEqual(["RepoQueues.ts"]);
   });
 });
 

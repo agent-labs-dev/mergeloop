@@ -25,15 +25,8 @@ import * as Option from "effect/Option";
 import { Database } from "./Database.ts";
 import { devRoutesAtRuntime } from "./DevRoutes.ts";
 import { IMAGES } from "./Images.ts";
-import { LoginRenewals, loginRenewals, writerOf } from "./LoginRenewals.ts";
 import { once } from "./Runs.ts";
-import {
-  LoginWriter,
-  mintFromVault,
-  modelCredentials,
-  workspaceCredential,
-  writerCredentials,
-} from "./SandboxServices.ts";
+import { mintFromVault, modelCredentials, workspaceCredential } from "./SandboxServices.ts";
 import { sandboxBindingsForStack, secretKeyAtRuntime, secretKeyForStack } from "./Secrets.ts";
 import { storesOn } from "./Services.ts";
 
@@ -87,7 +80,7 @@ const overVault = <A, E>(services: Layer.Layer<A, E, Vault | HttpClient.HttpClie
 export class Sandbox extends Cloudflare.Worker<
   Sandbox,
   Cloudflare.WorkerShape,
-  JobRunnerObject.JobRunnerObject | JobSlotsObject.JobSlotsObject | LoginRenewals
+  JobRunnerObject.JobRunnerObject | JobSlotsObject.JobSlotsObject
 >()("Sandbox") {}
 
 /** The runners' bindings, bound inside their object: the slots, the App's mint, GitHub, the queue. */
@@ -131,19 +124,11 @@ const SandboxLive = Sandbox.make(
     const runners = yield* JobRunnerObject.JobRunnerObject;
     const slots = yield* JobSlotsObject.JobSlotsObject;
     yield* Cloudflare.Workers.cron(SLOTS_CRON, () => slotsRound(slots));
-    // A workspace's login, where due, renewed by its one writer (`LoginRenewals.ts`).
-    const writers = yield* LoginRenewals;
-    const credential = proxyCredential(
-      runners,
-      yield* overVault(
-        modelCredentials.pipe(Layer.provide(Layer.succeed(LoginWriter, writerOf(writers)))),
-      ),
-    );
+    const credential = proxyCredential(runners, yield* overVault(modelCredentials));
     return { fetch: SandboxWorker.fetchOf(SandboxWorker.gateOf(runners, { credential })) };
   }).pipe(
     Effect.provide(JobRunnerObject.implementation(runnerBindings, IMAGES)),
     Effect.provide(JobSlotsObject.implementation(JobRunnerObject.JobRunnerObject.from(Sandbox))),
-    Effect.provide(loginRenewals(overVault(writerCredentials))),
     Effect.provide(Cloudflare.D1.QueryDatabaseBinding),
     Effect.provide(Cloudflare.Queues.WriteQueueBinding),
     Effect.provide(Cloudflare.Workers.CronEventSourceLive),

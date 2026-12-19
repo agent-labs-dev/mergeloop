@@ -245,6 +245,29 @@ describe("a refusal heard while a send of the run is in flight", () => {
     }),
   );
 
+  it.effect("answered a while after the refusal: paced from the refusal, not the answer", () =>
+    Effect.gen(function* () {
+      const h = harness();
+      let runner: Runner | undefined;
+      runner = yield* JR.make(h.storage, h.alarm, {
+        ...h.ports,
+        containers: {
+          ...h.ports.containers,
+          start: () =>
+            Effect.gen(function* () {
+              yield* runner?.startRefused(1, 1) ?? Effect.void;
+              // The send answers three seconds after its refusal was heard.
+              yield* TestClock.adjust(3_000);
+              return JR.Did();
+            }),
+        },
+      });
+      yield* runner.start(requestOf("review"));
+      yield* runner.settled;
+      expect(startsOwed(h).map((o) => o.at)).toEqual([retryAfter(0)]);
+    }),
+  );
+
   it.effect("answered unknown: the retry it owes stands, and no second start", () =>
     Effect.gen(function* () {
       const w = yield* scripted(["unknown", "started"], new Set([0]));

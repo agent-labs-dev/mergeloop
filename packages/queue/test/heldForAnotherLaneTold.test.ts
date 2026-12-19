@@ -1,0 +1,283 @@
+// What each PR of a stack held for another lane is told: only what differs from what it was last
+// told of its entry. The wait itself tells nothing, and changes nothing a PR was told: its PRs were
+// told of the hold of its own it outranked, or that they wait. A PR new to the entry was told
+// nothing of it yet, and is told where the stack stands, the hold under the wait included.
+import { describe, expect, it } from "@effect/vitest";
+import type { PrNumber } from "@mergeloop/core";
+import { QueueStore } from "@mergeloop/store";
+import * as Duration from "effect/Duration";
+import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
+import { TestClock } from "effect/testing";
+import { Fake, type State, TRIGGER } from "./support/FakeGitHub.ts";
+import { ENQUEUED, Run, seed } from "./support/Run.ts";
+
+const pr = (n: number) => n as PrNumber;
+
+/** Each trunk's first rebase slow, by `minutes`; later ones at once. */
+const slowFirst = (run: Run, minutes: Record<string, number>) => {
+  const seen = new Set<string>();
+  run.rebase.maxRebases = 30;
+  run.rebase.custom = (job) => {
+    const after = seen.has(job.trunk) ? 0 : (minutes[job.trunk] ?? 0);
+    seen.add(job.trunk);
+    return { after: Duration.minutes(after), result: run.rebase.rebase(job, "resolve") };
+  };
+  return seen;
+};
+
+const ticks = (run: Run, n: number, done: () => boolean) =>
+  Effect.gen(function* () {
+    for (let i = 0; i < n && !done(); i++) {
+      yield* TestClock.adjust(Duration.minutes(1));
+      yield* run.tick();
+    }
+  });
+
+/** Release runs stack 10 of PRs 1 and 2; main has priority PR 5 ahead of stack 20 of PR 3. */
+const lanes = (s: State) => {
+  s.config = Option.some("version: 1\nbranches: [release]\n");
+  s.addBranch("release");
+  s.required = ["ci"];
+  s.checks.set("ci", "Passed");
+  s.addStack(pr(10), [pr(1), pr(2)], [pr(1), pr(2)]);
+  s.pr(1).baseRefName = "release";
+  for (const n of [1, 2]) s.pr(n).stack = Option.some({ number: pr(10), baseRefName: "release" });
+  s.addPr(pr(5));
+  s.pr(5).labels = [TRIGGER, "mergeloop:priority"];
+  s.addStack(pr(20), [pr(3)], [pr(3)]);
+};
+
+/** PR 1 to the bottom of main's stack 20, out of stack 10; `more` layers above PR 3. */
+const oneJoins20 = (s: State, more: Array<number> = []) => {
+  s.pr(1).stack = Option.some({ number: pr(20), baseRefName: "main" });
+  s.pr(1).baseRefName = "main";
+  s.stacks.set(pr(10), [pr(2)]);
+  s.stacks.set(pr(20), [pr(1), pr(3), ...more.map(pr)]);
+  s.pr(3).baseRefName = s.pr(1).headRefName;
+  let below = pr(3);
+  for (const n of more) {
+    s.pr(pr(n)).stack = Option.some({ number: pr(20), baseRefName: "main" });
+    s.pr(pr(n)).baseRefName = s.pr(below).headRefName;
+    below = pr(n);
+  }
+};
+
+const HELD_ON_DRAFT =
+  "On hold: #3 is not ready: the PR is a draft. It keeps its place in the queue, and goes on once GitHub would merge it.";
+const HELD_ON_CHANGES =
+  "On hold: #3 is not ready: a reviewer requested changes, and their approval is required. It keeps its place in the queue, and goes on once GitHub would merge it.";
+const NO_LONGER = "No longer on hold. Waiting in its place in the queue.";
+const GETTING_READY =
+  "Getting ready to merge: MergeLoop settles any conflict and sees its checks pass, fixing them if it can. It keeps its place in the queue.";
+const REBASING_RELEASE = "Rebasing onto `release`.";
+const REBASING_MAIN = "Rebasing onto `main`.";
+const rebased = (sha: string) => `Rebased to ${sha}. Waiting for checks.`;
+const RELEASE_RAN = [ENQUEUED, REBASING_RELEASE, rebased("pr-2-r2")];
+const PR_2 = [...RELEASE_RAN, REBASING_RELEASE, rebased("pr-2-r3"), "Merged as merge-2."];
+
+/** Stack 20 held on its draft PR 3, then for PR 1, which release holds, with `more` joining. */
+const draftThenWait = (more: Array<number> = [], also?: (s: State) => void) => {
+  const run = Run.onTheLane(
+    new Fake((s) => {
+      lanes(s);
+      s.pr(3).isDraft = true;
+      also?.(s);
+    }),
+  );
+  const seen = slowFirst(run, { release: 15, main: 15 });
+  const waiting = Effect.gen(function* () {
+    yield* run.webhook();
+    yield* run.alarms(Effect.sync(() => seen.size === 2));
+    oneJoins20(run.gh.state, more);
+    yield* TestClock.adjust(Duration.minutes(1));
+    yield* run.tick();
+  });
+  /** Release lets PR 1 go, and main's next tick takes it in. */
+  const letGo = Effect.gen(function* () {
+    yield* ticks(run, 20, () => run.merged().includes(2));
+    yield* TestClock.adjust(Duration.minutes(1));
+    yield* run.tick();
+  });
+  return { run, waiting, letGo };
+};
+
+describe("a stack held for another lane over a hold of its own", () => {
+  it.effect("a layer joining during the wait: told the hold under it, once", () => {
+    const { run, waiting, letGo } = draftThenWait([7], (s) => s.addPr(pr(7)));
+    return Effect.provide(
+      Effect.gen(function* () {
+        yield* waiting;
+        expect(yield* run.lane()).toContainEqual([
+          20,
+          'Held(OtherQueue { trunk: "release", number: 1, over: Layer { number: 3, hold: Draft } })',
+        ]);
+        expect(run.commentsOn(pr(7))).toEqual([ENQUEUED, HELD_ON_DRAFT]);
+        yield* letGo;
+        expect(yield* run.lane()).toContainEqual([20, "Held(Layer { number: 3, hold: Draft })"]);
+        expect(run.commentsOn(pr(1))).toEqual([...RELEASE_RAN, HELD_ON_DRAFT]);
+        expect(run.commentsOn(pr(2))).toEqual(PR_2);
+        expect(run.commentsOn(pr(3))).toEqual([HELD_ON_DRAFT]);
+        expect(run.commentsOn(pr(7))).toEqual([ENQUEUED, HELD_ON_DRAFT]);
+        // Each hold recorded once, its change by the wait and back too; none again a tick later.
+        yield* ticks(run, 3, () => false);
+        expect(yield* run.kinds(pr(3))).toEqual(["enqueued", "held", "held", "held"]);
+        expect(yield* run.kinds(pr(7))).toEqual([
+          "enqueued",
+          "dequeued",
+          "enqueued",
+          "held",
+          "held",
+        ]);
+        expect(yield* run.kinds(pr(1))).toEqual([
+          "enqueued",
+          "rebasing",
+          "published",
+          "restarted",
+          "dequeued",
+          "enqueued",
+          "held",
+        ]);
+      }),
+      run.layer,
+    );
+  });
+
+  it.effect("its hold changed during the wait: each PR told the new one once", () => {
+    const { run, waiting, letGo } = draftThenWait();
+    return Effect.provide(
+      Effect.gen(function* () {
+        yield* waiting;
+        const s = run.gh.state;
+        s.pr(3).isDraft = false;
+        s.pr(3).reviewDecision = Option.some("CHANGES_REQUESTED");
+        yield* letGo;
+        yield* run.quiet();
+        expect(yield* run.lane()).toContainEqual([
+          20,
+          "Held(Layer { number: 3, hold: ChangesRequested })",
+        ]);
+        expect(run.commentsOn(pr(1))).toEqual([...RELEASE_RAN, HELD_ON_CHANGES]);
+        expect(run.commentsOn(pr(2))).toEqual(PR_2);
+        expect(run.commentsOn(pr(3))).toEqual([HELD_ON_DRAFT, HELD_ON_CHANGES]);
+      }),
+      run.layer,
+    );
+  });
+
+  it.effect("its hold lifted during the wait: its end told once, the layer let in queued", () => {
+    const { run, waiting, letGo } = draftThenWait([], (s) => s.addPr(pr(6)));
+    return Effect.provide(
+      Effect.gen(function* () {
+        yield* waiting;
+        run.gh.state.pr(3).isDraft = false;
+        yield* letGo;
+        yield* run.quiet();
+        expect(run.merged()).toEqual([5, 6, 2, 1, 3]);
+        const tail = [REBASING_MAIN, rebased("pr-3-r5"), "Merged as merge-3."];
+        expect(run.commentsOn(pr(1))).toEqual([...RELEASE_RAN, ENQUEUED, ...tail]);
+        expect(run.commentsOn(pr(2))).toEqual([
+          ...RELEASE_RAN,
+          REBASING_RELEASE,
+          rebased("pr-2-r4"),
+          "Merged as merge-2.",
+        ]);
+        expect(run.commentsOn(pr(3))).toEqual([HELD_ON_DRAFT, NO_LONGER, ...tail]);
+      }),
+      run.layer,
+    );
+  });
+
+  it.effect("a layer that leaves as the wait ends: its end recorded on the stack's alone", () => {
+    const { run, waiting, letGo } = draftThenWait([4], (s) => s.addPr(pr(4)));
+    return Effect.provide(
+      Effect.gen(function* () {
+        yield* waiting;
+        const s = run.gh.state;
+        s.pr(3).isDraft = false;
+        // PR 4 leaves stack 20 as release lets PR 1 go: a lone PR again.
+        yield* ticks(run, 20, () => run.merged().includes(2));
+        s.pr(4).stack = Option.none();
+        s.pr(4).baseRefName = "main";
+        s.stacks.set(pr(20), [pr(1), pr(3)]);
+        yield* TestClock.adjust(Duration.minutes(1));
+        yield* run.tick();
+        expect(yield* run.kinds(pr(3))).toContain("released");
+        expect(yield* run.kinds(pr(4))).not.toContain("released");
+        yield* letGo;
+      }),
+      run.layer,
+    );
+  });
+
+  it.effect("a layer new to the queue joining it: notes of it from before forgotten", () => {
+    const { run, waiting } = draftThenWait([7], (s) => {
+      s.addPr(pr(7));
+      s.pr(7).labels = [];
+    });
+    return Effect.provide(
+      Effect.gen(function* () {
+        yield* seed(
+          Effect.flatMap(QueueStore, (q) =>
+            q.setFlake({ pr: 7, head: "pr-7-v0", kind: "reran", at: 0, body: "" }),
+          ),
+        );
+        yield* waiting;
+        expect(run.labels(pr(7))).toContain(TRIGGER);
+        expect(yield* run.kinds(pr(7))).toEqual(["enqueued", "held"]);
+        expect((yield* run.flakes()).filter((f) => f.pr === 7)).toEqual([]);
+      }),
+      run.layer,
+    );
+  });
+});
+
+describe("a stack getting ready, held for another lane", () => {
+  it.effect("getting ready again once the wait ends: told once", () => {
+    const run = Run.new(
+      new Fake((s) => {
+        lanes(s);
+        s.pr(3).conflicting = true;
+      }),
+    ).jobsBesideTheLane(true);
+    const seen = new Set<string>();
+    run.rebase.maxRebases = 20;
+    run.rebase.custom = (job) => {
+      // Stack 20's own settling of its conflict takes long: it is still rebasing at the wait.
+      if (job.number === 20 && job.layers.length === 1)
+        return { after: Duration.minutes(30), result: run.rebase.rebase(job, "resolve") };
+      const after = seen.has(job.trunk) ? 0 : job.trunk === "release" ? 10 : 25;
+      seen.add(job.trunk);
+      return { after: Duration.minutes(after), result: run.rebase.rebase(job, "resolve") };
+    };
+    return Effect.provide(
+      Effect.gen(function* () {
+        yield* run.webhook();
+        yield* run.alarms(Effect.sync(() => run.rebase.started.some((id) => id.includes("/20/"))));
+        expect(run.commentsOn(pr(3))).toEqual([GETTING_READY]);
+        const s = run.gh.state;
+        oneJoins20(s);
+        s.pr(3).conflicting = false;
+        s.checksOn.set(s.head(pr(3)), new Map([["ci", "Pending"]]));
+        yield* TestClock.adjust(Duration.minutes(1));
+        yield* run.tick();
+        expect(yield* run.lane()).toContainEqual([
+          20,
+          'Held(OtherQueue { trunk: "release", number: 1, over: PrepRebasing })',
+        ]);
+        yield* ticks(run, 15, () => run.merged().includes(2));
+        yield* TestClock.adjust(Duration.minutes(1));
+        yield* run.tick();
+        expect(yield* run.lane()).toContainEqual([20, 'Held(PrepChecks { waiting: ["ci"] })']);
+        expect(run.commentsOn(pr(3))).toEqual([GETTING_READY]);
+        expect(run.commentsOn(pr(1))).toEqual([
+          ENQUEUED,
+          REBASING_RELEASE,
+          rebased("pr-2-r3"),
+          GETTING_READY,
+        ]);
+      }),
+      run.layer,
+    );
+  });
+});

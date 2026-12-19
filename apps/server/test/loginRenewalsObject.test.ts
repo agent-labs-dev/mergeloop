@@ -103,13 +103,17 @@ class Host {
   }
 }
 
+/** The name of an object that has none. */
+const NO_NAME = "<no name>";
+
 /** The platform's state of an object named `name`, its kept work recorded. */
 const stateOf = (name: string) => {
   const kept: Array<Promise<unknown>> = [];
   return {
     kept,
     state: {
-      id: { name, toString: () => `id-of-${name}` },
+      // An object reached otherwise than by name has none.
+      id: { name: name === NO_NAME ? undefined : name, toString: () => `id-of-${name}` },
       storage: {
         sql: {
           exec: () => ({ toArray: () => [], raw: () => [][Symbol.iterator](), columnNames: [] }),
@@ -359,6 +363,9 @@ describe("the login writer object, through Alchemy's bridge and RPC stub", () =>
       ["8.0", 8],
       [" 8", 8],
       ["0x8", 8],
+      // Past the safe integers, and no name at all.
+      ["9007199254740993", Number.MAX_SAFE_INTEGER + 2],
+      [NO_NAME, 8],
     ] as const) {
       const answer = await Effect.runPromise(namespace.getByName(name).renew(asked));
       expect(answer).toMatchObject({ _tag: "Failed", kind: "read" });
@@ -382,6 +389,9 @@ describe("the login writer object, through Alchemy's bridge and RPC stub", () =>
       expect(exit._tag).toBe("Failure");
     }
     expect(asked).toEqual([]);
+    // The instance's own scope has no login to renew.
+    const instance = await Effect.runPromiseExit(writer.renew({ _tag: "Instance" }));
+    expect(instance._tag).toBe("Failure");
     expect(await Effect.runPromise(writer.renew(Scope.installation(7)))).toEqual({ _tag: "None" });
     expect(asked).toEqual(["7"]);
   });

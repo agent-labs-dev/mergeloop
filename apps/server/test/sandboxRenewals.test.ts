@@ -15,10 +15,16 @@ import { HttpClient } from "effect/http";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
+import { vi } from "vitest";
 import { FakeProviders } from "../../../packages/handlers/test/fakeProviders.ts";
 import { jwt } from "../../../packages/handlers/test/fixtures/providers/cases.ts";
-import { LoginWriter, modelCredentials, writerCredentials } from "../src/SandboxServices.ts";
-import { writersOver } from "./loginWriters.ts";
+import {
+  LoginWriter,
+  modelCredentials,
+  writerCredentials,
+  writerOver,
+} from "../src/SandboxServices.ts";
+import { held, writersOver } from "./loginWriters.ts";
 
 const KEYS = Vault.layerFromKeys(
   Redacted.make("AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="),
@@ -266,4 +272,65 @@ describe("the Sandbox's production renewal wiring", () => {
       }).pipe(Effect.provide(KEYS), Effect.scoped);
     },
   );
+});
+
+describe("the writer's own work", () => {
+  /** The writer's credentials over the vault and `fake`. */
+  const credentialsOf = (vault: Vault["Service"], fake: FakeProviders) =>
+    Layer.build(
+      writerCredentials.pipe(
+        Layer.provideMerge(Layer.succeed(Vault, vault)),
+        Layer.provide(Layer.succeed(HttpClient.HttpClient, fake.client)),
+      ),
+    );
+
+  it.live("is not left marked running when its hand-over fails: the next call renews", () => {
+    const fake = new FakeProviders();
+    fake.refreshable.add("rt_launch");
+    return Effect.gen(function* () {
+      const vault = yield* Vault;
+      yield* vault.setWithHint(Scope.installation(7), CHATGPT_LOGIN, dueLogin("rt_launch"), "acct");
+      let failing = true;
+      const write = writerOver(7, yield* credentialsOf(vault, fake), (work) =>
+        failing ? Effect.die(new Error("the platform would not keep it")) : held(work),
+      );
+      // The hand-over fails: the caller is answered, the provider never asked.
+      expect((yield* write(7))._tag).toBe("Failed");
+      expect(tokenRequests(fake)).toHaveLength(0);
+      // Not wedged: the next call runs its own renewal.
+      failing = false;
+      expect((yield* write(7))._tag).toBe("Login");
+      expect(tokenRequests(fake)).toHaveLength(1);
+    }).pipe(Effect.provide(KEYS), Effect.scoped);
+  });
+
+  it.live("keeps a refused refresh token by its digest, taken of the very login it sent", () => {
+    const fake = new FakeProviders();
+    // Not refreshable: the provider refuses it.
+    const digested: Array<string> = [];
+    const real = crypto.subtle.digest.bind(crypto.subtle);
+    const spy = vi.spyOn(crypto.subtle, "digest").mockImplementation(async (algorithm, data) => {
+      digested.push(new TextDecoder().decode(data as Uint8Array));
+      return real(algorithm, data);
+    });
+    return Effect.gen(function* () {
+      const vault = yield* Vault;
+      yield* vault.setWithHint(
+        Scope.installation(7),
+        CHATGPT_LOGIN,
+        dueLogin("rt_refused"),
+        "acct",
+      );
+      const write = writerOver(7, yield* credentialsOf(vault, fake), held);
+      expect((yield* write(7))._tag).toBe("Refused");
+      expect((yield* write(7))._tag).toBe("Refused");
+      // The provider asked once; what is kept to know it again is the token's digest.
+      expect(tokenRequests(fake)).toHaveLength(1);
+      expect(digested).toContain("rt_refused");
+    }).pipe(
+      Effect.provide(KEYS),
+      Effect.scoped,
+      Effect.ensuring(Effect.sync(() => spy.mockRestore())),
+    );
+  });
 });

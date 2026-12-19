@@ -232,6 +232,8 @@ export { laneView, repoLanes, STEP_EVENTS } from "./laneViews.ts";
 export {
   answerOf,
   CredentialsFailed,
+  digestOf,
+  FALLBACK_MIN_SECS,
   FRESH_FOR_SECS,
   fromAnswer,
   type LoginGrant,

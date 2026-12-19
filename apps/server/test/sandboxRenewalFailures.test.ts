@@ -4,8 +4,14 @@
 // answer that does not read, a vault that does not read) fails that call alone: the writer backs
 // off (`RENEWAL_BACKOFF_SECS`), and the first call past it asks the provider again.
 import { describe, expect, it } from "@effect/vitest";
-import { ModelCredentials, REFRESH_REFUSALS, RENEWAL_BACKOFF_SECS } from "@mergeloop/handlers";
+import {
+  FALLBACK_MIN_SECS,
+  ModelCredentials,
+  REFRESH_REFUSALS,
+  RENEWAL_BACKOFF_SECS,
+} from "@mergeloop/handlers";
 import { CHATGPT_LOGIN, Scope, SecretRows, Vault } from "@mergeloop/vault";
+import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
@@ -27,7 +33,9 @@ const SCOPE = Scope.installation(7);
 type Answer =
   | { readonly status: number; readonly body: string }
   | { readonly _tag: "lost" }
-  | { readonly _tag: "hang" };
+  | { readonly _tag: "hang" }
+  /** Granted, after `secs` of the test's clock. */
+  | { readonly _tag: "slow"; readonly secs: number };
 
 const json = (status: number, body: unknown): Answer => ({ status, body: JSON.stringify(body) });
 
@@ -45,6 +53,17 @@ const providerOf = (answers: Array<Answer>) => {
       sent.push(request.url);
       const a = answers.shift() ?? GRANTED;
       if ("_tag" in a && a._tag === "hang") return yield* Effect.never;
+      if ("_tag" in a && a._tag === "slow") {
+        yield* Effect.sleep(`${a.secs} seconds`);
+        const granted = GRANTED as { status: number; body: string };
+        return HttpClientResponse.fromWeb(
+          request,
+          new Response(granted.body, {
+            status: granted.status,
+            headers: { "content-type": "application/json" },
+          }),
+        );
+      }
       if ("_tag" in a)
         return yield* new HttpClientError.HttpClientError({
           reason: new HttpClientError.TransportError({ request, description: "lost" }),
@@ -105,13 +124,25 @@ const started = (refresh: string) =>
  * The writer's backoff after a failure: within it, the login (expired here) fails at once, the
  * provider not asked; past it, the provider is asked again.
  */
-const pastTheBackoff = (sent: ReadonlyArray<string>) =>
+const pastTheBackoff = (
+  sent: ReadonlyArray<string>,
+  ask: Effect.Effect<Exit.Exit<unknown, unknown>>,
+) =>
   Effect.gen(function* () {
     const before = sent.length;
+    // A second before it ends: asked, it fails at once, and the provider is not asked.
     yield* TestClock.adjust(`${RENEWAL_BACKOFF_SECS - 1} seconds`);
+    const within = yield* ask;
+    expect(within._tag).toBe("Failure");
+    expect(JSON.stringify(within)).toContain(UNREACHED);
     expect(sent).toHaveLength(before);
     yield* TestClock.adjust("1 second");
   });
+
+/** What a job is told of a renewal that failed for now: the provider not reached. */
+const UNREACHED = "could not be reached";
+/** What it is told of the provider's refusal of the refresh token: to sign in again. */
+const SIGN_IN = "sign in again";
 
 describe("a renewal that fails for now", () => {
   const cases: ReadonlyArray<[string, Answer]> = [
@@ -130,8 +161,12 @@ describe("a renewal that fails for now", () => {
         const vault = yield* started("rt_now");
         const provider = providerOf([first]);
         const ask = yield* worldOf(vault, provider.client);
-        expect((yield* ask)._tag).toBe("Failure");
-        yield* pastTheBackoff(provider.sent);
+        const failed = yield* ask;
+        expect(failed._tag).toBe("Failure");
+        // One word for every failure for now: the provider not reached, never to sign in again.
+        expect(JSON.stringify(failed)).toContain(UNREACHED);
+        expect(JSON.stringify(failed)).not.toContain(SIGN_IN);
+        yield* pastTheBackoff(provider.sent, ask);
         expect((yield* ask)._tag).toBe("Success");
         expect(provider.sent).toHaveLength(2);
       }).pipe(Effect.provide(KEYS), Effect.scoped),
@@ -143,10 +178,21 @@ describe("a renewal that fails for now", () => {
       const provider = providerOf([{ _tag: "hang" }]);
       const ask = yield* worldOf(vault, provider.client);
       const hung = yield* Effect.forkChild(ask);
-      // Past the request's own timeout, a second at a time, so the request is asleep on it first.
-      for (let s = 0; s < 20; s++) yield* TestClock.adjust("1 second");
-      expect((yield* Fiber.join(hung))._tag).toBe("Failure");
-      yield* pastTheBackoff(provider.sent);
+      // Past the request's own timeout, a second at a time, so the request is asleep on it first,
+      // until the call has ended.
+      while (hung.pollUnsafe() === undefined) yield* TestClock.adjust("1 second");
+      const ended = yield* Clock.currentTimeMillis;
+      expect(ended).toBeGreaterThanOrEqual(25_000);
+      const failed = yield* Fiber.join(hung);
+      expect(failed._tag).toBe("Failure");
+      expect(JSON.stringify(failed)).toContain(UNREACHED);
+      // Its back-off runs from when it ended, not from 10 s when it began: a second before its
+      // end, still backing off; at its end, asked again.
+      yield* TestClock.adjust(`${RENEWAL_BACKOFF_SECS - 1} seconds`);
+      const within = yield* ask;
+      expect(JSON.stringify(within)).toContain(UNREACHED);
+      expect(provider.sent).toHaveLength(1);
+      yield* TestClock.adjust("1 second");
       expect((yield* ask)._tag).toBe("Success");
       expect(provider.sent).toHaveLength(2);
     }).pipe(Effect.provide(KEYS), Effect.scoped),
@@ -262,6 +308,8 @@ describe("the provider's refusal of a refresh token", () => {
           const ask = yield* worldOf(vault, provider.client);
           const first = yield* ask;
           expect(first._tag).toBe("Failure");
+          // The one failure a job is told to sign in again for.
+          expect(JSON.stringify(first)).toContain(SIGN_IN);
           const again = yield* ask;
           expect(again).toEqual(first);
           expect(provider.sent).toHaveLength(1);
@@ -271,4 +319,91 @@ describe("the provider's refusal of a refresh token", () => {
           expect(provider.sent).toHaveLength(2);
         }).pipe(Effect.provide(KEYS), Effect.scoped),
     );
+});
+
+describe("the vault's reads of a call during the back-off", () => {
+  it.effect("are the isolate's, the writer's, and the one under its lock: no more", () =>
+    Effect.gen(function* () {
+      const vault = yield* started("rt_reads");
+      let reads = 0;
+      const counting = Vault.of({
+        ...vault,
+        get: (scope, name) => {
+          reads++;
+          return vault.get(scope, name);
+        },
+      });
+      const provider = providerOf([json(503, {})]);
+      const ask = yield* worldOf(counting, provider.client);
+      expect((yield* ask)._tag).toBe("Failure");
+      reads = 0;
+      expect((yield* ask)._tag).toBe("Failure");
+      expect(provider.sent).toHaveLength(1);
+      expect(reads).toBe(3);
+    }).pipe(Effect.provide(KEYS), Effect.scoped),
+  );
+});
+
+describe("the writer's clock, across the provider's call", () => {
+  /** A login valid until `exp` (seconds), due for renewal, at the clock's 10 s. */
+  const startedUntil = (exp: number, refresh: string) =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(10_000);
+      const vault = yield* Vault;
+      yield* vault.setWithHint(
+        SCOPE,
+        CHATGPT_LOGIN,
+        JSON.stringify({
+          access_token: jwt({ exp, "https://api.openai.com/auth": { chatgpt_account_id: "acct" } }),
+          refresh_token: refresh,
+          account_id: "acct",
+          email: null,
+          expires_at: exp,
+        }),
+        "acct",
+      );
+      return vault;
+    });
+
+  it.effect("hands out a token on a failed renewal only with a minute left", () =>
+    Effect.gen(function* () {
+      // 50 s left: less than the floor, so the failure is told, not the token handed out.
+      const vault = yield* startedUntil(60, "rt_short");
+      const provider = providerOf([json(503, {})]);
+      const exit = yield* yield* worldOf(vault, provider.client);
+      expect(exit._tag).toBe("Failure");
+      expect(JSON.stringify(exit)).toContain(UNREACHED);
+      expect(FALLBACK_MIN_SECS).toBe(60);
+    }).pipe(Effect.provide(KEYS), Effect.scoped),
+  );
+
+  it.effect("judges the token by when the renewal ended, not when it began", () =>
+    Effect.gen(function* () {
+      // 70 s left at 10 s; the provider hangs to its 15 s timeout: at 25 s, 55 s are left, under
+      // the floor. Judged at 10 s, it would have been handed out.
+      const vault = yield* startedUntil(80, "rt_hung");
+      const provider = providerOf([{ _tag: "hang" }]);
+      const ask = yield* worldOf(vault, provider.client);
+      const hung = yield* Effect.forkChild(ask);
+      while (hung.pollUnsafe() === undefined) yield* TestClock.adjust("1 second");
+      const exit = yield* Fiber.join(hung);
+      expect(exit._tag).toBe("Failure");
+      expect(JSON.stringify(exit)).toContain(UNREACHED);
+    }).pipe(Effect.provide(KEYS), Effect.scoped),
+  );
+
+  it.effect("keeps as the renewal's time when the provider answered", () =>
+    Effect.gen(function* () {
+      const vault = yield* started("rt_slow");
+      const provider = providerOf([{ _tag: "slow", secs: 10 }]);
+      const ask = yield* worldOf(vault, provider.client);
+      const call = yield* Effect.forkChild(ask);
+      while (call.pollUnsafe() === undefined) yield* TestClock.adjust("1 second");
+      expect((yield* Fiber.join(call))._tag).toBe("Success");
+      const row = Option.getOrThrow(yield* vault.get(SCOPE, CHATGPT_LOGIN));
+      const stored = JSON.parse(Redacted.value(row.value)) as { renewed_at: number };
+      // Asked at 10 s, answered at 20 s.
+      expect(stored.renewed_at).toBeGreaterThanOrEqual(20);
+    }).pipe(Effect.provide(KEYS), Effect.scoped),
+  );
 });

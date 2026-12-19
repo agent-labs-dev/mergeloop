@@ -301,7 +301,10 @@ export interface Queued {
   readonly behind: boolean;
 }
 
-/** The rerun rows a tick worked, and the trunks whose lanes it synced, across its passes. */
+/**
+ * The rerun rows a tick worked, and the trunks whose lanes it synced and whose rerun rows its
+ * pass then visited to the last, across its passes.
+ */
 export interface RerunTick {
   readonly worked: Set<string>;
   readonly synced: Set<string>;
@@ -877,7 +880,6 @@ export const beside = (
 > =>
   Effect.gen(function* () {
     if (b.rest !== undefined) return yield* reruns(b, new Set());
-    if (b.synced) b.tick.synced.add(b.trunk);
     const sandbox = yield* Sandbox;
     const timeout = Math.max(
       Duration.toMillis((yield* QueueConfig).jobTimeout),
@@ -1039,6 +1041,10 @@ export const beside = (
         if (!stood) yield* takeReported(job);
       });
     ended = (yield* reruns(b, firstAsks)) || ended;
+    // Counted synced only once its rerun rows were all visited: a pass cut before that leaves
+    // them to its next pass, never to the step after the loop, which would take them for rows
+    // no lane holds.
+    if (b.synced) b.tick.synced.add(b.trunk);
     const waiting: Array<Started> = [];
     for (const row of yield* rowsOf(b)) {
       if (isRerun(row.spec)) continue;

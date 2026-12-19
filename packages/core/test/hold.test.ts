@@ -70,6 +70,10 @@ describe("hold", () => {
         { kind: "other_queue", trunk: "release", number: 1 },
         `{"kind":"other_queue","trunk":"release","number":1}`,
       ],
+      [
+        { kind: "other_queue", trunk: "release", number: 1, over: { kind: "draft" } },
+        `{"kind":"other_queue","trunk":"release","number":1,"over":{"kind":"draft"}}`,
+      ],
       [{ kind: "review_changes" }, `{"kind":"review_changes"}`],
       [{ kind: "unresolved_threads", count: 2 }, `{"kind":"unresolved_threads","count":2}`],
       [

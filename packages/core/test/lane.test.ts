@@ -413,6 +413,9 @@ describe("lane", () => {
     // serde_json also reads a unit variant as a one-key object with `null`.
     expect(stateFromJson(`{"Waiting":null}`)).toEqual({ kind: "waiting" });
     expect(stateFromJson(`{"Active":null}`)).toEqual({ kind: "active" });
+    // A hold of a kind this code does not know, as an older one reads a newer's: waiting, held
+    // again by the next sync, never a failure.
+    expect(stateFromJson(`{"Held":{"kind":"not_yet_a_hold","x":1}}`)).toEqual({ kind: "waiting" });
     // A `Held` whose value is no `Hold` is `SavedHold::Text`, whatever its JSON: waiting.
     for (const legacy of [`"the PR is a draft"`, `null`, `3`, `[]`, `{"kind":"nope"}`, `{}`]) {
       expect(stateFromJson(`{"Held":${legacy}}`)).toEqual({ kind: "waiting" });

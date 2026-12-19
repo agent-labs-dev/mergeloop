@@ -446,7 +446,8 @@ export const make = (deps: Deps) => {
    * Under job `id`'s lock, each of its runners read (`seen`): a request its row says was asked,
    * none of its runs held, never reached the runner, and its count goes; the row's mark goes only
    * once it has. One a runner could not answer for may have run, and keeps its count; so does one
-   * whose row `ran` says it did.
+   * whose row `ran` says it did. A count kept that may be wrong (a runner that could not answer, a
+   * take-back that failed) is told once (`unsettled`).
    */
   const unheldTakenBack = (
     id: string,
@@ -455,14 +456,24 @@ export const make = (deps: Deps) => {
   ) =>
     Effect.gen(function* () {
       const parts = partsOf(id);
-      if (parts === undefined || !seen.every((x) => x === "none")) return;
+      // A run held: that count is right.
+      if (parts === undefined || seen.some((x) => x === "held")) return;
       const record = yield* Effect.orElseSucceed(deps.job({ ...parts, variant: FIRST }), () =>
         Option.none(),
       );
       if (Option.isNone(record) || record.value.asked === undefined || ran(record.value)) return;
+      if (seen.some((x) => x === "unknown"))
+        return yield* unsettled(id, "a runner could not answer");
       if (yield* notHeld(id, record.value.asked, record.value.spec.private ?? false))
         yield* Effect.ignore(deps.asked(id, undefined));
+      else yield* unsettled(id, "its take-back failed");
     });
+
+  /** A recorded ask whose count could not be settled as its job ends: kept, and told once. */
+  const unsettled = (id: string, why: "a runner could not answer" | "its take-back failed") =>
+    Effect.logWarning("a job's count could not be settled as it ended").pipe(
+      Effect.annotateLogs({ job: id, why }),
+    );
 
   /**
    * Asks the runner to stop every request of queue job `id` it holds. Never fails: an id of no
@@ -481,7 +492,11 @@ export const make = (deps: Deps) => {
                 Effect.flatMap(runner.status(jobNamed(id, v)), (s) =>
                   s === undefined
                     ? Effect.succeed("none" as const)
-                    : Effect.as(runner.cancel(jobNamed(id, v), s.digest), "held" as const),
+                    : // Held, whether or not it took the cancel.
+                      Effect.as(
+                        Effect.ignore(runner.cancel(jobNamed(id, v), s.digest)),
+                        "held" as const,
+                      ),
                 ).pipe(Effect.orElseSucceed(() => "unknown" as const)),
               );
               // Asked once the queue's own ending has committed: the result its row has is that.

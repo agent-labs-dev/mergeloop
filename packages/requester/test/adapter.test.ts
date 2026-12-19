@@ -18,6 +18,7 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
+import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
 import {
   DELIVERY_MARGIN_MS,
@@ -1051,6 +1052,46 @@ describe("a job's fair-use count", () => {
     o.takeBackFails = true;
     expect(Exit.isSuccess(await exitOf(w.adapter.sandbox.ending(ID)))).toBe(true);
     expect([w.takenBack, w.jobs.get(ID)?.asked]).toEqual([[], RID]);
+  });
+
+  it("tells once, by its job alone, a recorded ask whose count it could not settle; nothing else", async () => {
+    /** What `e` logged: its warnings, as logfmt lines. */
+    const warned = async (e: Effect.Effect<void>) => {
+      const logs: Array<string> = [];
+      await run(
+        e.pipe(
+          Effect.provide(
+            Logger.layer([Logger.make((l) => void logs.push(Logger.formatLogFmt.log(l)))]),
+          ),
+        ),
+      );
+      return logs.filter((l) => l.includes("level=WARN"));
+    };
+    for (const how of ["unanswered", "take-back fails", "held", "nothing asked"] as const)
+      for (const op of ["ending", "cancel"] as const) {
+        const o = { takeBackFails: false };
+        const w = world(o);
+        w.record(rebaseJob());
+        if (how === "held") expect(Exit.isSuccess(await w.start(rebaseJob()))).toBe(true);
+        else if (how !== "nothing asked") {
+          w.runner.startsLost = 1;
+          expect(JSON.stringify(await w.start(rebaseJob()))).toContain("SandboxNotYet");
+        }
+        w.runner.down = how === "unanswered";
+        // Held, its cancel not reaching it: still held, its count right.
+        w.runner.cancelsLost = how === "held" ? 4 : 0;
+        o.takeBackFails = how === "take-back fails";
+        const logs = await warned(w.adapter.sandbox[op](ID));
+        const label = `${how} ${op}`;
+        if (how === "held" || how === "nothing asked") expect(logs, label).toEqual([]);
+        else {
+          expect(logs, label).toHaveLength(1);
+          expect(logs[0], label).toContain(`job=${ID}`);
+          expect(logs[0], label).toContain(
+            how === "unanswered" ? "a runner could not answer" : "its take-back failed",
+          );
+        }
+      }
   });
 
   it("is taken back as its job is cancelled after the queue's own ending wrote its result", async () => {

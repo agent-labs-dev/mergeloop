@@ -187,6 +187,8 @@ export interface PortDeps {
   readonly runners: RunnerNamespace;
   readonly github: GitHub["Service"];
   readonly gitData: GitData["Service"];
+  /** The repository's GraphQL node id: what the queue's job ids begin with, and a push names. */
+  readonly repoNodeId: Effect.Effect<string, unknown>;
   readonly queueStore: QueueStore["Service"];
   readonly projection: Projection["Service"];
   readonly hasKey: (provider: Provider.Provider) => Effect.Effect<boolean, unknown>;
@@ -209,8 +211,7 @@ export const portOf = (deps: PortDeps) => {
   const adapter = makeAdapter({
     place: deps.place,
     repo: deps.repo,
-    // Only a stack's run moves branches by the repo's node id, and none reaches the adapter here.
-    repoNodeId: Effect.die(new Error("a stack's run is not ported here")),
+    repoNodeId: deps.repoNodeId,
     runner: frontOver(deps.runners),
     lock: deps.lock,
     github: deps.github,

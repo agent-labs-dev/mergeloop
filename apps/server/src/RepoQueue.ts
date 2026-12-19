@@ -1,7 +1,7 @@
 import * as Cloudflare from "@alchemy.run/cloudflare";
 import * as SQL from "@alchemy.run/cloudflare/D1/SQL";
 import { type PrNumber, RepoName } from "@mergeloop/core";
-import { type GitData, type GitHub, RequestCount } from "@mergeloop/github";
+import { RequestCount } from "@mergeloop/github";
 import {
   appKeyOf,
   InstanceDefaults,
@@ -338,7 +338,7 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
             readonly repoId: number;
             readonly installationId: number;
           },
-          clients: { readonly github: GitHub["Service"]; readonly gitData: GitData["Service"] },
+          clients: Effect.Success<ReturnType<typeof appClients>>,
           runners: RunnerNamespace,
           vault: Context.Service.Shape<typeof Vault>,
           projection: Context.Service.Shape<typeof Projection>,
@@ -350,6 +350,8 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
             runners,
             github: clients.github,
             gitData: clients.gitData,
+            // Read once for the port, at its first need: a repository's node id never changes.
+            repoNodeId: Effect.runSync(Effect.cached(clients.nodeIdOf(held.repo))),
             queueStore: Context.get(context, Store.QueueStore),
             projection,
             hasKey: (provider) =>
@@ -371,10 +373,7 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
       let client:
         | {
             readonly key: string;
-            readonly clients: {
-              readonly github: GitHub["Service"];
-              readonly gitData: GitData["Service"];
-            };
+            readonly clients: Effect.Success<ReturnType<typeof appClients>>;
             readonly scope: Scope.Closeable;
           }
         | undefined;

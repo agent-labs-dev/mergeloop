@@ -42,6 +42,7 @@ import {
   appGitHub,
   type BillingSetup,
   billingSetup,
+  nodeIdOf,
   queueEnv,
   readApp,
   runCountsOf,
@@ -817,4 +818,25 @@ describe("an alarm's cap on requests to GitHub", () => {
       expect(new Set(seen)).toEqual(new Set([7]));
     }).pipe(Effect.scoped);
   });
+});
+
+describe("a repository's node id, as the App reads it", () => {
+  it.effect("is GitHub's REST record's node_id, from one request, and fails without one", () =>
+    Effect.gen(function* () {
+      const asked: Array<string> = [];
+      const apiOf = (json: unknown) =>
+        ({
+          rest: (method: string, path: string) =>
+            Effect.sync(() => {
+              asked.push(`${method} ${path}`);
+              return json;
+            }),
+        }) as never;
+      const repo = Option.getOrThrow(RepoName.parse("o/r"));
+      expect(yield* nodeIdOf(apiOf({ node_id: "R_kgDOfake" }), repo)).toBe("R_kgDOfake");
+      expect(asked).toEqual(["GET /repos/o/r"]);
+      for (const json of [{}, { node_id: "" }, { node_id: 7 }, null])
+        expect((yield* Effect.flip(nodeIdOf(apiOf(json), repo)))._tag).toBe("GitHubFailed");
+    }),
+  );
 });

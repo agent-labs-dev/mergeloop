@@ -32,7 +32,7 @@
 
 import { forQueue, ProviderVerdict, plansFromWorkspace, QueueBilling } from "@mergeloop/billing";
 import { type Provider, RepoConfig, type RepoName, ReviewSettings } from "@mergeloop/core";
-import { Api, App, Client, GitData, GitHub, Tokens, User } from "@mergeloop/github";
+import { Api, App, Client, GitData, GitHub, GitHubFailed, Tokens, User } from "@mergeloop/github";
 import { InstanceDefaults, STRIPE_ENV, stripeConfig } from "@mergeloop/handlers";
 import {
   Analytics,
@@ -120,13 +120,15 @@ export const readApp: Effect.Effect<AppNow, GitHubUnavailable, Vault> = Effect.g
 
 /**
  * The App's clients for `installationId`, for as long as the scope lasts: GitHub's reads and
- * writes, and its git data, over the one set of the installation's tokens.
+ * writes, its git data, and a repository's GraphQL node id, over the one set of the installation's
+ * tokens.
  */
 export const appClients = (app: AppNow, installationId: number) =>
   Effect.gen(function* () {
     const http = yield* HttpClient.HttpClient;
     const context = yield* Layer.build(
-      Layer.mergeAll(Client.layer, GitData.layer.pipe(Layer.provide(Api.layer))).pipe(
+      Layer.mergeAll(Client.layer, GitData.layer).pipe(
+        Layer.provideMerge(Api.layer),
         Layer.provide(Tokens.layerMemory(installationId)),
         Layer.provide(App.layer({ appId: app.creds.id, privateKey: app.creds.pem })),
         Layer.provide(Layer.succeed(HttpClient.HttpClient, http)),
@@ -141,7 +143,21 @@ export const appClients = (app: AppNow, installationId: number) =>
         ),
       ),
     );
-    return { github: Context.get(context, GitHub), gitData: Context.get(context, GitData) };
+    const api = Context.get(context, Api);
+    return {
+      github: Context.get(context, GitHub),
+      gitData: Context.get(context, GitData),
+      nodeIdOf: (repo: RepoName) => nodeIdOf(api, repo),
+    };
+  });
+
+/** Repository `repo`'s GraphQL node id, as GitHub's REST record of it says: one request. */
+export const nodeIdOf = (api: Api["Service"], repo: RepoName) =>
+  Effect.flatMap(api.rest("GET", `/repos/${repo.toString()}`), (json) => {
+    const id = (json as { node_id?: unknown } | null)?.node_id;
+    return typeof id === "string" && id !== ""
+      ? Effect.succeed(id)
+      : Effect.fail(new GitHubFailed({ reason: "the repository's node id" }));
   });
 
 /** The App's client for `installationId`, for as long as the scope lasts. */

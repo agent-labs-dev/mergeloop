@@ -63,6 +63,7 @@ const portWith = (o: { hasKey?: boolean; behind?: boolean; runners?: RunnerNames
     runners: o.runners ?? r.namespace,
     github: githubOf(o.behind ?? true),
     gitData: {} as GitData["Service"],
+    repoNodeId: Effect.succeed("R"),
     events: () => Effect.die("not asked here"),
     queueStore: { runs: Effect.succeed([]), jobsUnder: () => Effect.succeed([]) } as never,
     projection: {} as never,

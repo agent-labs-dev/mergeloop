@@ -487,6 +487,30 @@ describe("an end due, concluded", () => {
       }).pipe(Effect.provide(stores)),
   );
 
+  it.effect("warns of no unreadable delivery on a pass that loses it", () =>
+    Effect.gen(function* () {
+      const store = yield* Store.ReviewStore;
+      const logs: Array<string> = [];
+      const logged = Logger.layer([Logger.make((l) => void logs.push(Logger.formatLogFmt.log(l)))]);
+      const w = yield* world();
+      const r = yield* due('{"something":"else"}', 29 as PrNumber);
+      // The store takes nothing: another pass concluded the end first.
+      const losing = conclusion({
+        store,
+        pull: w.pull,
+        told: w.told,
+        asked: () => Effect.succeed(["mona"]),
+        concluded: () => Effect.succeed(false),
+      });
+      expect(yield* losing.concludeDue(T0 + 2).pipe(Effect.provide(logged))).toEqual([
+        { kind: "lost", review: r.id },
+      ]);
+      expect(w.reads).toEqual(["pull 29", "told 29"]);
+      expect(yield* seen(r.id)).toEqual(untouched());
+      expect(logs.filter((l) => l.includes("level=WARN"))).toEqual([]);
+    }).pipe(Effect.provide(stores)),
+  );
+
   it.effect("warns of an unreadable delivery only once its failed end is taken", () =>
     Effect.gen(function* () {
       const logs: Array<string> = [];
@@ -571,6 +595,8 @@ describe("an end due, concluded", () => {
       const warned = logs.filter((l) => l.includes("level=WARN"));
       expect(warned).toHaveLength(1);
       expect(warned[0]).toContain(`review=${a.id}`);
+      expect(warned[0]).toContain("attempt=1");
+      expect(warned[0]).toContain('why="the store is full"');
       // The first end's read fails; the second is concluded all the same.
       const r = yield* world();
       const x = yield* due(reviewed(), 25 as PrNumber, { at: T0 + 4 });
@@ -872,6 +898,29 @@ describe("the worker's own end, concluded under its claim", () => {
     }).pipe(Effect.provide(stores)),
   );
 
+  it.effect(
+    "is lost where its claim is over though every read succeeds: the store takes nothing",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* Store.ReviewStore;
+        const w = yield* world();
+        const r = yield* claimed();
+        // Its lease ran out: the review taken again, running under claim 2, its reads all well.
+        Option.getOrThrow(yield* store.claimReview(LEASE, T0 + LEASE));
+        expect(yield* w.c.concludeOwn(r, refusedEnd, T0 + LEASE + 1)).toEqual({
+          kind: "lost",
+          review: r.id,
+        });
+        expect(w.reads).toEqual(["pull 7", "told 7", "asked 7 "]);
+        expect(yield* seen(r.id)).toMatchObject({
+          status: "running",
+          error: null,
+          post: 0,
+          activity: [],
+        });
+      }).pipe(Effect.provide(stores)),
+  );
+
   it.effect("drops it as stale where its PR moved, or is gone, nothing said", () =>
     Effect.gen(function* () {
       const moved = yield* world({ head: "x".repeat(40) });
@@ -1016,6 +1065,30 @@ describe("a pass of the worker", () => {
         });
       }).pipe(Effect.provide(stores)),
     );
+
+  it.effect("says no limit where the worker's own end only waits on a read that failed", () =>
+    Effect.gen(function* () {
+      const store = yield* Store.ReviewStore;
+      const take = yield* world({ fork: true });
+      const w = yield* world();
+      w.fails.set("pull", new Error("pull unavailable"));
+      const r = yield* store.startReview(76 as PrNumber, HEAD, Option.none(), Option.none(), T0);
+      const started: Array<string> = [];
+      const out = yield* pass(workerOf(store, take, { kind: "started" }, started), w.c)(T0 + 2);
+      expect(out).toMatchObject({
+        due: [],
+        limited: undefined,
+        own: { kind: "waiting", review: r.id, why: "pull unavailable" },
+      });
+      expect([take.reads, w.reads, started]).toEqual([["pull 76", "told 76"], ["pull"], []]);
+      expect(yield* seen(r.id)).toMatchObject({
+        status: "pending",
+        attempts: 0,
+        post: 0,
+        activity: [],
+      });
+    }).pipe(Effect.provide(stores)),
+  );
 
   it.effect("prepares and starts the review it takes, and concludes a refusal for good", () =>
     Effect.gen(function* () {

@@ -284,16 +284,20 @@ export const SAID_NOTHING = "it failed, saying nothing of why";
 
 /**
  * A failure as a review keeps it: a call of GitHub's by its tag, as the queue's loop says one;
- * any other by its message, or as it reads where it has none; `SAID_NOTHING` where that is
- * empty; cut to `SAID_MAX`, on a whole code point.
+ * any other by its message, or as it reads where it has none; made well formed, a lone
+ * surrogate replaced; `SAID_NOTHING` where that is empty or only whitespace; cut to `SAID_MAX`,
+ * on a whole code point.
  */
 export const said = (e: unknown): string => {
-  const text = isGitHubError(e)
-    ? describeGitHub(e)
-    : e instanceof Error && e.message !== ""
-      ? e.message
-      : String(e);
-  if (text === "") return SAID_NOTHING;
+  // Well formed first: a lone surrogate, anywhere, is no text a strict JSON reader takes.
+  const text = (
+    isGitHubError(e)
+      ? describeGitHub(e)
+      : e instanceof Error && e.message !== ""
+        ? e.message
+        : String(e)
+  ).toWellFormed();
+  if (text.trim() === "") return SAID_NOTHING;
   if (text.length <= SAID_MAX) return text;
   // Never half of a surrogate pair: a lone one is no text a strict JSON reader takes.
   const last = text.charCodeAt(SAID_MAX - 1);
@@ -517,15 +521,15 @@ export const worker = (deps: WorkerDeps) => {
           return {
             kind: "unreviewed",
             review: r,
-            unreviewed: { why: a.why, refused: false },
+            unreviewed: { why: said(a.why), refused: false },
           } satisfies Started;
         // Waiting for the sandbox, as the Rust waits for a slot: no attempt spent, no bound.
         case "at capacity":
           return yield* waiting(r, now);
         case "not yet":
-          return yield* notYet(r, a.why, now);
+          return yield* notYet(r, said(a.why), now);
         case "for now":
-          return yield* runError(r, a.why, now);
+          return yield* runError(r, said(a.why), now);
       }
     });
 

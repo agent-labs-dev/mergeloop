@@ -256,9 +256,10 @@ export const conclusion = (deps: ConclusionDeps) => {
 /**
  * One pass of the worker: every end due concluded first, so that a later review of the same PR
  * reads what they came to; then the next review taken, prepared and started, and concluded under
- * its claim where any of those ends it unreviewed. A rate limit, or the calls' budget spent, on
- * an end due stops the pass before it takes a review, so no attempt is spent against it: `limited`
- * says when the limit lifts, where GitHub said.
+ * its claim where any of those ends it unreviewed. A rate limit, or the calls' budget spent,
+ * answers `limited`, saying when the limit lifts where GitHub said, from either part of the pass:
+ * on an end due it stops the pass before it takes a review, so no attempt is spent against it;
+ * on the worker's own end its claim is given back. A read that fails otherwise answers none.
  */
 export const pass =
   (w: ReturnType<typeof worker>, c: ReturnType<typeof conclusion>) => (now: number) =>

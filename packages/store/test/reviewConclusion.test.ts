@@ -209,6 +209,21 @@ describe("a review's end due, concluded", () => {
     }).pipe(Effect.provide(Stores)),
   );
 
+  it.effect(
+    "takes nothing of a review neither pending nor running, though a row says its end is due",
+    () =>
+      Effect.gen(function* () {
+        // No door leaves an end due on a review that ended: a row set by hand stands in for one.
+        const store = yield* ReviewStore;
+        const r = yield* due("a".repeat(40));
+        yield* exec("UPDATE reviews SET status = 'approved' WHERE id = ?", r.id);
+        expect(yield* store.concludeReview(r.id, DUE, ended(done("changes")), T0 + 2)).toBe(false);
+        expect(yield* store.concludeReview(r.id, DUE, STALE, T0 + 2)).toBe(false);
+        expect(yield* row(r.id)).toMatchObject({ status: "approved", post_due: 0 });
+        expect(yield* dueRows(r.id)).toEqual([{ attempt: 1, conclusion_due: 1 }]);
+      }).pipe(Effect.provide(Stores)),
+  );
+
   it.effect("drops it as stale, its end due cleared, nothing said and no post owed", () =>
     Effect.gen(function* () {
       const store = yield* ReviewStore;

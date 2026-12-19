@@ -945,6 +945,11 @@ export class Run {
     );
   }
 
+  /** Each exit's PR and its id, oldest first. */
+  exitIds() {
+    return Effect.map(this.exitRecords(), (es) => es.map((e) => [e.pr, e.id] as const));
+  }
+
   /** Each exit's PR, and the head its ejection judged. */
   exitHeads() {
     return Effect.map(this.exitRecords(), (es) =>

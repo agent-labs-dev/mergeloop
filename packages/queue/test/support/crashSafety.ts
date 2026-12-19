@@ -689,6 +689,40 @@ export const scenarios: ReadonlyArray<Scenario> = [
         expect((yield* run.exits()).map(([n, o]) => [n, o])).toEqual([[1, "ejected"]]);
       }),
   },
+  {
+    // A held PR billing cannot check, GitHub refusing the ejection's first trigger removal: the
+    // next tick finishes the ending, and it is recorded once.
+    name: "aWaitingPrBillingCannotCheckIsEjectedWhenGithubTakesItsLabels",
+    make: () => {
+      const run = Run.onTheLane(
+        new Fake((s) => {
+          s.addPr(1);
+          s.pr(1).reviewDecision = Option.some("REVIEW_REQUIRED");
+        }),
+      );
+      let refusing = false;
+      run.billing = {
+        gate: () =>
+          refusing
+            ? Effect.fail(new NotPorted({ feature: "billing", where: "this deployment" }))
+            : Effect.succeedNone,
+        queued: () => Effect.void,
+        jobStarted: () => Effect.void,
+        jobEnded: () => Effect.void,
+        jobRefused: () => Effect.void,
+      };
+      run.at(MIN, (s) => {
+        refusing = true;
+        s.failingLabelRemovals = 1;
+      });
+      return run;
+    },
+    check: (run) =>
+      Effect.gen(function* () {
+        expect(run.labels(1)).toEqual([FAILED]);
+        expect((yield* run.exits()).map(([n, o]) => [n, o])).toEqual([[1, "ejected"]]);
+      }),
+  },
   ...(["aWaitingPrAGateRefusesIsEjected", "aWaitingStackAGateRefusesIsEjectedWhole"] as const).map(
     (name): Scenario => ({
       // A gate this deployment cannot check begins to refuse a waiting unit while another PR's

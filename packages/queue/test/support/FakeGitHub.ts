@@ -317,6 +317,17 @@ export class State {
     this.stacks.set(number, [...layers]);
   }
 
+  /**
+   * Whether GitHub refuses the next label write `name` on PR `number`, as this fake stands before
+   * the call: a refused write changes nothing on GitHub.
+   */
+  refusesLabelWrite(name: "addLabel" | "removeLabel", number: PrNumber): boolean {
+    if ([this.failingAlways, this.failNext, this.notFoundNext].some((ns) => ns.includes(name)))
+      return true;
+    if (this.refusingLabelsOn.includes(number)) return true;
+    return name === "removeLabel" && this.failingLabelRemovals > 0;
+  }
+
   /** The test's clock, which the harness hands over: label changes are timed by it. */
   clock: { currentTimeMillisUnsafe(): number } | undefined;
 

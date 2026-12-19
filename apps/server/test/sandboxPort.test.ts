@@ -34,6 +34,7 @@ import {
   frontOver,
   historyOf,
   jobNamed,
+  NO_STARTS,
   noticeOver,
   portOf,
   type RunnerNamespace,
@@ -222,6 +223,17 @@ describe("the queue's front over the runners' namespace", () => {
       });
       expect(yield* Effect.flip(missing.status(job))).toBeInstanceOf(RunnerUnavailable);
       expect(yield* Effect.flip(missing.start(request))).toBeInstanceOf(RunnerUnavailable);
+      // Where no job starts, a start is not sent: the runner is not asked.
+      const sent: Array<string> = [];
+      const counting = {
+        getByName: () => ({
+          ...stubOf(new Error("unused")).getByName(""),
+          start: () => Effect.sync(() => void sent.push("start")),
+        }),
+      } as unknown as RunnerNamespace;
+      const refused = yield* Effect.flip(frontOver(counting, false).start(request));
+      expect(refused).toEqual(new RunnerUnavailable({ reason: NO_STARTS }));
+      expect(sent).toEqual([]);
     }),
   );
 });

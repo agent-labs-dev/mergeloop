@@ -12,6 +12,7 @@ import { describe, expect, it } from "@effect/vitest";
 import { RuntimeContext } from "alchemy/RuntimeContext";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import { TestClock } from "effect/testing";
 import * as CH from "../src/containerHandles.ts";
 import * as CP from "../src/containerPorts.ts";
@@ -27,12 +28,18 @@ const queued = Effect.promise(() => new Promise((r) => setTimeout(r, 0)));
 
 type Runner = Effect.Success<ReturnType<typeof JR.make>>;
 
+/** What a test does inside the platform's calls, each counted from 1. */
+interface Hooks {
+  readonly timer?: (call: number) => Promise<void>;
+  readonly inspect?: (call: number, info: unknown) => Promise<unknown>;
+}
+
 /**
  * The platform's container binding, every start of which comes up; each start's time, by the clock
  * the test moves; each monitor's refusal reported when the test says (`refuse`), or, with
- * `inTimer`, as its start sets its timer.
+ * `inTimer`, as its start sets its timer; and the test's own `hooks` in its calls.
  */
-const platform = () => {
+const platform = (hooks: Hooks = {}) => {
   const s = {
     running: false,
     info: null as unknown,
@@ -40,7 +47,18 @@ const platform = () => {
     now: 0,
     monitors: [] as Array<(e: unknown) => void>,
     inTimer: false,
+    timers: 0,
+    inspects: 0,
+    /** The refusals the runner was told of. */
+    heard: 0,
+    /** Called once the runner was told of a refusal. */
+    told: undefined as (() => void) | undefined,
   };
+  /** Resolves once the runner was told of the next refusal. */
+  const nextTold = () =>
+    new Promise<void>((r) => {
+      s.told = r;
+    });
   /** Each monitor watching refuses: the container gone, the refusal reported. */
   const refuse = () => {
     s.running = false;
@@ -60,7 +78,8 @@ const platform = () => {
       s.info = { image: options.image ?? "img", labels: options.labels ?? {} };
     },
     async inspect() {
-      return s.info;
+      s.inspects++;
+      return hooks.inspect === undefined ? s.info : hooks.inspect(s.inspects, s.info);
     },
     async destroy() {
       s.running = false;
@@ -68,21 +87,35 @@ const platform = () => {
     },
     signal() {},
     async setInactivityTimeout() {
-      // The refusal heard while the start that brought it up is still setting its timer.
+      s.timers++;
+      // The refusal heard while the start that brought it up is still setting its timer: the
+      // timer is set once the runner was told of it.
       if (s.inTimer) {
+        const told = nextTold();
         refuse();
-        await new Promise((r) => setTimeout(r, 0));
+        await told;
       }
+      await hooks.timer?.(s.timers);
     },
     async interceptOutboundHttp() {},
     async interceptOutboundHttps() {},
     monitor: () => new Promise<void>((_resolve, reject) => s.monitors.push(reject)),
   };
-  return { s, binding, refuse };
+  /** The platform refuses what runs, and the runner is told of it. */
+  const refuseHeard = () => {
+    const told = nextTold();
+    refuse();
+    return told;
+  };
+  return { s, binding, refuse, refuseHeard };
 };
 
 /** The runner over the platform's own client, the handles and the container port. */
-const wired = (p: ReturnType<typeof platform>) =>
+const wired = (
+  p: ReturnType<typeof platform>,
+  /** Called as the port reads its row, before it is read. */
+  rowRead?: () => Effect.Effect<void>,
+) =>
   Effect.gen(function* () {
     const h = harness();
     let row: CP.Row = {};
@@ -102,7 +135,7 @@ const wired = (p: ReturnType<typeof platform>) =>
       handles,
       job: Effect.sync(() => h.s.job),
       row: {
-        get: Effect.sync(() => row),
+        get: Effect.suspend(() => rowRead?.() ?? Effect.void).pipe(Effect.map(() => row)),
         update: (f) =>
           Effect.sync(() => {
             const [next, answer] = f(row);
@@ -111,7 +144,15 @@ const wired = (p: ReturnType<typeof platform>) =>
           }),
       },
       refused: (run) =>
-        Effect.suspend(() => runner?.startRefused(run.attempt, run.run) ?? Effect.void),
+        Effect.suspend(() => runner?.startRefused(run.attempt, run.run) ?? Effect.void).pipe(
+          Effect.ensuring(
+            Effect.sync(() => {
+              p.s.heard++;
+              p.s.told?.();
+              p.s.told = undefined;
+            }),
+          ),
+        ),
     });
     runner = yield* JR.make(h.storage, h.alarm, { ...h.ports, containers: port });
     return { h, runner };
@@ -437,6 +478,204 @@ describe("pacing, whichever way each send fails", () => {
       yield* again.alarm;
       yield* again.settled;
       expect(w.s.sends).toHaveLength(2);
+    }),
+  );
+});
+
+/** The send the record counts as its latest. */
+const sentOf = (h: ReturnType<typeof harness>) =>
+  (h.s.job?.phase as { sent?: number } | undefined)?.sent;
+
+/** The next alarm, run with the clock moved to it. */
+const nextAlarm = (h: ReturnType<typeof harness>, runner: Runner, s: { now: number }) =>
+  Effect.gen(function* () {
+    const now = yield* Clock.currentTimeMillis;
+    const at = h.s.alarm;
+    if (at !== null && at > now) yield* TestClock.adjust(at - now);
+    s.now = yield* Clock.currentTimeMillis;
+    yield* runner.alarm;
+    yield* runner.settled;
+  });
+
+/** Send 1's timer is not set: it answers unknown with its container up. */
+const timerFailsOnce = async (call: number) => {
+  if (call === 1) throw new Error("the timer was not set");
+};
+
+/**
+ * After the refusal heard at `refusedAt`: one start owed, paced from it as the record's second
+ * send's retry, and the platform asked to start a container at that time.
+ */
+const pacedFrom = (
+  w: { h: ReturnType<typeof harness>; runner: Runner },
+  p: ReturnType<typeof platform>,
+  refusedAt: number,
+) =>
+  Effect.gen(function* () {
+    expect(p.s.heard).toBe(1);
+    expect(startsOwed(w.h).map((o) => o.at)).toEqual([refusedAt + retryAfter(1)]);
+    yield* alarms(w.h, w.runner, p.s, Effect.void);
+    expect(p.s.at).toEqual([0, refusedAt + retryAfter(1)]);
+  });
+
+describe("a container started by a send that answered unknown, taken up by the next send's refresh, refused late", () => {
+  it.effect("after that send returned: a paced start follows the refusal", () =>
+    Effect.gen(function* () {
+      const p = platform({ timer: timerFailsOnce });
+      const w = yield* wired(p);
+      yield* w.runner.start(requestOf("review"));
+      yield* w.runner.settled;
+      yield* nextAlarm(w.h, w.runner, p.s);
+      // The second send found the container up: no start, its timer set again.
+      expect([p.s.at, sentOf(w.h), p.s.timers]).toEqual([[0], 2, 2]);
+      expect(startsOwed(w.h)).toEqual([]);
+      yield* TestClock.adjust(1_000);
+      const refusedAt = yield* Clock.currentTimeMillis;
+      yield* Effect.promise(p.refuseHeard);
+      yield* w.runner.settled;
+      yield* pacedFrom(w, p, refusedAt);
+    }),
+  );
+
+  it.effect("during its refresh: a paced start follows the refusal", () =>
+    Effect.gen(function* () {
+      let refused = false;
+      const p = platform({
+        timer: async (call) => {
+          if (call === 1) throw new Error("the timer was not set");
+          if (call === 2) {
+            await p.refuseHeard();
+            refused = true;
+          }
+        },
+      });
+      const w = yield* wired(p);
+      yield* w.runner.start(requestOf("review"));
+      yield* w.runner.settled;
+      const sendAt = w.h.s.alarm as number;
+      yield* nextAlarm(w.h, w.runner, p.s);
+      expect([refused, p.s.at, sentOf(w.h)]).toEqual([true, [0], 2]);
+      yield* pacedFrom(w, p, sendAt);
+    }),
+  );
+
+  it.effect(
+    "between the port's read of the container and its read of the row: a paced start follows",
+    () =>
+      Effect.gen(function* () {
+        const p = platform({ timer: timerFailsOnce });
+        let armed = true;
+        let h: ReturnType<typeof harness> | undefined;
+        const w = yield* wired(p, () =>
+          armed && h !== undefined && sentOf(h) === 2 && p.s.inspects > 1
+            ? Effect.promise(() => {
+                armed = false;
+                return p.refuseHeard();
+              })
+            : Effect.void,
+        );
+        h = w.h;
+        yield* w.runner.start(requestOf("review"));
+        yield* w.runner.settled;
+        const sendAt = w.h.s.alarm as number;
+        yield* nextAlarm(w.h, w.runner, p.s);
+        expect([armed, p.s.at, sentOf(w.h)]).toEqual([false, [0], 2]);
+        yield* pacedFrom(w, p, sendAt);
+      }),
+  );
+
+  it.effect("after send 1's read-back failed: a paced start follows the refusal", () =>
+    Effect.gen(function* () {
+      let failed = false;
+      const p = platform({
+        inspect: async (_call, info) => {
+          if (!failed && info !== null) {
+            failed = true;
+            throw new Error("the container could not be read");
+          }
+          return info;
+        },
+      });
+      const w = yield* wired(p);
+      yield* w.runner.start(requestOf("review"));
+      yield* w.runner.settled;
+      yield* nextAlarm(w.h, w.runner, p.s);
+      expect([failed, p.s.at, sentOf(w.h)]).toEqual([true, [0], 2]);
+      yield* TestClock.adjust(1_000);
+      const refusedAt = yield* Clock.currentTimeMillis;
+      yield* Effect.promise(p.refuseHeard);
+      yield* w.runner.settled;
+      yield* pacedFrom(w, p, refusedAt);
+    }),
+  );
+
+  it.effect("after send 1 ran past the port's bound: a paced start follows the refusal", () =>
+    Effect.gen(function* () {
+      let release: () => void = () => {};
+      const inTimer = Promise.withResolvers<void>();
+      const p = platform({
+        timer: (call) =>
+          call === 1
+            ? new Promise<void>((r) => {
+                release = r;
+                inTimer.resolve();
+              })
+            : Promise.resolve(),
+      });
+      const w = yield* wired(p);
+      const started = yield* Effect.forkChild(w.runner.start(requestOf("review")));
+      yield* Effect.promise(() => inTimer.promise);
+      // Past the port's bound, send 1 answers unknown, its container up and its timer unset.
+      yield* TestClock.adjust(JR.PORT_MS);
+      yield* Fiber.join(started);
+      yield* w.runner.settled;
+      release();
+      while (sentOf(w.h) !== 2) yield* nextAlarm(w.h, w.runner, p.s);
+      expect(p.s.at).toEqual([0]);
+      yield* TestClock.adjust(1_000);
+      const refusedAt = yield* Clock.currentTimeMillis;
+      yield* Effect.promise(p.refuseHeard);
+      yield* w.runner.settled;
+      yield* pacedFrom(w, p, refusedAt);
+    }),
+  );
+});
+
+describe("an earlier try's refusal heard during a later try's send", () => {
+  // Accepted: it owes one extra paced start, which finds the later try's container up and starts
+  // nothing. Telling refusals apart by their send lost the refusals of a container a later send's
+  // refresh took up, which strands the run until its boot deadline.
+  it.effect("owes one extra paced start, which finds the container up and starts nothing", () =>
+    Effect.gen(function* () {
+      let h: ReturnType<typeof harness> | undefined;
+      let armed = true;
+      const p = platform({
+        timer: timerFailsOnce,
+        // As send 2 reads the container, the platform refuses try 1's: send 2 starts try 2.
+        inspect: async (_call, info) => {
+          if (armed && info !== null && h !== undefined && sentOf(h) === 2) {
+            armed = false;
+            await p.refuseHeard();
+            return null;
+          }
+          return info;
+        },
+      });
+      const w = yield* wired(p);
+      h = w.h;
+      yield* w.runner.start(requestOf("review"));
+      yield* w.runner.settled;
+      const sendAt = w.h.s.alarm as number;
+      yield* nextAlarm(w.h, w.runner, p.s);
+      expect([armed, p.s.at]).toEqual([false, [0, sendAt]]);
+      // The refusal heard during send 2 is taken for it: one start owed, paced from it.
+      expect(startsOwed(w.h).map((o) => o.at)).toEqual([sendAt + retryAfter(1)]);
+      yield* nextAlarm(w.h, w.runner, p.s);
+      // That start was sent, and found try 2's container up: the platform started nothing more.
+      expect([sentOf(w.h), p.s.now]).toEqual([3, sendAt + retryAfter(1)]);
+      expect(startsOwed(w.h)).toEqual([]);
+      yield* alarms(w.h, w.runner, p.s, Effect.void);
+      expect(p.s.at).toEqual([0, sendAt]);
     }),
   );
 });

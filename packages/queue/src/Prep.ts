@@ -12,7 +12,15 @@
 // step that decides it: the object may sleep between any two ticks, and a mark lost would cost a
 // job again, or send a PR back and forth between the lane and getting ready.
 import { type Hold, Job, Lane, type PrNumber, RepoConfig, type RepoName } from "@mergeloop/core";
-import { Checks, GitHub, type GitHubError, PullRequest } from "@mergeloop/github";
+import {
+  Checks,
+  GitHub,
+  type GitHubError,
+  type GitHubFailed,
+  type GitHubNotFound,
+  type GitHubRateLimited,
+  PullRequest,
+} from "@mergeloop/github";
 import {
   PREP_JOBS,
   type PrepMark,
@@ -25,9 +33,10 @@ import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Result from "effect/Result";
+import * as Flakes from "./Flakes.ts";
 import { META, metaNumber } from "./Meta.ts";
 import { type JobContext, type JobResult, Sandbox, type SandboxJob, type Task } from "./Sandbox.ts";
-import { type Analytics, NotPorted, Prep, QueueConfig } from "./Seams.ts";
+import { type Analytics, type NotPorted, Prep, QueueConfig } from "./Seams.ts";
 import { Pending } from "./Step.ts";
 
 /** The unit getting ready: the Rust's `Unit`, as much of it as this reads. */
@@ -41,6 +50,15 @@ export interface PrepUnit {
 /** What a job off the lane does: the Rust's `Work`. `layer`: the lowest layer that failed. */
 export type Work =
   | { readonly kind: "rebase" }
+  /** GitHub Actions runs the failed jobs of the workflow runs `runs` again, once. */
+  | {
+      readonly kind: "rerun";
+      readonly layer: number;
+      readonly failed: ReadonlyArray<string>;
+      readonly runs: ReadonlyArray<number>;
+      /** Its PR's notes show a run of it asked on that head already: GitHub's doubt is running. */
+      readonly again?: boolean;
+    }
   | { readonly kind: "fix"; readonly layer: number; readonly failed: ReadonlyArray<string> };
 
 /**
@@ -58,7 +76,10 @@ export interface Asked {
 
 /** What getting ready holds and knows, read once for a lane's sync. */
 export interface PrepRead {
-  /** The job each PR is held for, asked or running, whatever its trunk. */
+  /**
+   * The job each PR is held for, asked or running, whatever its trunk: under the unit's number and
+   * each of the layers it was asked on, so a layer moved to another unit is still held by it.
+   */
   readonly held: ReadonlyMap<PrNumber, Asked>;
   readonly marks: ReadonlyMap<PrNumber, ReadonlyMap<PrepMarkKind, PrepMark>>;
 }
@@ -100,8 +121,13 @@ export const read = (p: Pending): Effect.Effect<PrepRead, StoreError, QueueStore
     const held = new Map<PrNumber, Asked>();
     for (const row of yield* (yield* QueueStore).jobsUnder(PREP_KEY)) {
       const asked = askedOf(row.spec);
-      const n = row.pr as PrNumber;
-      if (asked !== undefined && !held.has(n)) held.set(n, asked);
+      if (asked === undefined) continue;
+      // A rerun holds its failing layer's PR alone: GitHub runs that commit's jobs, whatever the
+      // stack. A job holds every layer it may push to.
+      const by = isRerun(row.spec)
+        ? [(asked.layers[row.spec.rerun.layer] ?? row.pr) as PrNumber]
+        : [row.pr as PrNumber, ...(asked.layers ?? [])];
+      for (const n of by) if (!held.has(n)) held.set(n, asked);
     }
     return { held, marks: yield* p.prepMarks() };
   });
@@ -172,7 +198,11 @@ const want = (ask: PrepAsk, hold: Hold.Hold, work: Work): Hold.Hold => {
  */
 export const hold = (
   ask: PrepAsk,
-): Effect.Effect<Option.Option<Hold.Hold>, GitHubError | NotPorted, GitHub> =>
+): Effect.Effect<
+  Option.Option<Hold.Hold>,
+  GitHubError | NotPorted | StoreError,
+  GitHub | QueueStore
+> =>
   Effect.gen(function* () {
     const { unit, repo, trunk, settings } = ask;
     const top = unit.layers[unit.layers.length - 1];
@@ -180,7 +210,9 @@ export const hold = (
     if (!unit.stacked && top.isCrossRepository) return Option.none();
     const head = top.headRefOid;
     const n = unit.number;
-    const held = ask.read.held.get(n);
+    const held = [n, ...unit.layers.map((l) => l.number)]
+      .map((m) => ask.read.held.get(m))
+      .find((a) => a !== undefined);
     if (held !== undefined) return Option.some(held.hold);
     const unavailable = agentUnavailable(ask, n, head);
     if (Option.isSome(unavailable))
@@ -196,10 +228,34 @@ export const hold = (
       const sha = pr.headRefOid;
       const checks = yield* gh.checks(repo, sha);
       const [state, names] = Checks.verdict(checks, required);
+      if (state === "Passed") {
+        // The Rust's `report_rerun_passed`: jobs that ran again on it passed, so were likely flaky.
+        const passed = yield* Flakes.reportPassed(
+          ask.p,
+          unit.layers.map((l) => l.number),
+          sha,
+        );
+        if (Option.isSome(passed))
+          recordAll(ask.p, passed.value.prs, "rerun-passed", passed.value.each);
+      }
       if (state === "Failed") {
-        // The Rust runs the failed jobs again first; running them again is not ported.
-        if (names.some((name) => checks.reruns.has(name)))
-          return yield* new NotPorted({ feature: "reruns", where: "getting a PR ready" });
+        // Its failed jobs run again first, once, unless GitHub ran none again for this layer's PR
+        // on this head.
+        const runs = [
+          ...new Set(
+            names.flatMap((name) => Option.toArray(Option.fromNullishOr(checks.reruns.get(name)))),
+          ),
+        ].sort((a, b) => a - b);
+        if (runs.length > 0 && !(yield* Flakes.rerunRefused(ask.p, pr.number, sha))) {
+          const again = yield* Flakes.ranAgainOn(ask.p, pr.number, sha);
+          return Option.some(
+            want(
+              ask,
+              { kind: "prep_checks", waiting: names },
+              { kind: "rerun", layer, failed: names, runs, ...(again ? { again } : {}) },
+            ),
+          );
+        }
         // The agent gave up on these very heads: the lane's re-check is owed, not a fix.
         const heads = unit.layers.map((l) => l.headRefOid);
         if (
@@ -231,21 +287,54 @@ export const hold = (
       : Option.some({ kind: "prep_checks", waiting: named });
   });
 
+/**
+ * Where the tick's read queues a PR: its unit, the unit's trunk, and whether the read is behind
+ * for it.
+ */
+export interface Queued {
+  readonly unit: PrepUnit;
+  readonly trunk: string;
+  /**
+   * Its stack's listing does not list it yet, so its unit is the PR alone (`RepoRead.behind`): in
+   * no lane, whatever entry of its number the lane holds.
+   */
+  readonly behind: boolean;
+}
+
 /** What a step of the jobs beside the lane reads of the tick: the Rust's `Wanted`, for a trunk. */
 export interface Beside {
   readonly repo: RepoName;
   readonly trunk: string;
+  /** Whether this tick synced the trunk's lane: a rerun row is worked only after its sync. */
+  readonly synced: boolean;
   /**
    * The units queued into the trunk, as the tick read them, that are in its lane once its sync
    * committed: one the sync ejected or let go is gone, its job with it.
    */
   readonly units: ReadonlyArray<PrepUnit>;
+  /** The entries of the lane as committed, by number: the units in it, the ones left for later too. */
+  readonly entries: ReadonlySet<PrNumber>;
+  /** Those it holds for getting ready: the units a rerun may ask for. */
+  readonly gettingReady: ReadonlySet<PrNumber>;
   readonly settings: RepoConfig.RepoSettings;
   /**
    * Whether billing's gate holds the workspace, or billing cannot check it, as the lane holds its
    * PRs: nothing new starts, and what ended is still taken.
    */
   readonly gated: boolean;
+  /**
+   * The units the tick's read left for a later tick (a label write GitHub refused, a merge still
+   * settling): still in the lane, not in `units`. Their jobs' rows wait as they are, neither
+   * worked nor taken for left.
+   */
+  readonly deferred: ReadonlySet<PrNumber>;
+  /**
+   * Each PR of a unit the tick read queued into a trunk with a queue, a unit it left for later
+   * among them, and a PR whose stack's listing does not list it yet, as a unit of its own, with its
+   * unit and that trunk: where a rerun's PR is now. A PR retargeted onto a branch with no queue,
+   * unlabelled, closed or merged is in none.
+   */
+  readonly queued: ReadonlyMap<PrNumber, Queued>;
   /** What each job names of the repo and its trunk, as the lane's jobs do, but the trunk's head. */
   readonly context: Omit<JobContext, "number" | "base" | "stacked" | "layers" | "trunkSha">;
   /** The trunk's head each job is asked onto, read once a job is to be asked. */
@@ -276,6 +365,84 @@ export const stoppingOf = (id: string): string => `${id}/stopping`;
 
 const isStopping = (spec: unknown): spec is Stopping =>
   typeof (spec as { stopping?: unknown } | null)?.stopping === "string";
+
+/**
+ * A rerun beside the lane, as its row keeps it: GitHub Actions asked, or to be asked, to run the
+ * failed jobs of `runs` again on the failing layer's `head`. Its row is written before GitHub is
+ * asked, and holds the PR until GitHub shows the runs going, at most `RERUN_STARTS_WITHIN` from
+ * then. `answered`: GitHub took the ask.
+ */
+type Rerun = {
+  readonly rerun: {
+    readonly head: string;
+    readonly layer: number;
+    readonly failed: ReadonlyArray<string>;
+    readonly runs: ReadonlyArray<number>;
+    readonly answered: boolean;
+    /** An ask of it reached GitHub and failed: refused at its deadline, where one never asked is not. */
+    readonly askFailed?: boolean;
+  };
+  readonly asked: Asked;
+};
+
+const isRerun = (spec: unknown): spec is Rerun =>
+  typeof (spec as { rerun?: unknown } | null)?.rerun === "object";
+
+/** A GitHub call of a rerun: its failure, GitHub's limit aside, is tried again at the next pass. */
+const tried = <A>(
+  e: Effect.Effect<A, GitHubError, GitHub>,
+): Effect.Effect<Result.Result<A, GitHubFailed | GitHubNotFound>, GitHubRateLimited, GitHub> =>
+  Effect.catch(Effect.map(e, Result.succeed), (err) =>
+    err._tag === "GitHubRateLimited" ? Effect.fail(err) : Effect.succeed(Result.fail(err)),
+  );
+
+/** What GitHub answered a rerun's ask, with the failed jobs of each run it started. */
+type RerunAnswer = { readonly jobs: ReadonlyArray<Checks.FailedJob> } & (
+  | { readonly kind: "started" }
+  | { readonly kind: "refused"; readonly reason: string }
+  | { readonly kind: "failed"; readonly error: GitHubFailed | GitHubNotFound }
+);
+
+/**
+ * The Rust's `rerun_failed`, as getting ready asks it: the failed jobs of each run again, on the
+ * head the hold judged. Asked again (`first` false: a pass cut after the ask, or one whose call
+ * failed), only the runs GitHub still lists are asked, and GitHub's doubt reads as running; on a
+ * first ask, its doubt is a refusal.
+ */
+const askRerun = (
+  b: Beside,
+  r: Rerun["rerun"],
+  first: boolean,
+): Effect.Effect<RerunAnswer, GitHubRateLimited, GitHub> =>
+  Effect.gen(function* () {
+    const gh = yield* GitHub;
+    let runs = r.runs;
+    if (!first) {
+      const listed = yield* tried(gh.checks(b.repo, r.head));
+      if (Result.isFailure(listed)) return { kind: "failed", error: listed.failure, jobs: [] };
+      const still = new Set(listed.success.reruns.values());
+      runs = runs.filter((run) => still.has(run));
+    }
+    const jobs: Array<Checks.FailedJob> = [];
+    for (const run of runs) {
+      // What failed, read before the run's latest attempt is the next one: a report only.
+      const failed = yield* Effect.catch(gh.failedJobs(b.repo, run, r.failed), (e) =>
+        e._tag === "GitHubRateLimited"
+          ? Effect.fail(e)
+          : Effect.as(Effect.logWarning("reading failed jobs", e), []),
+      );
+      const outcome = yield* tried(gh.rerunFailedJobs(b.repo, r.head, run));
+      if (Result.isFailure(outcome)) return { kind: "failed", error: outcome.failure, jobs };
+      const answer = outcome.success;
+      if (answer.kind === "refused" || (answer.kind === "inDoubt" && first))
+        return { kind: "refused", reason: answer.reason, jobs: [] };
+      jobs.push(...failed);
+    }
+    return { kind: "started", jobs };
+  });
+
+const neverStarted = () =>
+  `GitHub did not start the failed jobs again within ${Duration.toMinutes(Flakes.RERUN_STARTS_WITHIN)} minutes`;
 
 /** Asks the sandbox to stop job `id`: whether it took the ask. */
 const stop = (id: string) =>
@@ -486,6 +653,18 @@ const queuedAsAsked = (b: Beside, asked: Asked, pr: number): PrepUnit | undefine
   return stillAsAsked(as, unit.layers, b.trunk, label, stackLayers) ? unit : undefined;
 };
 
+/**
+ * Whether the rerun's layer is no longer at the head the row is for, as its branch has it now, as
+ * the ask's own check reads it (`stillQueued`): a branch gone is moved. A failed read is not.
+ */
+const headMoved = (b: Beside, layer: PullRequest.PullRequest, r: Rerun["rerun"]) =>
+  Effect.gen(function* () {
+    if (layer.headRefOid !== r.head) return true;
+    const now = yield* tried((yield* GitHub).branchSha(b.repo, layer.headRefName));
+    if (Result.isSuccess(now)) return now.success !== r.head;
+    return now.failure._tag === "GitHubNotFound";
+  });
+
 /** Why a start failed, as the job's own error says it. */
 const why = (e: { readonly _tag: string }): string =>
   "reason" in e && typeof e.reason === "string" ? e.reason : e._tag;
@@ -502,6 +681,129 @@ const why = (e: { readonly _tag: string }): string =>
  * an ending of the step's own only while the job has no result (`whileUnfinished`), a result that
  * came meanwhile then taken at once. An ask has no run, and no delivery names it.
  */
+/**
+ * A rerun's pass, in a commit of its own: asked of GitHub until it takes the ask, then held until
+ * GitHub shows its runs going. A refusal, or no runs going by `RERUN_STARTS_WITHIN`, is kept on
+ * the failing layer's PR at that head, and the next tick judges the checks again. Whether it ended.
+ *
+ * A row ends only on facts of this tick's read (its PR in no queued unit, or a fork; its head
+ * moved) or at its deadline; the lane as committed decides only whether it may ask now, and
+ * whether its deadline is a refusal or a silent drop.
+ */
+const rerunStep = (
+  b: Beside,
+  row: {
+    readonly id: string;
+    readonly pr: number;
+    readonly spec: Rerun;
+    readonly startedAt: number;
+    readonly deadline: number;
+  },
+  first: boolean,
+): Effect.Effect<
+  boolean,
+  GitHubRateLimited | StoreError,
+  Analytics | GitHub | QueueStore | RepoStore | Sandbox
+> =>
+  Effect.gen(function* () {
+    const r = row.spec.rerun;
+    const asked = row.spec.asked;
+    // The PR it is for, at its head: the failing layer's, whatever unit it is in now. Exempt from
+    // `stillAsAsked`: a rerun publishes nothing, and GitHub runs the commit's jobs whatever the
+    // stack.
+    const pr = (asked.layers[r.layer] ?? row.pr) as PrNumber;
+    const queued = b.queued.get(pr);
+    // Worked once a tick: in the pass of the trunk the read queues its PR into, or, queued
+    // nowhere, in the pass of the trunk it was asked on. That pass synced no lane: untouched.
+    const own =
+      asked.trunk === b.trunk || (b.trunk === b.trunks[0] && !b.trunks.includes(asked.trunk));
+    if (queued === undefined ? !own : queued.trunk !== b.trunk) return false;
+    if (!b.synced) return false;
+    const unit = queued?.unit;
+    const layer = unit?.layers.find((l) => l.number === pr);
+    const one = new Pending(`${b.key}/beside:${b.trunk}/${row.id}`, b.now);
+    let ended = false;
+    const drop = () => {
+      one.dropJob(row.id);
+      ended = true;
+    };
+    if (unit === undefined || layer === undefined || layer.isCrossRepository) {
+      // Its PR is in no queue the read shows (unlabelled, closed, merged, retargeted onto a branch
+      // with no queue), or a fork now: nothing to stop, nothing said.
+      one.dropJob(row.id);
+    } else if (yield* headMoved(b, layer, r)) {
+      // Pushed to since: the row was for its old head. Dropped, nothing said: the next tick judges
+      // the new one.
+      drop();
+    } else {
+      // The lane as committed: its unit in it, held for getting ready, and billing's gate open. A PR
+      // the read is behind for is in none: an entry of its number is another unit, or its old one.
+      const inLane = queued?.behind === false && b.entries.has(unit.number);
+      const mayAsk =
+        inLane && b.gettingReady.has(unit.number) && !b.deferred.has(unit.number) && !b.gated;
+      const prs = unit.layers.map((l) => l.number);
+      const refuse = (why: string) => {
+        Flakes.refusedRerun(one, pr, r.head);
+        recordAll(one, prs, "rerun-failed", why);
+        drop();
+      };
+      const past = b.now >= row.deadline;
+      if (!r.answered) {
+        if (past) {
+          // Asked, failed, and never taken, its unit in its lane: GitHub did not start the jobs.
+          // Never asked (GitHub's limit, the gate, a wait for its lane), or out of its lane: given
+          // up silently, for the next tick to judge again.
+          if (r.askFailed === true && inLane) refuse(neverStarted());
+          else drop();
+        } else if (mayAsk) {
+          const answer = yield* askRerun(b, r, first);
+          // The runs started are recorded, whatever came of a later one's ask.
+          if (answer.jobs.length > 0) yield* Flakes.ranAgain(one, prs, r.head, answer.jobs);
+          if (answer.kind === "refused") refuse(answer.reason);
+          else if (answer.kind === "started") {
+            // Its deadline as committed, as any row that gives way to another (`replaceJob`).
+            one.replaceJob(row.id, {
+              id: `${row.id}/answered`,
+              trunk: PREP_KEY,
+              pr: row.pr,
+              spec: { ...row.spec, rerun: { ...r, answered: true } } satisfies Rerun,
+              startedAt: row.startedAt,
+            });
+          } else {
+            if (r.askFailed !== true)
+              one.replaceJob(row.id, {
+                id: `${row.id}/failed`,
+                trunk: PREP_KEY,
+                pr: row.pr,
+                spec: { ...row.spec, rerun: { ...r, askFailed: true } } satisfies Rerun,
+                startedAt: row.startedAt,
+              });
+            yield* Effect.logWarning(
+              "asking for a rerun beside the lane: asked again",
+              answer.error,
+            );
+          }
+        }
+      } else {
+        // Answered: watched wherever its PR is queued, until GitHub shows its runs going or the
+        // deadline: a refusal in its lane, given up silently out of it.
+        const checks = yield* tried((yield* GitHub).checks(b.repo, r.head));
+        if (
+          Result.isSuccess(checks) &&
+          ![...checks.success.reruns.values()].some((run) => r.runs.includes(run))
+        )
+          drop();
+        else if (past) {
+          if (inLane) refuse(neverStarted());
+          else drop();
+        } else if (Result.isFailure(checks))
+          yield* Effect.logWarning("watching a rerun beside the lane", checks.failure);
+      }
+    }
+    yield* one.commit(Option.none());
+    return ended;
+  });
+
 export const beside = (
   b: Beside,
 ): Effect.Effect<
@@ -522,8 +824,10 @@ export const beside = (
     let runs = yield* metaNumber(META.runs);
     const first = runs;
     let trunkSha: string | undefined;
+    // The reruns this pass recorded: asked of GitHub below for the first time.
+    const firstAsks = new Set<string>();
     for (const row of yield* rowsOf(b)) {
-      if (isStarted(row.spec) || isStopping(row.spec)) continue;
+      if (isStarted(row.spec) || isStopping(row.spec) || isRerun(row.spec)) continue;
       const asked = askedOf(row.spec);
       const unit = asked === undefined ? undefined : queuedAsAsked(b, asked, row.pr);
       // It left the queue or its trunk, or its unit changed, since the tick asked: no agent for that.
@@ -539,6 +843,7 @@ export const beside = (
         Effect.gen(function* () {
           // Moved since the tick asked: no agent for that.
           if (!(yield* stillQueued(b, unit, asked.heads))) return "moved" as const;
+          if (asked.work.kind === "rerun") return "rerun" as const;
           // The heads it was asked on, just found where they were: the job judges those.
           const at: PrepUnit = {
             ...unit,
@@ -564,6 +869,33 @@ export const beside = (
       }
       asks.dropJob(row.id);
       asks.absorb(one);
+      // A rerun asks GitHub, not the runner: no job, and nothing counted. Its row and its record
+      // commit first; GitHub is asked after, below.
+      if (decided.success === "rerun" && asked.work.kind === "rerun") {
+        const { layer, failed, runs } = asked.work;
+        // The failing layer's PR, as the row is of it: another layer's row of the same unit and
+        // millisecond is another row.
+        const id = `${PREP_KEY}/${asked.layers[layer] ?? unit.number}/rerun/${b.now}`;
+        asks.addJob({
+          id,
+          trunk: PREP_KEY,
+          pr: unit.number,
+          spec: {
+            rerun: { head: asked.heads[layer] ?? "", layer, failed, runs, answered: false },
+            asked,
+          } satisfies Rerun,
+          startedAt: b.now,
+          deadline: b.now + Duration.toMillis(Flakes.RERUN_STARTS_WITHIN),
+        });
+        recordAll(
+          asks,
+          unit.layers.map((l) => l.number),
+          "rerunning",
+          failed.join(", "),
+        );
+        if (asked.work.again !== true) firstAsks.add(id);
+        continue;
+      }
       // Left to the lane, as with no fixes left: the tick goes on with it at once.
       if (decided.success === "left") ended = true;
       if (typeof decided.success === "string") continue;
@@ -640,8 +972,18 @@ export const beside = (
         });
         if (!stood) yield* takeReported(job);
       });
+    // A rerun's row follows its PR to whatever trunk it is queued into now, not the trunk asked.
+    for (const row of yield* Effect.flatMap(QueueStore, (q) => q.jobsUnder(PREP_KEY))) {
+      if (!isRerun(row.spec)) continue;
+      const { id, pr, startedAt, deadline } = row;
+      const at = { id, pr, spec: row.spec, startedAt, deadline };
+      ended = (yield* rerunStep(b, at, firstAsks.has(row.id))) || ended;
+    }
     const waiting: Array<Started> = [];
     for (const row of yield* rowsOf(b)) {
+      if (isRerun(row.spec)) continue;
+      // Left for a later tick by the read, still in the lane: it waits as it is.
+      if (b.deferred.has(row.pr as PrNumber) && !isStopping(row.spec)) continue;
       // A job asked to stop: forgotten once the sandbox took the stop, or past its deadline, by
       // which the sandbox has ended it. Its PR waits meanwhile.
       if (isStopping(row.spec)) {

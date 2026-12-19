@@ -1,6 +1,6 @@
 // Getting a PR ready off the lane, past what the Rust's own tests hold: how long it waits on a PR's
 // checks, and on which; what it left to the lane is left at one head only; an agent the provider
-// would not run waits before it tries again; and a failed job that may run again is not yet its.
+// would not run waits before it tries again.
 import { describe, expect, it } from "@effect/vitest";
 import { Job, type PrNumber } from "@mergeloop/core";
 import { GettingReady } from "@mergeloop/queue";
@@ -10,7 +10,7 @@ import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as TestClock from "effect/testing/TestClock";
-import { FAILED, Fake, type State } from "./support/FakeGitHub.ts";
+import { Fake, type State } from "./support/FakeGitHub.ts";
 import { Run, seed } from "./support/Run.ts";
 
 /** PR 1, `ci` required, its checks as `ci` is. */
@@ -192,27 +192,6 @@ describe("getting a PR ready off the lane", () => {
         yield* run.tick();
         expect(run.rebase.rebases, "still off the lane").toBe(0);
         expect(yield* run.lane()).toEqual([[1, 'Held(PrepChecks { waiting: ["ci"] })']]);
-      }),
-      run.layer,
-    );
-  });
-
-  // Running a failed job again is not yet ported off the lane: the PR leaves, saying so.
-  it.effect("refuses a failed job that may run again, as not yet ported", () => {
-    const run = Run.new(
-      new Fake((s) => {
-        one("Failed")(s);
-        s.actions = true;
-      }),
-    );
-    return Effect.provide(
-      Effect.gen(function* () {
-        yield* run.tick();
-        expect(run.labels(1)).toEqual([FAILED]);
-        expect(yield* run.messages(1, "ejected")).toEqual([
-          "Ejected: MergeLoop cannot yet run a PR's failed jobs again.",
-        ]);
-        expect(yield* run.prepAsked()).toEqual([]);
       }),
       run.layer,
     );

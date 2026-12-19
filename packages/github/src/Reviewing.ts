@@ -187,12 +187,19 @@ export const COMMENT_CHARS = 65_536;
 
 const CUT = "\n\n… (cut: too long for GitHub)";
 
-/** A comment GitHub takes: one too long loses its end, which says so. Counted as Rust's `char`s. */
-export const fitComment = (text: string): string => {
+/**
+ * `text` then `tail`, as a comment GitHub takes: when too long, `text` loses its end, which says
+ * so, and `tail` stays whole. Counted as Rust's `char`s, so cut on a whole code point.
+ */
+export const fitBefore = (text: string, tail: string): string => {
   const chars = [...text];
-  if (chars.length <= COMMENT_CHARS) return text;
-  return `${chars.slice(0, COMMENT_CHARS - [...CUT].length).join("")}${CUT}`;
+  const room = COMMENT_CHARS - [...tail].length;
+  if (chars.length <= room) return `${text}${tail}`;
+  return `${chars.slice(0, Math.max(0, room - [...CUT].length)).join("")}${CUT}${tail}`;
 };
+
+/** A comment GitHub takes: one too long loses its end, which says so. Counted as Rust's `char`s. */
+export const fitComment = (text: string): string => fitBefore(text, "");
 
 /** A comment that starts a review thread: on `line` of `path`, or on the whole file. */
 export interface ThreadComment {

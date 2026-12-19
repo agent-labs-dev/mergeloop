@@ -10,6 +10,7 @@ import { TestClock } from "effect/testing";
 import { Tokens } from "../src/auth/Tokens.ts";
 import {
   COMMENT_CHARS,
+  fitBefore,
   fitComment,
   Reviewing,
   type ThreadComment,
@@ -64,6 +65,17 @@ describe("a comment GitHub takes", () => {
     // Counted as Rust's chars: one outside the Basic Multilingual Plane is one.
     expect(fitComment("🦀".repeat(COMMENT_CHARS))).toBe("🦀".repeat(COMMENT_CHARS));
     expect([...fitComment("🦀".repeat(COMMENT_CHARS + 1))].length).toBe(COMMENT_CHARS);
+  });
+
+  it("aTextTooLongBeforeItsTailLosesItsEndAndKeepsTheTailWhole", () => {
+    expect(fitBefore("short", "\n<!-- m -->")).toBe("short\n<!-- m -->");
+    const fit = fitBefore("🦀".repeat(COMMENT_CHARS), "\n<!-- m -->");
+    expect([...fit].length).toBe(COMMENT_CHARS);
+    expect(fit.isWellFormed()).toBe(true);
+    expect(fit.endsWith("too long for GitHub)\n<!-- m -->")).toBe(true);
+    expect(fitBefore("🦀".repeat(COMMENT_CHARS - 11), "\n<!-- m -->")).toBe(
+      `${"🦀".repeat(COMMENT_CHARS - 11)}\n<!-- m -->`,
+    );
   });
 
   it("aReviewBodyHoldsWholeCommentsWhileTheyFitAndPointsAtTheRest", () => {

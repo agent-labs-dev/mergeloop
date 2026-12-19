@@ -3,26 +3,34 @@
 // and what GitHub shows now; the worker sends the steps in order. Pure: it reads and writes
 // nothing.
 //
-// Once: every comment it writes carries the mark of its review and its end (`postMark`). A plan
+// Once: every comment it writes ends in the mark of its review and its end (`postMark`). A plan
 // built again after a post was cut short leaves out what that end already wrote: a thread it
-// opened, a reply it made anywhere in a thread (a person may have replied after it), and its
-// review, which the worker reads by the same mark.
+// opened, and a reply it made anywhere in a thread (a person may have replied after it). Only
+// MergeLoop's own comments are read for its marks, and a mark counts only at a comment's end.
+// Every body is fitted to what GitHub takes before its marks go on, so no cut loses them.
 //
 // Unlike the Rust, on purpose: a review that did not judge (its error set, whatever its status
-// says since) clears no thread and dismisses nothing; and the post of an older head's review,
-// owed after a newer head's was posted, reopens, clears and dismisses nothing of the newer one's.
+// says since) clears no thread and dismisses nothing; the post of a review that is no longer the
+// PR's newest writes nothing; a finding about the whole PR on a PR with no files goes into the
+// review's body; and once a person answered the review, no one is asked for theirs.
 import { type PrNumber, type RepoName, Review } from "@mergeloop/core";
-import type { ThreadComment, Verdict } from "@mergeloop/github";
+import { COMMENT_CHARS, fitBefore, type ThreadComment, type Verdict } from "@mergeloop/github";
 import type { ReviewRecord } from "@mergeloop/store";
 import * as Option from "effect/Option";
 import { clears, dismisses, held } from "./Decide.ts";
 import { REVIEW_MARKS } from "./Pass.ts";
 import { reviewBody } from "./ReviewBody.ts";
-import { REPLY_MARK, stillHolds, threadBody } from "./ThreadText.ts";
+import { MARK, REPLY_MARK, stillHolds, threadBody } from "./ThreadText.ts";
 
 /** The mark of review `review`'s end `end` on every comment its post writes. */
 export const postMark = (review: number, end: number): string =>
   `<!-- mergeloop-post ${review}:${end} -->`;
+
+/** A comment in a thread: its text, and whether MergeLoop wrote it. */
+export interface PostComment {
+  readonly body: string;
+  readonly ours: boolean;
+}
 
 /** A thread of MergeLoop's on the PR, as the plan reads it. */
 export interface PostThread {
@@ -31,8 +39,8 @@ export interface PostThread {
   readonly resolved: boolean;
   /** The comment that starts it, to reply to. */
   readonly commentId: number;
-  /** Every comment's body, its first first. */
-  readonly bodies: ReadonlyArray<string>;
+  /** Its comments, its first first. */
+  readonly comments: ReadonlyArray<PostComment>;
 }
 
 /** One write of a post, in the order it is made. */
@@ -84,92 +92,125 @@ export interface PostInput {
   readonly mention: string;
   /** MergeLoop's threads on the PR now. */
   readonly threads: ReadonlyArray<PostThread>;
-  /** Whether this end's review is on GitHub already, found by its mark. */
+  /** Whether this end's review is on GitHub already: a review of MergeLoop's ending in its mark. */
   readonly posted: boolean;
-  /** Whether the review is the PR's newest: an older one's post touches no newer one's thread. */
+  /** Whether the review is the PR's newest: the post of one that is not writes nothing. */
   readonly newest: boolean;
   /** The PR's first file, where a finding about the whole PR goes. */
   readonly firstFile: Option.Option<string>;
 }
 
 /** The finding title a thread of MergeLoop's is about. */
-const titleOf = (t: PostThread) => Review.findingTitle(t.bodies[0] ?? "");
+const titleOf = (t: PostThread) => Review.findingTitle(t.comments[0]?.body ?? "");
+
+/** The thread among `threads` about `f`'s title, if any. */
+const threadOf = (f: Review.Judged, threads: ReadonlyArray<PostThread>) => {
+  const title = Review.threadTitle(f.finding.title);
+  return threads.find((t) => Option.contains(titleOf(t), title));
+};
+
+/** The ids of the findings among `findings` that have a thread among `threads`. */
+export const threadedAmong = (
+  findings: ReadonlyArray<Review.Judged>,
+  threads: ReadonlyArray<PostThread>,
+): ReadonlyArray<string> =>
+  findings.filter((f) => threadOf(f, threads) !== undefined).map((f) => f.finding.id);
+
+const chars = (s: string) => [...s].length;
+
+/** Where a finding about the whole PR goes in the review's body, as the sender's fallback puts one. */
+const WHOLE_PR = "\n\n**`the whole PR`**\n";
 
 /**
- * The steps of the post of `i.review`'s end `i.end`, and the findings that then have a thread:
- * what the Rust's `post` writes, less what this end wrote already.
+ * The steps of the post of `i.review`'s end `i.end`: what the Rust's `post` writes, less what
+ * this end wrote already. None for a review that is no longer the PR's newest.
  */
-export const planPost = (
-  i: PostInput,
-): { readonly steps: ReadonlyArray<PostStep>; readonly threaded: ReadonlyArray<string> } => {
+export const planPost = (i: PostInput): ReadonlyArray<PostStep> => {
+  if (!i.newest) return [];
   const r = i.review;
   const mark = postMark(r.id, i.end);
-  const marked = (body: string) => `${body}\n${mark}`;
-  const ours = (t: PostThread) => t.bodies.some((b) => b.includes(mark));
+  // `text` ends in `end`, its own marks: the rest is fitted, then `end` and this end's mark go on.
+  const marked = (text: string, end: string) =>
+    fitBefore(
+      text.endsWith(end) ? text.slice(0, text.length - end.length) : text,
+      `${end}\n${mark}`,
+    );
+  const ours = (t: PostThread) => t.comments.some((c) => c.ours && c.body.endsWith(mark));
   const short = r.headSha.slice(0, 7);
   const judged = Option.isNone(r.error);
   const holding = held(r.findings);
   const steps: Array<PostStep> = [];
-  const threaded: Array<string> = [];
   const comments: Array<ThreadComment> = [];
+  const whole: Array<readonly [Review.Judged, string]> = [];
   for (const f of holding) {
-    const title = Review.threadTitle(f.finding.title);
-    const t = i.threads.find((t) => Option.contains(titleOf(t), title));
+    const t = threadOf(f, i.threads);
     if (t !== undefined) {
-      threaded.push(f.finding.id);
       // A thread this end opened, or replied in already, is done.
       if (ours(t)) continue;
-      if (t.resolved && i.newest)
-        steps.push({ kind: "reopen", finding: f.finding.id, thread: t.id });
+      if (t.resolved) steps.push({ kind: "reopen", finding: f.finding.id, thread: t.id });
       steps.push({
         kind: "reply",
         finding: f.finding.id,
         commentId: t.commentId,
-        body: marked(stillHolds(f, short)),
+        body: marked(stillHolds(f, short), `\n\n${REPLY_MARK}`),
       });
       continue;
     }
-    // A finding about the whole PR goes on its first file; with none, it has no thread.
+    const body = marked(
+      threadBody(f, short),
+      `\n\n${MARK}${Review.threadTitle(f.finding.title)} -->`,
+    );
+    // A finding about the whole PR goes on its first file; with none, in the review's body.
     const path = Option.orElse(f.finding.file, () => i.firstFile);
-    if (Option.isNone(path)) continue;
-    comments.push({
-      path: path.value,
-      line: Option.isSome(f.finding.file) ? f.finding.line : Option.none(),
-      body: marked(threadBody(f, short)),
-    });
+    if (Option.isNone(path)) whole.push([f, body]);
+    else
+      comments.push({
+        path: path.value,
+        line: Option.isSome(f.finding.file) ? f.finding.line : Option.none(),
+        body,
+      });
   }
   if (!i.posted && (!judged || holding.length > 0)) {
+    const end = `\n\n${REVIEW_MARKS[0]}`;
+    const room = COMMENT_CHARS - chars(`${end}\n${mark}`);
+    // Each whole while it fits, else its title, as the sender's fallback puts a comment.
+    let body = reviewBody(i.mention, i.repo, i.number, r);
+    for (const [f, w] of whole) {
+      const brief = `**${Review.clip(f.finding.title, Review.TITLE_CHARS)}**: too long to show here with the rest; the PR's review in MergeLoop shows it whole.`;
+      for (const text of [w, brief])
+        if (chars(body) + chars(WHOLE_PR + text) <= room) {
+          body += WHOLE_PR + text;
+          break;
+        }
+    }
     steps.push({
       kind: "review",
       head: r.headSha,
       verdict: holding.some((f) => f.sent_back) ? "REQUEST_CHANGES" : "COMMENT",
-      body: marked(`${reviewBody(i.mention, i.repo, i.number, r)}\n\n${REVIEW_MARKS[0]}`),
+      body: fitBefore(body, `${end}\n${mark}`),
       comments,
     });
   }
-  if (i.newest) {
-    // What no longer holds: the review found it fixed, or took the author's answer.
-    for (const t of clears(
-      r,
-      i.threads.map((t) => ({ ...t, body: t.bodies[0] ?? "" })),
-    )) {
-      if (!ours(t))
-        steps.push({
-          kind: "clear",
-          commentId: t.commentId,
-          body: marked(`Cleared by the review of \`${short}\`.\n\n${REPLY_MARK}`),
-        });
-      steps.push({ kind: "resolve", thread: t.id });
-    }
-    if (dismisses(r))
+  // What no longer holds: the review found it fixed, or took the author's answer.
+  for (const t of clears(
+    r,
+    i.threads.map((t) => ({ ...t, body: t.comments[0]?.body ?? "" })),
+  )) {
+    if (!ours(t))
       steps.push({
-        kind: "dismiss",
-        message: `Nothing it asked for holds since the review of \`${short}\`.`,
+        kind: "clear",
+        commentId: t.commentId,
+        body: fitBefore(`Cleared by the review of \`${short}\`.`, `\n\n${REPLY_MARK}\n${mark}`),
       });
+    steps.push({ kind: "resolve", thread: t.id });
   }
-  // Whom it asks, less who already answered it.
-  const answered = Option.map(r.answeredBy, (a) => a.toLowerCase());
-  const asked = r.asked.filter((l) => !Option.contains(answered, l.toLowerCase()));
-  if (asked.length > 0) steps.push({ kind: "request", asked });
-  return { steps, threaded };
+  if (dismisses(r))
+    steps.push({
+      kind: "dismiss",
+      message: `Nothing it asked for holds since the review of \`${short}\`.`,
+    });
+  // Whom it asks, unless a person answered it: the answer settles it.
+  if (Option.isNone(r.answeredBy) && r.asked.length > 0)
+    steps.push({ kind: "request", asked: r.asked });
+  return steps;
 };

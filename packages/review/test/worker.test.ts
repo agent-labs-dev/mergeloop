@@ -15,6 +15,7 @@ import * as Option from "effect/Option";
 import { budgetOf } from "../src/Decide.ts";
 import {
   ATTEMPTS,
+  earlierOf,
   LEASE_MS,
   NO_KEY,
   NOT_STARTED,
@@ -532,6 +533,25 @@ describe("what a ready review's run is asked from", () => {
       expect((yield* prepared(w, store)).kind).toBe("asking");
     }).pipe(Effect.provide(stores)),
   );
+});
+
+describe("the earlier reviews a run goes on from", () => {
+  it("are the PR's finished reviews of other heads, newest first, as the Rust's", () => {
+    const rec = (id: number, headSha: string, status: string) =>
+      ({ id, headSha, status }) as unknown as Store.ReviewRecord;
+    const self = rec(9, HEAD, "running");
+    const all = [
+      self,
+      rec(8, HEAD, "failed"),
+      rec(7, "a", "pending"),
+      rec(6, "b", "running"),
+      rec(5, "c", "stale"),
+      rec(4, "d", "changes"),
+      rec(3, "e", "failed"),
+      rec(2, "f", "approved"),
+    ];
+    expect(earlierOf(self, all).map((e) => e.id)).toEqual([4, 3, 2]);
+  });
 });
 
 describe("what the last review sent back, as the run is told it", () => {

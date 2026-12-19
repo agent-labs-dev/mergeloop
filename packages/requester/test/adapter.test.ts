@@ -130,6 +130,8 @@ const world = (
     countFails?: boolean;
     /** The plan's store is down as a count is taken back. */
     takeBackFails?: boolean;
+    /** The plan's store is down as this run's count, by its key, is taken back. */
+    takeBackFailsOf?: string;
     /** The job's row cannot record what its runner is about to be asked. */
     askedFails?: boolean;
     /** GitHub fails to read the trunk's rules. */
@@ -318,7 +320,7 @@ const world = (
               }),
         ),
       takenBack: (run, isPrivate, why) =>
-        o.takeBackFails === true
+        o.takeBackFails === true || o.takeBackFailsOf === run
           ? Effect.fail(new Unavailable({ reason: "the plan's store is down" }))
           : Effect.sync(() => {
               takenBack.push([run, why]);
@@ -931,6 +933,22 @@ describe("a job's fair-use count", () => {
     expect(w.counted.map(([k]) => k)).toEqual([runKeyOf(ID, RID)]);
     expect(w.takenBack).toEqual([[runKeyOf(ID, RID), "refused"]]);
     expect(w.runner.calls.filter((c) => c.startsWith("start"))).toEqual([]);
+  });
+
+  it("records the earlier variant again where its take-back fails as the new one is refused", async () => {
+    const behind = [`${BASE}..${HEAD}`];
+    const w = world({ behind, takeBackFailsOf: runKeyOf(ID, BEFORE_FIX) });
+    const job = fixJob();
+    w.record(job);
+    w.runner.startsLost = 1;
+    expect(JSON.stringify(await w.start(job))).toContain("SandboxNotYet");
+    // Replayed as the plain fix, refused for now: its own count goes, the rebase's cannot.
+    behind.length = 0;
+    w.runner.refusing = "AtCapacity";
+    expect(Exit.isFailure(await w.start(job))).toBe(true);
+    expect(w.takenBack).toEqual([[runKeyOf(ID, RID), "refused"]]);
+    // The row records the rebase's ask again, for a later start to take back.
+    expect(w.jobs.get(ID)?.asked).toBe(BEFORE_FIX);
   });
 
   it("is kept as its job ends where one of its runners cannot say what it holds", async () => {

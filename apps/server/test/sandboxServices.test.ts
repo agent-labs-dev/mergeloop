@@ -4,11 +4,12 @@
 import { generateKeyPairSync } from "node:crypto";
 import { describe, expect, it } from "@effect/vitest";
 import { type App, InstallationTokens } from "@mergeloop/github";
-import { ModelCredentials } from "@mergeloop/handlers";
+import { CredentialsFailed, ModelCredentials } from "@mergeloop/handlers";
 import { GITHUB_APP, type Scope, Vault } from "@mergeloop/vault";
 import * as Effect from "effect/Effect";
 import { HttpClient } from "effect/http";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
 import { forProxy, mintFromVault, workspaceCredential } from "../src/SandboxServices.ts";
@@ -166,6 +167,32 @@ describe("the proxy's credential, as the workspace keeps it", () => {
       const got = yield* Effect.provide(workspaceCredential(12, "anthropic"), credentials);
       expect(got?.kind).toBe("apiKey");
       expect(asked).toEqual(['{"_tag":"Installation","installationId":12} anthropic']);
+    }),
+  );
+
+  it.effect("that cannot be given is logged by its tag alone, and fails as it did", () =>
+    Effect.gen(function* () {
+      const credentials = Layer.succeed(
+        ModelCredentials,
+        ModelCredentials.of({
+          credential: () =>
+            Effect.fail(new CredentialsFailed({ message: "a vault's own words, fake-secret" })),
+        }),
+      );
+      const logs: Array<string> = [];
+      const exit = yield* Effect.exit(
+        Effect.provide(workspaceCredential(12, "openai"), credentials).pipe(
+          Effect.provide(
+            Logger.layer([Logger.make((l) => void logs.push(Logger.formatLogFmt.log(l)))]),
+          ),
+        ),
+      );
+      expect(exit._tag).toBe("Failure");
+      expect(logs).toHaveLength(1);
+      expect(logs[0]).toContain("failure=CredentialsFailed");
+      expect(logs[0]).toContain("installationId=12");
+      expect(logs[0]).not.toContain("fake-secret");
+      expect(logs[0]).not.toContain("own words");
     }),
   );
 });

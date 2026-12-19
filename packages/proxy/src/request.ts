@@ -21,6 +21,7 @@ import { checkBody, checkHeaders, checkRoute } from "./check.ts";
 import { denied, withoutOfferedSearch } from "./deny.ts";
 import {
   type Api,
+  apiOf,
   credentialHeaders,
   type Grant,
   PREFIX,
@@ -191,6 +192,69 @@ export const decideWithoutGrant = (request: Incoming, shapes: Shapes): Decided |
   return "_tag" in f ? f : undefined;
 };
 
+/** The body checked for the job's `model` on its route's `shape`: refused, or the value sent. */
+const checkedBody = (
+  request: Incoming,
+  model: string,
+  api: Api,
+  shape: RouteShape,
+  refuse: Refuse,
+): Decided | { readonly _tag: "Checked"; readonly value: Json } => {
+  if (request.body === undefined) return refuse(400, "body", "a request without a body");
+  const parsed = parse(request.body);
+  if ("error" in parsed) return refuse(400, "body", parsed.error.why);
+  const u = checkBody(parsed.value, shape);
+  if (u !== undefined) return refuse(400, u.at, u.why);
+  const value = withoutOfferedSearch(parsed.value);
+  const d = denied(value);
+  if (d !== undefined) return refuse(400, d.at, d.why);
+  const body = value as { readonly [k: string]: Json };
+  if (body.model !== model) return refuse(400, "body.model", "a model other than the job's");
+  if (body.stream !== true)
+    return refuse(400, "body.stream", "a request that does not stream its answer");
+  if (api === "responses" && body.store !== false)
+    return refuse(400, "body.store", "storage not turned off");
+  if (api === "responses") {
+    const { input: _, ...echoed } = body;
+    if (worstEncoded(echoed) > ECHO_MAX)
+      return refuse(400, "body", `fields the answer echoes could encode past ${ECHO_MAX} bytes`);
+  }
+  return { _tag: "Checked", value };
+};
+
+/** Why a body is refused whose encoding is longer than the bytes the CLI sent. */
+export const ENCODES_LONGER = "a body that encodes longer than it was sent";
+
+/**
+ * `request` checked for the job's `provider` and `model`, before any credential is read: its
+ * route, the route's API the granted model's, its headers and body as `decide` checks them, and
+ * what would be sent no longer than what was. Only where it goes is left, which the credential
+ * says. A refusal, or none for a request `decide` may then forward.
+ */
+export const check = (
+  request: Incoming,
+  provider: Grant["provider"],
+  model: string,
+  shapes: Shapes,
+): Exclude<Decided, { readonly _tag: "Forward" }> | undefined => {
+  // Nothing here forwards: that is `decide`'s, with the credential.
+  const refused = (d: Decided) => (d._tag === "Forward" ? undefined : d);
+  const f = front(request, shapes);
+  if ("_tag" in f) return refused(f);
+  if (apiOf(provider, model) !== f.api)
+    return refused(f.refuse(400, "route", `the granted ${provider} model is not served here`));
+  const c = checkedBody(request, model, f.api, f.shape, f.refuse);
+  if (c._tag !== "Checked") return refused(c);
+  if (encode(c.value).length > (request.body?.length ?? 0))
+    return {
+      _tag: "Refused",
+      status: 400,
+      body: errorBody(f.api, "invalid_request_error", ENCODES_LONGER),
+      refusal: undefined,
+    };
+  return undefined;
+};
+
 /** `request`, decided for `grant`, against `shapes`, with `upstreams` where it would go. */
 export const decide = (
   request: Incoming,
@@ -205,25 +269,9 @@ export const decide = (
   const url = upstreamUrl(upstreams, grant, api, path);
   if (url === undefined)
     return refuse(400, "route", `the granted ${grant.provider} model is not served here`);
-  if (request.body === undefined) return refuse(400, "body", "a request without a body");
-  const parsed = parse(request.body);
-  if ("error" in parsed) return refuse(400, "body", parsed.error.why);
-  const u = checkBody(parsed.value, shape);
-  if (u !== undefined) return refuse(400, u.at, u.why);
-  const value = withoutOfferedSearch(parsed.value);
-  const d = denied(value);
-  if (d !== undefined) return refuse(400, d.at, d.why);
-  const body = value as { readonly [k: string]: Json };
-  if (body.model !== grant.model) return refuse(400, "body.model", "a model other than the job's");
-  if (body.stream !== true)
-    return refuse(400, "body.stream", "a request that does not stream its answer");
-  if (api === "responses" && body.store !== false)
-    return refuse(400, "body.store", "storage not turned off");
-  if (api === "responses") {
-    const { input: _, ...echoed } = body;
-    if (worstEncoded(echoed) > ECHO_MAX)
-      return refuse(400, "body", `fields the answer echoes could encode past ${ECHO_MAX} bytes`);
-  }
+  const c = checkedBody(request, grant.model, api, shape, refuse);
+  if (c._tag !== "Checked") return c;
+  const { value } = c;
   const credential = credentialHeaders(grant, api);
   if (credential === undefined)
     return {

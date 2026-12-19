@@ -5,6 +5,8 @@ import { describe, expect, it } from "@effect/vitest";
 import { Publisher } from "@mergeloop/protocol";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
+import * as Logger from "effect/Logger";
+import * as References from "effect/References";
 import { TestClock } from "effect/testing";
 import * as GF from "../src/gateFetch.ts";
 import * as JR from "../src/JobRunner.ts";
@@ -861,13 +863,32 @@ describe("the mailbox over HTTP", () => {
     "through the gate fetch, ends within the stop bound after a hang-up, a part's read never answering",
     () =>
       Effect.gen(function* () {
-        const g = partGate(new Promise<void>(() => {}));
-        const serving = yield* Effect.forkChild(g.served);
+        const logs: Array<string> = [];
+        const capture = Logger.make((o) => {
+          logs.push(Logger.formatLogFmt.log(o));
+        });
+        const answer = Promise.withResolvers<void>();
+        const g = partGate(answer.promise);
+        const serving = yield* Effect.forkChild(
+          g.served.pipe(
+            Effect.provideService(References.MinimumLogLevel, "All"),
+            Effect.provide(Logger.layer([capture])),
+          ),
+        );
         yield* Effect.promise(() => g.asked);
         g.hangUp.abort();
         // The bound is 50 ms: the request ends well within ten times that.
         const ended = yield* Effect.timeoutOption(Fiber.await(serving), 500);
         expect(ended._tag).toBe("Some");
+        // A hang-up, as such: a bare 502, its line a debug one, none an error.
+        const exit = ended._tag === "Some" ? ended.value : undefined;
+        expect(exit?._tag === "Success" ? exit.value.status : undefined).toBe(502);
+        expect(logs.some((l) => l.includes("level=DEBUG"))).toBe(true);
+        expect(logs.filter((l) => l.includes("level=ERROR"))).toEqual([]);
+        // The read answers only after the bound: what it hands back is let go of all the same.
+        answer.resolve();
+        yield* turn(20);
+        expect([g.s.reads, g.s.cancelled]).toEqual([1, true]);
       }),
   );
 

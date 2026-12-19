@@ -67,6 +67,9 @@ const HELD_ON_DRAFT =
   "On hold: #3 is not ready: the PR is a draft. It keeps its place in the queue, and goes on once GitHub would merge it.";
 const HELD_ON_CHANGES =
   "On hold: #3 is not ready: a reviewer requested changes, and their approval is required. It keeps its place in the queue, and goes on once GitHub would merge it.";
+const HELD_ON_DRAFT_1 =
+  "On hold: #1 is not ready: the PR is a draft. It keeps its place in the queue, and goes on once GitHub would merge it.";
+const HELD_ON_DRAFT_3 = HELD_ON_DRAFT;
 const NO_LONGER = "No longer on hold. Waiting in its place in the queue.";
 const GETTING_READY =
   "Getting ready to merge: MergeLoop settles any conflict and sees its checks pass, fixing them if it can. It keeps its place in the queue.";
@@ -208,6 +211,16 @@ describe("a stack held for another lane over a hold of its own", () => {
         // Every PR, as it ends: what merged, its labels, its events and its comments, in order.
         expect(run.merged()).toEqual([5, 2, 1, 3, 4]);
         const ends = {
+          5: {
+            labels: [],
+            kinds: ["enqueued", "rebasing", "published", "merged"],
+            comments: [
+              "Added to the queue. Waiting in its place.",
+              "Rebasing onto `main`.",
+              "Rebased to pr-5-r1. Waiting for checks.",
+              "Merged as merge-5.",
+            ],
+          },
           1: {
             labels: [],
             kinds: [
@@ -313,6 +326,16 @@ describe("a stack held for another lane over a hold of its own", () => {
         // Every PR, as it ends: what merged, its labels, its events and its comments, in order.
         expect(run.merged()).toEqual([5]);
         const ends = {
+          5: {
+            labels: [],
+            kinds: ["enqueued", "rebasing", "published", "merged"],
+            comments: [
+              "Added to the queue. Waiting in its place.",
+              "Rebasing onto `main`.",
+              "Rebased to pr-5-r1. Waiting for checks.",
+              "Merged as merge-5.",
+            ],
+          },
           1: {
             labels: ["mergeloop"],
             kinds: ["enqueued", "rebasing", "published", "restarted"],
@@ -470,6 +493,361 @@ describe("a PR in two entries of one lane in one tick", () => {
         expect(yield* run.kinds(pr(1))).toEqual(["enqueued", "held", "enqueued", "dequeued"]);
         expect(yield* run.kinds(pr(2))).toEqual(["enqueued", "held", "dequeued"]);
         expect(yield* run.kinds(pr(3))).toEqual(["enqueued", "held"]);
+        expect(run.merged()).toEqual([5, 11]);
+        const rest = {
+          5: {
+            kinds: ["enqueued", "rebasing", "published", "merged"],
+            comments: [ENQUEUED, "Rebasing onto `main`.", rebased("pr-5-r1"), "Merged as merge-5."],
+          },
+          9: {
+            kinds: ["enqueued", "rebasing", "published", "restarted", "dequeued"],
+            comments: [ENQUEUED, REBASING_RELEASE, rebased("pr-11-r2")],
+          },
+          11: {
+            kinds: [
+              "enqueued",
+              "rebasing",
+              "published",
+              "restarted",
+              "rebasing",
+              "published",
+              "merged",
+            ],
+            comments: [
+              ENQUEUED,
+              REBASING_RELEASE,
+              rebased("pr-11-r2"),
+              REBASING_RELEASE,
+              rebased("pr-11-r3"),
+              "Merged as merge-11.",
+            ],
+          },
+        };
+        for (const [n, end] of Object.entries(rest)) {
+          expect(run.labels(pr(Number(n))), `PR ${n}`).toEqual([]);
+          expect(yield* run.kinds(pr(Number(n))), `PR ${n}`).toEqual(end.kinds);
+          expect(run.commentsOn(pr(Number(n))), `PR ${n}`).toEqual(end.comments);
+        }
+        for (const n of [1, 3]) expect(run.labels(pr(n))).toEqual([TRIGGER]);
+        expect(run.labels(pr(2))).toEqual([]);
+      }),
+      run.layer,
+    );
+  });
+});
+
+describe("a PR two entries of one lane have a word for in one sync", () => {
+  it.effect("a new stack and a wait ending back into a hold told already: told the new one", () => {
+    const run = Run.onTheLane(
+      new Fake((s) => {
+        s.config = Option.some("version: 1\nbranches: [release]\n");
+        s.addBranch("release");
+        s.required = ["ci"];
+        s.checks.set("ci", "Passed");
+        // Release runs stack 90 [9, 11]
+        s.addStack(pr(90), [pr(9), pr(11)], [pr(9), pr(11)]);
+        s.pr(9).baseRefName = "release";
+        for (const n of [9, 11])
+          s.pr(n).stack = Option.some({ number: pr(90), baseRefName: "release" });
+        // Main: priority PR 5, PR 1 (unlabelled draft, will form stack 20), stack 10 [2, 3] (PR 3 draft).
+        s.addPr(pr(1));
+        s.pr(1).labels = [];
+        s.pr(1).isDraft = true;
+        s.addStack(pr(10), [pr(2), pr(3)], [pr(2), pr(3)]);
+        s.pr(3).isDraft = true;
+        s.addPr(pr(5));
+        s.pr(5).labels = [TRIGGER, "mergeloop:priority"];
+        s.pr(5).conflicting = true;
+      }),
+    );
+    const seen = slowFirst(run, { release: 10, main: 40 });
+    return Effect.provide(
+      Effect.gen(function* () {
+        yield* run.webhook();
+        yield* run.alarms(Effect.sync(() => seen.size === 2));
+        const s = run.gh.state;
+        // PR 9 (held by release) joins stack 10 -> stack 10 becomes Held(OtherQueue(release, 9, over: Draft #3))
+        s.pr(9).stack = Option.some({ number: pr(10), baseRefName: "main" });
+        s.pr(9).baseRefName = "main";
+        s.stacks.set(pr(90), [pr(11)]);
+        s.stacks.set(pr(10), [pr(9), pr(2), pr(3)]);
+        s.pr(2).baseRefName = s.pr(9).headRefName;
+        yield* TestClock.adjust(Duration.minutes(1));
+        yield* run.tick();
+        expect(yield* run.lane()).toContainEqual([
+          10,
+          'Held(OtherQueue { trunk: "release", number: 9, over: Layer { number: 3, hold: Draft } })',
+        ]);
+        // Wait until release finishes PR 11 and releases PR 9.
+        yield* ticks(run, 15, () => run.merged().includes(11));
+        s.pr(9).labels = [];
+        s.pr(9).stack = Option.none();
+        s.stacks.set(pr(10), [pr(2), pr(3)]);
+        s.pr(2).baseRefName = "main";
+        // Label PR 1 in NEW stack 20 [2, 1] (Draft #1): PR 1 < PR 2 so Unit 20 precedes Unit 10 in `us`!
+        s.pr(1).labels = [TRIGGER];
+        s.pr(1).stack = Option.some({ number: pr(20), baseRefName: "main" });
+        s.pr(1).baseRefName = s.pr(2).headRefName;
+        s.stacks.set(pr(20), [pr(2), pr(1)]);
+        yield* TestClock.adjust(Duration.minutes(1));
+        yield* run.tick();
+        // Stack 20 IS held on Draft #1 with PR 2 as its bottom layer!
+        expect(yield* run.lane()).toContainEqual([20, "Held(Layer { number: 1, hold: Draft })"]);
+        // Stack 10's word to PR 2, the draft it was told before the wait, replaces no other.
+        expect(run.commentsOn(pr(2))).toEqual([HELD_ON_DRAFT_3, HELD_ON_DRAFT_1]);
+        expect(run.commentsOn(pr(1))).toEqual([HELD_ON_DRAFT_1]);
+      }),
+      run.layer,
+    );
+  });
+  it.effect(
+    "its other stack newly held as a wait ends back into a hold told already: told it",
+    () => {
+      const run = Run.onTheLane(
+        new Fake((s) => {
+          s.config = Option.some("version: 1\nbranches: [release]\n");
+          s.addBranch("release");
+          s.required = ["ci"];
+          s.checks.set("ci", "Passed");
+          s.addStack(pr(90), [pr(9), pr(11)], [pr(9), pr(11)]);
+          s.pr(9).baseRefName = "release";
+          for (const n of [9, 11])
+            s.pr(n).stack = Option.some({ number: pr(90), baseRefName: "release" });
+          // PR 1 < PR 2 so Unit 20 [2, 1] precedes Unit 10 [2, 3] in `us` AND in `lane.entries`!
+          s.addPr(pr(1));
+          s.pr(1).stack = Option.some({ number: pr(20), baseRefName: "main" });
+          s.pr(1).reviewDecision = Option.some("REVIEW_REQUIRED");
+          s.addStack(pr(10), [pr(2), pr(3)], [pr(2), pr(3)]);
+          s.pr(3).isDraft = true;
+          s.pr(1).baseRefName = s.pr(2).headRefName;
+          s.stacks.set(pr(20), [pr(2), pr(1)]);
+          s.addPr(pr(5));
+          s.pr(5).labels = [TRIGGER, "mergeloop:priority"];
+        }),
+      );
+      const seen = slowFirst(run, { release: 10, main: 40 });
+      return Effect.provide(
+        Effect.gen(function* () {
+          yield* run.webhook();
+          yield* run.alarms(Effect.sync(() => seen.size === 2));
+          const s = run.gh.state;
+          // PR 9 joins stack 10 -> stack 10 becomes Held(OtherQueue(release, 9, over: Draft #3))
+          s.pr(9).stack = Option.some({ number: pr(10), baseRefName: "main" });
+          s.pr(9).baseRefName = "main";
+          s.stacks.set(pr(90), [pr(11)]);
+          s.stacks.set(pr(10), [pr(9), pr(2), pr(3)]);
+          s.pr(2).baseRefName = s.pr(9).headRefName;
+          yield* TestClock.adjust(Duration.minutes(1));
+          yield* run.tick();
+          const commentsBefore = [...run.commentsOn(pr(2))];
+          yield* ticks(run, 15, () => run.merged().includes(11));
+          s.pr(9).labels = [];
+          s.pr(9).stack = Option.none();
+          s.stacks.set(pr(10), [pr(2), pr(3)]);
+          s.pr(2).baseRefName = "main";
+          // Entry 20 transitions Waiting -> Held(Draft #1) on the same tick Entry 10 leaves OtherQueue -> Draft #3!
+          s.pr(1).isDraft = true;
+          yield* TestClock.adjust(Duration.minutes(1));
+          yield* run.tick();
+          expect(yield* run.lane()).toContainEqual([20, "Held(Layer { number: 1, hold: Draft })"]);
+          expect(run.commentsOn(pr(2))).toEqual([...commentsBefore, HELD_ON_DRAFT_1]);
+        }),
+        run.layer,
+      );
+    },
+  );
+  it.effect("a new stack and a wait ending into a new hold, two words: the later one", () => {
+    const run = Run.onTheLane(
+      new Fake((s) => {
+        s.config = Option.some("version: 1\nbranches: [release]\n");
+        s.addBranch("release");
+        s.required = ["ci"];
+        s.checks.set("ci", "Passed");
+        // Release runs stack 90 [9, 11]
+        s.addStack(pr(90), [pr(9), pr(11)], [pr(9), pr(11)]);
+        s.pr(9).baseRefName = "release";
+        for (const n of [9, 11])
+          s.pr(n).stack = Option.some({ number: pr(90), baseRefName: "release" });
+        // Main: priority PR 5, PR 1 (unlabelled draft, will form stack 20), stack 10 [2, 3] (PR 3 draft).
+        s.addPr(pr(1));
+        s.pr(1).labels = [];
+        s.pr(1).isDraft = true;
+        s.addStack(pr(10), [pr(2), pr(3)], [pr(2), pr(3)]);
+        s.pr(3).isDraft = true;
+        s.addPr(pr(5));
+        s.pr(5).labels = [TRIGGER, "mergeloop:priority"];
+        s.pr(5).conflicting = true;
+      }),
+    );
+    const seen = slowFirst(run, { release: 10, main: 40 });
+    return Effect.provide(
+      Effect.gen(function* () {
+        yield* run.webhook();
+        yield* run.alarms(Effect.sync(() => seen.size === 2));
+        const s = run.gh.state;
+        // PR 9 (held by release) joins stack 10 -> stack 10 becomes Held(OtherQueue(release, 9, over: Draft #3))
+        s.pr(9).stack = Option.some({ number: pr(10), baseRefName: "main" });
+        s.pr(9).baseRefName = "main";
+        s.stacks.set(pr(90), [pr(11)]);
+        s.stacks.set(pr(10), [pr(9), pr(2), pr(3)]);
+        s.pr(2).baseRefName = s.pr(9).headRefName;
+        yield* TestClock.adjust(Duration.minutes(1));
+        yield* run.tick();
+        expect(yield* run.lane()).toContainEqual([
+          10,
+          'Held(OtherQueue { trunk: "release", number: 9, over: Layer { number: 3, hold: Draft } })',
+        ]);
+        // Wait until release finishes PR 11 and releases PR 9.
+        yield* ticks(run, 15, () => run.merged().includes(11));
+        s.pr(9).labels = [];
+        s.pr(9).stack = Option.none();
+        s.stacks.set(pr(10), [pr(2), pr(3)]);
+        s.pr(2).baseRefName = "main";
+        // Label PR 1 in NEW stack 20 [2, 1] (Draft #1): PR 1 < PR 2 so Unit 20 precedes Unit 10 in `us`!
+        s.pr(1).labels = [TRIGGER];
+        s.pr(1).stack = Option.some({ number: pr(20), baseRefName: "main" });
+        s.pr(1).baseRefName = s.pr(2).headRefName;
+        s.stacks.set(pr(20), [pr(2), pr(1)]);
+        // Stack 10's hold changes too: two words for PR 2, each new to it.
+        s.pr(3).isDraft = false;
+        s.pr(3).reviewDecision = Option.some("CHANGES_REQUESTED");
+        yield* TestClock.adjust(Duration.minutes(1));
+        yield* run.tick();
+        // Stack 20 IS held on Draft #1 with PR 2 as its bottom layer!
+        expect(yield* run.lane()).toContainEqual([20, "Held(Layer { number: 1, hold: Draft })"]);
+        // Stack 20's word comes first in the sync, stack 10's after: the later one is told.
+        expect(run.commentsOn(pr(2))).toEqual([HELD_ON_DRAFT_3, HELD_ON_CHANGES]);
+        expect(run.commentsOn(pr(1))).toEqual([HELD_ON_DRAFT_1]);
+      }),
+      run.layer,
+    );
+  });
+});
+
+describe("what a PR is told, judged against the entry of the word", () => {
+  it.effect("in two waiting stacks, one held now: told that hold", () => {
+    const run = Run.onTheLane(
+      new Fake((s) => {
+        s.required = ["ci"];
+        s.checks.set("ci", "Passed");
+        s.addPr(pr(5));
+        s.pr(5).labels = [TRIGGER, "mergeloop:priority"];
+        s.addStack(pr(10), [pr(1), pr(2)], [pr(1), pr(2)]);
+        s.addPr(pr(3));
+        s.pr(3).baseRefName = s.pr(1).headRefName;
+        s.pr(3).stack = Option.some({ number: pr(20), baseRefName: "main" });
+        s.stacks.set(pr(20), [pr(1), pr(3)]);
+      }),
+    );
+    const seen = slowFirst(run, { main: 15 });
+    return Effect.provide(
+      Effect.gen(function* () {
+        yield* run.webhook();
+        yield* run.alarms(Effect.sync(() => seen.size === 1));
+        expect(yield* run.lane()).toEqual([
+          [10, "Waiting"],
+          [20, "Waiting"],
+          [5, "Active"],
+        ]);
+        run.gh.state.pr(3).isDraft = true;
+        yield* TestClock.adjust(Duration.minutes(1));
+        yield* run.tick();
+        expect(run.commentsOn(pr(1))).toEqual([ENQUEUED, HELD_ON_DRAFT_3]);
+      }),
+      run.layer,
+    );
+  });
+  it.effect("unstacked from a waiting stack into a waiting lone PR: told it is queued", () => {
+    const run = Run.onTheLane(
+      new Fake((s) => {
+        s.required = ["ci"];
+        s.checks.set("ci", "Passed");
+        s.addPr(pr(5));
+        s.pr(5).labels = [TRIGGER, "mergeloop:priority"];
+        s.pr(5).conflicting = true;
+        s.addStack(pr(10), [pr(1), pr(2)], [pr(1), pr(2)]);
+      }),
+    );
+    const seen = slowFirst(run, { main: 15 });
+    return Effect.provide(
+      Effect.gen(function* () {
+        yield* run.webhook();
+        yield* run.alarms(Effect.sync(() => seen.size === 1));
+        expect(yield* run.lane()).toEqual([
+          [10, "Waiting"],
+          [5, "Active"],
+        ]);
+        // PR 1 unstacks out of Stack 10 into a lone PR 1 (both Waiting; 1 entry before, 1 entry after!)
+        const s = run.gh.state;
+        s.pr(1).stack = Option.none();
+        s.pr(1).baseRefName = "main";
+        s.stacks.set(pr(10), [pr(2)]);
+        s.pr(2).baseRefName = "main";
+        yield* TestClock.adjust(Duration.minutes(1));
+        yield* run.tick();
+        expect(yield* run.lane()).toEqual([
+          [10, "Waiting"],
+          [1, "Waiting"],
+        ]);
+        expect(run.commentsOn(pr(1))).toEqual([ENQUEUED, ENQUEUED]);
+      }),
+      run.layer,
+    );
+  });
+  it.effect("a lone PR a held stack's listing adds, its own entry kept: told the hold", () => {
+    const run = Run.onTheLane(
+      new Fake((s) => {
+        s.required = ["ci"];
+        s.checks.set("ci", "Passed");
+        s.addPr(pr(5));
+        s.pr(5).labels = [TRIGGER, "mergeloop:priority"];
+        s.addPr(pr(1));
+        s.addStack(pr(20), [pr(3)], [pr(3)]);
+        s.pr(3).isDraft = true;
+      }),
+    );
+    const seen = slowFirst(run, { main: 15 });
+    return Effect.provide(
+      Effect.gen(function* () {
+        yield* run.webhook();
+        yield* run.alarms(Effect.sync(() => seen.size === 1));
+        const s = run.gh.state;
+        s.stacks.set(pr(20), [pr(1), pr(3)]);
+        s.pr(3).baseRefName = s.pr(1).headRefName;
+        yield* TestClock.adjust(Duration.minutes(1));
+        yield* run.tick();
+        expect(run.commentsOn(pr(1))).toEqual([ENQUEUED, HELD_ON_DRAFT_3]);
+      }),
+      run.layer,
+    );
+  });
+  it.effect("the same past the lane's dequeue limit: told the hold", () => {
+    const run = Run.onTheLane(
+      new Fake((s) => {
+        s.required = ["ci"];
+        s.checks.set("ci", "Passed");
+        s.addPr(pr(5));
+        s.pr(5).labels = [TRIGGER, "mergeloop:priority"];
+        for (let i = 100; i < 120; i++) s.addPr(pr(i));
+        // PR 125 > 119 so in `lane0` it sits AFTER all 20 leavers 100..119!
+        s.addPr(pr(125));
+        s.addStack(pr(200), [pr(3)], [pr(3)]);
+        s.pr(3).isDraft = true;
+      }),
+    );
+    const seen = slowFirst(run, { main: 15 });
+    return Effect.provide(
+      Effect.gen(function* () {
+        yield* run.webhook();
+        yield* run.alarms(Effect.sync(() => seen.size === 1));
+        const s = run.gh.state;
+        for (let i = 100; i < 120; i++) s.pr(pr(i)).labels = [];
+        s.pr(125).stack = Option.some({ number: pr(200), baseRefName: "main" });
+        s.stacks.set(pr(200), [pr(125), pr(3)]);
+        s.pr(3).baseRefName = s.pr(125).headRefName;
+        yield* TestClock.adjust(Duration.minutes(1));
+        yield* run.tick();
+        expect(run.commentsOn(pr(125))).toEqual([ENQUEUED, HELD_ON_DRAFT_3]);
       }),
       run.layer,
     );

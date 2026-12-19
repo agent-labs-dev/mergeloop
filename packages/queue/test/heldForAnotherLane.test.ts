@@ -10,7 +10,7 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import { TestClock } from "effect/testing";
 import { Fake, type State } from "./support/FakeGitHub.ts";
-import { Run, seed } from "./support/Run.ts";
+import { ENQUEUED, Run, seed } from "./support/Run.ts";
 
 const pr = (n: number) => n as PrNumber;
 
@@ -142,6 +142,12 @@ describe("a waiting unit another lane holds a PR of", () => {
           const held = Option.getOrUndefined(main)?.entries.find((e) => e.number === pr(20));
           expect(held?.state.kind).toBe("held");
           expect(held?.layers).toEqual([pr(3), pr(7)]);
+          // PR 7 is told it joined the queue, as a layer joining a queued stack: nothing of the
+          // wait. Enqueued first, then held with the stack.
+          expect(run.commentsOn(pr(7)).filter((c) => c.startsWith("On hold"))).toEqual([]);
+          expect(run.commentsOn(pr(7)).at(-1)).toBe(ENQUEUED);
+          const kinds7 = yield* run.kinds(pr(7));
+          expect(kinds7.slice(-2)).toEqual(["enqueued", "held"]);
           yield* ticks(run, 30, () => run.merged().includes(3));
           expect([...run.merged()].sort((a, b) => a - b)).toEqual([1, 2, 3, 5, 7]);
         }),

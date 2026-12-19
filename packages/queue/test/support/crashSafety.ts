@@ -1096,6 +1096,76 @@ export const scenarios: ReadonlyArray<Scenario> = [
         expect(kinds.filter((k) => k === "enqueued")).toHaveLength(1);
       }),
   },
+  // A layer taken off a stack whose job release runs, and into stack 20 on main, once release's
+  // rebase committed and its job waits on checks: main holds stack 20 until release's job lets the
+  // PR go, as its next screen does on the stack's new shape.
+  {
+    name: "aLayerMovedWhileItsStacksJobWaitsOnChecksWaitsForThatJob",
+    lanes: true,
+    make: () => {
+      const run = Run.new(
+        new Fake((s) => {
+          s.addBranch("release");
+          s.config = Option.some("version: 1\nbranches: [release]\n");
+          s.required = ["ci"];
+          // PR 5 heads main for minutes; stack 20 waits behind it.
+          s.addPr(5);
+          s.pr(5).labels = [TRIGGER, PRIORITY];
+          s.addStack(10, [1, 2], [1, 2]);
+          s.pr(1).baseRefName = "release";
+          for (const n of [1, 2])
+            s.pr(n).stack = Option.some({ number: 10, baseRefName: "release" });
+          s.addStack(20, [3], [3]);
+        }),
+      );
+      run.rebase.maxRebases = 20;
+      run.rebase.custom = (job) => {
+        rebaseOnly(run)(job.task);
+        const result = run.rebase.rebase(job, "resolve");
+        return job.number === 5 ? { result, after: Duration.minutes(10) } : { result };
+      };
+      // Once, as GitHub has it: when release's job first reads its rebased stack's checks, which
+      // are still running. They pass on the read after.
+      let running: string | undefined;
+      run.onCall = (_, name, args) =>
+        Effect.sync(() => {
+          const s = run.gh.state;
+          const sha = String(args[1]);
+          if (name !== "checks") return;
+          if (sha === running && s.pr(1).baseRefName === "main") {
+            s.checksOn.delete(sha);
+            return;
+          }
+          if (!/^pr-2-r/.test(sha) || s.pr(1).baseRefName !== "release") return;
+          running = sha;
+          s.checksOn.set(sha, new Map([["ci", "Pending"]]));
+          s.pr(1).stack = Option.some({ number: 20, baseRefName: "main" });
+          s.pr(1).baseRefName = "main";
+          s.stacks.set(10, [2]);
+          s.pr(2).baseRefName = "release";
+          s.stacks.set(20, [1, 3]);
+          s.pr(3).baseRefName = s.pr(1).headRefName;
+        });
+      return run;
+    },
+    check: (run) =>
+      Effect.gen(function* () {
+        expect([...run.merged()].sort()).toEqual([1, 2, 3, 5]);
+        for (const n of [1, 2, 3]) {
+          const said = run.commentsOn(n);
+          expect(said.filter((c) => c.startsWith("Merged as "))).toHaveLength(1);
+          expect(said.filter((c) => c.startsWith("On hold"))).toEqual([]);
+        }
+        const kinds = yield* run.kinds(3);
+        expect(kinds.filter((k) => k === "dequeued")).toEqual([]);
+        expect(kinds.filter((k) => k === "enqueued")).toHaveLength(1);
+        expect(yield* run.kinds(2)).not.toContain("cancelled");
+        // The move came while release's job held PR 1: main held stack 20 for it.
+        expect(run.gh.state.pr(1).baseRefName).toBe("main");
+        expect(kinds).toContain("held");
+        expect(kinds).toContain("released");
+      }),
+  },
   // Two waiting stacks that each come to want a PR the other's lane holds: the lanes sync one
   // after another, so one is held and the other goes on, whatever pass a cut falls in.
   {

@@ -96,6 +96,8 @@ describe("billing of a unit another lane holds a PR of", () => {
         expect([...run.merged()].sort()).toEqual([1, 2, 3]);
         expect((yield* kindsOf(3)).filter((k) => k === "dequeued")).toEqual([]);
         expect(keysOf(20)).toEqual(["enqueue 1"]);
+        // The stack PR 1 left, told once too: it goes on as it ran.
+        expect(keysOf(10)).toEqual(["enqueue 1"]);
       }),
       run.layer,
     );
@@ -150,17 +152,21 @@ describe("billing of a unit another lane holds a PR of", () => {
     return Effect.provide(
       Effect.gen(function* () {
         yield* heldOnMain();
+        // The label off PR 3 alone: stack 20 leaves, PR 1 with it, as a stack does; release's
+        // stack 10, which no longer lists PR 1, goes on with PR 2.
         const s = run.gh.state;
         s.pr(3).labels = [];
-        s.pr(1).labels = [];
         yield* TestClock.adjust(Duration.minutes(1));
         yield* run.tick();
         expect(yield* kindsOf(3)).toContain("dequeued");
+        expect(s.pr(1).labels).not.toContain(TRIGGER);
         s.pr(3).labels = [TRIGGER];
         s.pr(1).labels = [TRIGGER];
         yield* ticks(30, () => run.merged().includes(3));
-        expect(run.merged()).toContain(3);
+        expect([...run.merged()].sort()).toEqual([1, 2, 3]);
+        expect(yield* kindsOf(2)).not.toContain("cancelled");
         expect(keysOf(20)).toEqual(["enqueue 1", "enqueue 2"]);
+        expect(keysOf(10)).toEqual(["enqueue 1"]);
       }),
       run.layer,
     );
@@ -204,6 +210,11 @@ describe("billing of a unit another lane holds a PR of", () => {
         s.pr(3).baseRefName = s.pr(1).headRefName;
         yield* TestClock.adjust(Duration.minutes(1));
         yield* run.tick();
+        // The wait for release outranks the draft, which it keeps to tell of.
+        expect(yield* run.lane()).toContainEqual([
+          20,
+          'Held(OtherQueue { trunk: "release", number: 1, over: Layer { number: 3, hold: Draft } })',
+        ]);
         // Release merges PRs 1 and 2 while stack 20's listing still shows PR 1 in it.
         s.staleStacks.set(pr(20), [[pr(1), pr(3)], 1]);
         s.mergePending = 0;

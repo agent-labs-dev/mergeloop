@@ -61,16 +61,28 @@ export type Hold =
   | { readonly kind: "unresolved_threads"; readonly count: number }
   /**
    * PR `number` of it is in `trunk`'s queue: it keeps its place until that queue lets the PR go.
-   * The queue's own move, not the Rust's: no comment says it.
+   * The queue's own move, not the Rust's: no comment says it. `over` is the hold of its own it had
+   * when it began to wait, which its author was told of: told its end, or another hold, once.
    */
-  | { readonly kind: "other_queue"; readonly trunk: string; readonly number: PrNumber }
+  | {
+      readonly kind: "other_queue";
+      readonly trunk: string;
+      readonly number: PrNumber;
+      readonly over?: Hold;
+    }
   /** A layer of the stack is not ready. */
   | { readonly kind: "layer"; readonly number: PrNumber; readonly hold: Hold };
 
 /** The JSON form: as `Hold`, except that `prep_checks` may lack `waiting` (serde's `default`). */
 export type HoldEncoded =
-  | Exclude<Hold, { readonly kind: "prep_checks" | "layer" }>
+  | Exclude<Hold, { readonly kind: "prep_checks" | "layer" | "other_queue" }>
   | { readonly kind: "prep_checks"; readonly waiting?: ReadonlyArray<string> }
+  | {
+      readonly kind: "other_queue";
+      readonly trunk: string;
+      readonly number: number;
+      readonly over?: HoldEncoded;
+    }
   | { readonly kind: "layer"; readonly number: number; readonly hold: HoldEncoded };
 
 const unit = <const K extends string>(kind: K) => Schema.Struct({ kind: Schema.Literal(kind) });
@@ -100,7 +112,12 @@ export const Hold: Schema.Codec<Hold, HoldEncoded> = Schema.Union([
   unit("review_failed"),
   unit("review_changes"),
   Schema.Struct({ kind: Schema.Literal("unresolved_threads"), count: U32 }),
-  Schema.Struct({ kind: Schema.Literal("other_queue"), trunk: Schema.String, number: PrNumber }),
+  Schema.Struct({
+    kind: Schema.Literal("other_queue"),
+    trunk: Schema.String,
+    number: PrNumber,
+    over: Schema.optionalKey(Schema.suspend((): Schema.Codec<Hold, HoldEncoded> => Hold)),
+  }),
   Schema.Struct({
     kind: Schema.Literal("layer"),
     number: PrNumber,

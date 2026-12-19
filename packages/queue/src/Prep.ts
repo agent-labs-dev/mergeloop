@@ -626,6 +626,21 @@ export const beside = (
     for (const row of yield* rowsOf(b)) {
       if (!isStarted(row.spec)) continue;
       const job = row.spec;
+      // Its PR left the queue, or the trunk it was asked on (unlabeled, closed, retargeted, a trunk
+      // the tick no longer visits): its run is asked to stop, as the Rust's job, which pushed
+      // nothing for a PR no longer queued, and nothing is said of it.
+      if (queuedAsAsked(b, job.asked, job.number) === undefined) {
+        const left: JobResult = {
+          kind: "error",
+          reason: "its PR left the queue",
+          agentUnavailable: null,
+        };
+        jobs.finishJob(job.id, left, true);
+        jobs.dropJob(job.id);
+        // Ended: the tick goes on at once, for the trunk the PR went to.
+        ended = true;
+        continue;
+      }
       // The sandbox took back the run of an agent the provider would not run, as it delivered it.
       if (Option.isSome(row.result)) {
         yield* end(job, row.result.value as JobResult);

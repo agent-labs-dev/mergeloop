@@ -18,6 +18,10 @@ Faults to fix after the switch:
   resumed merge that never meets the job's error bound; the lane waits through a GitHub incident.
 - `forkReadFailingInTheSync` (as the Rust's): a fork PR's own read failing in the sync fails its
   trunk's tick.
+- `budgetSpentOnEveryReadOfALeavingPr`: a PR a person unlabelled and closed, whose every read finds
+  the alarm's budget spent, holds its trunk: the sync's read of it as it lets it go fails the tick.
+  One fix for it, `deletedPr` and `forkReadFailingInTheSync`: an exit that cannot read the PR still
+  lets it go, from what the lane already holds.
 
 Stated limits, as the Rust's:
 

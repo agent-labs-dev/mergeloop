@@ -3692,7 +3692,9 @@ const rerunRetry = (
 ): Effect.Effect<StepResult, LoopError, LoopEnv> =>
   Effect.gen(function* () {
     if (c.p.now - at >= ms(RERUN_STARTS_WITHIN)) {
-      return yield* rerunFailed(c, now, head, rerunNeverStarted());
+      // A wait the alarm's spent budget ended: the step after it runs in another alarm.
+      const after = isBudgetExceeded(e) ? ms((yield* QueueConfig).poll) : 0;
+      return yield* rerunFailed(c, now, head, rerunNeverStarted(), after);
     }
     yield* Effect.logWarning("running the failed jobs again", e);
     return save(c, { waiting: { kind: "poll" } }, c.p.now + ms(RERUN_POLL));
@@ -3780,6 +3782,7 @@ const rerunFailed = (
   now: Option.Option<Unit>,
   head: string,
   why: string,
+  after = 0,
 ): Effect.Effect<StepResult, LoopError, LoopEnv> =>
   Effect.gen(function* () {
     // With no read of the unit, as the job holds it: the same PRs, which a read that showed them
@@ -3791,7 +3794,7 @@ const rerunFailed = (
     Flakes.refusedRerun(c.p, layers[c.run.failing] ?? c.run.unit.number, head);
     recordAll(c.p, layers, "rerun-failed", why);
     c.run = { ...c.run, rerunAsked: undefined };
-    return yield* step(c, now, { kind: "RerunFailed", reason: why });
+    return yield* step(c, now, { kind: "RerunFailed", reason: why }, after);
   });
 
 /**
@@ -4882,12 +4885,6 @@ export const laneFailed = (
     }
     // Nor could the reviews: the same, as the Rust's review store and the queue's are one.
     if (error._tag === "ReviewUnavailable") {
-      p.arm(laneKey(trunk), p.now + poll);
-      return true;
-    }
-    // The alarm's budget of GitHub requests is spent, no answer of GitHub's: the run is kept as it
-    // is, and the lane steps again at the next poll, in another alarm.
-    if (isBudgetExceeded(error)) {
       p.arm(laneKey(trunk), p.now + poll);
       return true;
     }

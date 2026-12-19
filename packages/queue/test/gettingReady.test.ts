@@ -174,6 +174,9 @@ describe("getting a PR ready off the lane", () => {
         run.gh.state.push(1 as PrNumber, "pr-1-v1");
         yield* run.tick();
         expect(yield* run.prepAsked()).toEqual([[1, { kind: "fix", layer: 0, failed: ["ci"] }]]);
+        // The old head's mark is gone with it.
+        const marks = yield* Effect.flatMap(QueueStore, (q) => q.prepMarks);
+        expect(marks.filter((m) => m.kind === "unavailable")).toEqual([]);
       }),
       run.layer,
     );

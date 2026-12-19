@@ -4,7 +4,7 @@
 // a head, which earns no second fix off the lane.
 import { describe, expect, it } from "@effect/vitest";
 import { Job, Lane, type PrNumber } from "@mergeloop/core";
-import { GettingReady, Pending } from "@mergeloop/queue";
+import { GettingReady, Loop, Pending } from "@mergeloop/queue";
 import { QueueStore, RepoStore } from "@mergeloop/store";
 import * as Clock from "effect/Clock";
 import * as Duration from "effect/Duration";
@@ -13,7 +13,7 @@ import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import { TestClock } from "effect/testing";
 import { FAILED, Fake, type State } from "./support/FakeGitHub.ts";
-import { Run, seed } from "./support/Run.ts";
+import { REPO, Run, seed } from "./support/Run.ts";
 
 const REBASE = { kind: "rebase" } as const;
 
@@ -317,16 +317,44 @@ describe("getting ready's marks across a day", () => {
     );
   });
 
+  // A stack's marks are kept under its number, which no PR of the stack has.
+  it.effect("of a queued stack waiting on a review are kept a day on", () => {
+    const run = Run.new(
+      new Fake((s) => {
+        s.addStack(10 as PrNumber, [1, 2] as Array<PrNumber>, [2] as Array<PrNumber>);
+        s.required = ["ci"];
+        s.pr(2).reviewDecision = Option.some("REVIEW_REQUIRED");
+      }),
+    );
+    return Effect.provide(
+      Effect.gen(function* () {
+        yield* at(10, "left", run.gh.state.head(2 as PrNumber));
+        yield* run.tick();
+        yield* TestClock.adjust(DAY);
+        yield* run.tick();
+        expect(yield* kinds(10)).toEqual(["left"]);
+      }),
+      run.layer,
+    );
+  });
+
   it.effect("of a PR no longer queued go a day after they were set, and not before", () => {
     const run = Run.new(new Fake((s) => s.addPr(1)));
+    /** The read's housekeeping, at the clock's time, committed. */
+    const read = Effect.gen(function* () {
+      const p = new Pending("read", yield* Clock.currentTimeMillis);
+      yield* Loop.readRepo(REPO, p, true);
+      yield* p.commit(Option.none());
+    });
     return Effect.provide(
       Effect.gen(function* () {
         yield* at(7, "left", "pr-7-v0");
-        yield* TestClock.adjust(Duration.hours(23));
-        yield* run.tick();
+        yield* TestClock.adjust(Duration.subtract(Duration.days(1), Duration.millis(1)));
+        yield* read;
         expect(yield* kinds(7)).toEqual(["left"]);
-        yield* TestClock.adjust(Duration.hours(2));
-        yield* run.tick();
+        // A day to the millisecond.
+        yield* TestClock.adjust(Duration.millis(1));
+        yield* read;
         expect(yield* kinds(7)).toEqual([]);
       }),
       run.layer,
@@ -396,11 +424,12 @@ describe("the agent's give-up on a stack's heads", () => {
     );
   });
 
-  it.effect("on heads since moved earns a fix", () => {
+  // The layer above moved alone: the stack's heads are not those given up on.
+  it.effect("on heads since moved, one layer alone, earns a fix", () => {
     const run = Run.new(new Fake(failingStack));
     return Effect.provide(
       Effect.gen(function* () {
-        yield* gaveUp(run, 0, () => ["pr-1-old", "pr-2-old"]);
+        yield* gaveUp(run, 0, (h) => [h[0] ?? "", "pr-2-old"]);
         yield* run.tick();
         expect(yield* run.prepAsked()).toEqual([[10, { kind: "fix", layer: 0, failed: ["ci"] }]]);
       }),

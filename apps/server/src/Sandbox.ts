@@ -11,6 +11,7 @@ import * as Cloudflare from "@alchemy.run/cloudflare";
 import * as SQL from "@alchemy.run/cloudflare/D1/SQL";
 import { InstallationTokens } from "@mergeloop/github";
 import type { ModelCredentials } from "@mergeloop/handlers";
+import type { JobSlots } from "@mergeloop/sandbox";
 import * as JobSlotsObject from "@mergeloop/sandbox/object";
 import * as JobRunnerObject from "@mergeloop/sandbox/runner-object";
 import * as SandboxWorker from "@mergeloop/sandbox/worker";
@@ -37,13 +38,20 @@ export const JobResults = Cloudflare.Queues.Queue("JobResults");
 export const SLOTS_CRON = "*/10 * * * *";
 export const SLOTS_LIMIT = Duration.minutes(9);
 
+/** What a round's log line says of its report: how many leases it released, kept and abandoned. */
+export const countsOf = (report: JobSlots.Report) => ({
+  released: report.released.length,
+  kept: report.kept.length,
+  abandoned: report.abandoned.length,
+});
+
 /**
- * One round of the slots' reconcile, as the cron runs it: logged with its report (what it
- * released, kept and abandoned), or with its cause, or stopped at its limit. Alchemy's cron
- * source swallows a failure, so a round not logged here is not seen (`Runs.ts`).
+ * One round of the slots' reconcile, as the cron runs it: logged with its counts, or with its
+ * cause, or stopped at its limit. Alchemy's cron source swallows a failure, so a round not logged
+ * here is not seen (`Runs.ts`).
  */
 export const slotsRound = (slots: Parameters<typeof JobSlotsObject.round>[0]) =>
-  once("slots-reconcile", JobSlotsObject.round(slots), SLOTS_LIMIT);
+  once("slots-reconcile", Effect.map(JobSlotsObject.round(slots), countsOf), SLOTS_LIMIT);
 
 /** How long one invocation may compute: a long streamed model call is served within it. */
 export const CPU_MS = 300_000;

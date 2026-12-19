@@ -10,6 +10,7 @@ import * as JR from "./JobRunner.ts";
 import * as R from "./runner.ts";
 import { harness, PR } from "./testing/harness.ts";
 
+export { durableStorage } from "./testing/durableStorage.ts";
 export { custodyStore, harness, settle } from "./testing/harness.ts";
 export { PARAMS, RESTACK, requestOf, SETTINGS, TRUNK_SHA } from "./testing/request.ts";
 export { PR };

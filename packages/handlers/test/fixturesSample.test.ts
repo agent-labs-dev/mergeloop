@@ -1,4 +1,4 @@
-// A sample of `sweeps/fixtures.test.ts`: a few wrong ports, each walked over its own group's
+// A sample of the sweeps' `fixtures*.test.ts` files: a few wrong ports, each walked over its own group's
 // routes only, so the normal run still shows the walk rejecting them. The sweeps walk each wrong
 // port over every route, which also shows no other group breaks: some 27 000 fresh worlds.
 import { describe, it } from "@effect/vitest";

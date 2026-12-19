@@ -254,6 +254,29 @@ describe("the runner object's construction", () => {
         ] as const;
         for (const c of calls) yield* (shape[c] as () => Effect.Effect<unknown>)();
         expect(order).toEqual([...calls]);
+        // The proxy's record: each of its calls the runner's access or meter.
+        order.length = 0;
+        const record = [
+          "proxyAccess",
+          "proxyAdmit",
+          "proxyWithdraw",
+          "proxySettle",
+          "proxyCut",
+          "proxyAnswered",
+          "proxyEvent",
+          "proxyEnded",
+        ] as const;
+        for (const c of record) yield* (shape[c] as () => Effect.Effect<unknown>)();
+        expect(order).toEqual([
+          "access",
+          "meter admit",
+          "meter withdraw",
+          "meter settle",
+          "meter cut",
+          "meter answered",
+          "meter event",
+          "meter ended",
+        ]);
       }),
   );
 });

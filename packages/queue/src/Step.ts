@@ -50,6 +50,12 @@ type JobWrite =
       readonly job: Parameters<QueueStore["Service"]["addJob"]>[0];
     }
   | { readonly kind: "started"; readonly id: string }
+  /** Job `id` gives way to `job`, which takes `id`'s deadline as it is when this commits. */
+  | {
+      readonly kind: "replace";
+      readonly id: string;
+      readonly job: Omit<Parameters<QueueStore["Service"]["addJob"]>[0], "deadline">;
+    }
   /** `unwaited`: its run ended without it, which asks the sandbox to stop it once committed. */
   | {
       readonly kind: "finish";
@@ -388,6 +394,16 @@ export class Pending {
   addJob(job: Parameters<QueueStore["Service"]["addJob"]>[0]): void {
     this.jobs.push({ kind: "add", job });
   }
+  /**
+   * Job `id` gives way to `job`, which takes the deadline `id` has as this commits: a later one a
+   * delivery gave it since the step read it is kept. With `id` gone, nothing is added.
+   */
+  replaceJob(
+    id: string,
+    job: Omit<Parameters<QueueStore["Service"]["addJob"]>[0], "deadline">,
+  ): void {
+    this.jobs.push({ kind: "replace", id, job });
+  }
   jobStarted(id: string): void {
     this.jobs.push({ kind: "started", id });
   }
@@ -536,6 +552,13 @@ export class Pending {
               case "started":
                 yield* q.jobStarted(j.id);
                 break;
+              case "replace": {
+                const was = yield* q.job(j.id);
+                if (Option.isNone(was)) break;
+                yield* q.addJob({ ...j.job, deadline: was.value.deadline });
+                yield* q.deleteJob(j.id);
+                break;
+              }
               case "finish":
                 // Asked to stop only if this commit ended it: one that reported first keeps its result.
                 if ((yield* q.finishJob(j.id, j.result, self.now)) && j.unwaited)

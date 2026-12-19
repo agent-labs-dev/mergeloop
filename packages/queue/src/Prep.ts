@@ -271,6 +271,9 @@ const isStarted = (spec: unknown): spec is Started =>
  */
 type Stopping = { readonly stopping: string; readonly asked: Asked };
 
+/** The id of the row a stop of job `id` keeps in the job's place. */
+export const stoppingOf = (id: string): string => `${id}/stopping`;
+
 const isStopping = (spec: unknown): spec is Stopping =>
   typeof (spec as { stopping?: unknown } | null)?.stopping === "string";
 
@@ -642,12 +645,15 @@ export const beside = (
       // A job asked to stop: forgotten once the sandbox took the stop, or past its deadline, by
       // which the sandbox has ended it. Its PR waits meanwhile.
       if (isStopping(row.spec)) {
-        if ((yield* stop(row.spec.stopping)) || b.now >= row.deadline) {
+        const taken = yield* stop(row.spec.stopping);
+        if (taken || b.now >= row.deadline) {
           const one = new Pending(`${b.key}/beside:${b.trunk}/${row.id}`, b.now);
+          // Past its deadline only as the row is now: a run given more time since holds it on.
+          if (!taken) one.whileDue(row.id, row.deadline);
           one.dropJob(row.id);
           yield* one.commit(Option.none());
           // Its PR let go: the tick goes on at once, for the job it may now have.
-          ended = true;
+          if (one.stood) ended = true;
         }
         continue;
       }
@@ -661,21 +667,20 @@ export const beside = (
       // row in its place holds the PR while the stop is asked, again at each tick if need be.
       if (queuedAsAsked(b, job.asked, job.number) === undefined) {
         const one = new Pending(`${b.key}/beside:${b.trunk}/${job.id}/left`, b.now);
-        // Its row gone, any later result of it finds none, and is refused.
-        one.dropJob(job.id);
-        one.addJob({
-          id: `${job.id}/stopping`,
+        // Its row gone, any later result of it finds none, and is refused. The stop's row takes
+        // the deadline the job has as this commits; a later one goes to it (`Queue.jobExtended`).
+        one.replaceJob(job.id, {
+          id: stoppingOf(job.id),
           trunk: PREP_KEY,
           pr: job.number,
           spec: { stopping: job.id, asked: job.asked } satisfies Stopping,
           startedAt: b.now,
-          deadline: row.deadline,
         });
         yield* one.commit(Option.none());
         // Asked at once; one the sandbox did not take is asked again at the next tick.
         if (one.stood && (yield* stop(job.id))) {
           const done = new Pending(`${b.key}/beside:${b.trunk}/${job.id}/stopped`, b.now);
-          done.dropJob(`${job.id}/stopping`);
+          done.dropJob(stoppingOf(job.id));
           yield* done.commit(Option.none());
         }
         // Ended: the tick goes on at once, for the trunk the PR went to.

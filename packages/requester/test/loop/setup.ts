@@ -101,6 +101,15 @@ const DIFFER = new Map([
     "is asked again to stop until the sandbox takes it, and its PR gets no job meanwhile",
     THE_SCRIPTS_STOP,
   ],
+  ["keeps a deadline extended after the tick read the job", THE_SCRIPTS_STOP],
+  [
+    "a run given more time after its job gave way to the stop holds the PR to then",
+    THE_SCRIPTS_STOP,
+  ],
+  [
+    "a stop's row past its deadline, given more time while its stop is asked, holds on",
+    THE_SCRIPTS_STOP,
+  ],
 ]);
 
 beforeEach((ctx) => {

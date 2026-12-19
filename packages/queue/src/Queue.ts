@@ -43,6 +43,7 @@ import {
 } from "./Loop.ts";
 import { labelChangedKey } from "./Meta.ts";
 import { type Budget, deliver } from "./Outbox.ts";
+import { stoppingOf } from "./Prep.ts";
 import type { JobResult, SandboxError } from "./Sandbox.ts";
 import { QueueConfig } from "./Seams.ts";
 import { Pending } from "./Step.ts";
@@ -455,8 +456,14 @@ export class Queue extends Context.Service<
               );
             }),
           // The lane's alarm at the old deadline finds the job not yet due, and is set again at the
-          // new one.
-          jobExtended: (id, until) => store.transaction(Effect.asVoid(q.extendJob(id, until))),
+          // new one. A job beside the lane asked to stop has given way to its stop's row, which
+          // holds its PR while the run may go on: the run's more time is the row's.
+          jobExtended: (id, until) =>
+            store.transaction(
+              Effect.gen(function* () {
+                if (!(yield* q.extendJob(id, until))) yield* q.extendJob(stoppingOf(id), until);
+              }),
+            ),
           calls: Effect.sync(() => calls),
         });
       }),

@@ -103,6 +103,7 @@ const built = () =>
         }),
       },
       JobResults: { send: async () => undefined },
+      LoginRenewals: namespace("writer", asked, {}),
     };
     const exportOf = (exportName: string) =>
       getWorkerExport(

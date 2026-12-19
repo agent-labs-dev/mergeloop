@@ -266,8 +266,6 @@ describe("getting_ready", () => {
   todo("aRebaseWhoseAgentRunsOutOfTimeRunsAgainNotEjected", "prep");
   todo("aLayerOverARebasedOneIsRebasedToo", "prep");
   todo("aLayerOverAMergedOneMayMergeToo", "prep");
-  todo("aFlakyJobRunsAgainOffTheLaneAndMergesWithNoFix", "reruns");
-  todo("aJobThatFailsAgainWithoutAModelKeyEjectsWithNoAgent", "reruns");
   todo("aFixWhoseAgentRunsOutOfTimeRunsAgainNotEjected", "prep");
   todo("aReviewSFindingsGoBackToTheAuthorAndAreNeverFixed", "reviews");
   // Not declared: the Rust's tests of its local git cache, which has no counterpart here, and of

@@ -113,6 +113,22 @@ describe("a write's size", () => {
     }).pipe(Effect.provide(Stores)),
   );
 
+  it.effect("countsAPrepMarksHeadAndWhy", () =>
+    Effect.gen(function* () {
+      const q = yield* QueueStore;
+      const kept = yield* boundary("prep_marks", (n) =>
+        q.setPrepMark({
+          pr: 1,
+          kind: "unavailable",
+          head: text(MiB),
+          at: T0,
+          why: Option.some(text(n)),
+        }),
+      );
+      expect(kept).toBeGreaterThan(MiB);
+    }).pipe(Effect.provide(Stores)),
+  );
+
   it.effect("countsAMetaRowsKey", () =>
     Effect.gen(function* () {
       const store = yield* RepoStore;

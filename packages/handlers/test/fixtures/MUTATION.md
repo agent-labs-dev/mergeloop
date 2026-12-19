@@ -522,7 +522,7 @@ which the check guarantees are the same.
 ## The model providers: the key check and ChatGPT's device sign-in
 
 `/tmp/providers-author/mutate.py`: each mutant alone, `vitest run --bail 1` over
-`providers.test.ts`, `providerRoutes.test.ts`, `walk.test.ts`, `fixtures.test.ts`,
+`providers.test.ts`, `providerRoutes.test.ts`, `walk.test.ts`, the sweeps' `fixtures*.test.ts`,
 `settings.test.ts` and `rust.test.ts`, the first failing test named, the source restored.
 
 61 mutants: 58 killed, 2 equivalent (below), 1 control. The first run left 11 survivors besides
@@ -674,7 +674,7 @@ Survivors:
   cut short and short of a field, and stays as a tripwire for an Effect that starts quoting.
 
 Wrong implementations, each wrong in one rule this round changed, in `fixtures/ports.ts` and run
-by `fixtures.test.ts` against the sign-in tests of the rule they break:
+by `fixturesProviders.test.ts` against the sign-in tests of the rule they break:
 
 - `forgetsWhateverIsThere` (`deleteIf` as a plain delete): fails "denied, while another tab
   started a sign-in: the new one is kept".
@@ -752,7 +752,7 @@ the most a number holds exactly". Its D07, D02, D11 and D06 were of the batch `p
 round replaced; the same rules on the one statement are D1, D6, D3 and D5 above.
 
 Wrong implementations, each wrong in one rule this round made, in `fixtures/ports.ts`, run by
-`fixtures.test.ts` against every sign-in test: those named must fail, and every other passes.
+`fixturesProviders.test.ts` against every sign-in test: those named must fail, and every other passes.
 
 - `forgetsOnRefusal` (a refusal removes the sign-in it read, as the Rust's): fails "another tab
   refused the spent code before this tab wrote" and "OpenAI said no: 422, the sign-in kept".

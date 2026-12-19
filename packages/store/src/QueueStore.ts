@@ -266,6 +266,19 @@ export class QueueStore extends Context.Service<
       id: string,
       asked: string | undefined,
     ) => Effect.Effect<boolean, StoreError>;
+    /** The record of queue job `id`'s stack run, as JSON: none before its first write. */
+    readonly stackRecord: (id: string) => Effect.Effect<Option.Option<unknown>, StoreError>;
+    /**
+     * Writes `next` as job `id`'s stack record only while the record is at `version` (0: none
+     * yet), in one statement: whether it did. Never over a record another write moved on.
+     */
+    readonly writeStackRecord: (
+      id: string,
+      version: number,
+      next: { readonly version: number; readonly settled: boolean; readonly record: unknown },
+    ) => Effect.Effect<boolean, StoreError>;
+    /** The queue jobs whose stack records are not settled. */
+    readonly unsettledStacks: Effect.Effect<ReadonlyArray<string>, StoreError>;
     /**
      * Deletes the jobs that finished before `before`: how many. Never one beside the lanes
      * (`PREP_JOBS`): finished, its result is still to be taken, which forgets its row.
@@ -540,6 +553,38 @@ export class QueueStore extends Context.Service<
             Effect.map((rows) => rows.length === 1),
             wrap("delete job"),
           ),
+        stackRecord: (id) =>
+          sql<{ record: string }>`SELECT record FROM stack_records WHERE id = ${id}`.pipe(
+            Effect.flatMap((rows) =>
+              rows[0] === undefined
+                ? Effect.succeedNone
+                : Effect.map(parseJson(rows[0].record, "stack record"), Option.some),
+            ),
+            wrap("read stack record"),
+          ),
+        writeStackRecord: (id, version, next) =>
+          Effect.gen(function* () {
+            const json = yield* stringify(next.record, "stack record");
+            yield* fits("stack_records", { id, record: json });
+            const settled = next.settled ? 1 : 0;
+            const rows =
+              version === 0
+                ? yield* sql<{
+                    id: string;
+                  }>`INSERT INTO stack_records (id, version, record, settled)
+                    VALUES (${id}, ${next.version}, ${json}, ${settled})
+                    ON CONFLICT (id) DO NOTHING RETURNING id`
+                : yield* sql<{ id: string }>`UPDATE stack_records
+                    SET version = ${next.version}, record = ${json}, settled = ${settled}
+                    WHERE id = ${id} AND version = ${version} RETURNING id`;
+            return rows.length === 1;
+          }).pipe(wrap("write stack record")),
+        unsettledStacks: sql<{
+          id: string;
+        }>`SELECT id FROM stack_records WHERE settled = 0 ORDER BY id`.pipe(
+          Effect.map((rows) => rows.map((r) => r.id)),
+          wrap("read unsettled stacks"),
+        ),
         markAsked: (id, asked) =>
           sql<{ id: string }>`UPDATE jobs SET asked = ${asked ?? null}
             WHERE id = ${id} AND finished_at IS NULL RETURNING id`.pipe(

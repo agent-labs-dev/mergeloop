@@ -358,6 +358,19 @@ const FLAKES_DDL = [
 // the ask is sent and kept: whether a start may have reached the sandbox, and as which request.
 const JOB_ASKED_DDL = ["ALTER TABLE jobs ADD COLUMN asked TEXT"];
 
+/**
+ * A stack's run, by its queue job's id: its record as JSON, the version a write is made over, and
+ * whether it is settled (nothing owed), for the sweep to find those that are not.
+ */
+const STACK_RECORDS_DDL = [
+  `CREATE TABLE stack_records (
+    id TEXT PRIMARY KEY,
+    version INTEGER NOT NULL CHECK (version > 0),
+    record TEXT NOT NULL,
+    settled INTEGER NOT NULL CHECK (settled IN (0, 1))
+  ) STRICT`,
+];
+
 /** By `<id>_<name>`, as `Migrator.fromRecord` reads them: no files, so a Durable Object can run them. */
 export const migrations = {
   "1_repo_store": statements(...REPO_STORE_DDL),
@@ -367,6 +380,7 @@ export const migrations = {
   "5_prep": statements(...PREP_DDL),
   "6_flakes": statements(...FLAKES_DDL),
   "7_job_asked": statements(...JOB_ASKED_DDL),
+  "8_stack_records": statements(...STACK_RECORDS_DDL),
 };
 
 /**

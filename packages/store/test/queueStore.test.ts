@@ -144,6 +144,47 @@ describe("QueueStore", () => {
     }).pipe(Effect.provide(Stores)),
   );
 
+  it.effect("writes a stack's record only over the version it was read at", () =>
+    Effect.gen(function* () {
+      const q = yield* QueueStore;
+      const at = (version: number, settled = false) => ({
+        version,
+        settled,
+        record: { version, phase: settled ? "done" : "running" },
+      });
+      expect(yield* q.stackRecord("j")).toEqual(Option.none());
+      expect(yield* q.unsettledStacks).toEqual([]);
+      expect(yield* q.writeStackRecord("j", 0, at(1))).toBe(true);
+      // Replayed, the first write finds one there and writes nothing.
+      expect(yield* q.writeStackRecord("j", 0, at(1))).toBe(false);
+      expect(yield* q.writeStackRecord("j", 1, at(2))).toBe(true);
+      // A write over a version another moved on writes nothing.
+      expect(yield* q.writeStackRecord("j", 1, at(2, true))).toBe(false);
+      expect(yield* q.stackRecord("j")).toEqual(Option.some({ version: 2, phase: "running" }));
+      expect(yield* q.unsettledStacks).toEqual(["j"]);
+      yield* q.writeStackRecord("k", 0, at(1));
+      expect(yield* q.unsettledStacks).toEqual(["j", "k"]);
+      expect(yield* q.writeStackRecord("j", 2, at(3, true))).toBe(true);
+      expect(yield* q.unsettledStacks).toEqual(["k"]);
+      expect(yield* q.stackRecord("j")).toEqual(Option.some({ version: 3, phase: "done" }));
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("keeps a stack's record whatever became of its job's row", () =>
+    Effect.gen(function* () {
+      const q = yield* QueueStore;
+      const rec = (version: number) => ({ version, settled: false, record: { version } });
+      // Its job finished, or never a row here: the record is the run's, read and written still.
+      yield* q.addJob({ id: "f", trunk: "main", pr: 1, spec: {}, startedAt: T0, deadline: T0 + 9 });
+      yield* q.finishJob("f", { event: "Rebased" }, T0 + 1);
+      expect(yield* q.writeStackRecord("f", 0, rec(1))).toBe(true);
+      expect(yield* q.writeStackRecord("gone", 0, rec(1))).toBe(true);
+      expect(yield* q.writeStackRecord("gone", 1, rec(2))).toBe(true);
+      expect(yield* q.stackRecord("gone")).toEqual(Option.some({ version: 2 }));
+      expect(yield* q.unsettledStacks).toEqual(["f", "gone"]);
+    }).pipe(Effect.provide(Stores)),
+  );
+
   it.effect("reads a PR's jobs under any key, the oldest first, and no other PR's", () =>
     Effect.gen(function* () {
       const q = yield* QueueStore;

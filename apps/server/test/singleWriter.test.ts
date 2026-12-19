@@ -50,6 +50,8 @@ const QUEUE_STORE_READS = new Set([
   "stickyComment",
   "forkWait",
   "mergedRecently",
+  "stackRecord",
+  "unsettledStacks",
 ]);
 const REPO_STORE_WRITERS = [
   "saveLane",

@@ -55,6 +55,7 @@ describe("Migrations", () => {
         [5, "prep"],
         [6, "flakes"],
         [7, "job_asked"],
+        [8, "stack_records"],
       ]);
       expect(yield* migrate).toEqual([]);
       const tables = (yield* exec(
@@ -86,6 +87,7 @@ describe("Migrations", () => {
         "review_findings",
         "review_questions",
         "reviews",
+        "stack_records",
         "sticky_comments",
         "wakeups",
       ]);
@@ -129,6 +131,7 @@ describe("Migrations", () => {
         [5, "prep"],
         [6, "flakes"],
         [7, "job_asked"],
+        [8, "stack_records"],
       ]);
       yield* useLabelHeads;
       const old = yield* Effect.gen(function* () {
@@ -136,6 +139,21 @@ describe("Migrations", () => {
       }).pipe(Effect.provide(RepoStore.layer));
       // A row from before the time was kept has none.
       expect(old).toEqual(Option.some({ head: "old", at: Option.none() }));
+    }).pipe(Effect.provide(Sqlite)),
+  );
+
+  it.effect("addTheStackRecordsToAStoreWithRows", () =>
+    Effect.gen(function* () {
+      const { "8_stack_records": _, ...before } = migrations;
+      yield* migrateWith(before);
+      yield* exec(
+        "INSERT INTO jobs (id, trunk, pr, spec, started_at, deadline, asked) VALUES ('j', 'main', 1, '{}', 0, 9, 'q/1/1/0')",
+      );
+      expect(yield* migrate).toEqual([[8, "stack_records"]]);
+      expect(yield* migrate).toEqual([]);
+      // The rows it found stand; the new table starts empty.
+      expect(yield* exec("SELECT id, asked FROM jobs")).toEqual([{ id: "j", asked: "q/1/1/0" }]);
+      expect(yield* exec("SELECT id FROM stack_records")).toEqual([]);
     }).pipe(Effect.provide(Sqlite)),
   );
 

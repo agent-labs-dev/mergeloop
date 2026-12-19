@@ -14,6 +14,7 @@
 // the run the props name, its credential the workspace's, its writes past the response kept by
 // the platform for the request being served.
 import * as Cloudflare from "@alchemy.run/cloudflare";
+import type { Credential, Provider } from "@mergeloop/proxy";
 import type { RuntimeContext } from "alchemy/RuntimeContext";
 import * as Effect from "effect/Effect";
 import * as HttpServerRequest from "effect/http/HttpServerRequest";
@@ -82,6 +83,32 @@ export const internet: Internet = (url, init) => {
     return failed(e);
   }
 };
+
+/** Each runner's word of whose job it holds, as the proxy's credential is found by. */
+export interface Installations {
+  readonly getByName: (key: string) => {
+    readonly installation: () => Effect.Effect<number | undefined, unknown>;
+  };
+}
+
+/**
+ * The proxy's credential for the job of `key`: the one the workspace of the job's installation
+ * keeps for `provider`, asked at each call. A runner that holds no job has none to give.
+ */
+export const credentialOf =
+  <R>(
+    runners: Installations,
+    workspace: (
+      installationId: number,
+      provider: Provider,
+    ) => Effect.Effect<Credential | null, unknown, R>,
+  ): Models.Deps<R>["credential"] =>
+  (key, provider) =>
+    Effect.gen(function* () {
+      const runner = yield* Effect.try(() => runners.getByName(key));
+      const installation = yield* runner.installation();
+      return installation === undefined ? null : yield* workspace(installation, provider);
+    });
 
 /** The gate, over the runners, the model proxy and the internet. */
 export const gateOf = (

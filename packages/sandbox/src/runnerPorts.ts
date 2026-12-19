@@ -8,8 +8,7 @@
 // - the spec: the JobBox's, as the job program reads it (`spec.ts`).
 // Done's check is not given: the object's own over its rows is used (`JobRunnerObject.ts`). Nothing
 // here is a test's: a harness that fakes a port builds its own ports.
-import type { App } from "@mergeloop/github";
-import type { RuntimeContext } from "alchemy/RuntimeContext";
+import { RuntimeContext } from "alchemy/RuntimeContext";
 import * as Effect from "effect/Effect";
 import type { HttpClient } from "effect/http";
 import * as CB from "./containerBoot.ts";
@@ -27,9 +26,10 @@ export interface Bindings {
   /** The platform's client for each image bound to the object. */
   readonly clients: CH.Deps["clients"];
   readonly slots: SlotsPort.SlotsNamespace;
-  readonly app: App["Service"];
+  readonly app: GitHubPorts.Deps["app"];
   readonly http: HttpClient.HttpClient;
-  readonly queue: DeliverPort.Queue;
+  /** The queue's producer, whose sends run in the platform's context: the object's own. */
+  readonly queue: DeliverPort.Queue<RuntimeContext>;
 }
 
 /**
@@ -40,6 +40,7 @@ export const make = (bindings: Bindings, gate: CH.Deps["gate"]) => {
   let wake: Effect.Effect<JR.Answer<boolean>> = Effect.succeed(JR.Unknown);
   const ports = (own: JO.Own): Effect.Effect<JO.Ports, never, RuntimeContext> =>
     Effect.gen(function* () {
+      const runtime = yield* RuntimeContext;
       const handles = yield* CH.make({ clients: bindings.clients, gate });
       const deps: CP.Deps = {
         handles,
@@ -53,7 +54,10 @@ export const make = (bindings: Bindings, gate: CH.Deps["gate"]) => {
         containers,
         slots: SlotsPort.make({ slots: bindings.slots, job: own.job, key: own.slotsKey }),
         ...GitHubPorts.make({ app: bindings.app, http: bindings.http, job: own.job }),
-        deliver: DeliverPort.make(bindings.queue),
+        deliver: DeliverPort.make({
+          send: (body, options) =>
+            Effect.provideService(bindings.queue.send(body, options), RuntimeContext, runtime),
+        }),
         specOf: Spec.jobSpecOf,
       };
     });

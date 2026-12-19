@@ -9,6 +9,7 @@ import type { GitHub } from "@mergeloop/github";
 import { Job, Sender } from "@mergeloop/sandbox";
 import * as Store from "@mergeloop/store";
 import { SecretRows } from "@mergeloop/vault";
+import { DoorMessage } from "@mergeloop/webhooks";
 import { Projection, Workspaces } from "@mergeloop/workspace";
 import { RuntimeContext } from "alchemy/RuntimeContext";
 import * as ConfigProvider from "effect/ConfigProvider";
@@ -18,6 +19,7 @@ import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
+import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import { vi } from "vitest";
 import {
@@ -49,6 +51,8 @@ const fixture = vi.hoisted(() => ({
   ownKey: "",
   /** Run while the alarm runs, its run then failing; none for a run as the door's. */
   during: undefined as Effect.Effect<unknown> | undefined,
+  /** Every time the object set its alarm at, in order. */
+  sets: [] as Array<number>,
   starts: [] as Array<boolean | undefined>,
 }));
 
@@ -152,6 +156,7 @@ const objectWith = <A>(
     readonly alarm: () => Effect.Effect<void>;
     readonly notice: (text: string) => Effect.Effect<string, unknown>;
     readonly start: (repoId: number, delayMs: number) => Effect.Effect<string, unknown>;
+    readonly deliver: (message: unknown) => Effect.Effect<unknown, unknown>;
   }) => Effect.Effect<A, unknown>,
 ) =>
   Effect.scoped(
@@ -164,6 +169,7 @@ const objectWith = <A>(
       const store = Context.get(context, Store.RepoStore);
       if (o.repo !== false) yield* store.setMeta("door.repo_id", "42");
       fixture.starts = [];
+      fixture.sets = [];
       fixture.sql = Context.get(context, SqlClient.SqlClient);
       fixture.store = {
         context,
@@ -173,6 +179,7 @@ const objectWith = <A>(
           set: (at: number) =>
             Effect.sync(() => {
               fixture.alarm = at;
+              fixture.sets.push(at);
             }),
         },
       };
@@ -213,6 +220,7 @@ const objectWith = <A>(
           alarm: () => Effect.Effect<void>;
           notice: (text: string) => Effect.Effect<string, unknown>;
           start: (repoId: number, delayMs: number) => Effect.Effect<string, unknown>;
+          deliver: (message: unknown) => Effect.Effect<unknown, unknown>;
         }>
       >;
       const outer = yield* initialize.pipe(
@@ -255,6 +263,20 @@ const DELIVERED = (() => {
     request: { ...d.request, installationId: 7, repoId: 42, requesterId: "q/1/1/0" },
   };
 })();
+
+/** A delivery of repository 42's with nothing in it for the queue. */
+const QUIET = {
+  delivery: "quiet",
+  repoId: 42,
+  repo: Option.getOrThrow(RepoName.parse("o/r")),
+  installationId: 7,
+  changes: [],
+  pushed: Option.none(),
+  labeled: Option.none(),
+  forkLabeled: Option.none(),
+  unlabeled: Option.none(),
+  labelChanged: [],
+} as unknown as DoorMessage;
 
 describe("the switch, as a repository's alarm reads it", () => {
   it.effect("gives the queue the runners' port where it is on and the runners are bound", () =>
@@ -359,6 +381,27 @@ describe("the alarm's own next alarm", () => {
     }),
   );
 
+  it.effect("sets a delivery's due wake-up past the time the running alarm fired at", () =>
+    Effect.gen(function* () {
+      fixture.alarm = null;
+      const result = yield* objectWith(ALARMED, (obj) =>
+        Effect.gen(function* () {
+          // A wake-up due now (the test's clock, 0): the alarm that then fires, at 0.
+          yield* Effect.orDie(obj.start(42, 0));
+          fixture.sets = [];
+          // While it runs, a delivery comes, the queue's wake-up still due, in the same millisecond.
+          fixture.during = Effect.orDie(obj.deliver(Schema.encodeSync(DoorMessage)(QUIET)));
+          yield* obj.alarm();
+          fixture.during = undefined;
+          return { at: fixture.alarm, sets: fixture.sets };
+        }),
+      );
+      // Never the firing alarm's own time, which the platform refuses; a millisecond on, it stands.
+      expect(result.sets).toEqual([1]);
+      expect(result.at).toBe(1);
+    }),
+  );
+
   it.effect("drops its own alarm, though a wake-up was set before it began", () =>
     Effect.gen(function* () {
       fixture.alarm = null;
@@ -414,7 +457,8 @@ describe("the alarm's own next alarm", () => {
       // The job's end went into the queue (`jobFinished`), and its wake-up stands at now, not
       // the failed run's retry a minute out.
       expect(result.finished).toBe(true);
-      expect(result.alarm).toBe(0);
+      expect(result.alarm).toBe(1);
+      expect(fixture.sets).not.toContain(0);
     }),
   );
 

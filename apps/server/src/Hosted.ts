@@ -155,17 +155,14 @@ export const heldAfter = (
 ): number | null =>
   keepEarlier(at, pending !== null && (pending > now || setWhileRunning) ? pending : null);
 
-/**
- * Whether `at` is to be set, `pending` standing: when it differs, and always when it is due. A due
- * wake-up equal to the pending alarm may be the very alarm now running, which the platform drops
- * as it ends: set again, it stands, and the running alarm knows one was set while it ran.
- */
-export const setsAlarm = (at: number | null, pending: number | null, now: number): at is number =>
-  at !== null && (at !== pending || at <= now);
+/** Whether `at` is to be set, `pending` standing: only when it differs. */
+export const setsAlarm = (at: number | null, pending: number | null): at is number =>
+  at !== null && at !== pending;
 
 /**
  * The alarm a job's fact calls for: as `alarmFor`, but a wake-up the queue has due already is set
- * at `now`, never left at a pending time past, which may be the running alarm's own.
+ * at `now`, never left at a pending time past. A pending alarm at `now` may be the running one,
+ * whose own time the platform refuses to set again: the wake-up then goes a millisecond on.
  */
 export const alarmForFact = (
   on: boolean,
@@ -173,7 +170,11 @@ export const alarmForFact = (
   pending: number | null,
   now: number,
 ): number | null =>
-  on && Option.isSome(next) && next.value <= now ? now : alarmFor(on, next, pending);
+  on && Option.isSome(next) && next.value <= now
+    ? pending === now
+      ? now + 1
+      : now
+    : alarmFor(on, next, pending);
 
 /**
  * A job's fact and the alarm it calls for, in one transaction, as a delivery's are: an object
@@ -198,7 +199,7 @@ export const factWithAlarm = <E, R, E2, R2>(
       const now = yield* Clock.currentTimeMillis;
       const pending = yield* alarms.get;
       const at = alarmForFact(yield* o.on, next, pending, now);
-      if (setsAlarm(at, pending, now)) yield* alarms.set(at);
+      if (setsAlarm(at, pending)) yield* alarms.set(at);
     }),
   );
 

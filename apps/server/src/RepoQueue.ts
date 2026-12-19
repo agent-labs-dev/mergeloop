@@ -656,7 +656,7 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
                   const pending = yield* alarms.get;
                   const now = yield* Clock.currentTimeMillis;
                   const at = alarmForFact(yield* switchOn, next, pending, now);
-                  if (setsAlarm(at, pending, now)) yield* alarms.set(at);
+                  if (setsAlarm(at, pending)) yield* alarms.set(at);
                 }),
               ),
             ),

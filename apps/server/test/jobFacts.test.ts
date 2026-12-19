@@ -61,6 +61,9 @@ describe("a job's fact and its wake-up", () => {
     // The queue's next is due; the pending alarm is past (the running alarm's own): now.
     expect(alarmForFact(true, Option.some(500), 400, 1_000)).toBe(1_000);
     expect(alarmForFact(true, Option.some(1_000), null, 1_000)).toBe(1_000);
+    // The pending alarm at now, perhaps the running one: never its own time, a millisecond on.
+    expect(alarmForFact(true, Option.some(500), 1_000, 1_000)).toBe(1_001);
+    expect(alarmForFact(true, Option.some(1_000), 1_000, 1_000)).toBe(1_001);
     // Not yet due: the earlier of the two, as a delivery's.
     expect(alarmForFact(true, Option.some(5_000), 9_000, 1_000)).toBe(5_000);
     expect(alarmForFact(true, Option.some(5_000), 3_000, 1_000)).toBe(3_000);

@@ -327,8 +327,9 @@ export class JobFailed extends Schema.TaggedError<JobFailed>()("JobFailed", {
   /** A time-out's: the job's deadline the step found past. */
   deadline: Schema.optionalKey(Schema.Number),
   /**
-   * A time-out of a job the sandbox never said it took, its start answered "not yet" to the end:
-   * the PR is ejected at once, never run again for a second deadline.
+   * A time-out of a job whose start the sandbox answered "not yet" to the end, never saying it took
+   * it: the PR is ejected at once, never run again for a second deadline. A job whose start never
+   * reached the sandbox (its step failing first) is not one.
    */
   neverStarted: Schema.optionalKey(Schema.Boolean),
 }) {}
@@ -3241,7 +3242,7 @@ export const laneStep = (
         if (p.now >= record.deadline) {
           return yield* new JobFailed({
             reason: w.started ? "the job timed out" : "the job could not start before its deadline",
-            ...(w.started ? {} : { neverStarted: true }),
+            ...(!w.started && w.notYet === true ? { neverStarted: true } : {}),
             agentUnavailable: null,
             deadline: record.deadline,
           });
@@ -4910,6 +4911,9 @@ export const laneFailed = (
     // started again at the next poll, until its deadline. Nothing of the run ends, and nothing is
     // asked to stop: a second job under a new id could run beside the first.
     if (error._tag === "SandboxNotYet") {
+      // Remembered with the run: a start the sandbox may hold, to its deadline.
+      if (run.kind !== "resume" && run.waiting.kind === "sandbox" && run.waiting.notYet !== true)
+        p.saveRun(trunk, { ...run, waiting: { ...run.waiting, notYet: true } });
       p.arm(laneKey(trunk), p.now + poll);
       return true;
     }

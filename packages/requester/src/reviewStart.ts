@@ -13,6 +13,7 @@
 // A run's key is the repository's node id and the request's id (`runKeyOf`), as a queue job's
 // begins with that node id: unique in the installation billing counts by.
 import * as Effect from "effect/Effect";
+import * as Schema from "effect/Schema";
 import { askCounted, heldOf, notYet, RequestRefused } from "./ask.ts";
 import type { RunnerPort } from "./contract.ts";
 import type { RunCounts } from "./queueJob.ts";
@@ -52,7 +53,14 @@ export interface ReviewStartDeps {
    * called only once that take-back succeeded.
    */
   readonly forgotten: (earlier: Named, by: Named) => Effect.Effect<void, unknown>;
+  /** Whether `named` is still its review's (or its question's) current claim. */
+  readonly holds: (named: Named) => Effect.Effect<boolean, unknown>;
 }
+
+/** A start under a claim that is over: it asked, counted and sent nothing. */
+export class ClaimOver extends Schema.TaggedError<ClaimOver>()("ClaimOver", {
+  reason: Schema.String,
+}) {}
 
 /** Why a start asks nothing yet: an earlier attempt's count cannot be taken back yet. */
 export const EARLIER_ATTEMPT_KEPT = "an earlier attempt's count could not be taken back yet";
@@ -60,28 +68,32 @@ export const EARLIER_ATTEMPT_KEPT = "an earlier attempt's count could not be tak
 /** The review requester's starts: a review's attempt, and an answer's. */
 export const reviewStarts = (deps: ReviewStartDeps) => {
   if (deps.runner.tag !== REVIEW_TAG) throw new Error("the review's front is built with its tag");
-  const start = (build: () => Built, named: Named, isPrivate: boolean) =>
+  const start = (build: () => Built, named: Named, place: ReviewAsk["place"], isPrivate: boolean) =>
     Effect.suspend(() => {
       const built = build();
-      if (built._tag === "Unbuildable")
-        return Effect.fail(new RequestRefused({ reason: built.why }));
-      const { request } = built;
+      const own = reviewIdOf(named);
       const jobOf = (requesterId: string) => ({
-        installationId: request.installationId,
-        repoId: request.repoId,
+        installationId: place.installationId,
+        repoId: place.repoId,
         requesterId,
       });
       return Effect.gen(function* () {
-        // The runs this start may attach to: its own attempt's, and each earlier one's awaited.
+        // A start under a claim that is over acts on nothing: a later claim's start does.
+        if (!(yield* deps.holds(named)))
+          return yield* Effect.fail(
+            new ClaimOver({ reason: `${own} is no longer its run's claim` }),
+          );
+        // The runs this start may attach to: its own attempt's, and each earlier one awaited.
+        // Earlier is a lower attempt: a later one is a newer claim's, never this start's to settle.
         const asked = yield* deps.isAwaited(named);
-        const earlier = (yield* deps.awaiting(named)).filter(
-          (e) => reviewIdOf(e) !== request.requesterId,
-        );
-        const runs = [request.requesterId, ...earlier.map(reviewIdOf)].map(jobOf);
+        const earlier = (yield* deps.awaiting(named)).filter((e) => e.attempt < named.attempt);
+        const runs = [own, ...earlier.map(reviewIdOf)].map(jobOf);
         if (yield* heldOf(deps.runner, runs, asked || earlier.length > 0)) return undefined;
         const repo = yield* deps.repoNodeId;
         // None held: each earlier attempt never reached the runner. Its count goes first, and its
-        // record only once it has; one that cannot go yet asks nothing now.
+        // record only once it has; one that cannot go yet asks nothing now. A count taken back
+        // twice, as two starts may each find it unheld, is taken back once: billing's take-back
+        // is by its key.
         for (const e of earlier) {
           const back = yield* Effect.result(
             deps.runs.takenBack(runKeyOf(repo, reviewIdOf(e)), isPrivate, "not held"),
@@ -89,8 +101,17 @@ export const reviewStarts = (deps: ReviewStartDeps) => {
           if (back._tag === "Failure") return yield* Effect.fail(notYet(EARLIER_ATTEMPT_KEPT));
           yield* deps.forgotten(e, named);
         }
-        return yield* askCounted(deps.runner, deps.runs, repo, isPrivate, request, (requesterId) =>
-          deps.awaited(named, requesterId),
+        // A request the runner would not take is not made, the earlier attempts settled all the
+        // same.
+        if (built._tag === "Unbuildable")
+          return yield* Effect.fail(new RequestRefused({ reason: built.why }));
+        return yield* askCounted(
+          deps.runner,
+          deps.runs,
+          repo,
+          isPrivate,
+          built.request,
+          (requesterId) => deps.awaited(named, requesterId),
         );
       });
     });
@@ -99,12 +120,14 @@ export const reviewStarts = (deps: ReviewStartDeps) => {
       start(
         () => reviewRequest(a),
         { kind: "review", pr: a.pr, review: a.review, attempt: a.attempt },
+        a.place,
         isPrivate,
       ),
     answer: (a: AnswerAsk, isPrivate: boolean) =>
       start(
         () => answerRequest(a),
         { kind: "answer", pr: a.pr, review: a.review, question: a.question, attempt: a.attempt },
+        a.place,
         isPrivate,
       ),
   };

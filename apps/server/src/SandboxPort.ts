@@ -26,6 +26,7 @@ import {
   SandboxNotYet,
 } from "@mergeloop/queue";
 import {
+  ClaimOver,
   consumer,
   dispatch,
   type History,
@@ -34,6 +35,7 @@ import {
   type Named,
   partsOf,
   type QueueJob,
+  REFUSED,
   REQUESTER_TAG,
   RequestRefused,
   ReviewRequests,
@@ -252,6 +254,7 @@ export interface PortDeps {
     readonly isAwaited: ReviewStartDeps["isAwaited"];
     readonly awaiting: ReviewStartDeps["awaiting"];
     readonly forgotten: ReviewStartDeps["forgotten"];
+    readonly holds: ReviewStartDeps["holds"];
     readonly store: ReviewStore;
   };
   /** One step of a queue job's at a time: the object's own, kept across its alarms. */
@@ -318,6 +321,7 @@ export const portOf = (deps: PortDeps) => {
     isAwaited: deps.reviews.isAwaited,
     awaiting: deps.reviews.awaiting,
     forgotten: deps.reviews.forgotten,
+    holds: deps.reviews.holds,
   });
   const review = {
     starts: starts_,
@@ -326,13 +330,19 @@ export const portOf = (deps: PortDeps) => {
       starts_.review(ask, isPrivate).pipe(
         Effect.as<StartAnswer>({ kind: "started" }),
         Effect.catch((e: unknown) =>
-          e instanceof RequestRefused
-            ? Effect.succeed<StartAnswer>({ kind: "refused", why: e.reason })
-            : e instanceof SandboxNotYet
-              ? Effect.succeed<StartAnswer>({ kind: "not yet", why: e.reason })
-              : e instanceof SandboxError || e instanceof RunnerUnavailable
-                ? Effect.succeed<StartAnswer>({ kind: "for now", why: e.reason })
-                : Effect.fail(e),
+          Effect.suspend((): Effect.Effect<StartAnswer, unknown> => {
+            if (e instanceof ClaimOver) return Effect.succeed({ kind: "lost", why: e.reason });
+            if (e instanceof RequestRefused)
+              return Effect.succeed({ kind: "refused", why: e.reason });
+            if (e instanceof SandboxNotYet)
+              return Effect.succeed({ kind: "not yet", why: e.reason });
+            // The runner refused it for want of room: the review waits for a slot.
+            if (e instanceof SandboxError && e.reason === REFUSED.AtCapacity)
+              return Effect.succeed({ kind: "at capacity", why: e.reason });
+            if (e instanceof SandboxError || e instanceof RunnerUnavailable)
+              return Effect.succeed({ kind: "for now", why: e.reason });
+            return Effect.fail(e);
+          }),
         ),
       ),
     consumer: reviewConsumer({ place: deps.place, runner: reviewFront, store: deps.reviews.store }),
@@ -349,6 +359,7 @@ export const noReviewWorker: PortDeps["reviews"] = {
   isAwaited: () => Effect.fail(new Error("the review worker does not run yet")),
   awaiting: () => Effect.fail(new Error("the review worker does not run yet")),
   forgotten: () => Effect.fail(new Error("the review worker does not run yet")),
+  holds: () => Effect.fail(new Error("the review worker does not run yet")),
   store: {
     reviewed: () => Effect.fail(new Error("the review worker does not run yet")),
     answered: () => Effect.fail(new Error("the review worker does not run yet")),

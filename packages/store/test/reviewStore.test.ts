@@ -13,6 +13,7 @@ import {
   type ReviewRecord,
   ReviewStore,
 } from "../src/ReviewStore.ts";
+import type { StoreError } from "../src/StoreError.ts";
 import { DAY, exec, HOUR, Stores, T0, yieldingBetweenStatements } from "./support.ts";
 
 const STALE = 600_000;
@@ -946,13 +947,15 @@ describe("ReviewStore", () => {
   it.effect("aNegativeOrFractionalArgumentIsRefused", () =>
     Effect.gen(function* () {
       const store = yield* ReviewStore;
-      for (const refused of [
+      const all: ReadonlyArray<Effect.Effect<unknown, StoreError>> = [
         store.reviewsOf(7, -1),
         store.claimReview(1.5, T0),
         store.claimQuestion(STALE, -T0),
         store.retryReview(1, 0, "e", -5, T0),
+        store.waitReview(1, 0, -5, T0),
         store.reviewsSince(0.5, T0),
-      ]) {
+      ];
+      for (const refused of all) {
         const e = yield* Effect.flip(refused);
         expect([e._tag, e.message]).toEqual(["StoreError", expect.stringContaining("integer")]);
       }
@@ -1237,6 +1240,26 @@ describe("ReviewStore's record of the attempts sent", () => {
         yield* store.answerQuestion(r.id, at.attempt, q.id, { answer: "it holds" }, T0 + 2),
       ).toBe(true);
       expect(yield* store.attemptAwaited({ ...at, question: q2.id }, T0 + 3)).toBe(false);
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("letsARunningReviewWaitUnderItsClaimNoAttemptSpent", () =>
+    Effect.gen(function* () {
+      const { store, r, claim } = yield* claimed;
+      // A worker whose claim is over lets nothing wait, and says so; a retry likewise.
+      expect(yield* store.waitReview(r.id, claim + 1, 60_000, T0 + 1)).toBe(false);
+      expect(yield* store.retryReview(r.id, claim + 1, "e", 60_000, T0 + 1)).toBe(false);
+      expect(yield* store.waitReview(r.id, claim, 60_000, T0 + 1)).toBe(true);
+      const waiting = get(yield* store.review(r.id));
+      expect([waiting.status, waiting.attempts, waiting.error]).toEqual([
+        "pending",
+        0,
+        Option.none(),
+      ]);
+      // Not taken again before its wait is over; then taken, no attempt counted.
+      expect(yield* store.claimReview(STALE, T0 + 60_000)).toEqual(Option.none());
+      const again = get(yield* store.claimReview(STALE, T0 + 60_001));
+      expect([again.claim, again.attempts]).toEqual([claim + 1, 0]);
     }).pipe(Effect.provide(Stores)),
   );
 });

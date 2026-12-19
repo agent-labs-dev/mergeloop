@@ -26,6 +26,7 @@ import {
   LEASE_MS,
   NO_KEY,
   NOT_STARTED,
+  NOT_YET_FOR_MS,
   type PullNow,
   RETRY_AFTER_MS,
   retries,
@@ -788,36 +789,119 @@ describe("a review's run, started", () => {
     }).pipe(Effect.provide(stores)),
   );
 
-  it.effect("not yet, failed for now, or failing: tried again a minute on, then handed on", () =>
+  it.effect(
+    "failed for now before the runner was reached, or failing: tried again a minute on, then handed on",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* Store.ReviewStore;
+        for (const [pr, how] of [
+          [71, { kind: "for now", why: "the sandbox could not read the PR from GitHub" }],
+          [72, "fails"],
+        ] as const) {
+          const w = world(how === "fails" ? {} : { started: how });
+          if (how === "fails") {
+            w.fails.add("start");
+            w.failing.set("start", new GitHubFailed({ reason: "502 Bad Gateway" }));
+          }
+          const why = how === "fails" ? "502 Bad Gateway" : how.why;
+          const r = yield* store.startReview(
+            pr as PrNumber,
+            HEAD,
+            Option.none(),
+            Option.none(),
+            T0,
+          );
+          let now = T0;
+          for (let i = 1; i < ATTEMPTS; i++) {
+            expect((yield* startedRun(w, store, now)).kind, why).toBe("retried");
+            const back = Option.getOrThrow(yield* store.review(r.id));
+            expect([back.status, back.attempts, back.error], why).toEqual([
+              "pending",
+              i,
+              Option.some(why),
+            ]);
+            now += RETRY_AFTER_MS;
+          }
+          expect(yield* startedRun(w, store, now), why).toMatchObject({
+            kind: "unreviewed",
+            unreviewed: { why, refused: false },
+          });
+        }
+      }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect("at capacity: waits for the sandbox, no attempt spent, however long", () =>
+    Effect.gen(function* () {
+      const w = world({ started: { kind: "at capacity", why: "the sandbox is at capacity" } });
+      const { store, r } = yield* started();
+      let now = T0;
+      for (let i = 0; i < ATTEMPTS + 2; i++) {
+        expect((yield* startedRun(w, store, now)).kind).toBe("waiting");
+        const back = Option.getOrThrow(yield* store.review(r.id));
+        expect([back.status, back.attempts, back.error]).toEqual(["pending", 0, Option.none()]);
+        // Not taken again before its minute is over.
+        expect((yield* startedRun(w, store, now + RETRY_AFTER_MS - 1)).kind).toBe("none");
+        now += RETRY_AFTER_MS;
+      }
+    }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect(
+    "not yet: waits, no attempt spent, while its run could be in flight; past that, ends failed, told once",
+    () =>
+      Effect.gen(function* () {
+        const why = "the sandbox's answer to the start was lost";
+        const w = world({ started: { kind: "not yet", why } });
+        const { store, r } = yield* started();
+        // The first claim's attempt recorded as sent, at T0.
+        const deps = yield* w.deps(store);
+        const t = yield* deps.take(T0);
+        if (t.kind !== "ready") throw new Error(t.kind);
+        yield* store.attemptAwaited({ review: r.id, kind: "review", attempt: t.review.claim }, T0);
+        const p = yield* deps.prepare(t, T0);
+        if (p.kind !== "asking") throw new Error(p.kind);
+        expect((yield* deps.start(p, T0)).kind).toBe("waiting");
+        // Up to its run's time and the runner's stale window past the record: still waiting.
+        let now = T0 + RETRY_AFTER_MS;
+        for (; now < T0 + NOT_YET_FOR_MS; now += 5 * RETRY_AFTER_MS)
+          expect((yield* startedRun(w, store, now)).kind).toBe("waiting");
+        expect(Option.getOrThrow(yield* store.review(r.id)).attempts).toBe(0);
+        const logs: Array<string> = [];
+        const ended = yield* startedRun(w, store, T0 + NOT_YET_FOR_MS).pipe(
+          Effect.provide(
+            Logger.layer([Logger.make((l) => void logs.push(Logger.formatLogFmt.log(l)))]),
+          ),
+        );
+        expect(ended.kind).toBe("failed");
+        const done = Option.getOrThrow(yield* store.review(r.id));
+        expect([done.status, done.error]).toEqual(["failed", Option.some(why)]);
+        const warned = logs.filter((l) => l.includes("level=WARN"));
+        expect(warned).toHaveLength(1);
+        expect(warned[0]).toContain(`review=${r.id}`);
+        expect(warned[0]).toContain(`attempt=${t.review.claim}`);
+      }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect("its claim lost before it could retry or wait: says so, nothing written", () =>
     Effect.gen(function* () {
       const store = yield* Store.ReviewStore;
-      for (const [pr, how] of [
-        [70, { kind: "not yet", why: "the sandbox's answer to the start was lost" }],
-        [71, { kind: "for now", why: "the sandbox is at capacity" }],
-        [72, "fails"],
+      for (const [pr, answer] of [
+        [80, { kind: "for now", why: "the sandbox could not read the PR from GitHub" }],
+        [81, { kind: "at capacity", why: "the sandbox is at capacity" }],
+        [82, { kind: "lost", why: "the claim is over" }],
       ] as const) {
-        const w = world(how === "fails" ? {} : { started: how });
-        if (how === "fails") {
-          w.fails.add("start");
-          w.failing.set("start", new GitHubFailed({ reason: "502 Bad Gateway" }));
-        }
-        const why = how === "fails" ? "502 Bad Gateway" : how.why;
+        const w = world({ started: answer });
         const r = yield* store.startReview(pr as PrNumber, HEAD, Option.none(), Option.none(), T0);
-        let now = T0;
-        for (let i = 1; i < ATTEMPTS; i++) {
-          expect((yield* startedRun(w, store, now)).kind, why).toBe("retried");
-          const back = Option.getOrThrow(yield* store.review(r.id));
-          expect([back.status, back.attempts, back.error], why).toEqual([
-            "pending",
-            i,
-            Option.some(why),
-          ]);
-          now += RETRY_AFTER_MS;
-        }
-        expect(yield* startedRun(w, store, now), why).toMatchObject({
-          kind: "unreviewed",
-          unreviewed: { why, refused: false },
-        });
+        const deps = yield* w.deps(store);
+        const t = yield* deps.take(T0);
+        if (t.kind !== "ready") throw new Error(t.kind);
+        const p = yield* deps.prepare(t, T0);
+        if (p.kind !== "asking") throw new Error(p.kind);
+        // Another took it meanwhile: this worker's claim is over.
+        yield* store.staleReview(r.id, t.review.claim, T0);
+        expect((yield* deps.start(p, T0)).kind, answer.kind).toBe("lost");
+        const now = Option.getOrThrow(yield* store.review(r.id));
+        expect([now.status, now.attempts], answer.kind).toEqual(["stale", 0]);
       }
     }).pipe(Effect.provide(stores)),
   );

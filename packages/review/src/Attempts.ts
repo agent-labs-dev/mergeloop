@@ -27,6 +27,9 @@ const attemptOf = (n: AttemptNamed): ReviewAttempt =>
     ? { review: n.review, kind: "review", attempt: n.attempt }
     : { review: n.review, kind: "answer", question: n.question, attempt: n.attempt };
 
+/** Whose run an attempt is, as a failure says it. */
+const whose = (n: AttemptNamed) => (n.kind === "review" ? "the review" : "the answer");
+
 const sameRun = (a: ReviewAttempt, n: AttemptNamed) =>
   a.kind === n.kind && (a.kind === "review" || (n.kind === "answer" && a.question === n.question));
 
@@ -34,7 +37,7 @@ const sameRun = (a: ReviewAttempt, n: AttemptNamed) =>
 export const reviewAttemptsOf = (
   store: Pick<
     ReviewStore["Service"],
-    "attemptAwaited" | "attemptForgotten" | "isAttemptAwaited" | "attemptsAwaiting"
+    "attemptAwaited" | "attemptForgotten" | "isAttemptAwaited" | "attemptsAwaiting" | "attemptHolds"
   >,
 ) => ({
   /**
@@ -48,16 +51,18 @@ export const reviewAttemptsOf = (
           Effect.flatMap(store.attemptAwaited(attemptOf(named), now), (recorded) =>
             recorded
               ? Effect.void
-              : Effect.fail(new Error("the review no longer runs under this attempt")),
+              : Effect.fail(new Error(`${whose(named)} no longer runs under this attempt`)),
           ),
         ),
   isAwaited: (named: AttemptNamed) => store.isAttemptAwaited(attemptOf(named)),
-  /** The same run's earlier attempts awaited, oldest first. */
+  /** Whether `named` is still its review's (or its question's) current claim. */
+  holds: (named: AttemptNamed) => store.attemptHolds(attemptOf(named)),
+  /** The same run's earlier attempts awaited, a lower attempt each, oldest first. */
   awaiting: (named: AttemptNamed) =>
     Effect.map(store.attemptsAwaiting(named.review), (all) =>
       all
         .map((r) => r.attempt)
-        .filter((a) => sameRun(a, named) && a.attempt !== named.attempt)
+        .filter((a) => sameRun(a, named) && a.attempt < named.attempt)
         .map(
           (a): AttemptNamed =>
             a.kind === "review"
@@ -73,5 +78,11 @@ export const reviewAttemptsOf = (
     ),
   /** An earlier attempt whose count was taken back, forgotten under the start of `by`. */
   forgotten: (earlier: AttemptNamed, by: AttemptNamed) =>
-    Effect.asVoid(store.attemptForgotten(attemptOf(earlier), by.attempt)),
+    Effect.flatMap(store.attemptForgotten(attemptOf(earlier), by.attempt), (gone) =>
+      gone
+        ? Effect.void
+        : Effect.fail(
+            new Error(`${whose(by)} could not forget an earlier attempt: its claim is over`),
+          ),
+    ),
 });

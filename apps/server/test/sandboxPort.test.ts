@@ -16,8 +16,8 @@ import {
   requesterIdOf,
   StartUnanswered,
 } from "@mergeloop/requester";
-import { type RunAsk, reviewAttemptsOf } from "@mergeloop/review";
-import { Job, JobRunner, Sender } from "@mergeloop/sandbox";
+import { RUNNER_STALE_MS, type RunAsk, reviewAttemptsOf } from "@mergeloop/review";
+import { Job, JobRunner, Runner, Sender } from "@mergeloop/sandbox";
 import { harness } from "@mergeloop/sandbox/testing";
 import * as Store from "@mergeloop/store";
 
@@ -60,6 +60,8 @@ const runnersInMemory = (
     readonly startsLost?: { n: number };
     /** While on, no runner can be reached. */
     readonly down?: { on: boolean };
+    /** While set, the runner refuses every start for now, saying why. */
+    readonly refuses?: { reason: "AtCapacity" | "GitHubUnavailable" | undefined };
   } = {},
 ) => {
   const made = new Map<string, ReturnType<RunnerNamespace["getByName"]>>();
@@ -83,6 +85,8 @@ const runnersInMemory = (
         start: (input: unknown) =>
           reachable(
             Effect.suspend(() => {
+              if (o.refuses?.reason !== undefined)
+                return Effect.succeed({ _tag: "Refused", reason: o.refuses.reason } as const);
               if (o.startsLost !== undefined && o.startsLost.n > 0) {
                 o.startsLost.n -= 1;
                 return Effect.fail(new Error("the connection was reset before it was sent"));
@@ -128,17 +132,22 @@ const portWith = (
     moved?: { on: boolean };
     /** Whether a job may start: the switch. */
     starts?: boolean;
+    /** While set, the runner refuses every start for now. */
+    refuses?: { reason: "AtCapacity" | "GitHubUnavailable" | undefined };
     /** The review worker's side; by default, none that runs. */
     reviews?: typeof noReviewWorker;
   } = {},
 ) => {
   const counted: Array<string> = [];
+  /** Whether each count and take-back was told the repository is private. */
+  const privately: Array<boolean> = [];
   /** What each job's runner was last asked, as its row records. */
   const marks = new Map<string, string | undefined>();
   const r = runnersInMemory({
     ...(o.answersLost === undefined ? {} : { answersLost: o.answersLost }),
     ...(o.startsLost === undefined ? {} : { startsLost: o.startsLost }),
     ...(o.down === undefined ? {} : { down: o.down }),
+    ...(o.refuses === undefined ? {} : { refuses: o.refuses }),
   });
   const github = githubOf(o.behind ?? true);
   const port = portOf({
@@ -191,8 +200,16 @@ const portWith = (
     hasKey: () => Effect.succeed(o.hasKey ?? true),
     onPlan: () => Effect.succeed(false),
     runs: {
-      counted: (run) => Effect.sync(() => void counted.push(run)),
-      takenBack: (run, _p, why) => Effect.sync(() => void counted.push(`back ${run} ${why}`)),
+      counted: (run, isPrivate) =>
+        Effect.sync(() => {
+          counted.push(run);
+          privately.push(isPrivate);
+        }),
+      takenBack: (run, isPrivate, why) =>
+        Effect.sync(() => {
+          counted.push(`back ${run} ${why}`);
+          privately.push(isPrivate);
+        }),
     },
     finished: () => Effect.die("not asked here"),
     extended: () => Effect.die("not asked here"),
@@ -208,7 +225,7 @@ const portWith = (
     }
     return [...now];
   };
-  return { port, counted, standing, marks, keys: r.keys, made: r.made };
+  return { port, counted, privately, standing, marks, keys: r.keys, made: r.made };
 };
 
 describe("a review's run, over the object's port", () => {
@@ -248,6 +265,7 @@ describe("a review's run, over the object's port", () => {
     isAwaited: () => Effect.succeed(false),
     awaiting: () => Effect.succeed([]),
     forgotten: () => Effect.void,
+    holds: () => Effect.succeed(true),
     store: noReviewWorker.store,
   };
   const answer = (): ReviewRequests.AnswerAsk => ({
@@ -288,6 +306,128 @@ describe("a review's run, over the object's port", () => {
         ),
       ).toMatchObject({ kind: "refused" });
     }),
+  );
+
+  it.effect("counts a review's run as its repository is, private or not", () =>
+    Effect.gen(function* () {
+      for (const isPrivate of [false, true]) {
+        const t = portWith({ reviews: recording });
+        expect(yield* t.port.review.startFor(review, isPrivate)).toEqual({ kind: "started" });
+        expect(t.privately).toEqual([isPrivate]);
+      }
+    }),
+  );
+
+  it.effect("says a refusal for want of room apart from any other for now", () =>
+    Effect.gen(function* () {
+      for (const [reason, kind] of [
+        ["AtCapacity", "at capacity"],
+        ["GitHubUnavailable", "for now"],
+      ] as const) {
+        const t = portWith({ reviews: recording, refuses: { reason } });
+        expect(yield* t.port.review.startFor(review, false), reason).toMatchObject({ kind });
+      }
+    }),
+  );
+
+  it("waits a not-yet start out as long as a run and the runner's own stale window", () => {
+    expect(RUNNER_STALE_MS).toBe(Runner.STALE_MS);
+  });
+
+  it.effect("acts on nothing under a claim that is over, nor records past its conclusion", () =>
+    Effect.gen(function* () {
+      const store = yield* Store.ReviewStore;
+      const reviews = { ...reviewAttemptsOf(store), store: noReviewWorker.store };
+      const r = yield* store.startReview(
+        1 as never,
+        "a".repeat(40),
+        Option.none(),
+        Option.none(),
+        0,
+      );
+      const first = Option.getOrThrow(yield* store.claimReview(600_000, 0));
+      const t = portWith({ reviews });
+      const ask = { ...review, review: r.id, attempt: first.claim };
+      expect(yield* t.port.review.startFor(ask, false)).toEqual({ kind: "started" });
+      // Its review gone stale: the same start replayed acts on nothing.
+      yield* store.staleReview(r.id, first.claim, 1);
+      expect(yield* t.port.review.startFor(ask, false)).toMatchObject({ kind: "lost" });
+      // Concluded, then started again and claimed anew: the first claim's start, replayed,
+      // still acts on nothing.
+      yield* store.attemptConcluded({ review: r.id, kind: "review", attempt: first.claim }, 2);
+      yield* store.startReview(1 as never, "a".repeat(40), Option.none(), Option.none(), 3);
+      const second = Option.getOrThrow(yield* store.claimReview(600_000, 3));
+      expect(yield* t.port.review.startFor(ask, false)).toMatchObject({ kind: "lost" });
+      expect(t.counted).toEqual([`R r/1/${r.id}/${first.claim}`]);
+      // A stale worker's start never settles the newer claim's count.
+      const fresh = portWith({ reviews, startsLost: { n: 1 } });
+      expect(
+        yield* fresh.port.review.startFor({ ...ask, attempt: second.claim }, false),
+      ).toMatchObject({ kind: "not yet" });
+      expect(yield* fresh.port.review.startFor(ask, false)).toMatchObject({ kind: "lost" });
+      expect(fresh.counted).toEqual([`R r/1/${r.id}/${second.claim}`]);
+      expect(
+        yield* store.isAttemptAwaited({ review: r.id, kind: "review", attempt: second.claim }),
+      ).toBe(true);
+    }).pipe(Effect.provide(jobStores)),
+  );
+
+  it.effect("acts on nothing for a stale worker's answer, the live one's record kept", () =>
+    Effect.gen(function* () {
+      const store = yield* Store.ReviewStore;
+      const reviews = { ...reviewAttemptsOf(store), store: noReviewWorker.store };
+      const r = yield* store.startReview(
+        1 as never,
+        "a".repeat(40),
+        Option.none(),
+        Option.none(),
+        0,
+      );
+      const held = Option.getOrThrow(yield* store.claimReview(600_000, 0));
+      yield* store.finishReview(
+        r.id,
+        held.claim,
+        {
+          status: "asks",
+          error: Option.none(),
+          refused: false,
+          ranOut: Option.none(),
+          summary: "",
+          findings: [],
+          asked: ["mona"],
+        },
+        0,
+      );
+      const q = yield* store.addQuestion(r.id, "f1", "why?", "mona", 0);
+      const [taken] = Option.getOrThrow(yield* store.claimQuestion(600_000, 1));
+      const t = portWith({ reviews });
+      const answer = (attempt: number): ReviewRequests.AnswerAsk => ({
+        ...review,
+        review: r.id,
+        attempt,
+        question: q.id,
+        finding: Schema.decodeUnknownSync(Review.Finding)({
+          id: "f1",
+          title: "Retry loop has no cap",
+          file: "src/retry.ts",
+          line: 42,
+          confidence: 90,
+          lean: "change",
+          finding: "The loop retries forever.",
+        }),
+        text: "why?",
+        sentBack: false,
+      });
+      // The live worker's answer, under the claim the question's take gave.
+      const live = yield* Effect.exit(t.port.review.starts.answer(answer(taken.claim), false));
+      expect(Exit.isSuccess(live)).toBe(true);
+      // An older claim's worker: acts on nothing, the live record kept.
+      const stale = yield* Effect.exit(t.port.review.starts.answer(answer(taken.claim - 1), false));
+      expect(JSON.stringify(stale)).toContain("ClaimOver");
+      const at = { review: r.id, kind: "answer", question: q.id, attempt: taken.claim } as const;
+      expect(yield* store.isAttemptAwaited(at)).toBe(true);
+      expect(t.counted).toEqual([`R a/1/${r.id}/${q.id}/${taken.claim}`]);
+    }).pipe(Effect.provide(jobStores)),
   );
 
   it.effect(
@@ -795,6 +935,7 @@ describe("a runner's notice, read over the port", () => {
           isAwaited: () => Effect.succeed(true),
           awaiting: () => Effect.succeed([]),
           forgotten: () => Effect.void,
+          holds: () => Effect.succeed(true),
           store: {
             reviewed: (n) =>
               Effect.as(
@@ -828,6 +969,7 @@ describe("a runner's notice, read over the port", () => {
           isAwaited: () => Effect.succeed(false),
           awaiting: () => Effect.succeed([]),
           forgotten: () => Effect.void,
+          holds: () => Effect.succeed(true),
           store: {
             reviewed: (n) =>
               Effect.as(

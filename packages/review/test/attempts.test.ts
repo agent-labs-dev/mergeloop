@@ -39,7 +39,7 @@ describe("the review worker's record of the runs it sends", () => {
   );
 
   it.effect(
-    "lists the same run's earlier attempts, oldest first, and forgets one under the start that settles it",
+    "lists the same run's earlier attempts, lower ones only, and forgets one only under the start that settles it",
     () =>
       Effect.gen(function* () {
         const store = yield* Store.ReviewStore;
@@ -48,30 +48,72 @@ describe("the review worker's record of the runs it sends", () => {
         const first = Option.getOrThrow(yield* store.claimReview(LEASE, T0));
         const one: AttemptNamed = { kind: "review", pr: 7, review: r.id, attempt: first.claim };
         yield* attempts.awaited(one, "r/7/1/1");
-        const q = yield* store.addQuestion(r.id, "f1", "why?", "mona", T0);
-        const answer: AttemptNamed = {
-          kind: "answer",
-          pr: 7,
-          review: r.id,
-          question: q.id,
-          attempt: 1,
-        };
-        yield* attempts.awaited(answer, "a/7/1/q1/1");
-        // Claimed again past its lease: attempt 2.
+        // Claimed again past its lease: attempt 2, recorded too.
         const second = Option.getOrThrow(yield* store.claimReview(LEASE, T0 + LEASE));
         const two: AttemptNamed = { ...one, attempt: second.claim };
         yield* attempts.awaited(two, "r/7/1/2");
-        // The review's own earlier attempt; the answer's run is not the review's.
+        // Earlier means lower: attempt 2's earlier is attempt 1; attempt 1 has none.
         expect(yield* attempts.awaiting(two)).toEqual([one]);
-        expect(yield* attempts.awaiting({ ...answer, attempt: 2 })).toEqual([answer]);
-        // Forgotten only under the claim of the start that settles it.
-        yield* attempts.forgotten(one, { ...two, attempt: first.claim });
+        expect(yield* attempts.awaiting(one)).toEqual([]);
+        // Under a claim that is over, forgetting fails, and it stays.
+        expect(
+          (yield* Effect.exit(attempts.forgotten(one, { ...two, attempt: first.claim })))._tag,
+        ).toBe("Failure");
         expect(yield* attempts.isAwaited(one)).toBe(true);
         yield* attempts.forgotten(one, two);
         expect([yield* attempts.isAwaited(one), yield* attempts.awaiting(two)]).toEqual([
           false,
           [],
         ]);
+        // Attempt 2's own start never began: awaited no more, under its own claim.
+        yield* attempts.awaited(two, undefined);
+        expect(yield* attempts.isAwaited(two)).toBe(false);
+        expect([yield* attempts.holds(two), yield* attempts.holds(one)]).toEqual([true, false]);
+      }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect(
+    "keeps one question's attempts apart from another's, and an answer's fence says so",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* Store.ReviewStore;
+        const attempts = reviewAttemptsOf(store);
+        const r = yield* store.startReview(7 as PrNumber, "h", Option.none(), Option.none(), T0);
+        const held = Option.getOrThrow(yield* store.claimReview(LEASE, T0));
+        yield* store.finishReview(
+          r.id,
+          held.claim,
+          {
+            status: "asks",
+            error: Option.none(),
+            refused: false,
+            ranOut: Option.none(),
+            summary: "",
+            findings: [],
+            asked: ["mona"],
+          },
+          T0,
+        );
+        const q1 = yield* store.addQuestion(r.id, "f1", "why?", "mona", T0);
+        const q2 = yield* store.addQuestion(r.id, "f1", "and this?", "mona", T0);
+        const [taken] = Option.getOrThrow(yield* store.claimQuestion(LEASE, T0 + 1));
+        const of = (question: string, attempt: number): AttemptNamed => ({
+          kind: "answer",
+          pr: 7,
+          review: r.id,
+          question,
+          attempt,
+        });
+        // Both under the claim the question's take gave, each its own run.
+        yield* attempts.awaited(of(q1.id, taken.claim), "a/7/1/q1/1");
+        yield* attempts.awaited(of(q2.id, taken.claim), "a/7/1/q2/1");
+        // A later attempt of q2 sees q2's alone.
+        expect(yield* attempts.awaiting(of(q2.id, taken.claim + 1))).toEqual([
+          of(q2.id, taken.claim),
+        ]);
+        // An answer's attempt under a claim that is over fails, saying it is the answer's.
+        const e = yield* Effect.flip(attempts.awaited(of(q1.id, taken.claim + 1), "a/7/1/q1/2"));
+        expect(String(e)).toContain("the answer");
       }).pipe(Effect.provide(stores)),
   );
 });

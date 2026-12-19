@@ -11,7 +11,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
-import { type Concluded, conclusion, pass, UNREADABLE } from "../src/Conclusion.ts";
+import { type Concluded, conclusion, outputOf, pass, UNREADABLE } from "../src/Conclusion.ts";
 import { type DeliveredEnd, keptOf } from "../src/Deliveries.ts";
 import { type StartAnswer, worker } from "../src/Worker.ts";
 
@@ -121,6 +121,7 @@ const state = (id: number) =>
     return {
       status: r.status,
       error: Option.getOrNull(r.error),
+      summary: r.summary,
       ranOut: Option.isSome(r.ranOut),
       refused: r.refused,
       asked: r.asked,
@@ -154,6 +155,7 @@ describe("an end due, concluded", () => {
       expect(yield* state(r.id)).toEqual({
         status: "approved",
         error: null,
+        summary: "it reads well",
         ranOut: false,
         refused: false,
         asked: [],
@@ -303,6 +305,91 @@ describe("an end due, concluded", () => {
   );
 });
 
+describe("an end due, judged with what came before", () => {
+  /** A finding the bars send back: its evidence ran and failed on the PR's head. */
+  const failing = Schema.decodeUnknownSync(Review.Finding)({
+    id: "n1",
+    kind: "other",
+    title: "The loop never ends",
+    file: "a.rs",
+    line: 3,
+    confidence: 95,
+    lean: "change",
+    finding: "f",
+    unsure: "u",
+    checked: ["c"],
+    would_clear: "w",
+    suggestion: "s",
+    evidence: { command: "cargo test", failed: true },
+  });
+
+  it.effect("sends a finding back, or asks a human once the author has had their rounds", () =>
+    Effect.gen(function* () {
+      const store = yield* Store.ReviewStore;
+      // A first review: sent back to the author.
+      const w = yield* world();
+      const first = yield* due(reviewed([failing]), 41 as PrNumber);
+      expect((yield* w.c.concludeDue(T0 + 2))[0]).toMatchObject({
+        review: first.id,
+        status: "changes",
+      });
+      // Three earlier rounds sent back, none answered: the same finding now asks a human.
+      for (const [i, head] of ["1", "2", "3"].entries()) {
+        const e = yield* store.startReview(
+          42 as PrNumber,
+          head.repeat(40),
+          Option.none(),
+          Option.none(),
+          T0 - 10 + i,
+        );
+        const ec = Option.getOrThrow(yield* store.claimReview(LEASE, T0 - 10 + i));
+        yield* store.finishReview(
+          e.id,
+          ec.claim,
+          {
+            status: "changes",
+            error: Option.none(),
+            refused: false,
+            ranOut: Option.none(),
+            summary: "",
+            findings: Review.judge(BARS, [failing]),
+            asked: [],
+          },
+          T0 - 10 + i,
+        );
+      }
+      const r = yield* due(reviewed([failing]), 42 as PrNumber);
+      expect((yield* w.c.concludeDue(T0 + 3))[0]).toEqual({
+        kind: "concluded",
+        review: r.id,
+        status: "asks",
+      });
+      expect(yield* state(r.id)).toMatchObject({ status: "asks", asked: ["mona"] });
+    }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect("ends failed with a run's failure past its attempts, as it said", () =>
+    Effect.gen(function* () {
+      const w = yield* world();
+      const r = yield* due({ kind: "failed", why: "the job did not run: lost" });
+      expect((yield* w.c.concludeDue(T0 + 2))[0]).toMatchObject({ status: "failed" });
+      expect(yield* state(r.id)).toMatchObject({
+        error: "the job did not run: lost",
+        ranOut: false,
+      });
+      expect(yield* activity()).toEqual(["review-failed: the job did not run: lost"]);
+    }).pipe(Effect.provide(stores)),
+  );
+
+  it("reads a moved head's end, never due, as unreadable", () => {
+    expect(outputOf(keptOf({ kind: "outdated" }, null, []))).toEqual({
+      kind: "unreviewed",
+      why: UNREADABLE,
+      ranOut: Option.none(),
+    });
+  });
+});
+
 describe("the worker's own end, concluded under its claim", () => {
   const refusedEnd = { why: "This PR is too large", refused: true } as const;
 
@@ -360,6 +447,31 @@ describe("the worker's own end, concluded under its claim", () => {
         kind: "lost",
         review: r.id,
       });
+    }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect("keeps a limit an earlier head reached, carried to this one", () =>
+    Effect.gen(function* () {
+      const w = yield* world();
+      const store = yield* Store.ReviewStore;
+      yield* store.startReview(PR, HEAD, Option.none(), Option.none(), T0);
+      const r = Option.getOrThrow(yield* store.claimReview(LEASE, T0));
+      const carried = {
+        why: "ran out of time, on an earlier head",
+        refused: false,
+        ranOut: RAN_OUT,
+      };
+      expect((yield* w.c.concludeOwn(r, carried, T0 + 1)).kind).toBe("concluded");
+      expect(yield* state(r.id)).toMatchObject({ status: "failed", ranOut: true, refused: false });
+    }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect("drops nothing as stale where its end is due: lost", () =>
+    Effect.gen(function* () {
+      const w = yield* world({ head: "x".repeat(40) });
+      const r = yield* due(reviewed());
+      expect(yield* w.c.concludeOwn(r, refusedEnd, T0 + 2)).toEqual({ kind: "lost", review: r.id });
+      expect(yield* state(r.id)).toMatchObject({ status: "running", due: true });
     }).pipe(Effect.provide(stores)),
   );
 

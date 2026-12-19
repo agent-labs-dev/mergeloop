@@ -676,6 +676,18 @@ describe("an end due, concluded", () => {
           activity: ["review-failed: attempt 1 lost"],
         });
         expect(Option.getOrThrow(yield* store.deliveryDue(s0.id)).attempt).toBe(2);
+        // A later pass concludes attempt 2's end, for attempt 2.
+        const later = yield* world();
+        expect(yield* later.c.concludeDue(T0 + LEASE + 6)).toEqual([
+          { kind: "concluded", review: s0.id, status: "approved" },
+        ]);
+        expect(later.reads).toEqual(["pull 7", "told 7"]);
+        expect(yield* seen(s0.id)).toMatchObject({
+          status: "approved",
+          due: false,
+          post: 1,
+          activity: ["review-failed: attempt 1 lost", "review-approved: cleared 0 things alone"],
+        });
       }).pipe(Effect.provide(stores)),
   );
 

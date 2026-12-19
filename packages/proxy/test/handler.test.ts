@@ -736,7 +736,8 @@ describe("the job's end", () => {
     await until(() => up.sent.length === 1);
     clock.advance(50);
     answered.resolve();
-    await drain(await handled);
+    // Its own body fails, as an aborted call's does: a cancelled stream alone would end it cleanly.
+    expect((await drain(await handled)).ended).toBe("error");
     await until(() => s.cancelled);
     expect(s.cancelled).toBe(true);
   });

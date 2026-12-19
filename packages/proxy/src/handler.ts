@@ -196,7 +196,7 @@ const failingOn = (res: Response, signal: AbortSignal): Response => {
         if (r.done) c.close();
         else c.enqueue(r.value);
       },
-      // The relay's cancel reaches the provider's stream; the abort is left to the platform.
+      // The relay's cancel, before any abort, reaches the provider's stream.
       cancel(reason) {
         return source.cancel(reason).catch(() => {});
       },

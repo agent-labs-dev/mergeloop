@@ -197,7 +197,7 @@ const defaultBranch = (r: Json) =>
   });
 
 /** Whether an author, as REST or GraphQL names one, is this App's bot. */
-const isOurBot = (
+export const isOurBot = (
   app: App_,
   type: Json,
   login: Json,

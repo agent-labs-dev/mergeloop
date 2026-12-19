@@ -16,6 +16,7 @@ import {
   type ThreadComment,
   withComments,
 } from "../src/Reviewing.ts";
+import { appLayer } from "./support/app.ts";
 import { INSTALLATION_TOKEN, repo, type Scripted, scripted } from "./support/fake.ts";
 
 const ok: Scripted = [200, "", "{}"];
@@ -24,6 +25,7 @@ const turnedDown: Scripted = [422, "", '{"message":"Unprocessable Entity"}'];
 const layerOver = (http: Layer.Layer<HttpClient.HttpClient>) =>
   Reviewing.layer.pipe(
     Layer.provide(Tokens.layerFixed(1, INSTALLATION_TOKEN)),
+    Layer.provide(appLayer(http)),
     Layer.provide(http),
   );
 

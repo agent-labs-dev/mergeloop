@@ -7,7 +7,9 @@ import type { HttpClient } from "effect/http";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import { Tokens } from "../src/auth/Tokens.ts";
-import { CODEOWNERS, Reviewing, THREADS } from "../src/Reviewing.ts";
+import { GitHubNotFound } from "../src/errors.ts";
+import { CODEOWNERS, Reviewing, THREAD_COMMENTS, THREADS } from "../src/Reviewing.ts";
+import { appLayer } from "./support/app.ts";
 import { INSTALLATION_TOKEN, repo, type Scripted, scripted } from "./support/fake.ts";
 
 const ok = (body: unknown): Scripted => [200, "", JSON.stringify(body)];
@@ -15,6 +17,7 @@ const ok = (body: unknown): Scripted => [200, "", JSON.stringify(body)];
 const layerOver = (http: Layer.Layer<HttpClient.HttpClient>) =>
   Reviewing.layer.pipe(
     Layer.provide(Tokens.layerFixed(1, INSTALLATION_TOKEN)),
+    Layer.provide(appLayer(http)),
     Layer.provide(http),
   );
 
@@ -273,5 +276,150 @@ describe("the repo's code owners", () => {
         expect(yield* effect).toEqual(Option.some({ branch: "main", lines: [] }));
         expect(calls).toHaveLength(1);
       }),
+  );
+});
+
+describe("what the post of a review reads", () => {
+  const by = (databaseId: number, body: string, typename: string, login: string | null) => ({
+    databaseId,
+    body,
+    author: login === null ? null : { __typename: typename, login },
+  });
+  const commented = (
+    id: string,
+    first: ReadonlyArray<unknown>,
+    rest: ReadonlyArray<unknown>,
+    resolved = false,
+  ) => ({ id, isResolved: resolved, first: { nodes: first }, rest: { nodes: rest } });
+  const APP = ok({ slug: "mergeloop" });
+
+  it.effect("every thread with each comment, and whether this App's bot wrote it", () =>
+    Effect.gen(function* () {
+      const opener = by(11, "a finding", "Bot", "mergeloop");
+      const { effect, calls, lines } = withReviewing(
+        [
+          threads([
+            // Started by the bot: its first comment is also the first of its last 99.
+            commented(
+              "T1",
+              [opener],
+              [
+                opener,
+                by(12, "a person's", "User", "ada"),
+                by(13, "the bot again", "Bot", "MergeLoop[bot]"),
+                by(14, "another App's", "Bot", "other"),
+                by(15, "a user named as the App", "User", "mergeloop"),
+                by(16, "a ghost's", "Bot", null),
+              ],
+              true,
+            ),
+            // Started by a person.
+            commented("T2", [by(21, "a person's thread", "User", "ada")], []),
+            // An opener GitHub no longer has.
+            commented("T3", [], [by(32, "a reply", "Bot", "mergeloop")]),
+          ]),
+          APP,
+        ],
+        (r) => r.threadComments(repo(), 7),
+      );
+      expect(yield* effect).toEqual([
+        {
+          id: "T1",
+          resolved: true,
+          commentId: 11,
+          comments: [
+            { body: "a finding", ours: true },
+            { body: "a person's", ours: false },
+            { body: "the bot again", ours: true },
+            { body: "another App's", ours: false },
+            { body: "a user named as the App", ours: false },
+            { body: "a ghost's", ours: false },
+          ],
+        },
+        {
+          id: "T2",
+          resolved: false,
+          commentId: 21,
+          comments: [{ body: "a person's thread", ours: false }],
+        },
+      ]);
+      // The bot's login, read once.
+      expect(lines()).toEqual(["POST /graphql", "GET /app"]);
+      expect(JSON.parse(calls[0]?.body ?? "{}")).toMatchObject({
+        query: expect.stringContaining("first: comments(first: 1)"),
+        variables: { owner: "o", name: "r", number: 7 },
+      });
+      expect(THREAD_COMMENTS).toContain("rest: comments(last: 99)");
+    }),
+  );
+
+  it.effect("no bot among the comments: the bot's login is not read", () =>
+    Effect.gen(function* () {
+      const { effect, lines } = withReviewing(
+        [threads([commented("T2", [by(21, "a person's thread", "User", "ada")], [])])],
+        (r) => r.threadComments(repo(), 7),
+      );
+      expect(yield* effect).toEqual([
+        {
+          id: "T2",
+          resolved: false,
+          commentId: 21,
+          comments: [{ body: "a person's thread", ours: false }],
+        },
+      ]);
+      expect(lines()).toEqual(["POST /graphql"]);
+    }),
+  );
+
+  it.effect("the threads of a PR GitHub has not: not found, naming the PR", () =>
+    Effect.gen(function* () {
+      const { effect } = withReviewing([ok({ data: { repository: { pullRequest: null } } })], (r) =>
+        r.threadComments(repo(), 7),
+      );
+      const out = yield* Effect.flip(effect);
+      expect(out).toBeInstanceOf(GitHubNotFound);
+      expect(out instanceof GitHubNotFound && out.pr).toBe(7);
+    }),
+  );
+
+  it.effect("the bodies of the reviews this App's bot wrote, page by page", () =>
+    Effect.gen(function* () {
+      const review = (body: string | null, type: string, login: string) => ({
+        id: 1,
+        state: "COMMENTED",
+        body,
+        user: { type, login },
+      });
+      const full = Array.from({ length: 100 }, (_, n) => review(`a person's ${n}`, "User", "ada"));
+      const { effect, lines } = withReviewing(
+        [
+          ok([review("first", "Bot", "mergeloop[bot]"), ...full.slice(1)]),
+          APP,
+          ok([
+            review("another App's", "Bot", "other[bot]"),
+            review(null, "Bot", "MERGELOOP[bot]"),
+            review("by its slug alone", "Bot", "mergeloop"),
+          ]),
+        ],
+        (r) => r.ourReviews(repo(), 7),
+      );
+      // REST names the bot `<slug>[bot]`, in any case.
+      expect(yield* effect).toEqual(["first", ""]);
+      expect(lines()).toEqual([
+        "GET /repos/o/r/pulls/7/reviews?per_page=100&page=1",
+        "GET /app",
+        "GET /repos/o/r/pulls/7/reviews?per_page=100&page=2",
+      ]);
+    }),
+  );
+
+  it.effect("the PR's first file, or none", () =>
+    Effect.gen(function* () {
+      const some = withReviewing([ok([{ filename: "src/a.rs" }])], (r) => r.firstFile(repo(), 7));
+      expect(yield* some.effect).toEqual(Option.some("src/a.rs"));
+      expect(some.lines()).toEqual(["GET /repos/o/r/pulls/7/files?per_page=1"]);
+      const none = withReviewing([ok([])], (r) => r.firstFile(repo(), 7));
+      expect(yield* none.effect).toEqual(Option.none());
+    }),
   );
 });

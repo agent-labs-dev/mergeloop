@@ -19,6 +19,7 @@ import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import * as SqlClient from "effect/sql/SqlClient";
 import { budgetOf } from "../src/Decide.ts";
 import {
   ATTEMPTS,
@@ -26,15 +27,22 @@ import {
   LEASE_MS,
   NO_KEY,
   NOT_STARTED,
+  NOT_TOLD,
+  NOT_YET_FOR_MS,
   type PullNow,
   RETRY_AFTER_MS,
   retries,
   SAID_MAX,
+  type StartAnswer,
   said,
   sentBackOf,
   type ThreadRead,
   worker,
 } from "../src/Worker.ts";
+
+/** A statement run on the store's SQLite as it is, for a state no door writes. */
+const exec = (statement: string, ...params: ReadonlyArray<string | number>) =>
+  Effect.flatMap(SqlClient.SqlClient, (sql) => sql.unsafe(statement, params));
 
 const stores = Store.layer.pipe(Layer.provideMerge(SqliteClient.layer({ filename: ":memory:" })));
 const PR = 7 as PrNumber;
@@ -55,12 +63,16 @@ const world = (
     recordFails?: boolean;
     credential?: Option.Option<{ onPlan: boolean }>;
     threads?: ReadonlyArray<ThreadRead>;
+    /** What the run's start answers. */
+    started?: StartAnswer;
   } = {},
 ) => {
   const fails = new Set<string>();
   /** What a failing read fails with, by its name; a plain error by default. */
   const failing = new Map<string, unknown>();
   const reads: Array<string> = [];
+  /** Each run's start, by its review and attempt, and whether it was told the repo is private. */
+  const starts: Array<string> = [];
   const read = <A>(name: string, a: A) =>
     Effect.suspend(() => {
       reads.push(name);
@@ -95,6 +107,7 @@ const world = (
             changedFiles: 12,
             base: "main",
             trunk: "main",
+            private: false,
             ...o.pull,
           }),
         told: () =>
@@ -104,12 +117,19 @@ const world = (
         threads: () => read("threads", o.threads ?? []),
         headOf: (branch) => read(`head of ${branch}`, ONTO),
         credential: () => read("credential", o.credential ?? Option.some({ onPlan: false })),
+        start: (ask, isPrivate) =>
+          Effect.andThen(
+            Effect.sync(
+              () => void starts.push(`${ask.review}/${ask.attempt} private=${isPrivate}`),
+            ),
+            read("start", o.started ?? ({ kind: "started" } as StartAnswer)),
+          ),
         filesChanged: (base, head) => read(`files ${base}..${head}`, o.files ?? 3),
         failed: (r, done, [kind, message], now) =>
           end(r.id, r.claim, done, now, { pr: r.number, kind, message, key: `review:${r.id}` }),
       });
     });
-  return { fails, failing, reads, deps };
+  return { fails, failing, reads, starts, deps };
 };
 
 /** What the PR's activity says, oldest first. */
@@ -162,6 +182,20 @@ describe("the worker's take of a review", () => {
         // Each run of the loop here starts the next PR's, the store being one.
         yield* store.staleReview(r.id, now.claim, T0);
       }
+    }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect("drops nothing where its claim ended or its end was handed on: said as lost", () =>
+    Effect.gen(function* () {
+      const w = world({ pull: { head: "x".repeat(40) } });
+      const { store, r } = yield* started();
+      // The store took no stale: a delivery handed the review's end to the conclusion meanwhile.
+      const fenced = { ...store, staleReview: () => Effect.succeed(false) };
+      expect(yield* (yield* w.deps(fenced)).take(T0)).toMatchObject({
+        kind: "lost",
+        review: { id: r.id },
+      });
+      expect(Option.getOrThrow(yield* store.review(r.id)).status).toBe("running");
     }).pipe(Effect.provide(stores)),
   );
 
@@ -737,4 +771,244 @@ describe("what the last review sent back, as the run is told it", () => {
     ]);
     expect(sentBackOf([], [])).toEqual({ reviewed: null, sentBack: [] });
   });
+});
+
+/** Takes the next review, prepares its run, and starts it where it is asked for. */
+const startedRun = (w: ReturnType<typeof world>, store: Store.ReviewStore["Service"], now = T0) =>
+  Effect.gen(function* () {
+    const deps = yield* w.deps(store);
+    const t = yield* deps.take(now);
+    if (t.kind !== "ready") return t;
+    const p = yield* deps.prepare(t, now);
+    return p.kind === "asking" ? yield* deps.start(p, now) : p;
+  });
+
+describe("a review's run, started", () => {
+  it.effect("started or attached: the review stays claimed for its run's delivery", () =>
+    Effect.gen(function* () {
+      const w = world({ pull: { private: true } });
+      const { store, r } = yield* started();
+      expect(yield* startedRun(w, store)).toMatchObject({ kind: "started", review: { id: r.id } });
+      expect(w.starts).toEqual([`${r.id}/1 private=true`]);
+      const now = Option.getOrThrow(yield* store.review(r.id));
+      expect([now.status, now.claim, now.attempts]).toEqual(["running", 1, 0]);
+    }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect("refused for good: handed to its conclusion, never tried again", () =>
+    Effect.gen(function* () {
+      const w = world({
+        started: { kind: "refused", why: "the review is more than the job runner takes" },
+      });
+      const { store, r } = yield* started();
+      expect(yield* startedRun(w, store)).toMatchObject({
+        kind: "unreviewed",
+        unreviewed: { why: "the review is more than the job runner takes", refused: false },
+      });
+      expect(Option.getOrThrow(yield* store.review(r.id)).attempts).toBe(0);
+    }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect(
+    "failed for now before the runner was reached, or failing: tried again a minute on, then handed on",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* Store.ReviewStore;
+        for (const [pr, how] of [
+          [71, { kind: "for now", why: "the sandbox could not read the PR from GitHub" }],
+          [72, "fails"],
+        ] as const) {
+          const w = world(how === "fails" ? {} : { started: how });
+          if (how === "fails") {
+            w.fails.add("start");
+            w.failing.set("start", new GitHubFailed({ reason: "502 Bad Gateway" }));
+          }
+          const why = how === "fails" ? "502 Bad Gateway" : how.why;
+          const r = yield* store.startReview(
+            pr as PrNumber,
+            HEAD,
+            Option.none(),
+            Option.none(),
+            T0,
+          );
+          let now = T0;
+          for (let i = 1; i < ATTEMPTS; i++) {
+            expect((yield* startedRun(w, store, now)).kind, why).toBe("retried");
+            const back = Option.getOrThrow(yield* store.review(r.id));
+            expect([back.status, back.attempts, back.error], why).toEqual([
+              "pending",
+              i,
+              Option.some(why),
+            ]);
+            now += RETRY_AFTER_MS;
+          }
+          expect(yield* startedRun(w, store, now), why).toMatchObject({
+            kind: "unreviewed",
+            unreviewed: { why, refused: false },
+          });
+        }
+      }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect("at capacity: waits for the sandbox, no attempt spent, however long", () =>
+    Effect.gen(function* () {
+      const w = world({ started: { kind: "at capacity", why: "the sandbox is at capacity" } });
+      const { store, r } = yield* started();
+      let now = T0;
+      for (let i = 0; i < ATTEMPTS + 2; i++) {
+        expect((yield* startedRun(w, store, now)).kind).toBe("waiting");
+        const back = Option.getOrThrow(yield* store.review(r.id));
+        expect([back.status, back.attempts, back.error]).toEqual(["pending", 0, Option.none()]);
+        // Not taken again before its minute is over.
+        expect((yield* startedRun(w, store, now + RETRY_AFTER_MS - 1)).kind).toBe("none");
+        now += RETRY_AFTER_MS;
+      }
+    }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect(
+    "not yet: waits, no attempt spent, while its run could be in flight; past that, ends failed, told once",
+    () =>
+      Effect.gen(function* () {
+        const why = "the sandbox's answer to the start was lost";
+        const w = world({ started: { kind: "not yet", why } });
+        const { store, r } = yield* started();
+        // The first claim's attempt recorded as sent, at T0.
+        const deps = yield* w.deps(store);
+        const t = yield* deps.take(T0);
+        if (t.kind !== "ready") throw new Error(t.kind);
+        yield* store.attemptAwaited({ review: r.id, kind: "review", attempt: t.review.claim }, T0);
+        const p = yield* deps.prepare(t, T0);
+        if (p.kind !== "asking") throw new Error(p.kind);
+        expect((yield* deps.start(p, T0)).kind).toBe("waiting");
+        // Up to its run's time and the runner's stale window past the record: still waiting.
+        let now = T0 + RETRY_AFTER_MS;
+        for (; now < T0 + NOT_YET_FOR_MS; now += 5 * RETRY_AFTER_MS)
+          expect((yield* startedRun(w, store, now)).kind).toBe("waiting");
+        expect(Option.getOrThrow(yield* store.review(r.id)).attempts).toBe(0);
+        const logs: Array<string> = [];
+        const ended = yield* startedRun(w, store, T0 + NOT_YET_FOR_MS).pipe(
+          Effect.provide(
+            Logger.layer([Logger.make((l) => void logs.push(Logger.formatLogFmt.log(l)))]),
+          ),
+        );
+        expect(ended.kind).toBe("failed");
+        const done = Option.getOrThrow(yield* store.review(r.id));
+        expect([done.status, done.error, done.summary]).toEqual([
+          "failed",
+          Option.some(why),
+          NOT_TOLD,
+        ]);
+        const warned = logs.filter((l) => l.includes("level=WARN"));
+        expect(warned).toHaveLength(1);
+        expect(warned[0]).toContain(`review=${r.id}`);
+        expect(warned[0]).toContain(`attempt=${t.review.claim}`);
+      }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect("its claim lost before it could retry or wait: says so, nothing written", () =>
+    Effect.gen(function* () {
+      const store = yield* Store.ReviewStore;
+      for (const [pr, answer] of [
+        [80, { kind: "for now", why: "the sandbox could not read the PR from GitHub" }],
+        [81, { kind: "at capacity", why: "the sandbox is at capacity" }],
+        [82, { kind: "lost", why: "the claim is over" }],
+      ] as const) {
+        const w = world({ started: answer });
+        const r = yield* store.startReview(pr as PrNumber, HEAD, Option.none(), Option.none(), T0);
+        const deps = yield* w.deps(store);
+        const t = yield* deps.take(T0);
+        if (t.kind !== "ready") throw new Error(t.kind);
+        const p = yield* deps.prepare(t, T0);
+        if (p.kind !== "asking") throw new Error(p.kind);
+        // Another took it meanwhile: this worker's claim is over.
+        yield* store.staleReview(r.id, t.review.claim, T0);
+        expect((yield* deps.start(p, T0)).kind, answer.kind).toBe("lost");
+        const now = Option.getOrThrow(yield* store.review(r.id));
+        expect([now.status, now.attempts], answer.kind).toEqual(["stale", 0]);
+      }
+    }).pipe(Effect.provide(stores)),
+  );
+
+  /** A review whose first claim's attempt was recorded at T0, and the start that answers not yet. */
+  const notYetPast = (w: ReturnType<typeof world>, pr: number) =>
+    Effect.gen(function* () {
+      const store = yield* Store.ReviewStore;
+      const r = yield* store.startReview(pr as PrNumber, HEAD, Option.none(), Option.none(), T0);
+      const deps = yield* w.deps(store);
+      const t = yield* deps.take(T0);
+      if (t.kind !== "ready") throw new Error(t.kind);
+      yield* store.attemptAwaited({ review: r.id, kind: "review", attempt: t.review.claim }, T0);
+      const p = yield* deps.prepare(t, T0);
+      if (p.kind !== "asking") throw new Error(p.kind);
+      expect((yield* deps.start(p, T0)).kind).toBe("waiting");
+      return { store, r, deps };
+    });
+
+  it.effect("not yet: its window runs from the review's own attempts, never an answer's", () =>
+    Effect.gen(function* () {
+      const why = "the sandbox's answer to the start was lost";
+      const w = world({ started: { kind: "not yet", why } });
+      const { store, r } = yield* notYetPast(w, 90);
+      // An answer's attempt recorded since: it does not extend the review's run's window.
+      yield* exec(
+        "INSERT INTO review_attempts (review, kind, question, attempt, awaited_at) VALUES (?, 'answer', 'q1', 1, ?)",
+        r.id,
+        T0 + NOT_YET_FOR_MS - 1,
+      );
+      expect((yield* startedRun(w, store, T0 + NOT_YET_FOR_MS)).kind).toBe("failed");
+    }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect("not yet past its window, its claim lost: says so, told nothing, nothing ended", () =>
+    Effect.gen(function* () {
+      const why = "the sandbox's answer to the start was lost";
+      const w = world({ started: { kind: "not yet", why } });
+      const { store, r } = yield* notYetPast(w, 91);
+      const deps = yield* w.deps(store);
+      const t = yield* deps.take(T0 + NOT_YET_FOR_MS);
+      if (t.kind !== "ready") throw new Error(t.kind);
+      const p = yield* deps.prepare(t, T0 + NOT_YET_FOR_MS);
+      if (p.kind !== "asking") throw new Error(p.kind);
+      // Another took it meanwhile.
+      yield* store.staleReview(r.id, t.review.claim, T0 + NOT_YET_FOR_MS);
+      const logs: Array<string> = [];
+      const ended = yield* deps
+        .start(p, T0 + NOT_YET_FOR_MS)
+        .pipe(
+          Effect.provide(
+            Logger.layer([Logger.make((l) => void logs.push(Logger.formatLogFmt.log(l)))]),
+          ),
+        );
+      expect(ended.kind).toBe("lost");
+      expect(logs.filter((l) => l.includes("level=WARN"))).toEqual([]);
+      expect(Option.getOrThrow(yield* store.review(r.id)).status).toBe("stale");
+    }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect(
+    "a read that failed as its claim ended: says so, its retry or its end writing nothing",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* Store.ReviewStore;
+        const w = world();
+        w.fails.add("pull");
+        const r = yield* store.startReview(92 as PrNumber, HEAD, Option.none(), Option.none(), T0);
+        // The claim ended while the read was in flight: the store's writes under it do nothing.
+        const fenced = {
+          ...store,
+          retryReview: () => Effect.succeed(false),
+          finishReview: () => Effect.succeed(false),
+        };
+        expect((yield* (yield* w.deps(fenced)).take(T0)).kind).toBe("lost");
+        // Out of attempts: the failed end writes nothing either.
+        yield* exec(
+          "UPDATE reviews SET status = 'pending', attempts = ? WHERE id = ?",
+          ATTEMPTS - 1,
+          r.id,
+        );
+        expect((yield* (yield* w.deps(fenced)).take(T0 + 1)).kind).toBe("lost");
+        expect(Option.getOrThrow(yield* store.review(r.id)).status).toBe("running");
+      }).pipe(Effect.provide(stores)),
+  );
 });

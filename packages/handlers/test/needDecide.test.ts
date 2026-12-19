@@ -115,6 +115,7 @@ describe("crates/web/src/need.rs", () => {
     expect(kind("reviewing")).toBe("wait");
     expect(kind("prep_fixing")).toBe("wait");
     expect(kind("agent_unavailable")).toBe("human");
+    expect(kind("other_queue")).toBe("wait");
   });
 
   it("a_pr_out_of_the_queue_needs_what_its_exit_says", () => {

@@ -31,7 +31,14 @@ export interface Held {
   readonly digest: string;
   attempt: number;
   /** As `Runner.stateOf` names them; `Notifying` until acked, then `Delivered`. */
-  state: "Accepting" | "Leased" | "Running:working" | "Stopping" | "Notifying" | "Delivered";
+  state:
+    | "Accepting"
+    | "Leased"
+    | "Running:working"
+    | "Stopping"
+    | "Notifying"
+    | "Delivered"
+    | "Undeliverable";
   /** How its attempt ended, once delivered. */
   ending?: Runner.Result;
 }

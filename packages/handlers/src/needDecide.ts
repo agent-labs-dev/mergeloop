@@ -125,6 +125,7 @@ const kindOfHold = (reason: V1.HoldReasonView): NeedKind => {
       return "human";
     // Each lifts by itself.
     case "fair_use_limit":
+    case "other_queue":
     case "prep_rebasing":
     case "prep_checks":
     case "prep_fixing":

@@ -260,7 +260,7 @@ describe("a PR in one lane at a time", () => {
   });
 
   it.effect(
-    "a stack on main that a layer release holds joins lets go, and comes back once release lets it go",
+    "a stack on main that a layer release holds joins is held in its place until release lets it go",
     () => {
       const run = stackOnRelease((s) => {
         s.addStack(pr(20), [pr(3)], [pr(3)]);
@@ -291,8 +291,16 @@ describe("a PR in one lane at a time", () => {
             yield* run.tick();
           }
           expect([...run.merged()].sort()).toEqual([1, 2, 3]);
-          // Main let stack 20 go while release held PR 1, and took it whole once release let go.
-          expect((yield* run.kinds(pr(3))).filter((k) => k === "dequeued")).toHaveLength(1);
+          // Main held stack 20 in its place while release held PR 1, and took it whole once
+          // release let go: never dequeued nor queued again, and nothing said of the hold.
+          const kinds = yield* run.kinds(pr(3));
+          expect(kinds.filter((k) => k === "dequeued")).toEqual([]);
+          expect(kinds.filter((k) => k === "enqueued")).toHaveLength(1);
+          expect(kinds).toContain("held");
+          expect(kinds).toContain("released");
+          const said = run.commentsOn(pr(3)).join("\n");
+          expect(said).not.toContain("'s queue");
+          expect(said).not.toContain("No longer on hold");
           expect(jobs.indexOf("release 10 2")).toBeGreaterThan(-1);
           expect(jobs.indexOf("main 20 1,3")).toBeGreaterThan(jobs.indexOf("release 10 2"));
         }),

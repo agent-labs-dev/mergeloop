@@ -56,6 +56,8 @@ export interface PullNow {
   /** The branch it is based on, and the trunk it merges into: the same, but for a stack's layer. */
   readonly base: string;
   readonly trunk: string;
+  /** Its repository is private: its runs are counted as a private repo's. */
+  readonly private: boolean;
   /** Every file the PR changes. */
   readonly changedFiles: number;
 }
@@ -91,12 +93,23 @@ export interface WorkerDeps {
   readonly repo: string;
   readonly store: Pick<
     ReviewStore["Service"],
-    "claimReview" | "staleReview" | "retryReview" | "reviewsOf"
+    | "claimReview"
+    | "staleReview"
+    | "retryReview"
+    | "reviewsOf"
+    | "waitReview"
+    | "attemptsAwaiting"
+    | "deliveryDue"
   >;
   /** MergeLoop's threads on the PR. */
   readonly threads: (pr: PrNumber) => Effect.Effect<ReadonlyArray<ThreadRead>, unknown>;
   /** A branch's head. */
   readonly headOf: (branch: string) => Effect.Effect<string, unknown>;
+  /**
+   * The run asked of the job runner through the review's requester (`reviewStarts`), the repo
+   * private or not, as it answered.
+   */
+  readonly start: (ask: RunAsk, isPrivate: boolean) => Effect.Effect<StartAnswer, unknown>;
   /** The workspace's credential for `provider`'s models: none, a key, or a plan's login. */
   readonly credential: (
     provider: Provider.Provider,
@@ -172,7 +185,11 @@ const encodeSettings = Schema.encodeSync(RepoConfig.RepoSettings);
 /** What the take of a review came to. */
 export type Taken =
   | { readonly kind: "none" }
-  | { readonly kind: "stale" | "retried" | "failed"; readonly review: ReviewRecord }
+  | {
+      /** `lost`: its claim over, nothing written. `waiting`: taken again later, no attempt spent. */
+      readonly kind: "stale" | "retried" | "failed" | "lost" | "waiting";
+      readonly review: ReviewRecord;
+    }
   | {
       readonly kind: "unreviewed";
       readonly review: ReviewRecord;
@@ -211,6 +228,39 @@ export interface RunAsk {
   readonly files: number;
 }
 
+/**
+ * What a run's start came to, as the port says the requester's answer: started, or attached to a
+ * run of the review the runner holds; not yet (still being taken, its answer lost, or the runner
+ * unable to say); refused for good (a request the runner never takes); or failed for now.
+ */
+export type StartAnswer =
+  | { readonly kind: "started" }
+  | {
+      readonly kind: "not yet" | "refused" | "at capacity" | "for now" | "lost";
+      readonly why: string;
+    };
+
+/**
+ * The job runner's own limits on a run, as `@mergeloop/sandbox`'s runner keeps them (the server's
+ * tests pin each to it): its stale window, in which a run it is still taking goes through or
+ * rolls back; its container's boot; the run itself; and the settling of its model calls.
+ */
+export const RUNNER_STALE_MS = 60_000;
+export const RUNNER_BOOT_MS = 5 * 60_000;
+export const RUNNER_RUN_MS = 42 * 60_000;
+export const RUNNER_SETTLE_MS = 60_000;
+/** The longest a review's run can take before the runner delivers it or gives it up. */
+export const RUN_BOUND_MS = RUNNER_STALE_MS + RUNNER_BOOT_MS + RUNNER_RUN_MS + RUNNER_SETTLE_MS;
+/**
+ * How long a start may be not yet, past the time its newest attempt was recorded: the runner's
+ * own bound on that run, and one retry's minute. Past it with the runner still unable to say,
+ * the review ends failed, its count left standing.
+ */
+export const NOT_YET_FOR_MS = RUN_BOUND_MS + RETRY_AFTER_MS;
+/** What a review whose run could not be told from one in flight says, ended past its bound. */
+export const NOT_TOLD =
+  "The automatic review ended: the job runner could not say whether its run was still going, past the longest a run takes.";
+
 /** Taken as far as its run's ask: the run's request facts, or why there is no run. */
 export type Prepared =
   | Exclude<Taken, { readonly kind: "ready" }>
@@ -218,7 +268,13 @@ export type Prepared =
       readonly kind: "asking";
       readonly review: ReviewRecord;
       readonly ask: RunAsk;
+      readonly private: boolean;
     };
+
+/** Taken as far as its run's start: started, and its review claimed for that run's delivery. */
+export type Started =
+  | Exclude<Prepared, { readonly kind: "asking" }>
+  | { readonly kind: "started"; readonly review: ReviewRecord };
 
 /** The most of a failure's text a review keeps: a store's row holds it whole. */
 export const SAID_MAX = 4_000;
@@ -236,29 +292,52 @@ export const said = (e: unknown): string => {
   return text.length > SAID_MAX ? `${text.slice(0, SAID_MAX)}…` : text;
 };
 
+/** A review that could not start (or, `summary`, run), ended failed saying why. */
+const failedEnd = (why: string, summary = NOT_STARTED): ReviewDone => ({
+  refused: false,
+  ranOut: Option.none(),
+  status: "failed",
+  error: Option.some(why),
+  summary,
+  findings: [],
+  asked: [],
+});
+
 export const worker = (deps: WorkerDeps) => {
   const { store } = deps;
+  /** The newest run of the review sent and not yet concluded, if any. */
+  const newestAwaited = (r: ReviewRecord) =>
+    Effect.map(store.attemptsAwaiting(r.id), (all) =>
+      all.filter((a) => a.attempt.kind === "review").at(-1),
+    );
+
+  /** Whether that run could still be in flight at `now`: within `NOT_YET_FOR_MS` of its record. */
+  const mayRun = (newest: { readonly awaitedAt: number } | undefined, now: number) =>
+    newest !== undefined && now < newest.awaitedAt + NOT_YET_FOR_MS;
+
+  /** Gives the review's claim back to be taken again a minute on, no attempt spent. */
+  const waiting = (r: ReviewRecord, now: number) =>
+    Effect.map(store.waitReview(r.id, r.claim, RETRY_AFTER_MS, now), (wrote) =>
+      wrote ? ({ kind: "waiting", review: r } as const) : ({ kind: "lost", review: r } as const),
+    );
+
   /**
    * A review that failed with `why` outside the PR: tried again later while it has attempts
-   * left, else ended failed, its end said on the PR's activity in the same commit.
+   * left, else ended failed, its end said on the PR's activity in the same commit. While a run of
+   * it could still be in flight, it waits instead: no attempt spent, nothing ended.
    */
   const afterError = (r: ReviewRecord, why: string, now: number) =>
     Effect.gen(function* () {
-      if (retries(r.attempts, why)) {
-        yield* store.retryReview(r.id, r.claim, why, RETRY_AFTER_MS, now);
-        return { kind: "retried", review: r } as const;
-      }
-      const done: ReviewDone = {
-        refused: false,
-        ranOut: Option.none(),
-        status: "failed",
-        error: Option.some(why),
-        summary: NOT_STARTED,
-        findings: [],
-        asked: [],
-      };
-      yield* deps.failed(r, done, ended(done, done.status), now);
-      return { kind: "failed", review: r } as const;
+      if (mayRun(yield* newestAwaited(r), now)) return yield* waiting(r, now);
+      // A claim that ended while the reads were in flight writes nothing: said as lost.
+      if (retries(r.attempts, why))
+        return (yield* store.retryReview(r.id, r.claim, why, RETRY_AFTER_MS, now))
+          ? ({ kind: "retried", review: r } as const)
+          : ({ kind: "lost", review: r } as const);
+      const done = failedEnd(why);
+      return (yield* deps.failed(r, done, ended(done, done.status), now))
+        ? ({ kind: "failed", review: r } as const)
+        : ({ kind: "lost", review: r } as const);
     });
 
   /** A step outside the PR, its failure taken as `afterError` takes it. */
@@ -270,19 +349,22 @@ export const worker = (deps: WorkerDeps) => {
 
   /**
    * A step of a review's run that failed outside the PR: tried again later while it has attempts
-   * left, else handed to the conclusion with its error, as the Rust's run's failure is.
+   * left, else handed to the conclusion with its error, as the Rust's run's failure is. While a
+   * run of it could still be in flight, it waits instead, as `afterError` does.
    */
   const runError = (r: ReviewRecord, why: string, now: number) =>
-    retries(r.attempts, why)
-      ? Effect.as(store.retryReview(r.id, r.claim, why, RETRY_AFTER_MS, now), {
-          kind: "retried",
-          review: r,
-        } as const)
-      : Effect.succeed({
-          kind: "unreviewed",
-          review: r,
-          unreviewed: { why, refused: false },
-        } as const);
+    Effect.gen(function* () {
+      if (mayRun(yield* newestAwaited(r), now)) return yield* waiting(r, now);
+      if (!retries(r.attempts, why))
+        // A delivery that handed the review's end on meanwhile leaves this failure nothing to end.
+        return Option.isSome(yield* store.deliveryDue(r.id))
+          ? ({ kind: "lost", review: r } as const)
+          : ({ kind: "unreviewed", review: r, unreviewed: { why, refused: false } } as const);
+      // A claim that is over retries nothing: said as lost, not retried.
+      return (yield* store.retryReview(r.id, r.claim, why, RETRY_AFTER_MS, now))
+        ? ({ kind: "retried", review: r } as const)
+        : ({ kind: "lost", review: r } as const);
+    });
 
   /** Claims the next review due at `now`, and takes it as far as its run. */
   const take = (now: number): Effect.Effect<Taken, unknown> =>
@@ -290,8 +372,11 @@ export const worker = (deps: WorkerDeps) => {
       const claimed = yield* store.claimReview(LEASE_MS, now);
       if (Option.isNone(claimed)) return { kind: "none" } as const;
       const r = claimed.value;
+      // A claim that ended, or an end a delivery handed on meanwhile, drops nothing: said as lost.
       const stale = () =>
-        Effect.as(store.staleReview(r.id, r.claim, now), { kind: "stale", review: r } as const);
+        Effect.map(store.staleReview(r.id, r.claim, now), (wrote) =>
+          wrote ? ({ kind: "stale", review: r } as const) : ({ kind: "lost", review: r } as const),
+        );
       const pulled = yield* outside(r, now, deps.pull(r.number));
       if (!pulled.ok) return pulled.t;
       const pull = pulled.a;
@@ -399,8 +484,61 @@ export const worker = (deps: WorkerDeps) => {
         sentBack,
         files: t.files,
       };
-      return { kind: "asking", review: r, ask } satisfies Prepared;
+      return { kind: "asking", review: r, ask, private: t.pull.private } satisfies Prepared;
     });
 
-  return { take, prepare };
+  /**
+   * Starts the run of a review asked for, through the review's requester. Started, or attached:
+   * the review stays claimed for that run's delivery. Not yet, or failed for now: tried again as
+   * the take's reads are, then handed on. Refused for good: handed to the conclusion, never tried
+   * again.
+   */
+  const start = (p: Extract<Prepared, { readonly kind: "asking" }>, now: number) =>
+    Effect.gen(function* () {
+      const r = p.review;
+      const answered = yield* Effect.result(deps.start(p.ask, p.private));
+      if (answered._tag === "Failure") return yield* runError(r, said(answered.failure), now);
+      const a = answered.success;
+      switch (a.kind) {
+        case "started":
+          return { kind: "started", review: r } satisfies Started;
+        case "lost":
+          return { kind: "lost", review: r } satisfies Started;
+        case "refused":
+          return {
+            kind: "unreviewed",
+            review: r,
+            unreviewed: { why: a.why, refused: false },
+          } satisfies Started;
+        // Waiting for the sandbox, as the Rust waits for a slot: no attempt spent, no bound.
+        case "at capacity":
+          return yield* waiting(r, now);
+        case "not yet":
+          return yield* notYet(r, a.why, now);
+        case "for now":
+          return yield* runError(r, a.why, now);
+      }
+    });
+
+  /**
+   * The runner may hold the run, and cannot say: it waits, no attempt spent, while the run could
+   * still be in flight (`NOT_YET_FOR_MS` past its newest attempt's record). Past that, the review
+   * ends failed, its count left standing, as a one-PR job leaves a count it cannot settle: told
+   * once.
+   */
+  const notYet = (r: ReviewRecord, why: string, now: number) =>
+    Effect.gen(function* () {
+      const newest = yield* newestAwaited(r);
+      if (newest === undefined || mayRun(newest, now)) return yield* waiting(r, now);
+      const done = failedEnd(why, NOT_TOLD);
+      if (!(yield* deps.failed(r, done, ended(done, done.status), now)))
+        return { kind: "lost", review: r } as const;
+      // Told once, as the store took the end.
+      yield* Effect.logWarning(
+        "a review's run could not be told from one in flight past its time: the review ends failed, its count left",
+      ).pipe(Effect.annotateLogs({ review: r.id, attempt: newest.attempt.attempt, why }));
+      return { kind: "failed", review: r } as const;
+    });
+
+  return { take, prepare, start };
 };

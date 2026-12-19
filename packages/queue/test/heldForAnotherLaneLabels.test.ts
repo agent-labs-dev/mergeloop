@@ -189,6 +189,63 @@ describe("a held stack's labels, a PR of it another lane's", () => {
           merged(2),
         ]);
         expect(run.commentsOn(pr(3))).toEqual([ADDED, LEFT]);
+        // Every PR, as it ends: what merged, its labels, its events and its comments, in order.
+        expect(run.merged()).toEqual([5, 2]);
+        const ends = {
+          1: {
+            labels: [],
+            kinds: ["enqueued", "rebasing", "published", "restarted", "dequeued"],
+            comments: [
+              "Added to the queue. Waiting in its place.",
+              "Rebasing onto `release`.",
+              "Rebased to pr-2-r2. Waiting for checks.",
+              "Left the queue: the `mergeloop` label was removed. Add it again to queue it.",
+            ],
+          },
+          2: {
+            labels: [],
+            kinds: [
+              "enqueued",
+              "rebasing",
+              "published",
+              "restarted",
+              "rebasing",
+              "published",
+              "merged",
+            ],
+            comments: [
+              "Added to the queue. Waiting in its place.",
+              "Rebasing onto `release`.",
+              "Rebased to pr-2-r2. Waiting for checks.",
+              "Rebasing onto `release`.",
+              "Rebased to pr-2-r3. Waiting for checks.",
+              "Merged as merge-2.",
+            ],
+          },
+          3: {
+            labels: [],
+            kinds: ["enqueued", "held", "dequeued"],
+            comments: [
+              "Added to the queue. Waiting in its place.",
+              "Left the queue: the `mergeloop` label was removed. Add it again to queue it.",
+            ],
+          },
+          5: {
+            labels: [],
+            kinds: ["enqueued", "rebasing", "published", "merged"],
+            comments: [
+              "Added to the queue. Waiting in its place.",
+              "Rebasing onto `main`.",
+              "Rebased to pr-5-r1. Waiting for checks.",
+              "Merged as merge-5.",
+            ],
+          },
+        };
+        for (const [n, end] of Object.entries(ends)) {
+          expect(run.labels(pr(Number(n))), `PR ${n}`).toEqual(end.labels);
+          expect(yield* run.kinds(pr(Number(n))), `PR ${n}`).toEqual(end.kinds);
+          expect(run.commentsOn(pr(Number(n))), `PR ${n}`).toEqual(end.comments);
+        }
       }),
       run.layer,
     );
@@ -257,6 +314,56 @@ describe("a stack another lane holds a PR of, its label taken off that PR", () =
         for (const n of [1, 3]) expect(run.labels(pr(n))).not.toContain(TRIGGER);
         expect(yield* run.kinds(pr(3))).toEqual([]);
         expect(run.commentsOn(pr(3))).toEqual([]);
+        // Every PR, as it ends: what merged, its labels, its events and its comments, in order.
+        expect(run.merged()).toEqual([5, 2]);
+        const ends = {
+          1: {
+            labels: [],
+            kinds: ["enqueued", "rebasing", "published", "restarted", "dequeued"],
+            comments: [
+              "Added to the queue. Waiting in its place.",
+              "Rebasing onto `release`.",
+              "Rebased to pr-2-r2. Waiting for checks.",
+              "Left the queue: the `mergeloop` label was removed. Add it again to queue it.",
+            ],
+          },
+          2: {
+            labels: [],
+            kinds: [
+              "enqueued",
+              "rebasing",
+              "published",
+              "restarted",
+              "rebasing",
+              "published",
+              "merged",
+            ],
+            comments: [
+              "Added to the queue. Waiting in its place.",
+              "Rebasing onto `release`.",
+              "Rebased to pr-2-r2. Waiting for checks.",
+              "Rebasing onto `release`.",
+              "Rebased to pr-2-r3. Waiting for checks.",
+              "Merged as merge-2.",
+            ],
+          },
+          3: { labels: [], kinds: [], comments: [] },
+          5: {
+            labels: [],
+            kinds: ["enqueued", "rebasing", "published", "merged"],
+            comments: [
+              "Added to the queue. Waiting in its place.",
+              "Rebasing onto `main`.",
+              "Rebased to pr-5-r1. Waiting for checks.",
+              "Merged as merge-5.",
+            ],
+          },
+        };
+        for (const [n, end] of Object.entries(ends)) {
+          expect(run.labels(pr(Number(n))), `PR ${n}`).toEqual(end.labels);
+          expect(yield* run.kinds(pr(Number(n))), `PR ${n}`).toEqual(end.kinds);
+          expect(run.commentsOn(pr(Number(n))), `PR ${n}`).toEqual(end.comments);
+        }
       }),
       run.layer,
     );
@@ -395,6 +502,154 @@ describe("a held stack's removal half done, a labelled PR of it another lane's",
             REBASING_MAIN,
             rebased("pr-3-r4"),
             merged(3),
+          ]);
+          // Every PR, as it ends: what merged, its labels, its events and its comments, in order.
+          expect(run.merged()).toEqual([5, 2, 1, 3]);
+          const ends = {
+            1: {
+              labels: [],
+              kinds: [
+                "enqueued",
+                "rebasing",
+                "published",
+                "restarted",
+                "dequeued",
+                "enqueued",
+                "rebasing",
+                "published",
+                "merged",
+              ],
+              comments: [
+                "Added to the queue. Waiting in its place.",
+                "Rebasing onto `release`.",
+                "Rebased to pr-2-r2. Waiting for checks.",
+                "Added to the queue. Waiting in its place.",
+                "Rebasing onto `main`.",
+                "Rebased to pr-3-r4. Waiting for checks.",
+                "Merged as merge-3.",
+              ],
+            },
+            2: {
+              labels: [],
+              kinds: [
+                "enqueued",
+                "rebasing",
+                "published",
+                "restarted",
+                "rebasing",
+                "published",
+                "merged",
+              ],
+              comments: [
+                "Added to the queue. Waiting in its place.",
+                "Rebasing onto `release`.",
+                "Rebased to pr-2-r2. Waiting for checks.",
+                "Rebasing onto `release`.",
+                "Rebased to pr-2-r3. Waiting for checks.",
+                "Merged as merge-2.",
+              ],
+            },
+            3: {
+              labels: [],
+              kinds: ["enqueued", "held", "released", "rebasing", "published", "merged"],
+              comments: [
+                "Added to the queue. Waiting in its place.",
+                "Rebasing onto `main`.",
+                "Rebased to pr-3-r4. Waiting for checks.",
+                "Merged as merge-3.",
+              ],
+            },
+            5: {
+              labels: [],
+              kinds: ["enqueued", "rebasing", "published", "merged"],
+              comments: [
+                "Added to the queue. Waiting in its place.",
+                "Rebasing onto `main`.",
+                "Rebased to pr-5-r1. Waiting for checks.",
+                "Merged as merge-5.",
+              ],
+            },
+          };
+          for (const [n, end] of Object.entries(ends)) {
+            expect(run.labels(pr(Number(n))), `PR ${n}`).toEqual(end.labels);
+            expect(yield* run.kinds(pr(Number(n))), `PR ${n}`).toEqual(end.kinds);
+            expect(run.commentsOn(pr(Number(n))), `PR ${n}`).toEqual(end.comments);
+          }
+        }),
+        run.layer,
+      );
+    },
+  );
+});
+
+describe("a held stack's labels, the guards on another lane's PR", () => {
+  it.effect("the failed label on the PR another lane holds: left on it", () => {
+    const { run, held } = heldOn20();
+    return Effect.provide(
+      Effect.gen(function* () {
+        yield* held;
+        const s = run.gh.state;
+        s.pr(1).labels = [TRIGGER, "mergeloop:failed"];
+        const from = run.gh.log.length;
+        yield* TestClock.adjust(Duration.minutes(1));
+        yield* run.tick();
+        expect(run.labels(pr(1))).toEqual([TRIGGER, "mergeloop:failed"]);
+        expect(
+          run.gh.log.slice(from).filter(([k, n]) => k === "removeLabel" && Number(n) === 1),
+        ).toEqual([]);
+      }),
+      run.layer,
+    );
+  });
+
+  it.effect(
+    "held on a queued branch not the default: the label off its PR there takes it out",
+    () => {
+      const run = Run.onTheLane(
+        new Fake((s) => {
+          lanes(false)(s);
+          // Stack 20 into `next`, a queued branch, not into main.
+          s.config = Option.some("version: 1\nbranches: [release, next]\n");
+          s.addBranch("next");
+          s.pr(3).baseRefName = "next";
+          s.pr(3).stack = Option.some({ number: pr(20), baseRefName: "next" });
+        }),
+      );
+      const seen = slowFirst(run, { release: 15, main: 15, next: 15 });
+      return Effect.provide(
+        Effect.gen(function* () {
+          yield* run.webhook();
+          yield* run.alarms(Effect.sync(() => seen.size === 3));
+          const s = run.gh.state;
+          s.pr(1).stack = Option.some({ number: pr(20), baseRefName: "next" });
+          s.pr(1).baseRefName = "next";
+          s.stacks.set(pr(10), [pr(2)]);
+          s.stacks.set(pr(20), [pr(1), pr(3)]);
+          s.pr(3).baseRefName = s.pr(1).headRefName;
+          yield* run.alarms(Effect.map(run.kinds(pr(3)), (ks) => ks.includes("held")));
+          // PR 1's label off, which release holds: stack 20 leaves next at once, PR 3's label off.
+          s.pr(1).labels = [];
+          const from = run.gh.log.length;
+          yield* TestClock.adjust(Duration.minutes(1));
+          yield* run.tick();
+          // No write on PR 1, release's; PR 2's is release merging it.
+          expect(labelWrites(run, from).filter((w) => !w.endsWith(" 2"))).toEqual([
+            "removeLabel 3",
+          ]);
+          expect(run.labels(pr(3))).toEqual([]);
+          expect(yield* run.kinds(pr(3))).toEqual([
+            "enqueued",
+            "rebasing",
+            "published",
+            "restarted",
+            "held",
+            "dequeued",
+          ]);
+          expect(run.commentsOn(pr(3))).toEqual([
+            ADDED,
+            "Rebasing onto `next`.",
+            rebased("pr-3-r2"),
+            LEFT,
           ]);
         }),
         run.layer,

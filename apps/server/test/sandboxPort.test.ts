@@ -701,6 +701,22 @@ describe("the queue's front over the runners' namespace", () => {
       expect(sent).toEqual([]);
     }),
   );
+
+  it.effect("says why where a failure's own message is empty, and keeps one it has", () =>
+    Effect.gen(function* () {
+      const request = rebaseRequest(PLACE, rebaseJob(), FIRST, false, TRUNK_SHA, false);
+      const empty = stubOf(new Error(""));
+      expect(yield* Effect.flip(frontOver(empty).start(request))).toEqual(
+        new StartUnanswered({ reason: "the start's answer never came" }),
+      );
+      expect(yield* Effect.flip(frontOver(empty).status(job))).toEqual(
+        new RunnerUnavailable({ reason: "the job's runner could not be reached" }),
+      );
+      expect(yield* Effect.flip(frontOver(stubOf(new Error("reset"))).status(job))).toEqual(
+        new RunnerUnavailable({ reason: "reset" }),
+      );
+    }),
+  );
 });
 
 describe("the PR's history, as the adapter writes it", () => {

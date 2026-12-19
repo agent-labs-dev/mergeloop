@@ -44,7 +44,7 @@ const recheckOf = (index: number): SandboxJob => ({
 
 /** The run of `job` begun, the queue's job open. */
 const begin = (w: World, job: SandboxJob) => {
-  w.jobs.set(ID, { spec: job, open: true, startedAt: 0 });
+  w.jobs.set(ID, { spec: job, open: true, startedAt: 0, deadline: Number.MAX_SAFE_INTEGER });
   return w.run.begin(job);
 };
 const told = (w: World) => w.finished.map(([, r]) => (r.kind === "event" ? r.event : r));
@@ -482,7 +482,12 @@ describe("crates/mergepatrol/src/queue.rs recheck and restack: a re-check of a s
   it.effect("a step that dies after its commit makes another, which alone the run holds", () =>
     Effect.gen(function* () {
       const w = world();
-      w.jobs.set(ID, { spec: recheckOf(2), open: true, startedAt: 0 });
+      w.jobs.set(ID, {
+        spec: recheckOf(2),
+        open: true,
+        startedAt: 0,
+        deadline: Number.MAX_SAFE_INTEGER,
+      });
       w.killWhen((what) => what === "create commit");
       yield* Effect.exit(w.run.begin(recheckOf(2)));
       expect(w.restacks()).toEqual([]);
@@ -497,7 +502,7 @@ describe("crates/mergepatrol/src/queue.rs recheck and restack: a re-check of a s
 describe("a stack's fix and re-check and the fair-use count of their runs", () => {
   /** The run of `job` begun: how many layers were asked before each run counted. */
   const counting = (w: World, job: SandboxJob) => {
-    w.jobs.set(ID, { spec: job, open: true, startedAt: 0 });
+    w.jobs.set(ID, { spec: job, open: true, startedAt: 0, deadline: Number.MAX_SAFE_INTEGER });
     return Effect.as(
       w.run.begin(job),
       Effect.sync(() => w.runsCounted.map(([, before]) => before)),
@@ -522,7 +527,12 @@ describe("a stack's fix and re-check and the fair-use count of their runs", () =
   it.effect("a lower layer's re-check whose head's tree cannot be read is never counted", () =>
     Effect.gen(function* () {
       const w = world({ treeless: true });
-      w.jobs.set(ID, { spec: recheckOf(1), open: true, startedAt: 0 });
+      w.jobs.set(ID, {
+        spec: recheckOf(1),
+        open: true,
+        startedAt: 0,
+        deadline: Number.MAX_SAFE_INTEGER,
+      });
       const exit = yield* Effect.exit(w.run.begin(recheckOf(1)));
       expect(Exit.isFailure(exit)).toBe(true);
       expect([w.runsCounted, w.starts()]).toEqual([[], []]);

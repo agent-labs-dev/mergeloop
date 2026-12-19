@@ -37,6 +37,7 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import { type Jobs, REPO, type Run } from "../../../queue/test/support/Run.ts";
 import { scriptRun } from "../../../queue/test/support/Scripted.ts";
+import { QueueStore } from "../../../store/src/index.ts";
 import { digestOf, make, type QueueJob } from "../../src/adapter.ts";
 import { consumer, dispatch } from "../../src/consumer.ts";
 import type { Delivered, RunnerPort, RunnerUnavailable, Status } from "../../src/contract.ts";
@@ -219,6 +220,8 @@ export interface Control {
    * script rebases a head whatever it is on.
    */
   asGitHubSays: boolean;
+  /** How many of one PR's rebases its author pushes to, just before the sandbox starts them. */
+  pushesBeforeStart: number;
 }
 
 /**
@@ -247,7 +250,7 @@ const through = (run: Run) => {
   const s = run.gh.state;
   const gh = run.gh.service();
   /** Each queue job as the adapter was given it, and whether the queue still waits for it. */
-  const jobs = new Map<string, { spec: SandboxJob; open: boolean; startedAt: number }>();
+  const jobs = new Map<string, { spec: SandboxJob; open: boolean }>();
   /** The request the script's job of each id is, by the script's job id. */
   const asked = new Map<string, string>();
   /** The first request of each queue job. */
@@ -264,6 +267,8 @@ const through = (run: Run) => {
   /** What the handler told the queue, for `results` to hand it on. */
   const told: Array<[string, JobResult]> = [];
   let queue: Parameters<Jobs["results"]>[1] | undefined;
+  /** The queue's store, where each job's record says when it began and when it is due. */
+  let store: QueueStore["Service"] | undefined;
   const holding = { count: 0, ends: "rollsBack" as "goesThrough" | "rollsBack", merges: false };
   const control: Control = {
     hold: (ends, count = 1, merges = false) => {
@@ -275,9 +280,10 @@ const through = (run: Run) => {
     restackFails: undefined,
     began: () => began,
     asGitHubSays: false,
+    pushesBeforeStart: 0,
   };
   let began = 0;
-  const queueJob = (named: Named): QueueJob | undefined => {
+  const queueJob = (named: Named) => {
     for (const [id, j] of jobs) if (names(named, id)) return { id, ...j };
     return undefined;
   };
@@ -622,17 +628,26 @@ const through = (run: Run) => {
     },
     hasKey: () => Effect.succeed(true),
     onPlan: () => Effect.succeed(false),
-    job: (named) => Effect.sync(() => Option.fromNullishOr(queueJob(named))),
+    job: (named) =>
+      Effect.gen(function* () {
+        const j = queueJob(named);
+        if (j === undefined) return Option.none<QueueJob>();
+        if (store === undefined) return yield* Effect.die("a job read before the queue's store");
+        // When it began, and when it is due, as the queue's record has them now.
+        const record = Option.getOrUndefined(yield* Effect.orDie(store.job(j.id)));
+        if (record === undefined) return yield* Effect.die(`no record of ${j.id}`);
+        return Option.some({ ...j, startedAt: record.startedAt, deadline: record.deadline });
+      }),
     finished: (id, result) =>
       Effect.sync(() => {
         told.push([id, result]);
         const j = jobs.get(id);
         if (j !== undefined) j.open = false;
       }),
-    extended: (id, ms) =>
+    extended: (id, until) =>
       queue === undefined
         ? Effect.die("an extension before any result")
-        : run.entry(queue.jobExtended(id, ms)),
+        : run.entry(queue.jobExtended(id, until)),
     history: { record: () => Effect.void, spent: () => Effect.void },
   });
   /**
@@ -698,8 +713,9 @@ const through = (run: Run) => {
     owed,
     bypassed,
     deliver,
-    setQueue: (q: Parameters<Jobs["results"]>[1]) => {
+    setQueue: (q: Parameters<Jobs["results"]>[1], s: QueueStore["Service"]) => {
       queue = q;
+      store = s;
     },
     sandbox: {
       start: (job: SandboxJob) => {
@@ -717,9 +733,13 @@ const through = (run: Run) => {
           bypassed.add(job.id);
           return run.rebase.start(job);
         }
-        // Recorded by the queue in the step that starts it: at the clock's now.
-        const startedAt = run.gh.state.clock?.currentTimeMillisUnsafe() ?? 0;
-        if (!jobs.has(job.id)) jobs.set(job.id, { spec: job, open: true, startedAt });
+        if (!jobs.has(job.id)) jobs.set(job.id, { spec: job, open: true });
+        // The author pushes as the job is asked of the sandbox: after the queue read the branch.
+        if (control.pushesBeforeStart > 0 && job.task === "rebase" && !job.stacked) {
+          control.pushesBeforeStart -= 1;
+          const pr = job.layers[0];
+          if (pr !== undefined) s.push(pr.number, `${pr.headRefOid}-p`);
+        }
         // A stack's layers the run rebases: all of a rebase's, those above a fix's or re-check's.
         if (job.stacked)
           for (const l of job.layers.slice(job.task === "rebase" ? 0 : job.layer + 1))
@@ -797,7 +817,7 @@ export const scriptedJobs: Jobs = {
   results: (run, queue) =>
     Effect.gen(function* () {
       const t = of(run);
-      t.setQueue(queue);
+      t.setQueue(queue, yield* QueueStore);
       const now = yield* Clock.currentTimeMillis;
       for (const c of run.rebase.completions.filter((x) => x.at <= now)) {
         run.rebase.completions = run.rebase.completions.filter((d) => d !== c);

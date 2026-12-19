@@ -22,6 +22,13 @@ const rerunRows = Effect.map(
   (rows) => rows.filter((r) => r.id.includes("/rerun/")),
 );
 
+/** Ticks half a minute later: inside the rerun's two minutes. */
+const halfMinute = (run: Run) =>
+  Effect.gen(function* () {
+    yield* TestClock.adjust(Duration.seconds(30));
+    yield* run.tick();
+  });
+
 const minute = (run: Run) =>
   Effect.gen(function* () {
     yield* TestClock.adjust(Duration.minutes(1));
@@ -125,10 +132,10 @@ describe("a rerun beside the lane", () => {
         yield* run.tick();
         expect(asks(run)).toHaveLength(1);
         run.gh.state.failNext = ["checks"];
-        yield* minute(run);
+        yield* halfMinute(run);
         expect(asks(run)).toHaveLength(1);
         expect(run.gh.state.reran).toEqual([]);
-        yield* minute(run);
+        yield* halfMinute(run);
         expect(asks(run)).toHaveLength(2);
         expect(run.gh.state.reran).toEqual(["pr-1-v0"]);
       }),
@@ -274,35 +281,31 @@ describe("a rerun beside the lane", () => {
     );
   });
 
-  it.effect(
-    "refused by GitHub's limit at its deadline is no refusal, and asks once it lifts",
-    () => {
-      const run = Run.new(
-        new Fake((s) => {
-          flaky(s);
-          s.failNext = ["rerunFailedJobs", "rerunFailedJobs"];
-        }),
-      ).jobsBesideTheLane(true);
-      return Effect.provide(
-        Effect.gen(function* () {
-          yield* run.tick();
-          yield* minute(run);
-          expect(run.gh.state.reran).toEqual([]);
-          // Its deadline reached, its ask refused by the limit: the pass stops, nothing is kept.
-          yield* TestClock.adjust(Duration.minutes(1));
-          const at = yield* Effect.clockWith((c) => c.currentTimeMillis);
-          run.gh.state.rateLimitNext = Option.some(["rerunFailedJobs", at + 30_000]);
-          yield* run.tryTick();
-          expect(yield* run.messages(1, "rerun-failed")).toEqual([]);
-          expect(yield* rerunRows).toHaveLength(1);
-          yield* minute(run);
-          expect(run.gh.state.reran).toEqual(["pr-1-v0"]);
-          expect(run.rebase.fixes).toEqual([]);
-        }),
-        run.layer,
-      );
-    },
-  );
+  it.effect("stopped by GitHub's limit on its ask, visits no other trunk until it lifts", () => {
+    const run = Run.new(
+      new Fake((s) => {
+        flaky(s);
+        s.config = Option.some("version: 1\nbranches: [release]\n");
+        s.addBranch("release");
+        s.addPr(pr(2));
+        s.pr(pr(2)).baseRefName = "release";
+        s.checksOn.set(s.head(pr(2)), new Map([["ci", "Passed"]]));
+      }),
+    ).jobsBesideTheLane(true);
+    return Effect.provide(
+      Effect.gen(function* () {
+        const at = yield* Effect.clockWith((c) => c.currentTimeMillis);
+        run.gh.state.rateLimitNext = Option.some(["rerunFailedJobs", at + 30_000]);
+        yield* run.tryTick();
+        // The ask alone was refused: nothing else was asked of GitHub while the limit held.
+        expect(run.gh.state.refused).toBe(1);
+        expect(run.gh.state.reran).toEqual([]);
+        yield* minute(run);
+        expect(run.gh.state.reran).toEqual(["pr-1-v0"]);
+      }),
+      run.layer,
+    );
+  });
 
   it.effect("whose branch moved ahead of its PR's read asks nothing on the old head", () => {
     const run = Run.new(

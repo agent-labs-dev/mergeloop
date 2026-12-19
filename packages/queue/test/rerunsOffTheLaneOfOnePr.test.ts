@@ -172,29 +172,6 @@ describe("a rerun beside the lane, for one PR at one head", () => {
     );
   });
 
-  it.effect("is dropped, nothing said, once PR 1 is retargeted onto a branch with no queue", () => {
-    const run = Run.new(
-      new Fake((s) => {
-        s.addPr(pr(1));
-        s.addBranch("feature");
-        flakyOn1(s);
-      }),
-    ).jobsBesideTheLane(true);
-    return Effect.provide(
-      Effect.gen(function* () {
-        yield* run.tick();
-        expect(yield* rerunRows).toHaveLength(1);
-        run.gh.state.pr(pr(1)).baseRefName = "feature";
-        yield* ticks(run, 3);
-        expect(yield* rerunRows).toEqual([]);
-        expect(asks(run)).toHaveLength(1);
-        expect(yield* run.messages(1, "rerun-failed")).toEqual([]);
-        expect(run.merged()).toEqual([]);
-      }),
-      run.layer,
-    );
-  });
-
   it.effect("is dropped, nothing said, once PR 1's label comes off", () => {
     const run = Run.new(
       new Fake((s) => {

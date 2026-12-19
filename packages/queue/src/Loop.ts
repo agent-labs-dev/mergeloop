@@ -599,6 +599,8 @@ export interface RepoRead {
   readonly units: ReadonlyArray<Unit>;
   /** The stacks whose labels this read left to a tick: each lane keeps their entries as they are. */
   readonly left: ReadonlyArray<PrNumber>;
+  /** The PRs of those stacks, as the read listed them. */
+  readonly leftPrs: ReadonlyArray<PrNumber>;
   lanes: ReadonlyArray<readonly [string, Lane.Lane]>;
   readonly gate: Option.Option<{ readonly reason: Hold.Hold; readonly comment: string }>;
   /** The billing gate this deployment cannot check: every unit leaves, saying so. */
@@ -841,6 +843,7 @@ export const readRepo = (
     const labelled = yield* labelLayers(repo, labels, read, lanes, tick);
     const us = labelled.kept;
     const left = [...labelled.left, ...lagging.map((u) => u.number)];
+    const leftPrs = all.filter((u) => left.includes(u.number)).flatMap(unitPrs);
     const builders = yield* Builders;
     const summaries = new Map<PrNumber, Lane.PrSummary>();
     for (const [, lane] of lanes) yield* entrySummaries(lane.entries, summaries);
@@ -862,6 +865,7 @@ export const readRepo = (
       snap,
       units: us,
       left,
+      leftPrs,
       lanes,
       gate,
       refused,
@@ -2017,8 +2021,16 @@ export const tickStep = (
               // Billing's gate holding the workspace, or not to be checked: nothing new starts.
               gated: Option.isSome(read.gate) || Option.isSome(read.refused),
               deferred: new Set(read.left),
-              placed: read.units.flatMap((u) =>
-                laneOf(read, u.base) === u.base ? [[u, u.base] as const] : [],
+              deferredPrs: new Set(read.leftPrs),
+              queued: new Map(
+                read.units.flatMap((u) =>
+                  laneOf(read, u.base) === u.base
+                    ? u.layers.map((l) => [l.number, [u, u.base] as const] as const)
+                    : [],
+                ),
+              ),
+              elsewhere: new Set(
+                read.lanes.flatMap(([t, l]) => (t === trunk ? [] : l.entries.flatMap(Lane.prs))),
               ),
               context: {
                 repo: repo.toString(),

@@ -43,6 +43,11 @@ vi.mock("@alchemy.run/cloudflare", async (original) => {
     },
   };
 });
+// The runners' object is the Sandbox's, which the mocked platform does not make: none bound.
+vi.mock("../src/Runners.ts", async (original) => ({
+  ...(await original<typeof import("../src/Runners.ts")>()),
+  runnersUnlessDev: Effect.succeed(Option.none()),
+}));
 vi.mock("@alchemy.run/cloudflare/D1/SQL", () => ({
   D1: () => Effect.sync(() => fixture.sql),
 }));

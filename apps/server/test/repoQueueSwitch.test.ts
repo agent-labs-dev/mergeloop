@@ -1,10 +1,12 @@
-// The switch as a repository's object reads it at each alarm (`RepoQueue.ts`): the runners' port is
-// given to the queue only where the switch is on and the runners are bound, never otherwise.
+// The switch as a repository's object reads it (`RepoQueue.ts`): at each alarm, the runners' port
+// is given to the queue only where the switch is on and the runners are bound; a runner's notice
+// is taken while the runners are bound, the switch on or off, as the switch stops new starts only.
 import * as Cloudflare from "@alchemy.run/cloudflare";
 import * as SqliteClient from "@effect/sql-sqlite-node/SqliteClient";
 import { describe, expect, it } from "@effect/vitest";
 import { RepoName } from "@mergeloop/core";
 import type { GitHub } from "@mergeloop/github";
+import { Sender } from "@mergeloop/sandbox";
 import * as Store from "@mergeloop/store";
 import { SecretRows } from "@mergeloop/vault";
 import { Projection, Workspaces } from "@mergeloop/workspace";
@@ -27,6 +29,8 @@ const fixture = vi.hoisted(() => ({
   alarm: null as number | null,
   runners: undefined as unknown,
   given: [] as Array<{ readonly port: boolean; readonly billing: unknown }>,
+  asked: [] as Array<string>,
+  starts: [] as Array<boolean | undefined>,
 }));
 
 // Capture the real object's two-stage construction; no worker platform is needed in this test.
@@ -53,6 +57,17 @@ vi.mock("../src/Runners.ts", async (original) => ({
     fixture.runners === undefined ? Option.none() : Option.some(fixture.runners),
   ),
 }));
+// The port as the object builds it, what it may start recorded.
+vi.mock("../src/SandboxPort.ts", async (original) => {
+  const actual = await original<typeof import("../src/SandboxPort.ts")>();
+  return {
+    ...actual,
+    portOf: (deps: Parameters<typeof actual.portOf>[0]) => {
+      fixture.starts.push(deps.starts);
+      return actual.portOf(deps);
+    },
+  };
+});
 vi.mock("@alchemy.run/cloudflare/D1/SQL", () => ({
   D1: () => Effect.sync(() => fixture.sql),
 }));
@@ -106,7 +121,13 @@ vi.mock("../src/QueueEnv.ts", async (original) => {
 
 import "../src/RepoQueue.ts";
 
-const alarmWith = (o: { readonly sandbox?: string; readonly runners: boolean }) =>
+const objectWith = <A>(
+  o: { readonly sandbox?: string; readonly runners: boolean; readonly repo?: boolean },
+  use: (obj: {
+    readonly alarm: () => Effect.Effect<void>;
+    readonly notice: (text: string) => Effect.Effect<string, unknown>;
+  }) => Effect.Effect<A, unknown>,
+) =>
   Effect.scoped(
     Effect.gen(function* () {
       const context = yield* Layer.build(
@@ -115,7 +136,8 @@ const alarmWith = (o: { readonly sandbox?: string; readonly runners: boolean }) 
         ),
       );
       const store = Context.get(context, Store.RepoStore);
-      yield* store.setMeta("door.repo_id", "42");
+      if (o.repo !== false) yield* store.setMeta("door.repo_id", "42");
+      fixture.starts = [];
       fixture.sql = Context.get(context, SqlClient.SqlClient);
       fixture.store = {
         context,
@@ -129,18 +151,34 @@ const alarmWith = (o: { readonly sandbox?: string; readonly runners: boolean }) 
         },
       };
       fixture.app = { creds: { id: 1, pem: Redacted.make("a private key") }, webhookSecret: true };
+      fixture.asked = [];
+      // Each runner has no job's end to tell (gone): what reached it is what was asked of it.
       fixture.runners = o.runners
-        ? { getByName: () => Effect.die("no runner is asked") }
+        ? {
+            getByName: () => ({
+              result: (attempt: number) =>
+                Effect.sync(() => {
+                  fixture.asked.push(`result ${attempt}`);
+                  return { _tag: "Gone" };
+                }),
+              status: () => Effect.succeed(undefined),
+              start: () => Effect.die("no job starts here"),
+              cancel: () => Effect.void,
+              ack: () => Effect.void,
+            }),
+          }
         : undefined;
       fixture.given = [];
       const initialize = fixture.construct as Effect.Effect<
-        Effect.Effect<{ alarm: () => Effect.Effect<void> }>
+        Effect.Effect<{
+          alarm: () => Effect.Effect<void>;
+          notice: (text: string) => Effect.Effect<string, unknown>;
+        }>
       >;
       const obj = yield* yield* initialize.pipe(
         Effect.provideService(Cloudflare.DurableObjectState, {} as never),
       );
-      yield* obj.alarm();
-      return fixture.given;
+      return yield* use(obj);
     }),
   ).pipe(
     Effect.provide(
@@ -156,6 +194,15 @@ const alarmWith = (o: { readonly sandbox?: string; readonly runners: boolean }) 
       ),
     ),
   );
+
+const alarmWith = (o: { readonly sandbox?: string; readonly runners: boolean }) =>
+  objectWith(o, (obj) => Effect.as(obj.alarm(), fixture.given));
+
+/** A runner's notice of a job of this repository's (42, installation 7). */
+const NOTICE = Sender.encode({
+  who: { requesterTag: "queue", installationId: 7, repoId: 42, requesterId: "q/1/1/0" },
+  attempt: 1,
+});
 
 describe("the switch, as a repository's alarm reads it", () => {
   it.effect("gives the queue the runners' port where it is on and the runners are bound", () =>
@@ -175,6 +222,35 @@ describe("the switch, as a repository's alarm reads it", () => {
         { sandbox: "true", runners: false },
       ])
         expect((yield* alarmWith(o)).map((g) => g.port)).toEqual([false]);
+    }),
+  );
+
+  it.effect("takes a runner's notice while the runners are bound, the switch on or off", () =>
+    Effect.gen(function* () {
+      for (const sandbox of ["true", "false"]) {
+        const taken = yield* objectWith({ sandbox, runners: true }, (obj) => obj.notice(NOTICE));
+        expect([sandbox, taken, fixture.asked]).toEqual([sandbox, "gone", ["result 1"]]);
+        // Its port starts a job only where the switch is on.
+        expect(fixture.starts).toEqual([sandbox === "true"]);
+      }
+    }),
+  );
+
+  it.effect("answers a notice off where no runners are bound, asking nothing", () =>
+    Effect.gen(function* () {
+      const taken = yield* objectWith({ sandbox: "true", runners: false }, (obj) =>
+        obj.notice(NOTICE),
+      );
+      expect([taken, fixture.asked]).toEqual(["off", []]);
+    }),
+  );
+
+  it.effect("drops a notice where the object holds no repository, asking no runner", () =>
+    Effect.gen(function* () {
+      const taken = yield* objectWith({ sandbox: "true", runners: true, repo: false }, (obj) =>
+        obj.notice(NOTICE),
+      );
+      expect([taken, fixture.asked]).toEqual(["dropped", []]);
     }),
   );
 });

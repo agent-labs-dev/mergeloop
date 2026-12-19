@@ -3,8 +3,8 @@
 // the hold or its release. An entry held so holds only the layers no other lane holds: of two
 // waiting stacks that want each other's PR, one is held, and both merge.
 import { describe, expect, it } from "@effect/vitest";
-import type { PrNumber } from "@mergeloop/core";
-import { QueueStore } from "@mergeloop/store";
+import { Lane, type PrNumber } from "@mergeloop/core";
+import { QueueStore, RepoStore } from "@mergeloop/store";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -318,4 +318,76 @@ describe("a waiting unit another lane holds a PR of", () => {
       );
     },
   );
+});
+
+/** A lane of one waiting entry, `number`, of `layers` (none for a lone PR). */
+const laneOf = (number: number, layers: ReadonlyArray<number>) =>
+  Lane.sync(Lane.emptyLane, [
+    {
+      number: pr(number),
+      priority: false,
+      hold: Option.none(),
+      summary: Lane.emptyPrSummary,
+      layers: layers.map(pr),
+      pin: Option.none(),
+      labeled: layers.map(pr),
+    },
+  ])[0];
+
+/** `lanes` saved as each trunk's, before the first tick. */
+const seeded = (lanes: Record<string, ReturnType<typeof laneOf>>) =>
+  seed(
+    Effect.gen(function* () {
+      const store = yield* RepoStore;
+      for (const [trunk, lane] of Object.entries(lanes)) {
+        yield* store.transaction(store.saveLane(trunk, lane));
+      }
+    }),
+  );
+
+describe("held for another lane, only a stack's own entry", () => {
+  it.effect("a lone PR whose PR another lane holds is not held: it leaves", () => {
+    const run = Run.new(
+      new Fake((s) => {
+        releaseToo(s);
+        s.addPr(pr(1));
+        s.addPr(pr(2));
+        s.pr(pr(2)).baseRefName = "release";
+        s.pr(pr(2)).reviewDecision = Option.some("REVIEW_REQUIRED");
+      }),
+    );
+    return Effect.provide(
+      Effect.gen(function* () {
+        yield* seeded({ main: laneOf(1, []), release: laneOf(10, [1, 2]) });
+        yield* run.tick();
+        expect(Option.getOrThrow(yield* run.laneInto("main"))).not.toContain(1);
+        expect(yield* heldThere(run, 1)).toEqual([]);
+      }),
+      run.layer,
+    );
+  });
+
+  it.effect("a stack matches no entry of no layers: a lone PR's entry of its number leaves", () => {
+    const run = Run.new(
+      new Fake((s) => {
+        releaseToo(s);
+        s.addStack(pr(20), [pr(5), pr(6)], [pr(5), pr(6)]);
+        // The lone PR the entry of no layers was, its label off.
+        s.addPr(pr(20));
+        s.pr(pr(20)).labels = [];
+      }),
+    );
+    return Effect.provide(
+      Effect.gen(function* () {
+        yield* seeded({ main: laneOf(20, []), release: laneOf(5, []) });
+        yield* run.tick();
+        expect(yield* run.lane()).not.toContainEqual([
+          20,
+          'Held(OtherQueue { trunk: "release", number: 5 })',
+        ]);
+        expect(yield* heldThere(run, 6)).toEqual([]);
+      }),
+      run.layer,
+    );
+  });
 });

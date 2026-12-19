@@ -40,6 +40,7 @@ const QUEUE_STORE_READS = new Set([
   "runs",
   "job",
   "jobsUnder",
+  "jobsOfPr",
   "outbox",
   "due",
   "nextWrite",

@@ -42,6 +42,7 @@ import {
   appGitHub,
   type BillingSetup,
   billingSetup,
+  nodeIdKept,
   nodeIdOf,
   queueEnv,
   readApp,
@@ -821,7 +822,7 @@ describe("an alarm's cap on requests to GitHub", () => {
 });
 
 describe("a repository's node id, as the App reads it", () => {
-  it.effect("is GitHub's REST record's node_id, from one request, and fails without one", () =>
+  it.effect("is GitHub's REST record's node_id, read by the repository's id, else it fails", () =>
     Effect.gen(function* () {
       const asked: Array<string> = [];
       const apiOf = (json: unknown) =>
@@ -832,11 +833,41 @@ describe("a repository's node id, as the App reads it", () => {
               return json;
             }),
         }) as never;
-      const repo = Option.getOrThrow(RepoName.parse("o/r"));
-      expect(yield* nodeIdOf(apiOf({ node_id: "R_kgDOfake" }), repo)).toBe("R_kgDOfake");
-      expect(asked).toEqual(["GET /repos/o/r"]);
-      for (const json of [{}, { node_id: "" }, { node_id: 7 }, null])
-        expect((yield* Effect.flip(nodeIdOf(apiOf(json), repo)))._tag).toBe("GitHubFailed");
+      expect(yield* nodeIdOf(apiOf({ id: 42, node_id: "R_kgDOfake" }), 42)).toBe("R_kgDOfake");
+      expect(asked).toEqual(["GET /repositories/42"]);
+      // Another repository's record, or one without a node id, is no answer.
+      for (const json of [
+        { id: 99, node_id: "R_other" },
+        { node_id: "R_kgDOfake" },
+        { id: 42 },
+        { id: 42, node_id: "" },
+        { id: 42, node_id: 7 },
+        null,
+      ])
+        expect((yield* Effect.flip(nodeIdOf(apiOf(json), 42)))._tag).toBe("GitHubFailed");
+    }),
+  );
+
+  it.effect("is read once while it is kept, and a failed read is read again", () =>
+    Effect.gen(function* () {
+      const known = new Map<number, string>();
+      let reads = 0;
+      const read = Effect.suspend(() => {
+        reads += 1;
+        return reads === 1 ? Effect.fail("down" as const) : Effect.succeed("R_kgDOfake");
+      });
+      expect(yield* Effect.flip(nodeIdKept(known, 42, read))).toBe("down");
+      expect(yield* nodeIdKept(known, 42, read)).toBe("R_kgDOfake");
+      expect(yield* nodeIdKept(known, 42, read)).toBe("R_kgDOfake");
+      expect(reads).toBe(2);
+      // Another repository's is its own.
+      expect(yield* nodeIdKept(known, 43, Effect.succeed("R_other"))).toBe("R_other");
+      expect(known).toEqual(
+        new Map([
+          [42, "R_kgDOfake"],
+          [43, "R_other"],
+        ]),
+      );
     }),
   );
 });

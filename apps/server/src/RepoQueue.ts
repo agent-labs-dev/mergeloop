@@ -59,6 +59,7 @@ import {
   appClients,
   billingSetup,
   doorEnv,
+  nodeIdKept,
   onPlanOf,
   queueEnv,
   readApp,
@@ -330,6 +331,9 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
       /** One step of a queue job's at a time, across this activation's alarms and deliveries. */
       const jobLock = memoryJobLock();
 
+      /** The repository's node id, by its id, once read in this activation. */
+      const nodeIds = new Map<number, string>();
+
       /** The runners' sandbox for `held`, over the alarm's App clients (`SandboxPort.ts`). */
       const portFor =
         (
@@ -350,8 +354,8 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
             runners,
             github: clients.github,
             gitData: clients.gitData,
-            // Read once for the port, at its first need: a repository's node id never changes.
-            repoNodeId: Effect.runSync(Effect.cached(clients.nodeIdOf(held.repo))),
+            // Read at its first need, and once in the activation it succeeds: it never changes.
+            repoNodeId: nodeIdKept(nodeIds, held.repoId, clients.nodeIdOf(held.repoId)),
             queueStore: Context.get(context, Store.QueueStore),
             projection,
             hasKey: (provider) =>

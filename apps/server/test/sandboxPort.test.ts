@@ -1,13 +1,25 @@
 // The queue's sandbox over the job runners, as a repository's object builds it where the switch
 // lets it (`SandboxPort.ts`): the requester's own adapter, over a real runner in memory behind the
 // object binding's shape, GitHub and the stores of the test's own.
+
+import * as SqliteClient from "@effect/sql-sqlite-node/SqliteClient";
 import { describe, expect, it } from "@effect/vitest";
 import { RepoName } from "@mergeloop/core";
 import type { GitData, GitHub } from "@mergeloop/github";
-import { FIRST, memoryJobLock, RunnerUnavailable, rebaseRequest } from "@mergeloop/requester";
-import { JobRunner } from "@mergeloop/sandbox";
+import {
+  FIRST,
+  memoryJobLock,
+  RunnerUnavailable,
+  rebaseRequest,
+  requesterIdOf,
+  StartUnanswered,
+} from "@mergeloop/requester";
+import { Job, JobRunner } from "@mergeloop/sandbox";
 import { harness } from "@mergeloop/sandbox/testing";
+import * as Store from "@mergeloop/store";
+
 import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import { fixJob, PLACE, rebaseJob, TRUNK_SHA } from "../../../packages/requester/test/support.ts";
 import {
@@ -21,7 +33,7 @@ import {
 const REPO = Option.getOrThrow(RepoName.parse("o/r"));
 
 /** Real runners in memory, one per key, each behind the object binding's shape. */
-const runnersInMemory = () => {
+const runnersInMemory = (o: { readonly answersLost?: { n: number } } = {}) => {
   const made = new Map<string, ReturnType<RunnerNamespace["getByName"]>>();
   const keys: Array<string> = [];
   const namespace: RunnerNamespace = {
@@ -32,7 +44,13 @@ const runnersInMemory = () => {
       const h = harness();
       const runner = Effect.runSync(JobRunner.make(h.storage, h.alarm, h.ports));
       const shape = {
-        start: runner.start,
+        // The runner takes the start; its answer is lost on the way back while any are to be lost.
+        start: (input: unknown) =>
+          Effect.flatMap(runner.start(input as never), (reply) => {
+            if (o.answersLost === undefined || o.answersLost.n === 0) return Effect.succeed(reply);
+            o.answersLost.n -= 1;
+            return Effect.fail(new Error("the connection was reset"));
+          }),
         status: () => runner.status,
         cancel: runner.cancel,
         ack: runner.ack,
@@ -42,7 +60,7 @@ const runnersInMemory = () => {
       return shape;
     },
   };
-  return { namespace, keys };
+  return { namespace, keys, made };
 };
 
 /** GitHub as one PR's job reads it: its head as the job named it, merges allowed. */
@@ -54,9 +72,18 @@ const githubOf = (behind: boolean) =>
     branchRules: () => Effect.succeed({ mergeMethods: ["squash", "merge", "rebase"] }),
   }) as unknown as GitHub["Service"];
 
-const portWith = (o: { hasKey?: boolean; behind?: boolean; runners?: RunnerNamespace } = {}) => {
+const portWith = (
+  o: {
+    hasKey?: boolean;
+    behind?: boolean;
+    runners?: RunnerNamespace;
+    answersLost?: { n: number };
+  } = {},
+) => {
   const counted: Array<string> = [];
-  const r = runnersInMemory();
+  const r = runnersInMemory({
+    ...(o.answersLost === undefined ? {} : { answersLost: o.answersLost }),
+  });
   const port = portOf({
     place: PLACE,
     repo: REPO,
@@ -77,7 +104,7 @@ const portWith = (o: { hasKey?: boolean; behind?: boolean; runners?: RunnerNames
     extended: () => Effect.die("not asked here"),
     lock: memoryJobLock(),
   });
-  return { port, counted, keys: r.keys };
+  return { port, counted, keys: r.keys, made: r.made };
 };
 
 describe("the runners' sandbox", () => {
@@ -90,8 +117,36 @@ describe("the runners' sandbox", () => {
       // Asked again by the same id, the runner holds it: nothing is asked or counted again.
       expect(yield* t.port.sandbox.start(job)).toBeUndefined();
       expect(t.counted).toHaveLength(1);
-      expect(t.keys.length).toBeGreaterThan(0);
+      // The runner holding it is the job's own: its key from the queue's tag, the place and the
+      // job; no other runner the start looked at holds anything.
+      const key = yield* Job.keyOf({
+        requesterTag: "queue",
+        installationId: PLACE.installationId,
+        repoId: PLACE.repoId,
+        requesterId: requesterIdOf(job.id, FIRST),
+      });
+      const holding: Array<string> = [];
+      for (const [k, runner] of t.made)
+        if ((yield* runner.status() as Effect.Effect<unknown>) !== undefined) holding.push(k);
+      expect(holding).toEqual([key]);
     }),
+  );
+
+  it.effect(
+    "takes a start the runner took but whose answer was lost as not yet, then attaches",
+    () =>
+      Effect.gen(function* () {
+        const t = portWith({ answersLost: { n: 1 } });
+        const job = rebaseJob();
+        // Not known to have failed: the queue asks the same job again, never another.
+        const e = yield* Effect.flip(t.port.sandbox.start(job));
+        expect(e._tag).toBe("SandboxNotYet");
+        expect(t.counted).toHaveLength(1);
+        // Asked again, the runner holds it: the start attaches, nothing counted again.
+        expect(yield* t.port.sandbox.start(job)).toBeUndefined();
+        expect(t.counted).toHaveLength(1);
+        expect(t.counted.filter((c) => c.startsWith("back"))).toEqual([]);
+      }),
   );
 
   it.effect("answers a stacked job not ported, asking nothing", () =>
@@ -131,18 +186,22 @@ describe("the queue's front over the runners' namespace", () => {
   it.effect("keeps the runner's own refusals, and takes any other failure as not reached", () =>
     Effect.gen(function* () {
       const invalid = new JobRunner.InvalidRequest({ reason: "bad" });
-      const unreadable = new JobRunner.DeliveryUnreadable({ reason: "torn" } as never);
+      const unreadable = new JobRunner.DeliveryUnreadable({ part: "result.json" });
       // A result keeps the runner's word that it cannot read the delivery whole; not a refusal.
       expect(yield* Effect.flip(frontOver(stubOf(unreadable)).result(job, 1))).toBe(unreadable);
       expect(yield* Effect.flip(frontOver(stubOf(invalid)).result(job, 1))).toBeInstanceOf(
         RunnerUnavailable,
       );
-      // A start keeps its refusal of the request; not a delivery's.
+      // A start keeps its refusal of the request; any other failure of a start sent is its
+      // answer unknown, the runner not reached only where it was never found.
       const request = rebaseRequest(PLACE, rebaseJob(), FIRST, false, TRUNK_SHA, false);
       expect(yield* Effect.flip(frontOver(stubOf(invalid)).start(request))).toBe(invalid);
       expect(yield* Effect.flip(frontOver(stubOf(unreadable)).start(request))).toBeInstanceOf(
-        RunnerUnavailable,
+        StartUnanswered,
       );
+      expect(
+        yield* Effect.flip(frontOver(stubOf(new Error("reset"))).start(request)),
+      ).toBeInstanceOf(StartUnanswered);
       const lost = yield* Effect.flip(frontOver(stubOf(new Error("reset"))).status(job));
       expect(lost).toBeInstanceOf(RunnerUnavailable);
       const missing = frontOver({
@@ -151,6 +210,7 @@ describe("the queue's front over the runners' namespace", () => {
         },
       });
       expect(yield* Effect.flip(missing.status(job))).toBeInstanceOf(RunnerUnavailable);
+      expect(yield* Effect.flip(missing.start(request))).toBeInstanceOf(RunnerUnavailable);
     }),
   );
 });
@@ -214,42 +274,75 @@ describe("the PR's history, as the adapter writes it", () => {
 });
 
 describe("a queue job by what its request names", () => {
-  const row = (id: string, startedAt: number, result: Option.Option<unknown> = Option.none()) => ({
-    id,
-    trunk: "main",
-    pr: 1,
-    spec: { id },
-    startedAt,
-    deadline: 0,
-    started: true,
-    result,
-    finishedAt: Option.none(),
-  });
+  const stores = Layer.mergeAll(Store.layer, Store.QueueStore.layer).pipe(
+    Layer.provideMerge(SqliteClient.layer({ filename: ":memory:" })),
+  );
+  const named = (pr: number, run: number, job: number) =>
+    ({ pr, run, job, variant: FIRST }) as const;
+  const found = (o: Option.Option<{ readonly id: string; readonly open: boolean }>) =>
+    Option.map(o, (j) => [j.id, j.open]);
 
-  it.effect("is the job of its PR, run and job, the latest where trunks share them", () =>
+  it.effect("is the job of its PR, run and job, the latest where keys share them", () =>
     Effect.gen(function* () {
-      const store = {
-        runs: Effect.succeed(["main", "next"]),
-        jobsUnder: (trunk: string) =>
-          Effect.succeed(
-            trunk === "main"
-              ? [
-                  row("R/main/1/1/0", 10, Option.some({})),
-                  row("R/main/1/2/0", 11),
-                  row("R/main/1/3/0", 12, Option.some({})),
-                ]
-              : [row("R/next/1/1/0", 20)],
-          ),
-      } as never;
-      const found = yield* jobNamed(store)({ pr: 1, run: 1, job: 0, variant: {} as never });
-      expect(Option.map(found, (j) => [j.id, j.open])).toEqual(Option.some(["R/next/1/1/0", true]));
+      const store = yield* Store.QueueStore;
+      const add = (id: string, trunk: string, pr: number, startedAt: number) =>
+        store.addJob({ id, trunk, pr, spec: { id }, startedAt, deadline: startedAt + 100 });
+      yield* store.saveRun("main", { kind: "job" });
+      yield* add("R/main/1/1/0", "main", 1, 10);
+      yield* add("R/main/1/1/1", "main", 1, 11);
+      yield* add("R/main/1/3/0", "main", 1, 12);
+      yield* add("R/main/2/1/0", "main", 2, 13);
+      yield* store.finishJob("R/main/1/3/0", { kind: "error" }, 14);
+      // The same PR, run and job under another trunk, recorded later: it is the one named.
+      yield* store.saveRun("next", { kind: "job" });
+      yield* add("R/next/1/1/0", "next", 1, 20);
+      expect(found(yield* jobNamed(store)(named(1, 1, 0)))).toEqual(
+        Option.some(["R/next/1/1/0", true]),
+      );
+      // The run's second job, not its first.
+      expect(found(yield* jobNamed(store)(named(1, 1, 1)))).toEqual(
+        Option.some(["R/main/1/1/1", true]),
+      );
       // One that reported is no longer open.
-      const ended = yield* jobNamed(store)({ pr: 1, run: 3, job: 0, variant: {} as never });
-      expect(Option.map(ended, (j) => [j.id, j.open])).toEqual(
+      expect(found(yield* jobNamed(store)(named(1, 3, 0)))).toEqual(
         Option.some(["R/main/1/3/0", false]),
       );
-      const none = yield* jobNamed(store)({ pr: 2, run: 1, job: 0, variant: {} as never });
-      expect(Option.isNone(none)).toBe(true);
-    }),
+      expect(found(yield* jobNamed(store)(named(2, 1, 0)))).toEqual(
+        Option.some(["R/main/2/1/0", true]),
+      );
+      expect(Option.isNone(yield* jobNamed(store)(named(3, 1, 0)))).toBe(true);
+    }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect("is found while its row is kept, its lane's run gone, and beside the lane", () =>
+    Effect.gen(function* () {
+      const store = yield* Store.QueueStore;
+      yield* store.saveRun("main", { kind: "job" });
+      yield* store.addJob({
+        id: "R/main/1/1/0",
+        trunk: "main",
+        pr: 1,
+        spec: {},
+        startedAt: 1,
+        deadline: 9,
+      });
+      yield* store.finishJob("R/main/1/1/0", { kind: "error" }, 5);
+      yield* store.deleteRun("main");
+      expect(found(yield* jobNamed(store)(named(1, 1, 0)))).toEqual(
+        Option.some(["R/main/1/1/0", false]),
+      );
+      // A job getting a PR ready, under the key beside the lane, has no lane run at all.
+      yield* store.addJob({
+        id: `R/${Store.PREP_JOBS}/4/2/0`,
+        trunk: Store.PREP_JOBS,
+        pr: 4,
+        spec: {},
+        startedAt: 6,
+        deadline: 9,
+      });
+      expect(found(yield* jobNamed(store)(named(4, 2, 0)))).toEqual(
+        Option.some([`R/${Store.PREP_JOBS}/4/2/0`, true]),
+      );
+    }).pipe(Effect.provide(stores)),
   );
 });

@@ -3,9 +3,10 @@
 // (`@mergeloop/requester`) over the Sandbox's runners, reached through the object binding alone.
 //
 // - The runners: each job's object by its key, behind the requester's front, which binds the
-//   queue's tag. A call the object answers with its own typed failure keeps it; any other failure
-//   of the binding is the runner not reached (`RunnerUnavailable`), which the adapter takes as
-//   transient.
+//   queue's tag. A call the object answers with its own typed failure keeps it. A start sent whose
+//   answer never came is unknown (`StartUnanswered`), asked again under the same job; any other
+//   failure of the binding is the runner not reached (`RunnerUnavailable`), which the adapter
+//   takes as transient.
 // - What the adapter reads and writes besides: the PR's history in the object's own events, once
 //   per key; a run's spend into the workspace database's runs (`Projection`), where billing reads
 //   it; a queue job by what its request names, from the object's own store; its result and its
@@ -35,6 +36,7 @@ import {
   type RunCounts,
   RunnerUnavailable,
   type StackRecords,
+  StartUnanswered,
 } from "@mergeloop/requester";
 import { Front, JobRunner } from "@mergeloop/sandbox";
 import type { JobRunnerShape } from "@mergeloop/sandbox/runner-object";
@@ -72,16 +74,23 @@ const none = (_: unknown): _ is never => false;
 
 /**
  * The requester's front over the runners' namespace, bound to the queue's tag. A start keeps the
- * runner's refusal of the request, a result its delivery it cannot read whole; every other failure
- * is the runner not reached.
+ * runner's refusal of the request, and any other failure of a start sent is its answer unknown
+ * (`StartUnanswered`): the runner may hold the job. A result keeps its delivery the runner cannot
+ * read whole. Every other failure, a runner not found among them, is the runner not reached.
  */
 export const frontOver = (runners: RunnerNamespace) =>
-  Front.make<RunnerUnavailable>(REQUESTER_TAG, (key) =>
+  Front.make<RunnerUnavailable | StartUnanswered>(REQUESTER_TAG, (key) =>
     Effect.map(Effect.try({ try: () => runners.getByName(key), catch: unreached }), (runner) => ({
+      // Sent, a start that fails but by the runner's refusal may still have been taken: unknown.
       start: (input: unknown) =>
         Effect.mapError(
           Effect.suspend(() => runner.start(input as never)),
-          keeping(isInvalid),
+          (e: unknown): JobRunner.InvalidRequest | StartUnanswered =>
+            isInvalid(e)
+              ? e
+              : new StartUnanswered({
+                  reason: e instanceof Error ? e.message : "the start's answer never came",
+                }),
         ),
       status: Effect.mapError(
         Effect.suspend(() => runner.status()),
@@ -145,27 +154,26 @@ export const historyOf = (o: {
 });
 
 /**
- * The queue job a request names, from the object's own store: by its PR, run and job. A request's
- * id names no trunk, so where two trunks' jobs share them, the one recorded last is its.
+ * The queue job a request names, from the object's own store: by its PR, run and job, among the
+ * job rows themselves, so a job is found while its row is kept, its lane's run gone or never its
+ * (a job beside the lane). A request's id names no trunk, so where two keys' jobs share them, the
+ * one recorded last is its.
  */
 export const jobNamed =
   (store: QueueStore["Service"]) =>
   (named: Named): Effect.Effect<Option.Option<QueueJob>, unknown> =>
     Effect.gen(function* () {
       let found: QueueJob | undefined;
-      for (const trunk of yield* store.runs) {
-        for (const row of yield* store.jobsUnder(trunk)) {
-          const parts = partsOf(row.id);
-          if (parts?.pr !== named.pr || parts.run !== named.run || parts.job !== named.job)
-            continue;
-          if (found !== undefined && found.startedAt > row.startedAt) continue;
-          found = {
-            id: row.id,
-            spec: row.spec as SandboxJob,
-            open: Option.isNone(row.result),
-            startedAt: row.startedAt,
-          };
-        }
+      for (const row of yield* store.jobsOfPr(named.pr)) {
+        const parts = partsOf(row.id);
+        if (parts?.pr !== named.pr || parts.run !== named.run || parts.job !== named.job) continue;
+        if (found !== undefined && found.startedAt > row.startedAt) continue;
+        found = {
+          id: row.id,
+          spec: row.spec as SandboxJob,
+          open: Option.isNone(row.result),
+          startedAt: row.startedAt,
+        };
       }
       return Option.fromNullishOr(found);
     });

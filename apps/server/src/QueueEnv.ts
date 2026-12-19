@@ -147,17 +147,37 @@ export const appClients = (app: AppNow, installationId: number) =>
     return {
       github: Context.get(context, GitHub),
       gitData: Context.get(context, GitData),
-      nodeIdOf: (repo: RepoName) => nodeIdOf(api, repo),
+      nodeIdOf: (repoId: number) => nodeIdOf(api, repoId),
     };
   });
 
-/** Repository `repo`'s GraphQL node id, as GitHub's REST record of it says: one request. */
-export const nodeIdOf = (api: Api["Service"], repo: RepoName) =>
-  Effect.flatMap(api.rest("GET", `/repos/${repo.toString()}`), (json) => {
-    const id = (json as { node_id?: unknown } | null)?.node_id;
-    return typeof id === "string" && id !== ""
+/**
+ * Repository `repoId`'s GraphQL node id, as GitHub's REST record of it says: one request, by the
+ * repository's id, which a rename or a transfer keeps, and the record's own id checked against it.
+ */
+export const nodeIdOf = (api: Api["Service"], repoId: number) =>
+  Effect.flatMap(api.rest("GET", `/repositories/${repoId}`), (json) => {
+    const record = json as { id?: unknown; node_id?: unknown } | null;
+    const id = record?.node_id;
+    return record?.id === repoId && typeof id === "string" && id !== ""
       ? Effect.succeed(id)
       : Effect.fail(new GitHubFailed({ reason: "the repository's node id" }));
+  });
+
+/**
+ * `read` of repository `repoId`'s node id, remembered in `known` once it succeeds: a node id never
+ * changes, so it is read once while `known` lasts. A failed read is not remembered.
+ */
+export const nodeIdKept = <E>(
+  known: Map<number, string>,
+  repoId: number,
+  read: Effect.Effect<string, E>,
+): Effect.Effect<string, E> =>
+  Effect.suspend(() => {
+    const had = known.get(repoId);
+    return had !== undefined
+      ? Effect.succeed(had)
+      : Effect.tap(read, (id) => Effect.sync(() => void known.set(repoId, id)));
   });
 
 /** The App's client for `installationId`, for as long as the scope lasts. */

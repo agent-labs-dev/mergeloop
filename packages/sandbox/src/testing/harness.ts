@@ -97,9 +97,9 @@ export const harness = (answers: Answers = {}) => {
         s.job = job;
       }),
     owed: op(() => [...s.owed]),
-    owe: (commands, at) =>
+    owe: (commands, at, tries = 0) =>
       op(() => {
-        for (const command of commands) s.owed.push({ id: s.nextId++, command, at, tries: 0 });
+        for (const command of commands) s.owed.push({ id: s.nextId++, command, at, tries });
       }),
     retry: (id, at) =>
       op(() => {

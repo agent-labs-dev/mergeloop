@@ -12,10 +12,12 @@ import type { App } from "@mergeloop/github";
 import type { RuntimeContext } from "alchemy/RuntimeContext";
 import * as Effect from "effect/Effect";
 import type { HttpClient } from "effect/http";
+import * as CB from "./containerBoot.ts";
 import * as CH from "./containerHandles.ts";
 import * as CP from "./containerPorts.ts";
 import * as DeliverPort from "./deliverPort.ts";
 import * as GitHubPorts from "./githubPorts.ts";
+import * as JR from "./JobRunner.ts";
 import type * as JO from "./JobRunnerObject.ts";
 import * as SlotsPort from "./slotsPort.ts";
 import * as Spec from "./spec.ts";
@@ -30,13 +32,23 @@ export interface Bindings {
   readonly queue: DeliverPort.Queue;
 }
 
-/** The object's ports, over its own rows and record, the gate its handles register to. */
-export const make =
-  (bindings: Bindings, gate: CH.Deps["gate"]) =>
-  (own: JO.Own): Effect.Effect<JO.Ports, never, RuntimeContext> =>
+/**
+ * The object's ports, over its own rows and record, the gate its handles register to; and its
+ * wake (`containerBoot.ts`) over the same container port, unknown until the ports are built.
+ */
+export const make = (bindings: Bindings, gate: CH.Deps["gate"]) => {
+  let wake: Effect.Effect<JR.Answer<boolean>> = Effect.succeed(JR.Unknown);
+  const ports = (own: JO.Own): Effect.Effect<JO.Ports, never, RuntimeContext> =>
     Effect.gen(function* () {
       const handles = yield* CH.make({ clients: bindings.clients, gate });
-      const containers = CP.make({ handles, job: own.job, row: own.containers });
+      const deps: CP.Deps = {
+        handles,
+        job: own.job,
+        row: own.containers,
+        refused: (run) => own.startRefused(run.attempt, run.run),
+      };
+      const containers = CP.make(deps);
+      wake = CB.woken(deps, containers);
       return {
         containers,
         slots: SlotsPort.make({ slots: bindings.slots, job: own.job, key: own.slotsKey }),
@@ -45,3 +57,5 @@ export const make =
         specOf: Spec.jobSpecOf,
       };
     });
+  return { ports, wake: Effect.suspend(() => wake) };
+};

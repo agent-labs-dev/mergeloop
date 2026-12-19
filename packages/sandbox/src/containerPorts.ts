@@ -146,6 +146,8 @@ export interface Deps {
     /** `f` over the row, its row written and its answer given, in one step under the lock. */
     readonly update: <A>(f: (row: Row) => readonly [Row, A]) => Effect.Effect<A>;
   };
+  /** Told of a refusal the platform reports later, once it has marked the row: its own try's. */
+  readonly refused?: (run: Run) => Effect.Effect<void>;
 }
 
 /** The port, and what runs one at a time with its starts. */
@@ -377,18 +379,27 @@ export const make = (deps: Deps): Port => {
             yield* intercepted(handle, c, job);
             // Destroyed while its intercepts were registered: nothing is started.
             if (yield* gone) return JR.DidNot();
-            // A refusal the platform reports later marks this try alone.
+            // A refusal the platform reports later marks this try alone, then tells the runner. One
+            // cut between the two (an eviction, a failure) is told no one: the mark is seen again,
+            // and the run's boot deadline bounds how long it goes unnoticed, as after an eviction.
             const refused = () =>
-              Effect.ignore(
-                deps.row.update((r) => {
-                  const held = r.runs?.[c.container];
-                  if (held === undefined || !same(held, c) || held.try !== tried)
-                    return [r, undefined];
-                  return [
-                    { ...r, runs: { ...r.runs, [c.container]: { ...held, refused: true } } },
-                    undefined,
-                  ];
-                }),
+              Effect.catchCause(
+                Effect.flatMap(
+                  deps.row.update((r) => {
+                    const held = r.runs?.[c.container];
+                    if (held === undefined || !same(held, c) || held.try !== tried || held.refused)
+                      return [r, false];
+                    return [
+                      { ...r, runs: { ...r.runs, [c.container]: { ...held, refused: true } } },
+                      true,
+                    ];
+                  }),
+                  (marked) =>
+                    marked && deps.refused !== undefined
+                      ? deps.refused({ attempt: c.attempt, run: c.run })
+                      : Effect.void,
+                ),
+                () => Effect.void,
               );
             // The platform's start, in flight as the port's own. Ended as started or given up on,
             // its own fiber destroys what it started if its run is destroyed or no longer the

@@ -717,6 +717,43 @@ describe("a refusal the platform reports after a start", () => {
     }),
   );
 
+  it.effect("telling the runner, keeps whatever befalls it to itself, a defect included", () =>
+    Effect.gen(function* () {
+      const w = world();
+      const port = CP.make({ ...w.deps, refused: () => Effect.die("the runner broke") });
+      expect(yield* port.start(startOf("jobbox"))).toEqual(JR.Did());
+      const told = yield* Effect.exit((w.jobbox.refused[0] as () => Effect.Effect<void>)());
+      expect(told._tag).toBe("Success");
+      // The try is marked all the same.
+      expect(w.row().runs?.jobbox?.refused).toBe(true);
+    }),
+  );
+
+  it.effect("tells the runner once, for its own try alone", () =>
+    Effect.gen(function* () {
+      const w = world();
+      const told: Array<string> = [];
+      const port = CP.make({
+        ...w.deps,
+        refused: (run) =>
+          Effect.sync(() => {
+            told.push(`${run.attempt}/${run.run}`);
+          }),
+      });
+      w.jobbox.fails.add("start");
+      expect(yield* port.start(startOf("jobbox"))).toEqual(JR.Unknown);
+      w.jobbox.fails.delete("start");
+      expect(yield* port.start(startOf("jobbox"))).toEqual(JR.Did());
+      // Try 1's, late: not this try's; nothing told.
+      yield* (w.jobbox.refused[0] as () => Effect.Effect<void>)();
+      expect(told).toEqual([]);
+      // Try 2's own: told, once however often the platform says it.
+      yield* (w.jobbox.refused[1] as () => Effect.Effect<void>)();
+      yield* (w.jobbox.refused[1] as () => Effect.Effect<void>)();
+      expect(told).toEqual(["1/1"]);
+    }),
+  );
+
   it.effect("of an earlier run, after a later run took the handle, changes nothing", () =>
     Effect.gen(function* () {
       const w = world();

@@ -6,6 +6,7 @@
 // intercept's props; and the object's ports are each the one built for it, over the job the object
 // holds, done's check given by none of them.
 import * as Cloudflare from "@alchemy.run/cloudflare";
+import { fromContainer } from "@alchemy.run/cloudflare/Containers/ContainerClient";
 import { describe, expect, it } from "@effect/vitest";
 import type { App, Scope } from "@mergeloop/github";
 import { RuntimeContext } from "alchemy/RuntimeContext";
@@ -13,6 +14,7 @@ import * as Effect from "effect/Effect";
 import type { HttpClient } from "effect/http";
 import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
+import type * as CP from "../src/containerPorts.ts";
 import type * as GF from "../src/gateFetch.ts";
 import * as JR from "../src/JobRunner.ts";
 import * as JO from "../src/JobRunnerObject.ts";
@@ -306,13 +308,21 @@ describe("the runner object's ports, as the Worker builds them", () => {
   };
 
   /** The ports over fakes, the object holding `job`; what each fake was asked. */
-  const built = (job: R.Job | undefined) =>
+  const built = (
+    job: R.Job | undefined,
+    o: {
+      clients?: RP.Bindings["clients"];
+      row?: CP.Row;
+      startRefused?: JO.Own["startRefused"];
+    } = {},
+  ) =>
     Effect.gen(function* () {
       const asked: Array<string> = [];
       const sent: Array<readonly [string, unknown]> = [];
       const acquires: Array<unknown> = [];
       const mints: Array<readonly [number, Scope | undefined]> = [];
       let key: string | undefined;
+      let row: CP.Row | undefined = o.row;
       const client = new Proxy(
         {},
         {
@@ -323,7 +333,7 @@ describe("the runner object's ports, as the Worker builds them", () => {
         },
       );
       const bindings: RP.Bindings = {
-        clients: { jobbox: client as never, publisher: client as never },
+        clients: o.clients ?? { jobbox: client as never, publisher: client as never },
         slots: {
           getByName: () => ({
             acquire: (req) =>
@@ -358,14 +368,22 @@ describe("the runner object's ports, as the Worker builds them", () => {
               key = k;
             }),
         },
-        containers: { get: Effect.succeed(undefined), update: () => Effect.die("no") },
+        containers: {
+          get: Effect.sync(() => row),
+          update: (f) =>
+            Effect.sync(() => {
+              const [next, answer] = f(row ?? {});
+              row = next;
+              return answer;
+            }),
+        },
+        startRefused: o.startRefused ?? (() => Effect.void),
       };
-      const ports = yield* Effect.provideService(
-        RP.make(bindings, () => Effect.die("no gate here"))(own),
-        RuntimeContext,
-        {} as never,
-      );
-      return { ports, asked, sent, acquires, mints, key: () => key };
+      const made = RP.make(bindings, () => Effect.succeed({} as Cloudflare.Fetcher));
+      // The wake is unknown until the ports it is over are built.
+      const wakeBefore = yield* made.wake;
+      const ports = yield* Effect.provideService(made.ports(own), RuntimeContext, {} as never);
+      return { ports, wake: made.wake, wakeBefore, asked, sent, acquires, mints, key: () => key };
     });
 
   it.effect("are each the one built for it, with no check of done's given", () =>
@@ -401,12 +419,97 @@ describe("the runner object's ports, as the Worker builds them", () => {
     }),
   );
 
+  /** The job the object holds, on its JobBox's run, live. */
+  const runningJob = () =>
+    ({
+      ...jobOf(),
+      phase: {
+        _tag: "Running",
+        run: 1,
+        bootDeadline: 1e15,
+        deadline: null,
+        fetched: false,
+        starts: 0,
+      },
+    }) as unknown as R.Job;
+
+  it.effect("wake over the object's live job and row: the container is read", () =>
+    Effect.gen(function* () {
+      const b = yield* built(runningJob(), {
+        row: { runs: { jobbox: { attempt: 1, run: 1, try: 1 } } },
+      });
+      yield* b.wake;
+      expect(b.asked).toContain("inspect");
+    }),
+  );
+
+  it.effect("tell the object of a refusal its platform reports after a start", () =>
+    Effect.gen(function* () {
+      const s = {
+        running: false,
+        info: null as unknown,
+        monitors: [] as Array<(e: unknown) => void>,
+      };
+      const binding = {
+        get running() {
+          return s.running;
+        },
+        get images() {
+          return { JobBox: "img-jobbox", Publisher: "img-publisher" };
+        },
+        start(options: { image?: string; labels?: Record<string, string> }) {
+          s.running = true;
+          s.info = { image: options.image ?? "img", labels: options.labels ?? {} };
+        },
+        async inspect() {
+          return s.info;
+        },
+        async destroy() {},
+        signal() {},
+        async setInactivityTimeout() {},
+        async interceptOutboundHttp() {},
+        async interceptOutboundHttps() {},
+        monitor: () => new Promise<void>((_r, reject) => s.monitors.push(reject)),
+      };
+      const told: Array<string> = [];
+      const b = yield* built(runningJob(), {
+        clients: {
+          jobbox: fromContainer(() => binding as never, "JobBox"),
+          publisher: fromContainer(() => binding as never, "Publisher"),
+        },
+        startRefused: (attempt, run) =>
+          Effect.sync(() => {
+            told.push(`${attempt}/${run}`);
+          }),
+      });
+      expect(
+        yield* b.ports.containers.start({
+          _tag: "StartContainer",
+          container: "jobbox",
+          attempt: 1,
+          run: 1,
+          inactivityTimeoutMs: 90_000,
+        }),
+      ).toEqual(JR.Did());
+      for (const reject of s.monitors.splice(0))
+        reject(
+          new Error("There is no container instance that can be provided to this Durable Object"),
+        );
+      yield* Effect.promise(() => new Promise((r) => setTimeout(r, 5)));
+      expect(told).toEqual(["1/1"]);
+    }),
+  );
+
   it.effect("read the job the object holds: holding none, they ask nothing", () =>
     Effect.gen(function* () {
       const b = yield* built(undefined);
       expect(yield* b.ports.slots.acquire(1, 0)).toEqual(JR.Unknown);
       expect((yield* b.ports.credentials.mint("read"))._tag).toBe("DidNot");
       expect([b.acquires, b.mints]).toEqual([[], []]);
+      // The wake is unknown until the ports are built; then it is the wake over them: no record,
+      // the box left alone.
+      expect(b.wakeBefore).toEqual(JR.Unknown);
+      expect(yield* b.wake).toEqual(JR.Did(false));
     }),
   );
 });

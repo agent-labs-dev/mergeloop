@@ -16,6 +16,9 @@ import * as Fiber from "effect/Fiber";
 import { TestClock } from "effect/testing";
 import * as CH from "../src/containerHandles.ts";
 import * as CP from "../src/containerPorts.ts";
+import * as JR from "../src/JobRunner.ts";
+import type * as R from "../src/runner.ts";
+import { requestOf } from "../src/testing.ts";
 
 const NO_INSTANCE = "There is no container instance that can be provided to this Durable Object";
 const RATE_LIMITED = "You are requesting too many containers per second";
@@ -473,6 +476,92 @@ describe("the handles' other calls", () => {
         "timeout 5000",
         "destroys 1",
       ]);
+    }),
+  );
+});
+
+describe("a late refusal, through the port to the runner", () => {
+  const job = (phase: string, run: number) =>
+    ({
+      request: requestOf("review"),
+      digest: "fake-digest",
+      attempt: 1,
+      acceptedAt: 0,
+      derived: { repo: "o/r", agent: true },
+      phase: { _tag: phase, run },
+    }) as unknown as R.Job;
+  const startOf = (container: R.Container, run: number) =>
+    ({
+      _tag: "StartContainer",
+      container,
+      attempt: 1,
+      run,
+      inactivityTimeoutMs: 90_000,
+    }) as const;
+  /** The port over the handles, the runner told of each refusal as `attempt/run`. */
+  const ported = Effect.gen(function* () {
+    const w = yield* world();
+    let record = job("Running", 1);
+    let row: CP.Row = {};
+    const told: Array<string> = [];
+    const port = CP.make({
+      handles: w.handles,
+      job: Effect.sync(() => record),
+      row: {
+        get: Effect.sync(() => row),
+        update: (f) =>
+          Effect.sync(() => {
+            const [next, answer] = f(row);
+            row = next;
+            return answer;
+          }),
+      },
+      refused: (run) =>
+        Effect.sync(() => {
+          told.push(`${run.attempt}/${run.run}`);
+        }),
+    });
+    return {
+      ...w,
+      port,
+      told,
+      onRecord: (r: R.Job) => {
+        record = r;
+      },
+    };
+  });
+
+  it.effect("tells the runner of its run's own refusal, once", () =>
+    Effect.gen(function* () {
+      const w = yield* ported;
+      expect(yield* w.port.start(startOf("jobbox", 1))).toEqual(JR.Did());
+      yield* settle(w.s, "refused");
+      expect(w.told).toEqual(["1/1"]);
+    }),
+  );
+
+  it.effect("tells nothing once the run is destroyed", () =>
+    Effect.gen(function* () {
+      const w = yield* ported;
+      yield* w.port.start(startOf("jobbox", 1));
+      expect(yield* w.port.destroy(1, 1)).toEqual(JR.Did());
+      yield* settle(w.s, "refused");
+      expect(w.told).toEqual([]);
+    }),
+  );
+
+  it.effect("on one container, tells of the latest start's run alone", () =>
+    Effect.gen(function* () {
+      const w = yield* ported;
+      w.onRecord(job("Preparing", 1));
+      yield* w.port.start(startOf("publisher", 1));
+      // The Publisher's container ended; the record goes on to its JobBox's run, which starts.
+      w.s.running = false;
+      w.s.info = null;
+      w.onRecord(job("Running", 2));
+      expect(yield* w.port.start(startOf("jobbox", 2))).toEqual(JR.Did());
+      yield* settle(w.s, "refused");
+      expect(w.told).toEqual(["1/2"]);
     }),
   );
 });

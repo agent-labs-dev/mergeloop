@@ -180,8 +180,8 @@ const encodeSettings = Schema.encodeSync(RepoConfig.RepoSettings);
 export type Taken =
   | { readonly kind: "none" }
   | {
-      /** `lost`: its claim over, nothing written. */
-      readonly kind: "stale" | "retried" | "failed" | "lost";
+      /** `lost`: its claim over, nothing written. `waiting`: taken again later, no attempt spent. */
+      readonly kind: "stale" | "retried" | "failed" | "lost" | "waiting";
       readonly review: ReviewRecord;
     }
   | {
@@ -268,7 +268,7 @@ export type Prepared =
 /** Taken as far as its run's start: started, and its review claimed for that run's delivery. */
 export type Started =
   | Exclude<Prepared, { readonly kind: "asking" }>
-  | { readonly kind: "started" | "waiting"; readonly review: ReviewRecord };
+  | { readonly kind: "started"; readonly review: ReviewRecord };
 
 /** The most of a failure's text a review keeps: a store's row holds it whole. */
 export const SAID_MAX = 4_000;
@@ -299,12 +299,30 @@ const failedEnd = (why: string, summary = NOT_STARTED): ReviewDone => ({
 
 export const worker = (deps: WorkerDeps) => {
   const { store } = deps;
+  /** The newest run of the review sent and not yet concluded, if any. */
+  const newestAwaited = (r: ReviewRecord) =>
+    Effect.map(store.attemptsAwaiting(r.id), (all) =>
+      all.filter((a) => a.attempt.kind === "review").at(-1),
+    );
+
+  /** Whether that run could still be in flight at `now`: within `NOT_YET_FOR_MS` of its record. */
+  const mayRun = (newest: { readonly awaitedAt: number } | undefined, now: number) =>
+    newest !== undefined && now < newest.awaitedAt + NOT_YET_FOR_MS;
+
+  /** Gives the review's claim back to be taken again a minute on, no attempt spent. */
+  const waiting = (r: ReviewRecord, now: number) =>
+    Effect.map(store.waitReview(r.id, r.claim, RETRY_AFTER_MS, now), (wrote) =>
+      wrote ? ({ kind: "waiting", review: r } as const) : ({ kind: "lost", review: r } as const),
+    );
+
   /**
    * A review that failed with `why` outside the PR: tried again later while it has attempts
-   * left, else ended failed, its end said on the PR's activity in the same commit.
+   * left, else ended failed, its end said on the PR's activity in the same commit. While a run of
+   * it could still be in flight, it waits instead: no attempt spent, nothing ended.
    */
   const afterError = (r: ReviewRecord, why: string, now: number) =>
     Effect.gen(function* () {
+      if (mayRun(yield* newestAwaited(r), now)) return yield* waiting(r, now);
       // A claim that ended while the reads were in flight writes nothing: said as lost.
       if (retries(r.attempts, why))
         return (yield* store.retryReview(r.id, r.claim, why, RETRY_AFTER_MS, now))
@@ -325,21 +343,19 @@ export const worker = (deps: WorkerDeps) => {
 
   /**
    * A step of a review's run that failed outside the PR: tried again later while it has attempts
-   * left, else handed to the conclusion with its error, as the Rust's run's failure is.
+   * left, else handed to the conclusion with its error, as the Rust's run's failure is. While a
+   * run of it could still be in flight, it waits instead, as `afterError` does.
    */
   const runError = (r: ReviewRecord, why: string, now: number) =>
-    retries(r.attempts, why)
-      ? Effect.map(store.retryReview(r.id, r.claim, why, RETRY_AFTER_MS, now), (wrote) =>
-          // A claim that is over retries nothing: said as lost, not retried.
-          wrote
-            ? ({ kind: "retried", review: r } as const)
-            : ({ kind: "lost", review: r } as const),
-        )
-      : Effect.succeed({
-          kind: "unreviewed",
-          review: r,
-          unreviewed: { why, refused: false },
-        } as const);
+    Effect.gen(function* () {
+      if (mayRun(yield* newestAwaited(r), now)) return yield* waiting(r, now);
+      if (!retries(r.attempts, why))
+        return { kind: "unreviewed", review: r, unreviewed: { why, refused: false } } as const;
+      // A claim that is over retries nothing: said as lost, not retried.
+      return (yield* store.retryReview(r.id, r.claim, why, RETRY_AFTER_MS, now))
+        ? ({ kind: "retried", review: r } as const)
+        : ({ kind: "lost", review: r } as const);
+    });
 
   /** Claims the next review due at `now`, and takes it as far as its run. */
   const take = (now: number): Effect.Effect<Taken, unknown> =>
@@ -492,12 +508,6 @@ export const worker = (deps: WorkerDeps) => {
       }
     });
 
-  /** Gives the review's claim back to be taken again a minute on, no attempt spent. */
-  const waiting = (r: ReviewRecord, now: number) =>
-    Effect.map(store.waitReview(r.id, r.claim, RETRY_AFTER_MS, now), (wrote) =>
-      wrote ? ({ kind: "waiting", review: r } as const) : ({ kind: "lost", review: r } as const),
-    );
-
   /**
    * The runner may hold the run, and cannot say: it waits, no attempt spent, while the run could
    * still be in flight (`NOT_YET_FOR_MS` past its newest attempt's record). Past that, the review
@@ -506,11 +516,8 @@ export const worker = (deps: WorkerDeps) => {
    */
   const notYet = (r: ReviewRecord, why: string, now: number) =>
     Effect.gen(function* () {
-      const newest = (yield* store.attemptsAwaiting(r.id))
-        .filter((a) => a.attempt.kind === "review")
-        .at(-1);
-      if (newest === undefined || now < newest.awaitedAt + NOT_YET_FOR_MS)
-        return yield* waiting(r, now);
+      const newest = yield* newestAwaited(r);
+      if (newest === undefined || mayRun(newest, now)) return yield* waiting(r, now);
       const done = failedEnd(why, NOT_TOLD);
       if (!(yield* deps.failed(r, done, ended(done, done.status), now)))
         return { kind: "lost", review: r } as const;

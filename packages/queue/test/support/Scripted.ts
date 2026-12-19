@@ -171,6 +171,19 @@ export class Scripted {
     return Effect.sync(() => void this.cancelled.push(id));
   }
 
+  /** How many stops the sandbox does not take, as one whose call failed. */
+  stopsRefused = 0;
+
+  /** Asks job `id` to stop, as `cancel`: whether the sandbox took the ask. */
+  stop(id: string): Effect.Effect<boolean> {
+    return Effect.sync(() => {
+      this.cancelled.push(id);
+      if (this.stopsRefused === 0) return true;
+      this.stopsRefused -= 1;
+      return false;
+    });
+  }
+
   private run(job: SandboxJob): JobResult {
     switch (job.task) {
       case "rebase":

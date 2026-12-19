@@ -265,6 +265,21 @@ type Started = SandboxJob & { readonly asked: Asked };
 const isStarted = (spec: unknown): spec is Started =>
   typeof (spec as { task?: unknown } | null)?.task === "string";
 
+/**
+ * A job beside the lane asked to stop, as its row keeps it once its PR left: in the job's place,
+ * it holds the PR until the sandbox took the stop, at most to the job's deadline.
+ */
+type Stopping = { readonly stopping: string; readonly asked: Asked };
+
+const isStopping = (spec: unknown): spec is Stopping =>
+  typeof (spec as { stopping?: unknown } | null)?.stopping === "string";
+
+/** Asks the sandbox to stop job `id`: whether it took the ask. */
+const stop = (id: string) =>
+  Effect.flatMap(Sandbox, (sandbox) =>
+    sandbox.stop === undefined ? Effect.as(sandbox.cancel(id), true) : sandbox.stop(id),
+  );
+
 const recordAll = (p: Pending, prs: ReadonlyArray<PrNumber>, kind: string, message: string) => {
   for (const n of prs) p.record(n, kind, message);
 };
@@ -505,7 +520,7 @@ export const beside = (
     const first = runs;
     let trunkSha: string | undefined;
     for (const row of yield* rowsOf(b)) {
-      if (isStarted(row.spec)) continue;
+      if (isStarted(row.spec) || isStopping(row.spec)) continue;
       const asked = askedOf(row.spec);
       const unit = asked === undefined ? undefined : queuedAsAsked(b, asked, row.pr);
       // It left the queue or its trunk, or its unit changed, since the tick asked: no agent for that.
@@ -624,19 +639,47 @@ export const beside = (
       });
     const waiting: Array<Started> = [];
     for (const row of yield* rowsOf(b)) {
+      // A job asked to stop: forgotten once the sandbox took the stop, or past its deadline, by
+      // which the sandbox has ended it. Its PR waits meanwhile.
+      if (isStopping(row.spec)) {
+        if ((yield* stop(row.spec.stopping)) || b.now >= row.deadline) {
+          const one = new Pending(`${b.key}/beside:${b.trunk}/${row.id}`, b.now);
+          one.dropJob(row.id);
+          yield* one.commit(Option.none());
+        }
+        continue;
+      }
       if (!isStarted(row.spec)) continue;
       const job = row.spec;
       // Its PR left the queue, or the trunk it was asked on (unlabeled, closed, retargeted, a trunk
       // the tick no longer visits): its run is asked to stop, as the Rust's job, which pushed
       // nothing for a PR no longer queued, and nothing is said of it.
+      // The stop is kept until the sandbox took it: the job ends, refusing any later result, and a
+      // row in its place holds the PR while the stop is asked, again at each tick if need be.
       if (queuedAsAsked(b, job.asked, job.number) === undefined) {
+        const one = new Pending(`${b.key}/beside:${b.trunk}/${job.id}/left`, b.now);
         const left: JobResult = {
           kind: "error",
           reason: "its PR left the queue",
           agentUnavailable: null,
         };
-        jobs.finishJob(job.id, left, true);
-        jobs.dropJob(job.id);
+        one.finishJob(job.id, left, false);
+        one.dropJob(job.id);
+        one.addJob({
+          id: `${job.id}/stopping`,
+          trunk: PREP_KEY,
+          pr: job.number,
+          spec: { stopping: job.id, asked: job.asked } satisfies Stopping,
+          startedAt: b.now,
+          deadline: row.deadline,
+        });
+        yield* one.commit(Option.none());
+        // Asked at once; one the sandbox did not take is asked again at the next tick.
+        if (one.stood && (yield* stop(job.id))) {
+          const done = new Pending(`${b.key}/beside:${b.trunk}/${job.id}/stopped`, b.now);
+          done.dropJob(`${job.id}/stopping`);
+          yield* done.commit(Option.none());
+        }
         // Ended: the tick goes on at once, for the trunk the PR went to.
         ended = true;
         continue;

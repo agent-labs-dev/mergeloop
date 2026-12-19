@@ -82,6 +82,15 @@ export const world = (o: Options = {}) => {
     ["refs/heads/main", TRUNK_SHA],
   ]);
   const log: Array<string> = [];
+  /** Whether the stack left the queue, as GitHub reads its PRs: closed. */
+  const queue = { left: false };
+  /** A layer's PR as GitHub reads it: open on the layer below, the top labeled, until it left. */
+  const pullRequest = (_: unknown, number: number) =>
+    Effect.succeed({
+      state: queue.left ? "CLOSED" : "OPEN",
+      baseRefName: number === 1 ? "main" : `pr-${number - 1}`,
+      labels: ["mergeloop"],
+    } as never);
   /** Deletes GitHub refuses, by ref: how many times more. */
   const refusing = new Map<string, number>();
   const records = new Map<string, StackRecord>();
@@ -167,7 +176,7 @@ export const world = (o: Options = {}) => {
   const endDeps: EndDeps = {
     repo: REPO,
     repoNodeId: Effect.succeed("R"),
-    github: { branchSha: (_, name) => branchOf(name) },
+    github: { branchSha: (_, name) => branchOf(name), pullRequest },
     git: {
       setTitle: (_, pr, title) =>
         act(
@@ -366,7 +375,7 @@ export const world = (o: Options = {}) => {
     runner: front,
     lock,
     stacks: runDeps.records,
-    github: runDeps.github,
+    github: { ...runDeps.github, pullRequest },
     // A stack's run moves branches only by the one update (`endDeps.git`), never one alone.
     gitData: {
       ...runDeps.gitData,
@@ -402,6 +411,8 @@ export const world = (o: Options = {}) => {
       .filter((h) => h.state === "Running:working")
       .map((h) => h.request.requesterId);
   return {
+    /** Whether the stack left the queue: set, GitHub reads its PRs closed. */
+    queue,
     /** Each run counted: its key, and how many layers were asked before it. */
     runsCounted,
     /** Each run taken back, by its key. */

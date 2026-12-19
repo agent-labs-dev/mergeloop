@@ -270,9 +270,12 @@ describe("getting_ready", () => {
   todo("aJobThatFailsAgainWithoutAModelKeyEjectsWithNoAgent", "reruns");
   todo("aFixWhoseAgentRunsOutOfTimeRunsAgainNotEjected", "prep");
   todo("aReviewSFindingsGoBackToTheAuthorAndAreNeverFixed", "reviews");
-  todo("aPrThatLeavesWhileItsCheckFixRunsGetsNoPush", "prep");
+  // One PR's branch is moved by the job runner, which cannot see the queue: the stack's single
+  // update and a retitle, which the requester makes, are held by its own tests (`stackRunFix`,
+  // `adapter`).
+  todo("aPrThatLeavesWhileItsCheckFixRunsGetsNoPush", "a runner's publish that asks the queue");
   todo("aPrThatLeavesWhileItsCheckFixWaitsForTheCacheGetsNoPush", "git cache");
-  todo("aPrThatLeavesWhileItsRebaseRunsGetsNoPush", "prep");
+  todo("aPrThatLeavesWhileItsRebaseRunsGetsNoPush", "a runner's publish that asks the queue");
   todo("aPushWhileARebaseWaitsForASlotDropsItBeforeItsSandbox", "job slots");
   todo("aJobWaitsForTheCacheButTheAgentDoesNotHoldIt", "git cache");
   todo("jobsOnTwoPrsRunAtOnceOnOneCache", "git cache");

@@ -97,11 +97,13 @@ describe("getting_ready, through the adapter and the stack's run", () => {
     const run = ready(failingBottom);
     const before = run.gh.state.head(pr(1));
     run.rebase.delay = Duration.minutes(5);
-    run.at(MIN, (s) => s.push(pr(2), "pr-2-pushed"));
+    // After the layer above's own run began on its head, before the one update of the branches: the
+    // update's lease, from the heads the run read, is what refuses it.
+    run.at(6 * MIN, (s) => s.push(pr(2), "pr-2-pushed"));
     return Effect.provide(
       Effect.gen(function* () {
         yield* wake;
-        yield* until(run, 8);
+        yield* until(run, 14);
         // The fix's run ended with the layer above pushed to: nothing of it moved. The new head
         // above is the next job's to take.
         expect(run.rebase.fixes.length).toBeGreaterThanOrEqual(1);

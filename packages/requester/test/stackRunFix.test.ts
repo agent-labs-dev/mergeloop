@@ -544,3 +544,56 @@ describe("a stack's fix and re-check and the fair-use count of their runs", () =
     }),
   );
 });
+
+// The Rust's `still_queued` before a publish beside the lane: a stack whose fix ran beside the
+// lane, which left the queue as it ran, has nothing of it moved.
+describe("a stack's fix beside the lane", () => {
+  const beside = (job: SandboxJob): SandboxJob =>
+    ({
+      ...(job as object),
+      asked: {
+        trunk: "main",
+        hold: { kind: "prep_fixing" },
+        work: { kind: "fix", layer: 0, failed: ["ci"] },
+        heads: [H1, H2, H3],
+      },
+    }) as unknown as SandboxJob;
+
+  it.effect("whose stack left the queue as it ran moves no branch", () =>
+    Effect.gen(function* () {
+      const w = world(ON_TRUNK);
+      yield* begin(w, beside(fixOf(0)));
+      yield* w.deliver(1, out(F1));
+      yield* w.deliver(2, out(C2));
+      // Unlabeled, or closed, before the run's last layer ends.
+      w.queue.left = true;
+      yield* w.deliver(3, out(C3));
+      expect(w.updates).toEqual([]);
+      expect(branches(w)).toEqual([H1, H2, H3]);
+      expect(told(w)).toEqual([{ kind: "HeadMoved" }]);
+    }),
+  );
+
+  it.effect("whose stack left the queue as it ran sets no title it proposed", () =>
+    Effect.gen(function* () {
+      const w = world();
+      yield* begin(w, beside(fixOf(1)));
+      w.queue.left = true;
+      yield* w.deliver(2, failure("Unfinished", `${RETITLED}feat: what the PR does`));
+      expect(w.titles).toEqual([]);
+      expect(told(w)).toEqual([{ kind: "HeadMoved" }]);
+    }),
+  );
+
+  it.effect("still queued moves its branches as one in the lane does", () =>
+    Effect.gen(function* () {
+      const w = world(ON_TRUNK);
+      yield* begin(w, beside(fixOf(0)));
+      yield* w.deliver(1, out(F1));
+      yield* w.deliver(2, out(C2));
+      yield* w.deliver(3, out(C3));
+      expect(w.updates).toHaveLength(1);
+      expect(told(w)).toEqual([{ kind: "Fixed", head: C3 }]);
+    }),
+  );
+});

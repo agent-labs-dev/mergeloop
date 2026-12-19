@@ -65,6 +65,8 @@ export class FakeRunner {
   /** Starts the runner refuses, for now. */
   refusing: "AtCapacity" | "GitHubUnavailable" | undefined;
   /** A start's answer lost on its way back: the runner may have taken it, or not. */
+  /** How many cancels do not reach the runner, as when it is unavailable. */
+  cancelsLost = 0;
   answersLost = false;
   /**
    * A new request stays in this state: `Accepting`, as a runner that has yet to lease it, its
@@ -124,12 +126,22 @@ export class FakeRunner {
           : { attempt: at.attempt, digest: at.digest, state: at.state };
       }),
       cancel: (digest) =>
-        Effect.sync(() => {
-          const at = this.held.get(k);
-          this.call(`cancel ${at?.request.requesterId ?? k}`);
-          // As the runner's: a request still being accepted takes no cancel.
-          if (at?.digest === digest && at.state === "Running:working") at.state = "Stopping";
-        }),
+        Effect.suspend(() => {
+          if (this.cancelsLost > 0) {
+            this.cancelsLost -= 1;
+            return Effect.fail(new RunnerUnavailable({ reason: "the cancel did not reach it" }));
+          }
+          return Effect.void;
+        }).pipe(
+          Effect.andThen(
+            Effect.sync(() => {
+              const at = this.held.get(k);
+              this.call(`cancel ${at?.request.requesterId ?? k}`);
+              // As the runner's: a request still being accepted takes no cancel.
+              if (at?.digest === digest && at.state === "Running:working") at.state = "Stopping";
+            }),
+          ),
+        ),
       result: (attempt) =>
         Effect.suspend((): Effect.Effect<JobRunner.Told, JobRunner.DeliveryUnreadable> => {
           this.call(`result ${this.held.get(k)?.request.requesterId ?? k} ${attempt}`);

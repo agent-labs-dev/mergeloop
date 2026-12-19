@@ -74,6 +74,7 @@ import {
   type Variant,
 } from "./request.ts";
 import { nextOf, noKey, notRun, validTitle } from "./result.ts";
+import { stillQueued } from "./stillQueued.ts";
 
 export { noKey } from "./result.ts";
 
@@ -100,7 +101,7 @@ export interface Deps {
   readonly lock: JobLock;
   readonly github: Pick<
     GitHub["Service"],
-    "behind" | "branchRules" | "branchSha" | "commitTree" | "commit"
+    "behind" | "branchRules" | "branchSha" | "commitTree" | "commit" | "pullRequest"
   >;
   readonly gitData: Pick<
     GitData["Service"],
@@ -342,6 +343,31 @@ export const make = (deps: Deps) => {
           stack.cancel(id),
         );
 
+  /**
+   * Asks job `id` to stop, as `cancel` does: whether every ask reached the runner. One that did not
+   * is asked again by the queue.
+   */
+  const stop = (id: string): Effect.Effect<boolean> =>
+    partsOf(id) === undefined
+      ? Effect.succeed(true)
+      : Effect.match(
+          Effect.andThen(
+            deps.lock.exclusively(
+              id,
+              Effect.forEach(
+                VARIANTS,
+                (v) =>
+                  Effect.flatMap(runner.status(jobNamed(id, v)), (s) =>
+                    s === undefined ? Effect.void : runner.cancel(jobNamed(id, v), s.digest),
+                  ),
+                { discard: true },
+              ),
+            ),
+            stack.cancel(id),
+          ),
+          { onFailure: () => false, onSuccess: () => true },
+        );
+
   /** Whether `who` names a job of this requester, installation and repository. */
   const oursOf = (who: Who): Named | undefined => {
     const named = fromRequesterId(who.requesterId);
@@ -488,6 +514,9 @@ export const make = (deps: Deps) => {
                   })
                 : yield* Effect.gen(function* () {
                     if (!(yield* open(named))) return undefined;
+                    // Beside the lane, a PR no longer queued as asked keeps its title, as the Rust's.
+                    if (!(yield* stillQueued(deps.github, repo, job)))
+                      return event({ kind: "HeadMoved" });
                     yield* deps.gitData.setTitle(repo, layerOf(job).number, next.title);
                     yield* deps.history.record(
                       pr,
@@ -508,7 +537,7 @@ export const make = (deps: Deps) => {
     });
 
   return {
-    sandbox: { start, cancel, waitsMs: JOB_WAIT_MS } satisfies Sandbox["Service"],
+    sandbox: { start, cancel, stop, waitsMs: JOB_WAIT_MS } satisfies Sandbox["Service"],
     delivered,
     started,
     /** Settles a stack's run again, or cancels it: the sweep's, over `Deps.stacks.owing`. */

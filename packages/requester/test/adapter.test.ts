@@ -109,6 +109,8 @@ const world = (
     takeBackFails?: boolean;
     /** GitHub fails to read the trunk's rules. */
     rulesFail?: boolean;
+    /** The PR left the queue: GitHub reads it closed. */
+    left?: boolean;
     /** The trunk's head as GitHub has it now, if not where the job was asked. */
     trunkNow?: string;
     /** The queue fails to extend a job this many times, as a step that dies before it does. */
@@ -164,6 +166,13 @@ const world = (
         ),
     },
     github: {
+      // The PR as GitHub reads it: open on the trunk and labeled, unless the test says it left.
+      pullRequest: () =>
+        Effect.succeed({
+          state: o.left === true ? "CLOSED" : "OPEN",
+          baseRefName: "main",
+          labels: ["mergeloop"],
+        } as never),
       behind: (_, base, head) =>
         (o.unrelated ?? []).includes(`${base}..${head}`)
           ? Effect.fail(new GitHubNotFound({ what: "compare" }))
@@ -1327,5 +1336,45 @@ describe("a merge asked again that the runner took", () => {
     for (let i = 0; i < 5; i++) await run(take(w, d));
     expect(new Set(extensions(w))).toEqual(new Set([UNTIL]));
     expect(w.runner.began).toBe(2);
+  });
+});
+
+// The Rust's `still_queued` before a publish beside the lane: the title a fix proposed is not set on
+// a PR that left the queue as it ran.
+describe("a fix beside the lane that proposes a title", () => {
+  const beside = (job: SandboxJob): SandboxJob =>
+    ({
+      ...(job as object),
+      asked: {
+        trunk: "main",
+        hold: { kind: "prep_fixing" },
+        work: { kind: "fix", layer: 0, failed: ["ci"] },
+        heads: [HEAD],
+      },
+    }) as unknown as SandboxJob;
+
+  it("sets it on a PR still queued, and on none that left", async () => {
+    for (const left of [false, true]) {
+      const w = world({ behind: [], left });
+      await w.open(beside(fixJob()));
+      const why = `${RETITLED}feat: what the PR does`;
+      await run(take(w, w.runner.delivery(RID, failure("Unfinished"), unfinished("failed", why))));
+      expect(w.titles, `${left}`).toEqual(left ? [] : ["feat: what the PR does"]);
+      expect(w.finished.at(-1)?.[1], `${left}`).toMatchObject({
+        event: { kind: left ? "HeadMoved" : "Retitled" },
+      });
+    }
+  });
+});
+
+describe("a stop the queue asks of a job", () => {
+  it("is taken once every cancel reached the runner, and not while one did not", async () => {
+    const w = world();
+    await w.open(rebaseJob());
+    const stop = () =>
+      run(Effect.suspend(() => w.adapter.sandbox.stop?.(ID) ?? Effect.succeed(true)));
+    w.runner.cancelsLost = 1;
+    expect(await stop()).toBe(false);
+    expect(await stop()).toBe(true);
   });
 });

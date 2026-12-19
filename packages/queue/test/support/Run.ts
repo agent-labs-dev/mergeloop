@@ -413,6 +413,11 @@ export class Run {
           ),
         // Not a call a fault is placed at: a cancel is best effort, and changes nothing here.
         cancel: (id) => (through === undefined ? this.rebase.cancel(id) : through.cancel(id)),
+        ...(through === undefined
+          ? { stop: (id: string) => this.rebase.stop(id) }
+          : through.stop === undefined
+            ? {}
+            : { stop: through.stop }),
         ...((through?.waitsMs ?? this.rebase.waitsMs) === undefined
           ? {}
           : { waitsMs: through?.waitsMs ?? this.rebase.waitsMs }),

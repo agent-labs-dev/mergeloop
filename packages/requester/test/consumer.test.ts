@@ -62,6 +62,7 @@ const adapterOf = (runner: RunnerPort) => {
       behind: nothing,
       branchRules: nothing,
       branchSha: nothing,
+      pullRequest: nothing,
       commitTree: nothing,
       commit: nothing,
     },

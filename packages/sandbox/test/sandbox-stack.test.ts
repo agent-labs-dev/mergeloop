@@ -1,7 +1,9 @@
 // What the Sandbox Worker's stack builds the runners and the proxy over: the proxy's credential,
 // the workspace's of the installation the props' runner holds; each image's client over the
-// object's one container, with no environment of the image's own; and the runner's word of its
-// job's installation.
+// object's one container, with no environment of the image's own; the runner's word of its job's
+// installation; the slots' cron round; and the runner object's construction, as `implementation`
+// hands it to the platform.
+import * as Cloudflare from "@alchemy.run/cloudflare";
 import { describe, expect, it } from "@effect/vitest";
 import { RuntimeContext } from "alchemy/RuntimeContext";
 import * as Effect from "effect/Effect";
@@ -112,17 +114,146 @@ describe("the runner's word of its job's installation", () => {
 });
 
 describe("the slots' cron", () => {
-  it.effect("runs one round of the one object's reconcile, by its name", () =>
+  it.effect(
+    "is one round of the one object's reconcile, by its name, looked up only when run",
+    () =>
+      Effect.gen(function* () {
+        const asked: Array<string> = [];
+        const report = { released: [], kept: [], abandoned: [] } as never;
+        const round = JSO.round({
+          getByName: (name) => {
+            asked.push(`lookup ${name}`);
+            return {
+              reconcile: () =>
+                Effect.sync(() => {
+                  asked.push("reconcile");
+                  return report;
+                }),
+            };
+          },
+        });
+        expect(asked).toEqual([]);
+        expect(yield* round).toBe(report);
+        expect(asked).toEqual([`lookup ${JSO.NAME}`, "reconcile"]);
+      }),
+  );
+});
+
+describe("the runner object's construction", () => {
+  /** A Container as the object binds it: yielding it records the binding. */
+  const image = (id: string, bound: Array<string>) =>
+    Object.assign(
+      Effect.sync(() => {
+        bound.push(id);
+      }),
+      { "~alchemy/Id": id },
+    );
+  const bindings = {
+    slots: { getByName: () => ({}) },
+    app: { mint: () => Effect.die("not asked here") },
+    http: {},
+    queue: { send: () => Effect.void },
+  } as unknown as Parameters<typeof JO.boundOf>[0];
+
+  it.effect("binds what the Worker binds and both images to its class, activating nothing", () =>
     Effect.gen(function* () {
-      const asked: Array<string> = [];
-      const round = JSO.round({
-        getByName: (name) => ({
-          reconcile: () => Effect.sync(() => void asked.push(name)).pipe(Effect.as({} as never)),
+      const bound: Array<string> = [];
+      let asked = 0;
+      const activation = yield* JO.build(
+        Effect.sync(() => {
+          asked++;
+          return bindings;
         }),
-      });
-      expect(asked).toEqual([]);
-      yield* round;
-      expect(asked).toEqual([JSO.NAME]);
+        { jobbox: image("JobBox", bound), publisher: image("Publisher", bound) },
+      ).pipe(
+        Effect.provideService(Cloudflare.DurableObjectState, {
+          raw: {
+            get container() {
+              throw new Error("the container is not reached while binding");
+            },
+          },
+          exports: {},
+        } as never),
+      );
+      expect([asked, bound]).toEqual([1, ["JobBox", "Publisher"]]);
+      expect(Effect.isEffect(activation)).toBe(true);
     }),
+  );
+
+  it.effect("starts each image by its own id, in the object's one container", () =>
+    Effect.gen(function* () {
+      const starts: Array<string | undefined> = [];
+      const container = {
+        running: false,
+        images: { JobBox: "img-jobbox", Publisher: "img-publisher" },
+        start: (options: { image?: string }) => {
+          starts.push(options.image);
+        },
+      };
+      const all = JO.boundOf(
+        bindings,
+        { jobbox: { "~alchemy/Id": "JobBox" }, publisher: { "~alchemy/Id": "Publisher" } },
+        { raw: { container } as never },
+      );
+      expect(all.queue).toBe(bindings.queue);
+      yield* Effect.ignore(all.clients.jobbox.start({ env: {} } as never));
+      yield* Effect.ignore(all.clients.publisher.start({ env: {} } as never));
+      expect(starts).toEqual(["img-jobbox", "img-publisher"]);
+    }).pipe(Effect.provideService(RuntimeContext, {} as never)),
+  );
+
+  it.effect(
+    "answers each call as its runner, its alarm after the wake, its installation at each call",
+    () =>
+      Effect.gen(function* () {
+        const order: Array<string> = [];
+        let job: R.Job | undefined;
+        const call = (name: string) => () =>
+          Effect.sync(() => {
+            order.push(name);
+          });
+        const own: Record<string | symbol, unknown> = {
+          job: Effect.sync(() => job),
+          alarm: Effect.sync(() => {
+            order.push("runner alarm");
+          }),
+          status: Effect.succeed("status"),
+          meter: new Proxy({}, { get: (_t, k) => call(`meter ${String(k)}`) }),
+        };
+        const runner = new Proxy(own, { get: (t, k) => (k in t ? t[k] : call(String(k))) });
+        const shape = JO.shapeOf(runner as never, {
+          alarm: Effect.sync(() => {
+            order.push("wake");
+          }),
+        });
+        yield* shape.alarm();
+        expect(order).toEqual(["wake", "runner alarm"]);
+        expect(yield* shape.status()).toBe("status");
+        expect(yield* shape.installation()).toBeUndefined();
+        const request = requestOf("rebase");
+        job = { request } as unknown as R.Job;
+        expect(yield* shape.installation()).toBe(request.installationId);
+        order.length = 0;
+        const calls = [
+          "start",
+          "cancel",
+          "ack",
+          "result",
+          "grant",
+          "responseBytes",
+          "denied",
+          "spec",
+          "uploadStream",
+          "done",
+          "publisher",
+          "publisherMay",
+          "readStream",
+          "confirm",
+          "reconcile",
+          "destroy",
+        ] as const;
+        for (const c of calls) yield* (shape[c] as () => Effect.Effect<unknown>)();
+        expect(order).toEqual([...calls]);
+      }),
   );
 });

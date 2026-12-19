@@ -201,56 +201,80 @@ export const clientsOf = (
   };
 };
 
+/** What the Worker binds, with each image's client over the object's container (`clientsOf`). */
+export const boundOf = (
+  bound: Omit<RP.Bindings, "clients">,
+  images: Readonly<Record<R.Container, { readonly "~alchemy/Id": string }>>,
+  state: Pick<Cloudflare.DurableObjectState["Service"], "raw">,
+): RP.Bindings => ({
+  ...bound,
+  clients: clientsOf(state, {
+    jobbox: images.jobbox["~alchemy/Id"],
+    publisher: images.publisher["~alchemy/Id"],
+  }),
+});
+
 /**
- * The object over its own rows and alarm, its ports each the one built for it (`runnerPorts.ts`)
- * over what the Worker binds: none a test's, and done's check its own. Both images are bound to
- * the object's class, each started through `clientsOf`. Its containers' intercepts reach the
- * Worker's own default fetch, the gate, with each registration's props.
+ * What the object answers, each call its runner's own: but its alarm, which first runs the wake
+ * of its running run's intercepts, and its job's installation, read at each call.
  */
-export const implementation = <Rq, Ri>(
+export const shapeOf = (
+  runner: Activated,
+  wakes: { readonly alarm: Effect.Effect<void> },
+): JobRunnerShape => ({
+  start: runner.start,
+  cancel: runner.cancel,
+  ack: runner.ack,
+  result: runner.result,
+  status: () => runner.status,
+  grant: runner.grant,
+  responseBytes: runner.responseBytes,
+  denied: runner.denied,
+  spec: runner.spec,
+  uploadStream: runner.uploadStream,
+  done: runner.done,
+  publisher: runner.publisher,
+  publisherMay: runner.publisherMay,
+  readStream: runner.readStream,
+  confirm: runner.confirm,
+  reconcile: runner.reconcile,
+  destroy: runner.destroy,
+  alarm: () => Effect.andThen(wakes.alarm, runner.alarm),
+  installation: installationOf(runner),
+  ...proxyCalls(runner),
+});
+
+/**
+ * The object's construction, as `implementation` hands it to the platform: what the Worker binds,
+ * both images bound to the object's class, and then, at each activation, the object over its own
+ * rows and alarm, its ports each the one built for it (`runnerPorts.ts`), done's check its own.
+ * Its containers' intercepts reach the Worker's own default fetch, the gate, with each
+ * registration's props.
+ */
+export const build = <Rq, Ri>(
   bindings: Effect.Effect<Omit<RP.Bindings, "clients">, never, Rq>,
   images: Readonly<Record<R.Container, Image<Ri>>>,
 ) =>
-  JobRunnerObject.make(
-    Effect.gen(function* () {
-      const bound = yield* bindings;
-      // Bound for their images alone: the handles these give read the environment Alchemy binds.
-      yield* images.jobbox;
-      yield* images.publisher;
-      const state = yield* Cloudflare.DurableObjectState;
-      const clients = clientsOf(state, {
-        jobbox: images.jobbox["~alchemy/Id"],
-        publisher: images.publisher["~alchemy/Id"],
-      });
-      return Effect.gen(function* () {
-        const built = RP.make({ ...bound, clients }, gateOf(state));
-        const runner = yield* activate(state, built.ports);
-        // Its running run's intercepts registered again, as it activates and at each alarm until
-        // that is known done: never holding up its activation or its other calls.
-        const wakes = CB.waking(built.wake);
-        yield* wakes.activated;
-        return {
-          start: runner.start,
-          cancel: runner.cancel,
-          ack: runner.ack,
-          result: runner.result,
-          status: () => runner.status,
-          grant: runner.grant,
-          responseBytes: runner.responseBytes,
-          denied: runner.denied,
-          spec: runner.spec,
-          uploadStream: runner.uploadStream,
-          done: runner.done,
-          publisher: runner.publisher,
-          publisherMay: runner.publisherMay,
-          readStream: runner.readStream,
-          confirm: runner.confirm,
-          reconcile: runner.reconcile,
-          destroy: runner.destroy,
-          alarm: () => Effect.andThen(wakes.alarm, runner.alarm),
-          installation: installationOf(runner),
-          ...proxyCalls(runner),
-        } satisfies JobRunnerShape;
-      });
-    }),
-  );
+  Effect.gen(function* () {
+    const bound = yield* bindings;
+    // Bound for their images alone: the handles these give read the environment Alchemy binds.
+    yield* images.jobbox;
+    yield* images.publisher;
+    const state = yield* Cloudflare.DurableObjectState;
+    const all = boundOf(bound, images, state);
+    return Effect.gen(function* () {
+      const built = RP.make(all, gateOf(state));
+      const runner = yield* activate(state, built.ports);
+      // Its running run's intercepts registered again, as it activates and at each alarm until
+      // that is known done: never holding up its activation or its other calls.
+      const wakes = CB.waking(built.wake);
+      yield* wakes.activated;
+      return shapeOf(runner, wakes);
+    });
+  });
+
+/** The object, hosted by the Worker that binds it this way (`build`). */
+export const implementation = <Rq, Ri>(
+  bindings: Effect.Effect<Omit<RP.Bindings, "clients">, never, Rq>,
+  images: Readonly<Record<R.Container, Image<Ri>>>,
+) => JobRunnerObject.make(build(bindings, images));

@@ -202,7 +202,7 @@ import * as Schema from "effect/Schema";
 import * as Flakes from "./Flakes.ts";
 import { RERUN_POLL, RERUN_STARTS_WITHIN } from "./Flakes.ts";
 import { META, metaNumber } from "./Meta.ts";
-import { PREP_KEY, type Queued } from "./Prep.ts";
+import { type Beside, PREP_KEY, type Queued, type RerunTick } from "./Prep.ts";
 import {
   decodeJob,
   decodeMerge,
@@ -652,27 +652,20 @@ const trunks = (read: RepoRead): Array<string> => {
 };
 
 /**
- * Where a rerun's row finds each PR the read queues into a trunk with a queue (`Prep.Beside`):
- * the unit whose entry its lane holds once synced. A unit taken in has its entry from the sync; a
- * left one keeps the entry its lane had, if it had one. So a PR in more than one unit (a stack's
- * listing older or newer than the PR's own read) is judged with the unit taken in, else with a left
- * one its lane holds, else with a left one it does not. A PR the read is behind for is in no other
- * unit (`units`).
+ * Each PR of a unit the read queues into a trunk with a queue, with every such unit: taken in, then
+ * left, then behind (`Prep.Beside`). Read once for the tick: which lane holds which unit is for
+ * each pass to read from its lane as committed.
  */
-const queuedOf = (read: RepoRead): Map<PrNumber, Queued> => {
-  const held = (u: Unit) =>
-    read.lanes.some(([t, lane]) => t === u.base && lane.entries.some((e) => e.number === u.number));
-  const ranked = [
-    ...read.units.map((unit) => ({ unit, rank: 0, behind: false })),
-    ...read.leftUnits.map((unit) => ({ unit, rank: held(unit) ? 1 : 2, behind: false })),
-    ...read.behind.map((unit) => ({ unit, rank: 3, behind: true })),
-  ]
-    .filter(({ unit }) => laneOf(read, unit.base) === unit.base)
-    .sort((a, b) => a.rank - b.rank);
-  const queued = new Map<PrNumber, Queued>();
-  for (const { unit, behind } of ranked)
+const queuedOf = (read: RepoRead): Map<PrNumber, Array<Queued>> => {
+  const queued = new Map<PrNumber, Array<Queued>>();
+  const add = (unit: Unit, behind: boolean) => {
+    if (laneOf(read, unit.base) !== unit.base) return;
     for (const l of unit.layers)
-      if (!queued.has(l.number)) queued.set(l.number, { unit, trunk: unit.base, behind });
+      queued.set(l.number, [...(queued.get(l.number) ?? []), { unit, trunk: unit.base, behind }]);
+  };
+  for (const unit of read.units) add(unit, false);
+  for (const unit of read.leftUnits) add(unit, false);
+  for (const unit of read.behind) add(unit, true);
   return queued;
 };
 
@@ -2036,6 +2029,12 @@ export const tickStep = (
     let next = read.moreToRequeue ? now : now + poll;
     const visited = new Set<string>();
     const q = yield* QueueStore;
+    // Each rerun row's PR, read once for the tick, and the rows its passes worked.
+    const queued = queuedOf(read);
+    const tick: RerunTick = { worked: new Set(), synced: new Set() };
+    let all = true;
+    const beside = (b: Omit<Beside, "queued" | "tick">) =>
+      Effect.flatMap(Prep, (prep) => prep.beside({ ...b, queued, tick }));
     for (;;) {
       const trunk = trunks(read).find((t) => !visited.has(t));
       if (trunk === undefined) break;
@@ -2056,6 +2055,7 @@ export const tickStep = (
         // GitHub's limit, met by what the step said after its commit, holds every trunk too.
         if (Option.isSome(limited)) {
           next = Math.max(now, limited.value);
+          all = false;
           break;
         }
         // Then the jobs beside the trunk's lane, as the Rust's `prep::drain` runs them: what the
@@ -2067,7 +2067,7 @@ export const tickStep = (
             const us = unitsInto(read, trunk).filter((u) =>
               lane.entries.some((e) => e.number === u.number),
             );
-            return yield* (yield* Prep).beside({
+            return yield* beside({
               repo,
               trunk,
               synced,
@@ -2082,7 +2082,6 @@ export const tickStep = (
               // Billing's gate holding the workspace, or not to be checked: nothing new starts.
               gated: Option.isSome(read.gate) || Option.isSome(read.refused),
               deferred: new Set(read.left),
-              queued: queuedOf(read),
               context: {
                 repo: repo.toString(),
                 private: read.snap.private,
@@ -2107,6 +2106,7 @@ export const tickStep = (
             const until = DateTime.toEpochMillis(jobs.failure.until);
             end.limitUntil(until);
             next = Math.max(now, until);
+            all = false;
             break;
           }
         }
@@ -2118,11 +2118,53 @@ export const tickStep = (
           const until = DateTime.toEpochMillis(ran.failure.until);
           end.limitUntil(until);
           next = Math.max(now, until);
+          all = false;
           break;
         }
       }
       // The lane may have let a retargeted PR go, for the next lane to take.
       read.lanes = yield* new Pending(key, now).allLanes;
+    }
+    // The rerun rows no lane held, each in its pass no more: worked once every trunk's pass ran.
+    if (all) {
+      const trunk = read.snap.defaultBranch;
+      const rest = yield* Effect.result(
+        beside({
+          repo,
+          trunk,
+          synced: true,
+          units: [],
+          entries: new Set(),
+          gettingReady: new Set(),
+          settings: read.settings,
+          gated: Option.isSome(read.gate) || Option.isSome(read.refused),
+          deferred: new Set(read.left),
+          context: {
+            repo: repo.toString(),
+            private: read.snap.private,
+            trunk,
+            settings: encodeSettings(read.settings),
+            mergeMethod: read.snap.mergeMethod,
+            mergeMethods: read.snap.mergeMethods,
+          },
+          trunkSha: Effect.succeed(read.snap.trunkSha),
+          repoId: read.snap.id,
+          key: `${key}/rest`,
+          now,
+          trunks: trunks(read),
+          rest: true,
+        }),
+      );
+      if (Result.isSuccess(rest)) {
+        if (rest.success) next = now;
+      } else {
+        failures.push([trunk, rest.failure]);
+        if (rest.failure._tag === "GitHubRateLimited") {
+          const until = DateTime.toEpochMillis(rest.failure.until);
+          end.limitUntil(until);
+          next = Math.max(now, until);
+        }
+      }
     }
     end.arm(TICK, next);
     yield* end.commit(Option.some(due));

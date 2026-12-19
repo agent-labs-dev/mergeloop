@@ -1,6 +1,7 @@
 // A rerun's PR the read has in two units, one taken in and one left (a stack's listing older or
-// newer than the PR's own read): its row is judged with the unit whose entry its lane holds. A
-// unit taken in has its entry from the sync; a left stack that never entered a lane has none.
+// newer than the PR's own read): its row is judged with the unit whose entry its lane holds, as
+// its sync committed it, one taken in before one left. A left stack that never entered a lane
+// holds none.
 import { describe, expect, it } from "@effect/vitest";
 import type { PrNumber } from "@mergeloop/core";
 import { GettingReady } from "@mergeloop/queue";
@@ -206,47 +207,58 @@ describe("a rerun's PR unstacked from a stack its lane holds, which the read lea
 });
 
 describe("a rerun's PR in two stacks the read leaves, one its lane holds", () => {
-  it.effect("at its deadline, answered: refused, judged with the one its lane holds", () => {
-    const run = Run.new(
-      new Fake((s) => {
-        s.required = ["ci"];
-        s.actions = true;
-        s.rerunNeverStarts = true;
-        // Stack 10 of PRs 2 and 3, PR 3's `ci` failed; stack 20 of PRs 1 and 5, PR 5 unlabelled,
-        // its label write refused: stack 20 never enters a lane.
-        s.addStack(pr(10), [pr(2), pr(3)], [pr(2), pr(3)]);
-        s.checksOn.set(s.head(pr(2)), new Map([["ci", "Passed"]]));
-        s.checksOn.set(s.head(pr(3)), new Map([["ci", "Failed"]]));
-        s.addPr(pr(1));
-        s.pr(pr(1)).stack = Option.some({ number: pr(20), baseRefName: "main" });
-        s.addPr(pr(5));
-        s.pr(pr(5)).labels = [];
-        s.pr(pr(5)).baseRefName = s.pr(pr(1)).headRefName;
-        s.pr(pr(5)).stack = Option.some({ number: pr(20), baseRefName: "main" });
-        s.stacks.set(pr(20), [pr(1), pr(5)]);
-        s.refusingLabelsOn.push(pr(5));
-      }),
-    ).jobsBesideTheLane(true);
-    return Effect.provide(
-      Effect.gen(function* () {
-        yield* run.tick();
-        expect(Option.getOrThrow(yield* run.laneInto("main"))).toEqual([10]);
-        expect(yield* rerunRows).toEqual(["/answered"]);
-        const s = run.gh.state;
-        // Stack 10 left too, a new layer's label refused; stack 20's listing shows PR 3 mid-move.
-        s.addPr(pr(4));
-        s.pr(pr(4)).labels = [];
-        s.pr(pr(4)).baseRefName = s.pr(pr(3)).headRefName;
-        s.pr(pr(4)).stack = Option.some({ number: pr(10), baseRefName: "main" });
-        s.stacks.set(pr(10), [pr(2), pr(3), pr(4)]);
-        s.refusingLabelsOn.push(pr(4));
-        s.stacks.set(pr(20), [pr(1), pr(3), pr(5)]);
-        yield* later(run, "2 minutes");
-        expect(Option.getOrThrow(yield* run.laneInto("main"))).toEqual([10]);
-        expect(yield* rerunRows).toEqual([]);
-        expect(yield* run.messages(3, "rerun-failed")).toEqual([NEVER_STARTED]);
-      }),
-      run.layer,
-    );
-  });
+  // Stack 10 of PRs `held` and 3, PR 3's `ci` failed, in main's lane; stack 20 of PRs `other` and
+  // 5, PR 5 unlabelled, its label write refused: stack 20 never enters a lane. Each order of the
+  // two stacks in the read.
+  for (const [held, other, order] of [
+    [2, 1, "the other stack read first"],
+    [1, 2, "the held stack read first"],
+  ] as const)
+    it.effect(`${order}, at its deadline, answered: refused with the held one`, () => {
+      const run = Run.new(
+        new Fake((s) => {
+          s.required = ["ci"];
+          s.actions = true;
+          s.rerunNeverStarts = true;
+          s.addStack(pr(10), [pr(held), pr(3)], [pr(held), pr(3)]);
+          s.checksOn.set(s.head(pr(held)), new Map([["ci", "Passed"]]));
+          s.checksOn.set(s.head(pr(3)), new Map([["ci", "Failed"]]));
+          s.addPr(pr(other));
+          s.pr(pr(other)).stack = Option.some({ number: pr(20), baseRefName: "main" });
+          s.addPr(pr(5));
+          s.pr(pr(5)).labels = [];
+          s.pr(pr(5)).baseRefName = s.pr(pr(other)).headRefName;
+          s.pr(pr(5)).stack = Option.some({ number: pr(20), baseRefName: "main" });
+          s.stacks.set(pr(20), [pr(other), pr(5)]);
+          s.refusingLabelsOn.push(pr(5));
+        }),
+      ).jobsBesideTheLane(true);
+      return Effect.provide(
+        Effect.gen(function* () {
+          yield* run.tick();
+          expect(Option.getOrThrow(yield* run.laneInto("main"))).toEqual([10]);
+          expect(yield* rerunRows).toEqual(["/answered"]);
+          const s = run.gh.state;
+          // Stack 10 left too, a new layer's label refused; stack 20's listing shows PR 3 mid-move.
+          s.addPr(pr(4));
+          s.pr(pr(4)).labels = [];
+          s.pr(pr(4)).baseRefName = s.pr(pr(3)).headRefName;
+          s.pr(pr(4)).stack = Option.some({ number: pr(10), baseRefName: "main" });
+          s.stacks.set(pr(10), [pr(held), pr(3), pr(4)]);
+          s.refusingLabelsOn.push(pr(4));
+          s.stacks.set(pr(20), [pr(other), pr(3), pr(5)]);
+          yield* later(run, "2 minutes");
+          expect(Option.getOrThrow(yield* run.laneInto("main"))).toEqual([10]);
+          expect(yield* rerunRows).toEqual([]);
+          // Told on the held stack's layers, noted on PR 3's head once; nothing on stack 20's.
+          expect(yield* run.messages(3, "rerun-failed")).toEqual([NEVER_STARTED]);
+          expect(yield* run.messages(held, "rerun-failed")).toEqual([NEVER_STARTED]);
+          expect(yield* run.messages(other, "rerun-failed")).toEqual([]);
+          expect(
+            (yield* run.flakes()).filter((f) => f.kind === "refused").map((f) => f.pr),
+          ).toEqual([3]);
+        }),
+        run.layer,
+      );
+    });
 });

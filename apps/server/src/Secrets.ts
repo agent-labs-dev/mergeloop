@@ -154,3 +154,15 @@ export const bindingsAtRuntime = Effect.flatMap(
   }),
   bindingsForStack,
 );
+
+/**
+ * What the plan binds into the Sandbox Worker: the dev routes' switch, which says at run time
+ * whether the stack is dev, and the vault's master keys, as a secret. Nothing else of the Api's.
+ */
+export const sandboxBindingsForStack = (dev: boolean) =>
+  Effect.gen(function* () {
+    return {
+      [DEV_ROUTES]: dev ? "true" : "false",
+      [SECRET_KEY_ENV]: yield* secretKeyForStack(dev),
+    } as Record<string, string | Redacted.Redacted<string>>;
+  });

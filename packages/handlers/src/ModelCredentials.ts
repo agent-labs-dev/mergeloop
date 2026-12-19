@@ -71,10 +71,15 @@ export class CredentialsFailed extends Data.TaggedError("CredentialsFailed")<{
  * - nothing past that: the vault's compare-and-swap decides between a renewal and the user
  *   signing in again or out, so a lock lost (an evicted object, a deploy) costs at most a
  *   renewal that finds its login replaced and reads the vault again.
+ *
+ * Or none at all (`never`): a login is used while its access token is valid, and no refresh token
+ * is spent.
  */
 export class Renewals extends Context.Service<
   Renewals,
   {
+    /** Whether a login due for renewal is renewed; if not, it is used while it is valid at all. */
+    readonly renews: boolean;
     readonly exclusive: <A, E, R>(
       scope: Scope,
       renew: Effect.Effect<A, E, R>,
@@ -85,6 +90,7 @@ export class Renewals extends Context.Service<
   static readonly memory: Layer.Layer<Renewals> = Layer.sync(Renewals, () => {
     const locks = new Map<string, Semaphore.Semaphore>();
     return Renewals.of({
+      renews: true,
       exclusive: (scope, renew) => {
         const k = Scope.key(scope);
         let lock = locks.get(k);
@@ -96,6 +102,19 @@ export class Renewals extends Context.Service<
       },
     });
   });
+
+  /**
+   * No renewal: a login is used as it is while its access token is valid, however near its
+   * expiry, and an expired one is a failure that says it has to be renewed. The provider is never
+   * asked, so no refresh token is spent.
+   */
+  static readonly never: Layer.Layer<Renewals> = Layer.succeed(
+    Renewals,
+    Renewals.of({
+      renews: false,
+      exclusive: () => Effect.die(new Error("these renewals never renew")),
+    }),
+  );
 }
 
 const decodeLogin = Schema.decodeUnknownEffect(Schema.fromJsonString(StoredLogin));
@@ -149,7 +168,15 @@ export class ModelCredentials extends Context.Service<
           Effect.gen(function* () {
             const first = yield* read(scope);
             if (Option.isNone(first)) return Option.none<StoredLogin>();
-            if (usable(first.value.login, yield* nowSecs)) return Option.some(first.value.login);
+            const at = yield* nowSecs;
+            if (usable(first.value.login, at)) return Option.some(first.value.login);
+            if (!renewals.renews)
+              return at < first.value.login.expires_at
+                ? Option.some(first.value.login)
+                : yield* new CredentialsFailed({
+                    message:
+                      "the workspace's ChatGPT login has expired and has to be renewed: sign in again in the dashboard settings",
+                  });
             return yield* renewals.exclusive(
               scope,
               Effect.gen(function* () {

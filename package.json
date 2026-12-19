@@ -10,7 +10,8 @@
     "typecheck": "tsc --noEmit -p tsconfig.json && pnpm -r --no-bail typecheck",
     "test": "pnpm -r test",
     "test:sweeps": "pnpm -r --workspace-concurrency=1 run test:sweeps",
-    "check": "biome check ."
+    "check": "biome check .",
+    "deploy:cloudflare": "pnpm install --frozen-lockfile && pnpm --filter @mergeloop/images bundle && alchemy deploy"
   },
   "dependencies": {
     "@alchemy.run/cloudflare": "2.0.0-beta.88",

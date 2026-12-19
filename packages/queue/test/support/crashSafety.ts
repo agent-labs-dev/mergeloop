@@ -808,6 +808,40 @@ export const scenarios: ReadonlyArray<Scenario> = [
     }),
   ),
   {
+    // Getting ready on: a PR whose fix runs beside the lane is retargeted onto a branch with no
+    // queue of its own. It stays in the trunk's lane, held, and no longer merges into the trunk:
+    // its run is stopped, and nothing it delivers is taken.
+    name: "aPrRetargetedOntoABranchWithNoQueueWhileItsJobRunsBesideTheLaneIsStopped",
+    // A cut moves when the outbox delivers the getting-ready comment against the job's start.
+    apart: true,
+    make: () => {
+      const run = Run.new(
+        new Fake((s) => {
+          s.required = ["ci"];
+          s.addPr(1);
+          s.checksOn.set(s.head(1), new Map([["ci", "Failed"]]));
+        }),
+      ).jobsBesideTheLane(true);
+      run.rebase.custom = () => ({
+        result: { kind: "error", reason: "the stale run", agentUnavailable: null },
+        after: Duration.minutes(10),
+      });
+      run.at(2 * MIN, (s) => {
+        s.retarget(1, "feature");
+      });
+      return run;
+    },
+    check: (run) =>
+      Effect.gen(function* () {
+        expect(run.labels(1)).toEqual([TRIGGER]);
+        expect(run.rebase.started).toHaveLength(1);
+        expect(run.rebase.cancelled).toEqual(run.rebase.started);
+        expect(yield* run.messages(1, "prep-left")).toEqual([]);
+        expect(run.merged()).toEqual([]);
+        expect(yield* (yield* QueueStore).jobsUnder(GettingReady.PREP_KEY)).toEqual([]);
+      }),
+  },
+  {
     // A queued fork ejected for its block by a tick's sync while another PR's job runs, whose own
     // sync reads the lane between ticks.
     name: "aQueuedForkBlockedWhileAJobRunsIsEjected",

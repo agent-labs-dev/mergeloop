@@ -188,6 +188,24 @@ describe("a stop, and the refs a run could make", () => {
     }),
   );
 
+  it.effect("a stop is not yet confirmed while a delete GitHub refuses stays owed", () =>
+    Effect.gen(function* () {
+      const w = world();
+      yield* w.run.begin(stack());
+      yield* w.deliver(1, out(C1));
+      w.forget(2);
+      w.refusing.set(ref(1), 100);
+      const stopped = yield* w.run.stop(ID);
+      expect([stopped, w.records.get(ID)?.stop, w.records.get(ID)?.refs.gone]).toEqual([
+        false,
+        null,
+        [ref(1)],
+      ]);
+      w.refusing.delete(ref(1));
+      expect(yield* w.run.stop(ID)).toBe(true);
+    }),
+  );
+
   it("a cancel keeps a stop owed with no layer in flight; a halt needs a stop", () => {
     const r = asked(
       asking(

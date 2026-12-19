@@ -9,6 +9,7 @@
 // arguments, an SSH key, an image), a key it cannot read as a plain value, another scheduling
 // policy, another build context, or a Dockerfile that is not a file of its own image's directory.
 import { fileURLToPath } from "node:url";
+import { types } from "node:util";
 import * as Cloudflare from "@alchemy.run/cloudflare";
 
 /**
@@ -27,11 +28,16 @@ export interface Declared {
   readonly dockerfile: string;
 }
 
+/** Each image's directory in the images' package: its Dockerfile is `<dir>/Dockerfile`. */
+export type Dir = "jobbox" | "publisher";
+
 /** Why `props` is not a declaration of image `dir`'s Container: none when it is. */
-export const refusal = (props: unknown, dir: string): string | undefined => {
+export const refusal = (props: unknown, dir: Dir): string | undefined => {
+  if (dir !== "jobbox" && dir !== "publisher") return `names no image of the sandbox's`;
   if (
     typeof props !== "object" ||
     props === null ||
+    types.isProxy(props) ||
     Object.getPrototypeOf(props) !== Object.prototype
   )
     return "is not a plain object";
@@ -49,7 +55,7 @@ export const refusal = (props: unknown, dir: string): string | undefined => {
 };
 
 /** The declaration of image `dir`'s Container `id`, or the plan stopped. */
-export const declared = (id: string, dir: string, props: unknown): Declared => {
+export const declared = (id: string, dir: Dir, props: unknown): Declared => {
   const why = refusal(props, dir);
   if (why !== undefined)
     throw new Error(`Container ${id} ${why}: the sandbox's images take nothing else`);

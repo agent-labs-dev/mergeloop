@@ -2,6 +2,7 @@
 // the dev switch and the vault's keys, read back as the plan bound them; and its slots' round.
 import { describe, expect, it } from "@effect/vitest";
 import { ModelCredentials } from "@mergeloop/handlers";
+import type { JobSlots } from "@mergeloop/sandbox";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
@@ -13,6 +14,7 @@ import { DEV_ROUTES } from "../src/DevRoutes.ts";
 import {
   COMPATIBILITY_DATE,
   CPU_MS,
+  countsOf,
   proxyCredential,
   SLOTS_CRON,
   SLOTS_LIMIT,
@@ -94,14 +96,23 @@ describe("the slots' reconcile", () => {
       return { exit, logs };
     });
 
-  it.effect("logs a round with its report", () =>
+  it.effect("logs a round with its counts, never the runners' keys", () =>
     Effect.gen(function* () {
-      const report = { released: ["a"], kept: ["b"], abandoned: ["c"] };
+      const key = (n: number) => String(n).repeat(64);
+      const report: JobSlots.Report = {
+        released: [key(1), key(2)],
+        kept: [key(3)],
+        abandoned: [{ key: key(4), destroyed: true }],
+      };
       const { exit, logs } = yield* logged(Effect.succeed(report));
       expect(exit._tag).toBe("Success");
       expect(logs).toHaveLength(1);
       expect(logs[0]).toContain("slots-reconcile: done");
-      for (const k of ["released", "kept", "abandoned"]) expect(logs[0]).toContain(k);
+      expect(countsOf(report)).toEqual({ released: 2, kept: 1, abandoned: 1 });
+      // The counts as logged: each kind with its own number.
+      const result = /result=(".*?[^\\]"|\S+)/.exec(logs[0] ?? "")?.[1] ?? "";
+      expect(JSON.parse(JSON.parse(result))).toEqual({ released: 2, kept: 1, abandoned: 1 });
+      for (const n of [1, 2, 3, 4]) expect(logs[0]).not.toContain(key(n));
     }),
   );
 

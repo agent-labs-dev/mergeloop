@@ -26,6 +26,7 @@ import {
   RUNNER_STALE_MS,
   type RunAsk,
   reviewAttemptsOf,
+  reviewDeliveriesOf,
 } from "@mergeloop/review";
 import { Job, JobRunner, Runner, Sender } from "@mergeloop/sandbox";
 import { harness } from "@mergeloop/sandbox/testing";
@@ -34,8 +35,10 @@ import * as Store from "@mergeloop/store";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import * as SqlClient from "effect/sql/SqlClient";
 import { begun } from "../../../packages/requester/src/stackMachine.ts";
 import {
   delivered,
@@ -57,6 +60,7 @@ import {
   noticeOver,
   portOf,
   type RunnerNamespace,
+  reviewDeliveriesOver,
   stackRecordsOf,
 } from "../src/SandboxPort.ts";
 
@@ -276,6 +280,7 @@ describe("a review's run, over the object's port", () => {
     awaiting: () => Effect.succeed([]),
     forgotten: () => Effect.void,
     holds: () => Effect.succeed(true),
+    concluded: () => Effect.void,
     store: noReviewWorker.store,
   };
   const answer = (): ReviewRequests.AnswerAsk => ({
@@ -979,6 +984,7 @@ describe("a runner's notice, read over the port", () => {
           awaiting: () => Effect.succeed([]),
           forgotten: () => Effect.void,
           holds: () => Effect.succeed(true),
+          concluded: () => Effect.void,
           store: {
             reviewed: (n) =>
               Effect.as(
@@ -1003,6 +1009,126 @@ describe("a runner's notice, read over the port", () => {
   );
 
   it.effect(
+    "takes a review's delivery by its attempt's record over the real store, concluded before the ack",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* Store.ReviewStore;
+        const head = "a".repeat(40);
+        const reviews = {
+          ...reviewAttemptsOf(store),
+          store: reviewDeliveriesOver(reviewDeliveriesOf(store)),
+        };
+        /** A review of `pr`, claimed and its attempt recorded; its delivery, ending as `ending`. */
+        const sent = (pr: number, ending: Parameters<typeof delivered>[1], recorded = true) =>
+          Effect.gen(function* () {
+            const r = yield* store.startReview(pr as never, head, Option.none(), Option.none(), 0);
+            const c = Option.getOrThrow(yield* store.claimReview(600_000, 0));
+            const built = ReviewRequests.reviewRequest({
+              place: PLACE,
+              repo: "o/r",
+              pr,
+              review: r.id,
+              attempt: c.claim,
+              head,
+              trunk: "main",
+              onto: TRUNK_SHA,
+              below: null,
+              fork: false,
+              settings: settings({ model: "claude-x" }),
+              onPlan: false,
+              depth: "standard",
+              since: null,
+              reviewed: null,
+              answered: [],
+              sentBack: [],
+              files: 3,
+            });
+            if (built._tag !== "Request") throw new Error(built.why);
+            const at = { review: r.id, kind: "review", attempt: c.claim } as const;
+            if (recorded) yield* store.attemptAwaited(at, 0);
+            const told = delivered(built.request, ending, null, "review");
+            return {
+              id: r.id,
+              told,
+              notice: Sender.encode({ who: told.who, attempt: told.attempt }),
+            };
+          });
+        const rows = (id: number) =>
+          Effect.flatMap(SqlClient.SqlClient, (sql) =>
+            sql.unsafe<{
+              concluded_at: number | null;
+              delivery: string | null;
+              conclusion_due: number;
+            }>(
+              "SELECT concluded_at, delivery, conclusion_due FROM review_attempts WHERE review = ?",
+              [id],
+            ),
+          );
+        // A head that moved: the review dropped, its attempt concluded, then acked.
+        const moved = yield* sent(1, failure("HeadMoved"));
+        const t = over({ _tag: "Delivered", delivered: moved.told }, true, "", reviews);
+        expect(yield* t.notice(moved.notice)).toBe("acked");
+        expect(t.asked).toEqual(["result 1", "ack 1"]);
+        expect(Option.getOrThrow(yield* store.review(moved.id)).status).toBe("stale");
+        const [row] = yield* rows(moved.id);
+        expect([row?.concluded_at !== null, row?.conclusion_due]).toEqual([true, 0]);
+        expect(JSON.parse(row?.delivery ?? "null")).toEqual({
+          ended: { kind: "outdated" },
+          metered: null,
+          events: [],
+        });
+        // Told again, as a cut before the ack replays it: acked, nothing more written.
+        expect(yield* t.notice(moved.notice)).toBe("acked");
+        expect(yield* rows(moved.id)).toEqual([row]);
+        // Its findings: the end handed to the conclusion, the review left running for it.
+        const found = yield* sent(2, output());
+        // Its spend and events kept with it, as the runner told them.
+        const metered = { calls: 3, cost: "0.42" };
+        const events = [{ kind: "reviewed", message: "two findings" }];
+        const withFindings = {
+          ...found.told,
+          review: { summary: "s", findings: [] },
+          ran: { outcome: { type: "done" as const }, events },
+          metered: metered as never,
+        };
+        const f = over({ _tag: "Delivered", delivered: withFindings }, true, "", reviews);
+        expect(yield* f.notice(found.notice)).toBe("acked");
+        expect(Option.getOrThrow(yield* store.review(found.id)).status).toBe("running");
+        const kept = JSON.parse(Option.getOrThrow(yield* store.deliveryDue(found.id)).delivery);
+        expect(kept).toMatchObject({ ended: { kind: "reviewed" }, metered, events });
+        // An answer's delivery is not taken yet: its take fails, nothing acked, nothing written.
+        const asked = yield* sent(4, output());
+        const answerId = `a/4/${asked.id}/q1/1`;
+        const answer = {
+          ...asked.told,
+          who: { ...asked.told.who, requesterId: answerId },
+          request: { ...asked.told.request, task: "answer", requesterId: answerId } as never,
+        };
+        const a = over({ _tag: "Delivered", delivered: answer }, true, "", reviews);
+        const notice = Sender.encode({ who: answer.who, attempt: 1 });
+        expect(Exit.isFailure(yield* Effect.exit(a.notice(notice)))).toBe(true);
+        expect(a.asked).toEqual(["result 1"]);
+        expect((yield* rows(asked.id)).map((r) => r.concluded_at)).toEqual([null]);
+        // No such attempt recorded: acked and dropped in one log line, nothing written.
+        const none = yield* sent(3, failure("HeadMoved"), false);
+        const logs: Array<string> = [];
+        const n = over({ _tag: "Delivered", delivered: none.told }, true, "", reviews);
+        expect(
+          yield* n
+            .notice(none.notice)
+            .pipe(
+              Effect.provide(
+                Logger.layer([Logger.make((l) => void logs.push(Logger.formatLogFmt.log(l)))]),
+              ),
+            ),
+        ).toBe("acked");
+        expect(logs.filter((l) => l.includes("dropped"))).toHaveLength(1);
+        expect(Option.getOrThrow(yield* store.review(none.id)).status).toBe("running");
+        expect(yield* rows(none.id)).toEqual([]);
+      }).pipe(Effect.provide(jobStores)),
+  );
+
+  it.effect(
     "hands a review's notice to the review's consumer alone, and a job's to the job's",
     () =>
       Effect.gen(function* () {
@@ -1013,6 +1139,7 @@ describe("a runner's notice, read over the port", () => {
           awaiting: () => Effect.succeed([]),
           forgotten: () => Effect.void,
           holds: () => Effect.succeed(true),
+          concluded: () => Effect.void,
           store: {
             reviewed: (n) =>
               Effect.as(

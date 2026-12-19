@@ -175,6 +175,7 @@ const REVIEW_STORE_READS = new Set([
   "isAttemptAwaited",
   "attemptHolds",
   "attemptsAwaiting",
+  "deliveryDue",
 ]);
 
 const reviewStoreWriters = () =>
@@ -237,6 +238,7 @@ describe("the review's tables", () => {
       "      yield* reviews.attemptAwaited(at, now);",
       "      yield* reviews.attemptForgotten(at, claim);",
       "      yield* reviews.attemptConcluded(at, now);",
+      "      yield* reviews.attemptDelivered(at, head, kept, end, now);",
     ];
     for (const probe of probes) {
       expect(reviewWritersIn(`// a file of the ReviewStore\n${probe}\n`), probe).toEqual([2]);

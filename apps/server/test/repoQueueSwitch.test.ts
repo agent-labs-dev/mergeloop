@@ -25,6 +25,7 @@ import { TestClock } from "effect/testing";
 import { vi } from "vitest";
 import {
   delivered,
+  failure,
   output,
   rebaseJob,
   rebaseOf,
@@ -43,7 +44,9 @@ const fixture = vi.hoisted(() => ({
   given: [] as Array<{ readonly port: boolean; readonly billing: unknown }>,
   asked: [] as Array<string>,
   /** What each runner tells of its job's end: gone, a delivery, or a failure to answer. */
-  told: "gone" as "gone" | "delivered" | "fails",
+  told: "gone" as "gone" | "delivered" | "fails" | "given",
+  /** The delivery a runner tells where `told` is "given". */
+  given_: undefined as unknown,
   /** The last port's deps, as the object built them. */
   deps: undefined as
     | {
@@ -210,9 +213,11 @@ const objectWith = <A>(
                   if (fixture.told === "fails")
                     return Effect.fail(new Error("the runner's own words, fake-secret"));
                   return Effect.succeed(
-                    fixture.told === "delivered"
-                      ? { _tag: "Delivered", delivered: DELIVERED }
-                      : { _tag: "Gone" },
+                    fixture.told === "given"
+                      ? { _tag: "Delivered", delivered: fixture.given_ }
+                      : fixture.told === "delivered"
+                        ? { _tag: "Delivered", delivered: DELIVERED }
+                        : { _tag: "Gone" },
                   );
                 }),
               // A delivered job's attempt, as the runner tells it is ending: the one awaited.
@@ -352,6 +357,35 @@ describe("the switch, as a repository's alarm reads it", () => {
       fixture.told = "gone";
       // Its queue job is gone from the object: nothing taken into it, but the end is acked.
       expect([taken, fixture.asked]).toEqual(["acked", ["result 1", "ack 1"]]);
+    }),
+  );
+
+  it.effect("takes a review's delivery into its own store by the attempt's record, then acks", () =>
+    Effect.gen(function* () {
+      fixture.told = "given";
+      const head = "a".repeat(40);
+      const result = yield* objectWith({ sandbox: "false", runners: true }, (obj) =>
+        Effect.gen(function* () {
+          const { context } = fixture.store as { context: Context.Context<Store.ReviewStore> };
+          const reviews = Context.get(context, Store.ReviewStore);
+          const r = yield* reviews.startReview(1 as never, head, Option.none(), Option.none(), 0);
+          const c = Option.getOrThrow(yield* reviews.claimReview(600_000, 0));
+          yield* reviews.attemptAwaited({ review: r.id, kind: "review", attempt: c.claim }, 0);
+          // Its run told the PR's head moved: the review dropped, its attempt concluded.
+          const requesterId = `r/1/${r.id}/${c.claim}`;
+          const d = delivered(rebaseOf(rebaseJob()), failure("HeadMoved"), null, "review");
+          const who = { requesterTag: "review", installationId: 7, repoId: 42, requesterId };
+          fixture.given_ = {
+            ...d,
+            who,
+            request: { ...d.request, ...who, task: "review", expectedHead: head },
+          };
+          const taken = yield* obj.notice(Sender.encode({ who, attempt: 1 }));
+          return [taken, Option.getOrThrow(yield* reviews.review(r.id)).status] as const;
+        }),
+      );
+      fixture.told = "gone";
+      expect([...result, fixture.asked]).toEqual(["acked", "stale", ["result 1", "ack 1"]]);
     }),
   );
 

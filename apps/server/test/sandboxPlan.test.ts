@@ -272,6 +272,9 @@ describe("the runners' notices, planned", () => {
         maxRetries: NOTICE_RETRIES,
         retryDelay: Duration.toSeconds(NOTICE_RETRY_DELAY),
       });
+      // Five tries a minute apart: an object's outage of minutes outlasted, the runner's next
+      // telling past that.
+      expect(consumer.settings).toEqual({ maxRetries: 5, retryDelay: 60 });
       expect(consumer.deadLetterQueue).toBeUndefined();
     }),
   );

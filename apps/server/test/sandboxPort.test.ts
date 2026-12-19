@@ -456,6 +456,9 @@ describe("a runner's notice, read over the port", () => {
       const theirs = Sender.encode({ who: { ...d.who, requesterTag: "review" }, attempt: 1 });
       expect(yield* other.notice(theirs)).toBe("dropped");
       expect(yield* other.notice("not a notice")).toBe("dropped");
+      // The queue's own tag, but another repository's job: never one this port asked for.
+      const elsewhere = Sender.encode({ who: { ...d.who, repoId: d.who.repoId + 1 }, attempt: 1 });
+      expect(yield* other.notice(elsewhere)).toBe("dropped");
       expect(other.asked).toEqual([]);
     }),
   );

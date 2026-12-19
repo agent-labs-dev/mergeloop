@@ -243,7 +243,7 @@ describe("QueueStore", () => {
     }).pipe(Effect.provide(Stores)),
   );
 
-  it.effect("aPrepMarkIsOnePerPrAndKindAndGoesAloneOrOnceOld", () =>
+  it.effect("aPrepMarkIsOnePerPrAndKind", () =>
     Effect.gen(function* () {
       const q = yield* QueueStore;
       const mark = (pr: number, kind: PrepMarkKind, head: string, at: number, why?: string) => ({
@@ -267,8 +267,23 @@ describe("QueueStore", () => {
         yield* q.deletePrepMark(7, "conflict"),
         yield* q.deletePrepMark(7, "conflict"),
       ]).toEqual([true, false]);
-      expect(yield* q.prunePrepMarks(T0 + 5)).toBe(1);
-      expect(yield* q.prepMarks).toEqual([mark(3, "left", "h0", T0 + 5)]);
+      expect(yield* q.prepMarks).toEqual([
+        mark(3, "left", "h0", T0 + 5),
+        mark(7, "unavailable", "h1", T0, "no key"),
+      ]);
+      // Why goes with the mark it replaces: a new reason, or none.
+      yield* q.setPrepMark(mark(7, "unavailable", "h2", T0 + 2, "rate limited"));
+      expect((yield* q.prepMarks).at(-1)).toEqual(
+        mark(7, "unavailable", "h2", T0 + 2, "rate limited"),
+      );
+      yield* q.setPrepMark(mark(7, "unavailable", "h3", T0 + 3));
+      expect((yield* q.prepMarks).at(-1)).toEqual(mark(7, "unavailable", "h3", T0 + 3));
+      // A PR or a time that is no natural number is refused, and nothing is written.
+      for (const bad of [mark(-1, "left", "h", T0), mark(4, "left", "h", -1)]) {
+        const e = yield* Effect.flip(q.setPrepMark(bad));
+        expect(e._tag).toBe("StoreError");
+      }
+      expect((yield* q.prepMarks).map((m) => m.pr)).toEqual([3, 7]);
     }).pipe(Effect.provide(Stores)),
   );
 

@@ -371,6 +371,25 @@ const STACK_RECORDS_DDL = [
   ) STRICT`,
 ];
 
+/**
+ * The runs a review's worker asked of the job runner, each recorded as awaited before it is sent:
+ * a review's attempt, or an answer's to one of its questions (`question`, none for a review's).
+ * One a delivery ended is concluded; one whose count was taken back, as never held, is gone.
+ * Rows go with their review.
+ */
+const REVIEW_ATTEMPTS_DDL = [
+  `CREATE TABLE review_attempts (
+    review INTEGER NOT NULL REFERENCES reviews (id) ON DELETE CASCADE,
+    kind TEXT NOT NULL CHECK (kind IN ('review', 'answer')),
+    question TEXT NOT NULL CHECK ((kind = 'review') = (question = '')),
+    attempt INTEGER NOT NULL CHECK (attempt >= 1),
+    awaited_at INTEGER NOT NULL CHECK (awaited_at >= 0),
+    concluded_at INTEGER CHECK (concluded_at IS NULL OR concluded_at >= awaited_at),
+    PRIMARY KEY (review, kind, question, attempt)
+  ) STRICT`,
+  "CREATE INDEX review_attempts_awaiting ON review_attempts (review) WHERE concluded_at IS NULL",
+];
+
 /** By `<id>_<name>`, as `Migrator.fromRecord` reads them: no files, so a Durable Object can run them. */
 export const migrations = {
   "1_repo_store": statements(...REPO_STORE_DDL),
@@ -381,6 +400,7 @@ export const migrations = {
   "6_flakes": statements(...FLAKES_DDL),
   "7_job_asked": statements(...JOB_ASKED_DDL),
   "8_stack_records": statements(...STACK_RECORDS_DDL),
+  "9_review_attempts": statements(...REVIEW_ATTEMPTS_DDL),
 };
 
 /**

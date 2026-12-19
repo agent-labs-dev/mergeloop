@@ -14,6 +14,7 @@
 // Every write is the store's, fenced by the claim: one made after its review was claimed again,
 // or ended, writes nothing. Nothing here runs a review yet: the worker is woken in a later step.
 import type { PrNumber, RepoConfig, ReviewSettings } from "@mergeloop/core";
+import { describeGitHub, isGitHubError } from "@mergeloop/github";
 import type { ReviewDone, ReviewRecord, ReviewStore } from "@mergeloop/store";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -42,25 +43,36 @@ export interface PullNow {
   readonly changedFiles: number;
 }
 
-/** The repo's settings, whether the PR is told to merge under them, and the review's bars. */
-export interface Told {
-  readonly requested: boolean;
-  readonly settings: RepoConfig.RepoSettings;
-  readonly bars: ReviewSettings.ReviewSettings;
-}
+/**
+ * Whether the PR is told to merge under the repo's settings and, where it is, those settings and
+ * the review's bars: read after, as the Rust reads them, so a PR no longer told to merge goes
+ * stale without them.
+ */
+export type Told =
+  | { readonly requested: false }
+  | {
+      readonly requested: true;
+      readonly settings: RepoConfig.RepoSettings;
+      readonly bars: ReviewSettings.ReviewSettings;
+    };
 
 export interface WorkerDeps {
-  readonly store: Pick<
-    ReviewStore["Service"],
-    "claimReview" | "staleReview" | "retryReview" | "finishReview"
-  >;
+  readonly store: Pick<ReviewStore["Service"], "claimReview" | "staleReview" | "retryReview">;
   readonly pull: (pr: PrNumber) => Effect.Effect<PullNow, unknown>;
   /** In the Rust's order: the repo's settings, whether the PR is told to merge, the bars. */
   readonly told: (pr: PrNumber, now: PullNow) => Effect.Effect<Told, unknown>;
   /** The files changed between two commits. */
   readonly filesChanged: (base: string, head: string) => Effect.Effect<number, unknown>;
-  /** The PR's activity, where its lane holds it: how a review ended. */
-  readonly record: (pr: PrNumber, kind: string, message: string) => Effect.Effect<void, unknown>;
+  /**
+   * Ends review `r` failed with `done` and records `line`, how it ended, on the PR's activity
+   * where its lane holds it, in one commit (`finishReviewSaying`): whether it ended it.
+   */
+  readonly failed: (
+    r: ReviewRecord,
+    done: ReviewDone,
+    line: readonly [string, string],
+    now: number,
+  ) => Effect.Effect<boolean, unknown>;
 }
 
 /** Why the agent does not review, for the conclusion to end the review with. */
@@ -82,17 +94,31 @@ export type Taken =
       readonly kind: "ready";
       readonly review: ReviewRecord;
       readonly pull: PullNow;
-      readonly told: Told;
+      readonly told: Extract<Told, { readonly requested: true }>;
       readonly files: number;
     };
 
-const said = (e: unknown): string => (e instanceof Error ? e.message : String(e));
+/** The most of a failure's text a review keeps: a store's row holds it whole. */
+export const SAID_MAX = 4_000;
+
+/**
+ * A failure as a review keeps it: a call of GitHub's by its tag, as the queue's loop says one;
+ * any other by its message, or as it reads where it has none; cut to `SAID_MAX`.
+ */
+export const said = (e: unknown): string => {
+  const text = isGitHubError(e)
+    ? describeGitHub(e)
+    : e instanceof Error && e.message !== ""
+      ? e.message
+      : String(e);
+  return text.length > SAID_MAX ? `${text.slice(0, SAID_MAX)}…` : text;
+};
 
 export const worker = (deps: WorkerDeps) => {
   const { store } = deps;
   /**
    * A review that failed with `why` outside the PR: tried again later while it has attempts
-   * left, else ended failed, its end said on the PR's activity once the store took it.
+   * left, else ended failed, its end said on the PR's activity in the same commit.
    */
   const afterError = (r: ReviewRecord, why: string, now: number) =>
     Effect.gen(function* () {
@@ -109,10 +135,7 @@ export const worker = (deps: WorkerDeps) => {
         findings: [],
         asked: [],
       };
-      if (yield* store.finishReview(r.id, r.claim, done, now)) {
-        const [kind, message] = ended(done, done.status);
-        yield* deps.record(r.number, kind, message);
-      }
+      yield* deps.failed(r, done, ended(done, done.status), now);
       return { kind: "failed", review: r } as const;
     });
 
@@ -139,7 +162,8 @@ export const worker = (deps: WorkerDeps) => {
       const read = yield* outside(r, now, deps.told(r.number, pull));
       if (!read.ok) return read.t;
       // No longer told to merge: dropped, nothing run, nothing posted.
-      if (!read.a.requested) return yield* stale();
+      const told = read.a;
+      if (!told.requested) return yield* stale();
       // The files its agent reads: those since an approved head, else all the PR's.
       const counted = yield* Effect.result(
         Option.match(r.sinceHead, {
@@ -162,7 +186,7 @@ export const worker = (deps: WorkerDeps) => {
         yield* store.retryReview(r.id, r.claim, why, RETRY_AFTER_MS, now);
         return { kind: "retried", review: r } as const;
       }
-      return { kind: "ready", review: r, pull, told: read.a, files: counted.success } as const;
+      return { kind: "ready", review: r, pull, told, files: counted.success } as const;
     });
 
   return { take };

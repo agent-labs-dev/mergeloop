@@ -12,7 +12,7 @@
 // as the loop asks whether its merge landed before it asks for it again.
 import { isDeepStrictEqual } from "node:util";
 import { describe, expect, it } from "@effect/vitest";
-import { Loop, NotPorted } from "@mergeloop/queue";
+import { GettingReady, Loop, NotPorted } from "@mergeloop/queue";
 import { QueueStore, RepoStore } from "@mergeloop/store";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -72,8 +72,9 @@ interface Ended {
 }
 
 /**
- * Main's own: a cut at one commit of a sync letting more than `DEQUEUE_CHUNK` PRs go leaves the
- * outbox's wakeup armed with nothing left to deliver (shown on main with the same shape).
+ * Main's own: a cut at one commit of a sync letting more than `DEQUEUE_CHUNK` PRs go (shown on main
+ * with the same shape), or at the outbox's disarm after the last delivery of a run already quiet,
+ * leaves the outbox's wakeup armed with nothing left to deliver; its next alarm disarms it.
  */
 const OUTBOX_WAKEUP: Gap = {
   window: () => true,
@@ -730,6 +731,73 @@ export const scenarios: ReadonlyArray<Scenario> = [
           expect((yield* run.exits()).filter(([n]) => n === 2).map(([, o]) => o)).toEqual([
             "ejected",
           ]);
+        }),
+    }),
+  ),
+  ...(
+    [
+      "aPrAskedForBesideTheLaneAGateRefusesIsEjected",
+      "aPrAGateRefusesInTheTickItsJobWouldStartIsEjected",
+    ] as const
+  ).map(
+    (name): Scenario => ({
+      // Getting ready on: billing's gate, which this deployment cannot check, begins to refuse a
+      // PR held beside the lane, its `ci` failed: while its fix is only asked for, the gate first
+      // holding the workspace; or in the tick that would start its fix, which the sandbox has yet
+      // to take. The tick's sync ejects it, and its job goes with it.
+      name,
+      apart: true,
+      // The outbox's disarm after the ejection's comment cut, with the run quiet: armed, empty.
+      gap: OUTBOX_WAKEUP,
+      make: () => {
+        const run = Run.new(
+          new Fake((s) => {
+            s.required = ["ci"];
+            s.addPr(1);
+            s.checksOn.set(s.head(1), new Map([["ci", "Failed"]]));
+          }),
+        );
+        const asked = name === "aPrAskedForBesideTheLaneAGateRefusesIsEjected";
+        let gate: "open" | "held" | "refusing" = "open";
+        run.billing = {
+          gate: () =>
+            gate === "refusing"
+              ? Effect.fail(new NotPorted({ feature: "billing", where: "this deployment" }))
+              : gate === "held"
+                ? Effect.succeedSome({ reason: { kind: "no_subscription" }, comment: "Subscribe." })
+                : Effect.succeedNone,
+          queued: () => Effect.void,
+          // Refusing once the sandbox is first asked for the fix.
+          jobStarted: () =>
+            Effect.sync(() => {
+              if (!asked) gate = "refusing";
+            }),
+          jobEnded: () => Effect.void,
+          jobRefused: () => Effect.void,
+        };
+        if (asked) {
+          // Asked for with no job run, then held: the ask waits, and starts no job.
+          run.at(MIN, () => {
+            gate = "held";
+            run.jobsBesideTheLane(true);
+          });
+          run.at(2 * MIN, () => {
+            gate = "refusing";
+          });
+          return run;
+        }
+        run.jobsBesideTheLane(true);
+        run.rebase.notYet = 1;
+        return run;
+      },
+      check: (run) =>
+        Effect.gen(function* () {
+          expect(run.labels(1)).toEqual([FAILED]);
+          expect((yield* run.exits()).map(([n, o]) => [n, o])).toEqual([[1, "ejected"]]);
+          // Nothing of its job is taken after it.
+          expect((yield* run.kinds(1)).at(-1)).toBe("ejected");
+          expect(run.merged()).toEqual([]);
+          expect(yield* (yield* QueueStore).jobsUnder(GettingReady.PREP_KEY)).toEqual([]);
         }),
     }),
   ),

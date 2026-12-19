@@ -104,6 +104,30 @@ describe("billing's gate and the sync's ejections", () => {
       run.layer,
     );
   });
+
+  it.effect("a PR the sync ejected has its not-yet-taken job dropped, and nothing started", () => {
+    const run = Run.new(new Fake(failing(1))).jobsBesideTheLane(true);
+    run.rebase.notYet = 1;
+    const gate = billing(run);
+    return Effect.provide(
+      Effect.gen(function* () {
+        // Asked of the sandbox, which has yet to take it.
+        yield* run.tick();
+        expect(starts(run)).toBe(1);
+        gate.now = "refused";
+        yield* TestClock.adjust(Duration.minutes(1));
+        yield* run.tick();
+        expect(run.labels(1)).toContain("mergeloop:failed");
+        expect(starts(run), "not asked again").toBe(1);
+        expect(run.rebase.started).toEqual([]);
+        const rows = yield* Effect.flatMap(QueueStore, (q) => q.jobsUnder(GettingReady.PREP_KEY));
+        expect(rows).toEqual([]);
+        // Its run, if the sandbox takes it yet, is asked to stop.
+        expect(run.rebase.cancelled).toHaveLength(1);
+      }),
+      run.layer,
+    );
+  });
 });
 
 /** When the tick runs next. */

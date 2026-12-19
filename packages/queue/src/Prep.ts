@@ -549,7 +549,21 @@ export const beside = (
         yield* end(job, { kind: "error", reason, agentUnavailable: null }, { due: row.deadline });
         continue;
       }
-      if (!row.started && !b.gated) waiting.push(job);
+      if (row.started) continue;
+      // Not yet taken, its PR no longer queued as asked: dropped as its ask would be, nothing
+      // started. Its run, if the sandbox takes it yet, is asked to stop.
+      if (queuedAsAsked(b, job.asked, job.number) === undefined) {
+        const gone = new Pending(`${b.key}/beside:${b.trunk}/${job.id}`, b.now);
+        gone.finishJob(
+          job.id,
+          { kind: "error", reason: "its PR left the queue", agentUnavailable: null },
+          true,
+        );
+        gone.dropJob(job.id);
+        yield* gone.commit(Option.none());
+        continue;
+      }
+      if (!b.gated) waiting.push(job);
     }
     // Every job waiting starts now: at the runner's cap, the jobs of one tick may pass it, as the
     // Rust's getting ready's did. Each start's writes commit on their own.

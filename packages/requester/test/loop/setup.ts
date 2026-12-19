@@ -44,6 +44,10 @@ const THE_SCRIPTS_RESULT = "through the adapter, a job's result is the runner's,
 
 const DIFFER = new Map([
   ["a job not yet taken waits while the gate holds, and is not asked again", THE_SCRIPTS_NOT_YET],
+  [
+    "a PR the sync ejected has its not-yet-taken job dropped, and nothing started",
+    THE_SCRIPTS_NOT_YET,
+  ],
   ["is kept on the heads its result names", THE_SCRIPTS_RESULT],
   ["is kept on the heads its error names", THE_SCRIPTS_RESULT],
   ["aRebaseFailureAfterAPushRecordsTheBranchDespiteALaggingPr", PUSHED_BEFORE_THE_READ],

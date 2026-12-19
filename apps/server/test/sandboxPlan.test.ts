@@ -1,11 +1,13 @@
-// The stack's Sandbox, as Alchemy plans it over providers kept in memory (no network, no Docker):
-// a deploy's Worker with no address of its own, its two bindings and the resources it binds, the
-// slots' cron, and both Containers as declared; a dev stack's, none.
+// The stack (`alchemy.run.ts`'s own body), as Alchemy plans it over providers kept in memory (no
+// network, no Docker): its two Workers, the Sandbox with no address of its own, its two bindings
+// and the resources it binds, the slots' cron, and both Containers as declared; a dev stack's
+// Sandbox, none.
 import * as Cloudflare from "@alchemy.run/cloudflare";
 import { ContainerPlatform } from "@alchemy.run/cloudflare/Containers/ContainerPlatform";
 import { DurableObjectApplication } from "@alchemy.run/cloudflare/Containers/DurableObjectApplication";
 import { describe, expect, it } from "@effect/vitest";
 import * as Alchemy from "alchemy";
+import * as Command from "alchemy/Command";
 import * as Plan from "alchemy/Plan";
 import * as Provider from "alchemy/Provider";
 import { Stack } from "alchemy/Stack";
@@ -15,9 +17,10 @@ import { inMemoryState } from "alchemy/State/InMemoryState";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import { STACK } from "../../../alchemy.run.ts";
 import { DEV_ROUTES } from "../src/DevRoutes.ts";
 import { JOBBOX, PUBLISHER } from "../src/Images.ts";
-import { COMPATIBILITY_DATE, CPU_MS, SLOTS_CRON, sandboxUnlessDev } from "../src/Sandbox.ts";
+import { COMPATIBILITY_DATE, CPU_MS, SLOTS_CRON } from "../src/Sandbox.ts";
 import { SECRET_KEY } from "../src/Secrets.ts";
 
 const KEY = "ZmFrZS10ZXN0LWtleS1mYWtlLXRlc3Qta2V5LWZha2U=";
@@ -45,6 +48,7 @@ const PROVIDERS = Layer.mergeAll(
   stub(Cloudflare.Queues.Queue, { queueId: "q", queueName: "q", accountId: "a" }),
   stub(ContainerPlatform, { applicationName: "c", accountId: "a" }),
   stub(DurableObjectApplication, { applicationName: "o", accountId: "a", className: "JobRunner" }),
+  stub(Command.Build, { outdir: "dist", hash: "h" }),
 );
 
 interface Planned {
@@ -59,8 +63,8 @@ interface Planned {
 }
 
 /**
- * `sandboxUnlessDev` registered in a stack of its own, and that stack planned over `PROVIDERS`.
- * The Cloudflare providers its type asks for are what `PROVIDERS` stands in for.
+ * The stack's body registered, and planned over `PROVIDERS`. The Cloudflare providers its type
+ * asks for are what `PROVIDERS` stands in for.
  */
 const planned = (dev: boolean) =>
   Effect.gen(function* () {
@@ -71,12 +75,16 @@ const planned = (dev: boolean) =>
         Effect.provideService(Alchemy.AlchemyContext, { dev, dotAlchemy: "/nonexistent" } as never),
         Effect.provide(
           ConfigProvider.layer(
-            ConfigProvider.fromUnknown({ ALCHEMY_PHASE: "plan", [SECRET_KEY]: KEY }),
+            ConfigProvider.fromUnknown({
+              ALCHEMY_PHASE: "plan",
+              [SECRET_KEY]: KEY,
+              MERGELOOP_PUBLIC_URL: "https://mergeloop.example.com",
+            }),
           ),
         ),
         Effect.scoped,
       );
-    yield* within(sandboxUnlessDev.pipe(Effect.provideService(StackContext, stack as never)));
+    yield* within(STACK.pipe(Effect.provideService(StackContext, stack as never)));
     const plan = (yield* within(
       Plan.make(stack as never).pipe(
         Effect.provideService(Stack, { name: "MergeLoop", stage: "prod" } as never),
@@ -92,6 +100,8 @@ describe("the stack's Sandbox, planned", () => {
     Effect.gen(function* () {
       const { plan } = yield* planned(false);
       expect(Object.keys(plan.resources).sort()).toEqual([
+        "Api",
+        "Dashboard",
         "Database",
         "JobBox",
         "JobResults",
@@ -162,11 +172,29 @@ describe("the stack's Sandbox, planned", () => {
     }),
   );
 
+  it.effect("is one of the stack's two Workers, and the Api alone has an address", () =>
+    Effect.gen(function* () {
+      const { registered, plan } = yield* planned(false);
+      const workers = Object.entries(registered.resources)
+        .filter(([, r]) => r.Type === "Cloudflare.Worker")
+        .map(([id]) => id);
+      expect(workers.sort()).toEqual(["Api", "Sandbox"]);
+      for (const id of workers) {
+        const props = plan.resources[id]?.props ?? {};
+        for (const address of ["routes", "domain", "domains", "previews"])
+          expect(props, `${id} ${address}`).not.toHaveProperty(address);
+      }
+      // The Api keeps the platform's own address; the Sandbox has none.
+      expect(plan.resources.Api?.props).not.toHaveProperty("workersDev");
+      expect(plan.resources.Sandbox?.props.workersDev).toBe(false);
+    }),
+  );
+
   it.effect("is not in a dev stack", () =>
     Effect.gen(function* () {
       const { registered, plan } = yield* planned(true);
-      expect(registered.resources).toEqual({});
-      expect(plan.resources).toEqual({});
+      expect(Object.keys(registered.resources).sort()).toEqual(["Api", "Database"]);
+      expect(Object.keys(plan.resources).sort()).toEqual(["Api", "Database"]);
     }),
   );
 });

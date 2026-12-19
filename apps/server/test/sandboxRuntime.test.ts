@@ -1,0 +1,183 @@
+// The Sandbox Worker's own handlers, as Alchemy builds them for workerd, run here over bindings of
+// the test's own: its cron runs one logged round of the slots object's reconcile, and its fetch
+// serves the model proxy with the credential of the installation the props' runner holds.
+import { CloudflareEnvironment } from "@alchemy.run/cloudflare/CloudflareEnvironmentService";
+import {
+  fromExecutionContext,
+  WorkerExecutionContext,
+} from "@alchemy.run/cloudflare/Workers/WorkerRuntime";
+import { describe, expect, it } from "@effect/vitest";
+import { RuntimeContext } from "alchemy/RuntimeContext";
+import { getWorkerExport } from "alchemy/Workers/Worker";
+import { workerdBuildOptions } from "alchemy/Workers/Workerd/WorkerBridge";
+import type * as Context from "effect/Context";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import SandboxLive from "../src/Sandbox.ts";
+import { SECRET_KEY } from "../src/Secrets.ts";
+
+const KEY = "ZmFrZS10ZXN0LWtleS1mYWtlLXRlc3Qta2V5LWZha2U=";
+const TOKEN = "job_fake-token-fake-token-fake-token-fake-token";
+const RUNNER = "fake-runner-key";
+
+/** An object namespace: each call recorded, each answered as `answers` says. */
+const namespace = (label: string, asked: Array<string>, answers: Record<string, unknown>) => {
+  const stub = (name: string) =>
+    new Proxy(
+      {},
+      {
+        get: (_t, method) => async () => {
+          asked.push(`${label} ${name} ${String(method)}`);
+          return answers[String(method)];
+        },
+      },
+    );
+  return { getByName: stub, idFromName: (name: string) => name, get: stub };
+};
+
+/** What the bindings were asked, since the last test cleared it. */
+const asked: Array<string> = [];
+
+/**
+ * The Worker's default export, built over bindings of the test's own. Alchemy keeps one build of an
+ * entrypoint for the process, so every test shares it and clears `asked` first.
+ */
+const built = () =>
+  Effect.gen(function* () {
+    asked.length = 0;
+    const env = {
+      ALCHEMY_PHASE: "runtime",
+      ALCHEMY_STACK_NAME: "MergeLoop",
+      ALCHEMY_STAGE: "prod",
+      ALCHEMY_CLOUDFLARE_ACCOUNT_ID: "0",
+      MERGELOOP_DEV_ROUTES: "false",
+      [SECRET_KEY]: KEY,
+      JobSlots: namespace("slots", asked, {
+        reconcile: { released: [], kept: [], abandoned: [] },
+      }),
+      JobRunner: namespace("runner", asked, {
+        grant: { _tag: "Pass" },
+        proxyAccess: {
+          token: TOKEN,
+          running: true,
+          deadline: Date.now() + 3_600_000,
+          provider: "anthropic",
+          model: "claude-opus-5-5",
+        },
+        installation: 12,
+      }),
+      // The vault reads no rows: the workspace keeps no credential.
+      Database: {
+        prepare: () => ({
+          bind: () => ({ all: async () => ({ results: [] }), raw: async () => [] }),
+          all: async () => ({ results: [] }),
+          raw: async () => [],
+        }),
+      },
+      JobResults: { send: async () => undefined },
+    };
+    const exported = getWorkerExport(
+      {
+        entrypoint: SandboxLive as never,
+        stack: { name: "MergeLoop", stage: "prod" },
+        exportName: "default",
+      },
+      {
+        platform: workerdBuildOptions.platform,
+        env: Effect.succeed(env),
+        extra: (e: Record<string, unknown>) =>
+          Layer.succeed(CloudflareEnvironment, {
+            account: e.ALCHEMY_CLOUDFLARE_ACCOUNT_ID,
+          } as never),
+      } as never,
+    );
+    const worker = (yield* Effect.promise(() => exported.build(() => {}))) as {
+      export: Record<
+        string,
+        (
+          input: unknown,
+          env: unknown,
+          ctx: unknown,
+        ) => [Effect.Effect<unknown>, Context.Context<never>]
+      >;
+      runtimeContext: unknown;
+    };
+    /** One handler's invocation, as workerd's bridge runs it. */
+    const invoke = (handler: string, input: unknown, ctx: object) => {
+      const [effect, services] = worker.export[handler]?.(input, env, ctx) ?? [Effect.void, null];
+      return Effect.provideContext(effect, services as Context.Context<never>).pipe(
+        Effect.provideService(WorkerExecutionContext, fromExecutionContext(ctx as never, env)),
+        Effect.provideService(RuntimeContext, worker.runtimeContext as never),
+      );
+    };
+    return { asked, invoke };
+  });
+
+describe("the Sandbox Worker's handlers", () => {
+  it.live("its cron runs one round of the slots object's reconcile, logged", () =>
+    Effect.gen(function* () {
+      const w = yield* built();
+      const logs: Array<string> = [];
+      const was = console.log;
+      console.log = (...a: Array<unknown>) => void logs.push(a.map(String).join(" "));
+      try {
+        yield* w.invoke(
+          "scheduled",
+          { cron: "*/10 * * * *", scheduledTime: 0, noRetry() {} },
+          { waitUntil() {}, passThroughOnException() {} },
+        );
+      } finally {
+        console.log = was;
+      }
+      expect(w.asked).toEqual(["slots global reconcile"]);
+      expect(logs.some((l) => l.includes("slots-reconcile: done"))).toBe(true);
+    }),
+  );
+
+  it.live("its fetch asks the props' runner whose installation the credential is for", () =>
+    Effect.gen(function* () {
+      const w = yield* built();
+      // A call as Claude Code makes it (`packages/sandbox/test/models-gate.test.ts`).
+      const body = JSON.stringify({
+        model: "claude-opus-5-5",
+        max_tokens: 1024,
+        stream: true,
+        messages: [{ role: "user", content: "hi" }],
+        thinking: { type: "adaptive" },
+        output_config: { effort: "high" },
+      });
+      const request = new Request(
+        "http://models.mergeloop.internal/anthropic/v1/messages?beta=true",
+        {
+          method: "POST",
+          body,
+          headers: {
+            "content-type": "application/json",
+            "content-length": String(new TextEncoder().encode(body).length),
+            "x-api-key": TOKEN,
+            "anthropic-version": "2023-06-01",
+            "anthropic-beta": "claude-code-20250219",
+            accept: "application/json",
+            "x-app": "cli",
+          },
+        },
+      );
+      const props = {
+        role: "job",
+        key: RUNNER,
+        nonce: "1/1",
+        host: "models.mergeloop.internal",
+        repo: "o/r",
+        agent: true,
+      };
+      const response = (yield* w.invoke("fetch", request, {
+        props,
+        waitUntil() {},
+        passThroughOnException() {},
+      })) as Response;
+      expect(w.asked).toContain(`runner ${RUNNER} installation`);
+      // The workspace keeps none: the proxy refuses the call, sending nothing.
+      expect(response.status).toBeGreaterThanOrEqual(400);
+    }),
+  );
+});

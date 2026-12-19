@@ -116,7 +116,7 @@ describe("the App's mint, as the vault keeps the App", () => {
         const app = yield* t.mint;
         yield* app.mint(7);
         const scope = { repository_ids: [9], permissions: { contents: "read" } } as const;
-        yield* app.mint(7, scope as never);
+        yield* app.mint(7, scope);
         expect(t.mints).toEqual(["41 7", `41 7 ${JSON.stringify(scope)}`]);
       }),
   );

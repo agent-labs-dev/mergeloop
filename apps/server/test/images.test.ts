@@ -37,6 +37,15 @@ describe("a Container's declaration, at plan", () => {
     dockerfile: "jobbox/Dockerfile",
   });
 
+  it("names one of the sandbox's two images", () => {
+    expect(refusal(base(), "jobbox")).toBeUndefined();
+    expect(refusal({ ...base(), dockerfile: "publisher/Dockerfile" }, "publisher")).toBeUndefined();
+    for (const dir of ["", ".", "..", "jobbox/..", "stub"])
+      expect(refusal({ ...base(), dockerfile: `${dir}/Dockerfile` }, dir as never), dir).toBe(
+        "names no image of the sandbox's",
+      );
+  });
+
   it("hands on a new object of its three values alone", () => {
     const props = base();
     const out = declared("JobBox", "jobbox", props);
@@ -94,6 +103,8 @@ describe("a Container's declaration, at plan", () => {
     expect(refusal(unlisted, "jobbox")).toBe("does not declare dockerfile");
     for (const not of [null, "props", [], new Map()])
       expect(refusal(not, "jobbox")).toBe("is not a plain object");
+    // A Proxy answers each read as it likes: never taken for the object it shows.
+    expect(refusal(new Proxy(base(), {}), "jobbox")).toBe("is not a plain object");
   });
 
   it("is refused for another scheduling, another context, or another Dockerfile", () => {

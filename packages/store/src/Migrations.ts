@@ -407,10 +407,13 @@ const ATTEMPT_DELIVERY_DDL = [
 
 /**
  * Whether a concluded review's post to GitHub is still owed (`post_due`): set in the transaction
- * that concludes it, cleared once the post is made.
+ * that concludes it, cleared once the post is made. A post owed is of one end: a review that is
+ * not ended owes none, which SQLite keeps.
  */
 const REVIEW_POST_DDL = [
-  "ALTER TABLE reviews ADD COLUMN post_due INTEGER NOT NULL DEFAULT 0 CHECK (post_due IN (0, 1))",
+  `ALTER TABLE reviews ADD COLUMN post_due INTEGER NOT NULL DEFAULT 0
+    CHECK (post_due IN (0, 1)
+      AND (post_due = 0 OR status IN ('approved', 'changes', 'asks', 'failed')))`,
   "CREATE INDEX reviews_post_due ON reviews (id) WHERE post_due = 1",
 ];
 

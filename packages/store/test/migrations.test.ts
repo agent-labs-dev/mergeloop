@@ -315,6 +315,19 @@ describe("Migrations", () => {
       expect(Exit.isFailure(yield* Effect.exit(exec("UPDATE reviews SET post_due = 2")))).toBe(
         true,
       );
+      // Owed only by a review that ended: on an ended one taken, on an open one refused.
+      expect(Exit.isSuccess(yield* Effect.exit(exec("UPDATE reviews SET post_due = 1")))).toBe(
+        true,
+      );
+      expect(
+        Exit.isFailure(yield* Effect.exit(exec("UPDATE reviews SET status = 'pending'"))),
+      ).toBe(true);
+      // The posts owed are found by their own index.
+      expect(
+        yield* exec(
+          "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'reviews_post_due'",
+        ),
+      ).toEqual([{ name: "reviews_post_due" }]);
     }).pipe(Effect.provide(Sqlite)),
   );
 

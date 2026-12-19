@@ -662,14 +662,13 @@ const rerunStep = (
         if (answer.jobs.length > 0) yield* Flakes.ranAgain(one, prs, r.head, answer.jobs);
         if (answer.kind === "refused") refuse(answer.reason);
         else if (answer.kind === "started") {
-          one.dropJob(row.id);
-          one.addJob({
+          // Its deadline as committed, as any row that gives way to another (`replaceJob`).
+          one.replaceJob(row.id, {
             id: `${row.id}/answered`,
             trunk: PREP_KEY,
             pr: row.pr,
             spec: { ...row.spec, rerun: { ...r, answered: true } } satisfies Rerun,
             startedAt: row.startedAt,
-            deadline: row.deadline,
           });
         } else if (b.now >= row.deadline) refuse(neverStarted());
         else

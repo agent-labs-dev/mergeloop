@@ -11,7 +11,6 @@ import {
 } from "@mergeloop/handlers";
 import type { Credential, Provider } from "@mergeloop/proxy";
 import {
-  CHATGPT_LOGIN,
   GITHUB_APP,
   Scope,
   Vault,
@@ -113,50 +112,23 @@ export const writerCredentials: Layer.Layer<
   Layer.provide(Layer.mergeAll(ModelProviders.layer, Renewals.memory)),
 );
 
-/** A digest of the stored login's refresh token, as the vault holds it now: none, or unreadable. */
-const refreshDigestOf = (vault: Vault["Service"], scope: VaultScope) =>
-  Effect.flatMap(Effect.option(vault.get(scope, CHATGPT_LOGIN)), (row) => {
-    if (Option.isNone(row) || Option.isNone(row.value)) return Effect.succeed(undefined);
-    let refresh: unknown;
-    try {
-      refresh = (JSON.parse(Redacted.value(row.value.value.value)) as { refresh_token?: unknown })
-        .refresh_token;
-    } catch {
-      return Effect.succeed(undefined);
-    }
-    return typeof refresh === "string" ? digestOf(refresh) : Effect.succeed(undefined);
-  });
-
-/** SHA-256 of `text`, in hex: what the writer keeps of a refused token, never the token. */
-const digestOf = (text: string) =>
-  Effect.promise(async () => {
-    const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
-    return Array.from(new Uint8Array(bytes), (b) => b.toString(16).padStart(2, "0")).join("");
-  });
+/** What the writer answers when its renewal could not be launched or did not end. */
+const notRenewed: RenewalAnswer = {
+  _tag: "Failed",
+  kind: "credentials",
+  message: "OpenAI's sign-in could not be reached to renew the workspace's ChatGPT login",
+};
 
 /**
- * Whether the writer's answer is the provider's refusal of the login's refresh token: the one
- * answer no later call can change (`RefreshRefused`, by `REFRESH_REFUSALS`). Every other failure,
- * the cooldown's "not yet" included, is this call's alone.
- */
-const refusal = (a: RenewalAnswer): a is Extract<RenewalAnswer, { _tag: "Refused" }> =>
-  a._tag === "Refused";
-
-/**
- * The one writer of installation `installationId`'s login, over its own credentials and the vault:
- * its login read again, and renewed if still due.
+ * The one writer of installation `installationId`'s login, over its own credentials: its login read
+ * again under the writer's lock, and renewed if still due (`ModelCredentials.renewedLogin`, which
+ * also keeps a refused refresh token, by its digest, and the back-off after a failure).
  *
- * - One piece of work at a time, which every caller awaits: the first call starts it as the
- *   object's own (`hold`: the object's `waitUntil`), so it runs to its end, the vault's write
- *   included, whatever becomes of its callers; a call while it runs awaits the same work, and the
- *   provider is asked once for all of them.
- * - A login whose refresh token the provider refused (`RefreshRefused`) is answered that refusal
- *   again, the provider not asked, while the stored login holds that same token, known by its
- *   digest; signed in again, the new login is renewed. Nothing else is kept.
- *
- * The refusal is kept in memory: an object evicted forgets it, and asks the provider once more
- * with a refresh token it already refused, which refuses it again. Kept in storage, it would add a
- * write that can fail to the path that answers every waiting caller.
+ * One piece of work at a time, which every caller awaits: the first call starts it as the object's
+ * own (`hold`: the object's `waitUntil`), so it runs to its end, the vault's write included,
+ * whatever becomes of its callers; a call while it runs awaits the same work, and the provider is
+ * asked once for all of them. Marking the work as running and handing it over are one step no
+ * caller can cut: a hand-over that fails clears the mark and answers every waiter.
  */
 export const writerOver = <R>(
   installationId: number,
@@ -164,24 +136,24 @@ export const writerOver = <R>(
   hold: (work: Effect.Effect<void>) => Effect.Effect<void, never, R>,
 ) => {
   const scope = Scope.installation(installationId);
-  const vault = Context.get(credentials, Vault);
-  let refused:
-    | {
-        readonly digest: string;
-        readonly answer: Extract<RenewalAnswer, { _tag: "Refused" }>;
-      }
-    | undefined;
   let running: Deferred.Deferred<RenewalAnswer> | undefined;
-  const work = Effect.gen(function* () {
-    const digest = yield* refreshDigestOf(vault, scope);
-    if (refused !== undefined && digest === refused.digest) return refused.answer;
-    const login = Effect.gen(function* () {
-      return yield* (yield* ModelCredentials).renewedLogin(scope);
+  const work = Effect.map(
+    Effect.exit(
+      Effect.provide(
+        Effect.gen(function* () {
+          return yield* (yield* ModelCredentials).renewedLogin(scope);
+        }),
+        credentials,
+      ),
+    ),
+    answerOf,
+  );
+  /** `done` answered `answer`, and the next call free to start its own. */
+  const settle = (done: Deferred.Deferred<RenewalAnswer>, answer: RenewalAnswer) =>
+    Effect.sync(() => {
+      if (running === done) running = undefined;
+      Deferred.doneUnsafe(done, Exit.succeed(answer));
     });
-    const answer = answerOf(yield* Effect.exit(Effect.provide(login, credentials)));
-    if (refusal(answer) && digest !== undefined) refused = { digest, answer };
-    return answer;
-  });
   return (asked: number): Effect.Effect<RenewalAnswer, never, R> =>
     Effect.suspend(() => {
       if (asked !== installationId)
@@ -193,27 +165,17 @@ export const writerOver = <R>(
       const had = running;
       if (had !== undefined) return Deferred.await(had);
       const done = Deferred.makeUnsafe<RenewalAnswer>();
-      running = done;
-      return Effect.andThen(
-        hold(
-          Effect.flatMap(Effect.exit(work), (exit) =>
-            Effect.sync(() => {
-              running = undefined;
-              Deferred.doneUnsafe(
-                done,
-                Exit.isSuccess(exit)
-                  ? exit
-                  : Exit.succeed<RenewalAnswer>({
-                      _tag: "Failed",
-                      kind: "read",
-                      message: "the workspace's ChatGPT login could not be renewed",
-                    }),
-              );
-            }),
-          ),
-        ),
-        Deferred.await(done),
+      const launch = Effect.uninterruptible(
+        Effect.suspend(() => {
+          running = done;
+          return hold(
+            Effect.flatMap(Effect.exit(work), (exit) =>
+              settle(done, Exit.isSuccess(exit) ? exit.value : notRenewed),
+            ),
+          );
+        }).pipe(Effect.catchCause(() => settle(done, notRenewed))),
       );
+      return Effect.andThen(launch, Deferred.await(done));
     });
 };
 

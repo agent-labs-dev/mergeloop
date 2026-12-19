@@ -77,7 +77,7 @@ describe("a writer's answer, as an isolate reads it", () => {
     }),
   );
 
-  it.effect("tells a job the provider could not be reached only for a failure for now", () =>
+  it.effect("tells a job to sign in again only for a refusal; any other failure, not reached", () =>
     Effect.gen(function* () {
       const failed = (transient: boolean): RenewalAnswer => ({
         _tag: "Failed",
@@ -87,8 +87,10 @@ describe("a writer's answer, as an isolate reads it", () => {
       });
       const now = yield* isolate(() => Effect.succeed(failed(true)));
       expect(said(yield* now)).toContain("could not be reached");
+      // Not transient, and not on the refusal list: still the provider not reached.
       const lasting = yield* isolate(() => Effect.succeed(failed(false)));
-      expect(said(yield* lasting)).toContain("sign in again");
+      expect(said(yield* lasting)).toContain("could not be reached");
+      expect(said(yield* lasting)).not.toContain("sign in again");
       const refused = yield* isolate(() => Effect.succeed({ _tag: "Refused", message: "x" }));
       expect(said(yield* refused)).toContain("sign in again");
     }),

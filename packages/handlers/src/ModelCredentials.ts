@@ -55,6 +55,16 @@ export const RESEALS = 4;
  */
 export const RENEWAL_BACKOFF_SECS = 30;
 
+/** How long a login must still be valid to be handed out as it is when its renewal failed. */
+export const FALLBACK_MIN_SECS = 60;
+
+/** SHA-256 of `text`, in hex: what is kept of a refused refresh token, never the token. */
+export const digestOf = (text: string) =>
+  Effect.promise(async () => {
+    const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+    return Array.from(new Uint8Array(bytes), (b) => b.toString(16).padStart(2, "0")).join("");
+  });
+
 /** How often, and how far apart, a renewed login's write is tried again when the vault fails it. */
 export const WRITE_RETRIES = 3;
 export const WRITE_RETRY_BASE = Duration.millis(200);
@@ -284,6 +294,14 @@ export class ModelCredentials extends Context.Service<
         const renewals = yield* Renewals;
         /** Each scope's time before which its writer asks the provider nothing, after a failure. */
         const backoff = new Map<string, number>();
+        /**
+         * Each scope's refresh token the provider refused, by its digest, never the token, and
+         * what the provider said: kept in memory, by the one writer.
+         */
+        const refused = new Map<string, { readonly digest: string; readonly message: string }>();
+        /** Whether `login`, at `at`, may still be handed out on a renewal that failed. */
+        const stillGood = (login: StoredLogin, at: number) =>
+          at + FALLBACK_MIN_SECS <= login.expires_at;
 
         const nowSecs = Effect.map(Clock.currentTimeMillis, (ms) => Math.floor(ms / 1000));
         /** Whether a job can be given `login` as it is: what the rule says above. */
@@ -331,10 +349,16 @@ export class ModelCredentials extends Context.Service<
                   if (usable(now.value.login, at)) return Option.some(now.value.login);
                   // Expired, and renewed too recently to be renewed again.
                   if (cooling(now.value.login, at)) return yield* unusable();
-                  // Backing off after a failure: a login still valid is used as it is.
                   const k = Scope.key(scope);
+                  // The login the provider would be sent, by its refresh token's digest: one it
+                  // refused is refused again, the provider not asked, until another is signed in.
+                  const digest = yield* digestOf(now.value.login.refresh_token);
+                  const was = refused.get(k);
+                  if (was !== undefined && was.digest === digest)
+                    return yield* new RefreshRefused({ message: was.message });
+                  // Backing off after a failure: a login still valid long enough is used as it is.
                   if (at < (backoff.get(k) ?? 0)) {
-                    if (at < now.value.login.expires_at) return Option.some(now.value.login);
+                    if (stillGood(now.value.login, at)) return Option.some(now.value.login);
                     return yield* unreachable();
                   }
                   // Once the provider is asked, the refresh token is spent: its answer is written
@@ -343,9 +367,10 @@ export class ModelCredentials extends Context.Service<
                     Effect.uninterruptible(
                       Effect.gen(function* () {
                         const renewed = yield* providers.refreshChatGpt(now.value.login);
+                        // Renewed when the provider answered, which may be long after `at`.
                         const login = {
                           ...(yield* decodeLogin(Redacted.value(renewed.json))),
-                          renewed_at: at,
+                          renewed_at: yield* nowSecs,
                         };
                         // A write that finds another row is not yet the user's doing: the vault
                         // seals a row again when its keys rotate, which changes the row and not
@@ -380,20 +405,27 @@ export class ModelCredentials extends Context.Service<
                       }),
                     ),
                   );
-                  // Failed for now: backed off, and a login still valid handed out as it is. The
-                  // provider's refusal is no such failure: the refresh token is spent for good.
-                  if (tried._tag === "Failure") {
-                    if (tried.failure._tag !== "RefreshRefused") {
-                      backoff.set(k, at + RENEWAL_BACKOFF_SECS);
-                      if (at < now.value.login.expires_at) return Option.some(now.value.login);
-                    }
+                  // Read again as the attempt settled: the refresh and its write may have taken long.
+                  const settled = yield* nowSecs;
+                  // The provider's refusal of this refresh token: remembered by its digest, and
+                  // the workspace told to sign in again.
+                  if (tried._tag === "Failure" && tried.failure._tag === "RefreshRefused") {
+                    refused.set(k, { digest, message: tried.failure.message });
                     return yield* Effect.fail(tried.failure);
                   }
+                  // Failed for now: backed off, and a login still valid long enough handed out as
+                  // it is; else the provider could not be reached, whatever it answered.
+                  if (tried._tag === "Failure") {
+                    backoff.set(k, settled + RENEWAL_BACKOFF_SECS);
+                    if (stillGood(now.value.login, settled)) return Option.some(now.value.login);
+                    return yield* unreachable();
+                  }
                   backoff.delete(k);
+                  refused.delete(k);
                   const result = tried.success;
                   if (result.wrote) {
                     yield* Effect.logInfo("a ChatGPT login was renewed");
-                    return at < result.login.expires_at
+                    return settled < result.login.expires_at
                       ? Option.some(result.login)
                       : yield* unusable();
                   }
@@ -425,15 +457,16 @@ export class ModelCredentials extends Context.Service<
                   // A login that cannot be used is an error, never the key in its place. Only a
                   // provider's own refusal is said, and nothing of a login that does not read.
                   Effect.mapError((e) => (e._tag === "RenewalFailed" ? fromRenewal(e) : e)),
+                  // "Sign in again" only for the provider's refusal of the refresh token, and for
+                  // a login expired with nothing to try; anything else that failed while it was
+                  // renewed is the provider not reached.
                   Effect.mapError((e) =>
                     e._tag === "CredentialsFailed"
                       ? e
                       : e._tag === "RefreshRefused"
                         ? unusable()
-                        : e._tag === "ProviderFailed"
-                          ? e.transient === true
-                            ? unreachable()
-                            : unusable()
+                        : e._tag === "ProviderFailed" || e._tag === "RenewalFailed"
+                          ? unreachable()
                           : new CredentialsFailed({
                               message: "the workspace's ChatGPT login could not be read",
                             }),

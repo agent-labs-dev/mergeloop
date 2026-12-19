@@ -651,8 +651,9 @@ const unitsInto = (read: RepoRead, trunk: string): Array<Unit> => {
 };
 
 /**
- * The units of `trunk`'s lane another lane holds a PR of, each with that PR and its lane's trunk.
- * One this lane has an entry of keeps it, held, until that lane lets the PR go: it keeps its place,
+ * The stacks of `trunk`'s lane another lane holds a PR of, each with that PR and its lane's trunk;
+ * a lone PR another lane holds is that lane's. One this lane has an entry of keeps it, held, until
+ * that lane lets the PR go: it keeps its place,
  * and is not queued again. It holds only the layers no other lane holds, so a PR is in one lane's
  * entries at a time, and the lanes sync one after another, each reading the lanes as the one before
  * committed them: of two waiting stacks that want each other's PR, the earlier lane's is held, and
@@ -661,7 +662,7 @@ const unitsInto = (read: RepoRead, trunk: string): Array<Unit> => {
 const contestedInto = (read: RepoRead, trunk: string): Array<readonly [Unit, PrNumber, string]> => {
   const elsewhere = elsewhereOf(read, trunk);
   return read.units.flatMap((u) => {
-    if (laneOf(read, u.base) !== trunk) return [];
+    if (!u.stacked || laneOf(read, u.base) !== trunk) return [];
     const n = unitPrs(u).find((n) => elsewhere.has(n));
     const there = n === undefined ? undefined : elsewhere.get(n);
     return n === undefined || there === undefined ? [] : [[u, n, there] as const];
@@ -2511,29 +2512,28 @@ const syncLane = (
     const held: Array<readonly [PrNumber, Array<PrNumber>]> = [];
     const elsewhere = elsewhereOf(read, trunk);
     for (const [unit, n, there] of contestedInto(read, trunk)) {
-      const e = lane0.entries.find((e) => e.number === unit.number);
+      // The stack's own entry: one of no layers is a lone PR's.
+      const e = lane0.entries.find((e) => e.number === unit.number && e.layers.length > 0);
       if (e === undefined || candidates.some((c) => c.number === e.number)) continue;
-      // Held as the read shows the unit, less a layer another lane holds. An entry left with none
-      // of its layers is the unit no more, and leaves.
+      // Held as the read shows the stack, less a layer another lane holds. An entry left with none
+      // of its layers is the stack no more, and leaves.
       const layers = unit.layers.filter((l) => !elsewhere.has(l.number));
-      if (unit.stacked && layers.length === 0) continue;
+      if (layers.length === 0) continue;
       const stack: Array<Lane.LayerSummary> = [];
-      if (unit.stacked) {
-        for (const pr of layers) {
-          const layer = yield* builders.summary(pr.number, PullRequest.summary(pr));
-          stack.push(Lane.layerSummary(pr.number, layer));
-        }
+      for (const pr of layers) {
+        const layer = yield* builders.summary(pr.number, PullRequest.summary(pr));
+        stack.push(Lane.layerSummary(pr.number, layer));
       }
       candidates.push({
         ...stay(e),
         hold: Option.some({ kind: "other_queue", trunk: there, number: n }),
         summary: { ...e.summary, stack },
-        layers: unit.stacked ? layers.map((l) => l.number) : [],
-        labeled: unit.stacked
-          ? layers.filter((pr) => PullRequest.hasLabel(pr, labels.trigger)).map((pr) => pr.number)
-          : [],
+        layers: layers.map((l) => l.number),
+        labeled: layers
+          .filter((pr) => PullRequest.hasLabel(pr, labels.trigger))
+          .map((pr) => pr.number),
       });
-      held.push([unit.number, unit.stacked ? layers.map((l) => l.number) : [unit.number]]);
+      held.push([unit.number, layers.map((l) => l.number)]);
     }
     const leaving = lane0.entries.filter(
       (e) => !running.includes(e.number) && !candidates.some((c) => c.number === e.number),

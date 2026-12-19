@@ -175,12 +175,12 @@ describe("the step after every pass, meeting GitHub's limit itself", () => {
         s.stacks.set(pr(20), []);
         yield* TestClock.adjust("10 seconds");
         const at = yield* Effect.clockWith((c) => c.currentTimeMillis);
-        s.rateLimitNext = Option.some(["branchSha", at + 60_000]);
+        s.rateLimitNext = Option.some(["branchSha", at + 120_000]);
         yield* run.tryTick();
         expect(s.rateLimitNext).toEqual(Option.none());
         expect(yield* rerunRows).toEqual(["/answered"]);
         expect(Option.getOrThrow(yield* (yield* QueueStore).nextWakeup)).toBeGreaterThanOrEqual(
-          at + 60_000,
+          at + 120_000,
         );
       }),
       run.layer,

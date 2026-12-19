@@ -30,6 +30,7 @@ import {
   RETRY_AFTER_MS,
   retries,
   SAID_MAX,
+  SAID_NOTHING,
   said,
   sentBackOf,
   type ThreadRead,
@@ -55,6 +56,7 @@ const world = (
     recordFails?: boolean;
     credential?: Option.Option<{ onPlan: boolean }>;
     threads?: ReadonlyArray<ThreadRead>;
+    bars?: ReviewSettings.ReviewSettings;
   } = {},
 ) => {
   const fails = new Set<string>();
@@ -100,7 +102,7 @@ const world = (
         told: () =>
           o.requested === false
             ? read("told", { requested: false } as const)
-            : read("told", { requested: true, settings: SETTINGS, bars: BARS } as const),
+            : read("told", { requested: true, settings: SETTINGS, bars: o.bars ?? BARS } as const),
         threads: () => read("threads", o.threads ?? []),
         headOf: (branch) => read(`head of ${branch}`, ONTO),
         credential: () => read("credential", o.credential ?? Option.some({ onPlan: false })),
@@ -323,6 +325,27 @@ describe("how a review keeps a failure", () => {
     expect(long).toBe(`${"x".repeat(SAID_MAX)}…`);
   });
 
+  it("keeps a failure of exactly its bound whole, and cuts one past it", () => {
+    expect(said(new Error("x".repeat(SAID_MAX)))).toBe("x".repeat(SAID_MAX));
+    expect(said(new Error("x".repeat(SAID_MAX + 1)))).toBe(`${"x".repeat(SAID_MAX)}…`);
+  });
+
+  it("cuts on a whole code point, never half of a pair", () => {
+    // The emoji's pair straddles the bound: the cut steps back before it.
+    const cut = said(new Error(`${"a".repeat(SAID_MAX - 1)}😀tail`));
+    expect(cut).toBe(`${"a".repeat(SAID_MAX - 1)}…`);
+    expect(cut.isWellFormed()).toBe(true);
+    // A pair that ends at the bound is kept whole.
+    expect(said(new Error(`${"a".repeat(SAID_MAX - 2)}😀tail`))).toBe(
+      `${"a".repeat(SAID_MAX - 2)}😀…`,
+    );
+  });
+
+  it("still says something of a failure that says nothing of itself", () => {
+    expect(said(new GitHubFailed({ reason: "" }))).toBe(SAID_NOTHING);
+    expect(said("")).toBe(SAID_NOTHING);
+  });
+
   it.effect("ends a review whose reads of GitHub kept failing with GitHub's own reason", () =>
     Effect.gen(function* () {
       for (const [pr, e, why] of [
@@ -391,10 +414,15 @@ const budget = (files: number) => {
 };
 
 /** A finished review of an earlier head, as it ended. */
-const finished = (head: string, done: Partial<Store.ReviewDone>, answers?: Store.ReviewAnswers) =>
+const finished = (
+  head: string,
+  done: Partial<Store.ReviewDone>,
+  answers?: Store.ReviewAnswers,
+  pr: PrNumber = PR,
+) =>
   Effect.gen(function* () {
     const store = yield* Store.ReviewStore;
-    yield* store.startReview(PR, head, Option.none(), Option.none(), T0 - 10);
+    yield* store.startReview(pr, head, Option.none(), Option.none(), T0 - 10);
     const r = Option.getOrThrow(yield* store.claimReview(LEASE_MS, T0 - 10));
     yield* store.finishReview(
       r.id,
@@ -462,6 +490,20 @@ describe("what a ready review's run is asked from", () => {
     }).pipe(Effect.provide(stores)),
   );
 
+  it.effect("is asked at the repo's depth, off a plan, under the claim it was taken again on", () =>
+    Effect.gen(function* () {
+      const w = world({ bars: { ...BARS, depth: "deep" } });
+      const { store, r } = yield* started();
+      expect(yield* prepared(w, store)).toMatchObject({ ask: { attempt: 1 } });
+      // Its lease out with no run begun: taken again, its second claim its attempt.
+      const again = yield* prepared(w, store, T0 + LEASE_MS + 1);
+      expect(again).toMatchObject({
+        kind: "asking",
+        ask: { review: r.id, attempt: 2, onPlan: false, depth: "deep" },
+      });
+    }).pipe(Effect.provide(stores)),
+  );
+
   it.effect("of a stack's layer, reads the branch below it as its base", () =>
     Effect.gen(function* () {
       const w = world({ pull: { base: "below" } });
@@ -520,6 +562,27 @@ describe("what a ready review's run is asked from", () => {
       }).pipe(Effect.provide(stores)),
   );
 
+  it.effect("carries a limit reached only within its own PR, whichever PR that is", () =>
+    Effect.gen(function* () {
+      const ranOut: Review.RanOut = { limit: "turns", budget: budget(12) };
+      const other = 8 as PrNumber;
+      // PR 7's earlier head ran out on this budget: PR 8, of the same size, still runs.
+      yield* finished("e".repeat(40), { ranOut: Option.some(ranOut) });
+      const store = yield* Store.ReviewStore;
+      yield* store.startReview(other, HEAD, Option.none(), Option.none(), T0);
+      expect((yield* prepared(world(), store)).kind).toBe("asking");
+      // PR 8's own earlier head ran out on it: its next head fails without running.
+      yield* finished("f".repeat(40), { ranOut: Option.some(ranOut) }, undefined, other);
+      const later = "b".repeat(40);
+      yield* store.startReview(other, later, Option.none(), Option.none(), T0 + 1);
+      expect(yield* prepared(world({ pull: { head: later } }), store, T0 + 1)).toMatchObject({
+        kind: "unreviewed",
+        review: { number: other },
+        unreviewed: { ranOut },
+      });
+    }).pipe(Effect.provide(stores)),
+  );
+
   it.effect("tries its reads again as the take's, and hands one that keeps failing on", () =>
     Effect.gen(function* () {
       for (const failing of ["head of main", "credential"]) {
@@ -550,9 +613,10 @@ describe("what a ready review's run is asked from", () => {
   it.effect("goes on without the threads where GitHub cannot read them, and says so once", () =>
     Effect.gen(function* () {
       const store = yield* Store.ReviewStore;
-      for (const [pr, e] of [
-        [60, new Error("lost")],
-        [61, new GitHubNotFound({ what: "pull 61" })],
+      for (const [pr, e, why] of [
+        [60, new Error("lost"), "lost"],
+        [61, new GitHubNotFound({ what: "pull 61" }), "not found: pull 61"],
+        [62, new GitHubFailed({ reason: "502 Bad Gateway" }), "502 Bad Gateway"],
       ] as const) {
         const w = world();
         w.fails.add("threads");
@@ -568,6 +632,8 @@ describe("what a ready review's run is asked from", () => {
         const warned = logs.filter((l) => l.includes("level=WARN"));
         expect(warned).toHaveLength(1);
         expect(warned[0]).toContain(`review=${r.id}`);
+        // Quoted where it has a space, as logfmt writes it.
+        expect(warned[0]).toContain(why.includes(" ") ? `why="${why}"` : `why=${why}`);
       }
     }).pipe(Effect.provide(stores)),
   );

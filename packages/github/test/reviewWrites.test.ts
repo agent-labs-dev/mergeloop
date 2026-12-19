@@ -10,6 +10,7 @@ import { TestClock } from "effect/testing";
 import { Tokens } from "../src/auth/Tokens.ts";
 import {
   COMMENT_CHARS,
+  fitBefore,
   fitComment,
   Reviewing,
   type ThreadComment,
@@ -64,6 +65,36 @@ describe("a comment GitHub takes", () => {
     // Counted as Rust's chars: one outside the Basic Multilingual Plane is one.
     expect(fitComment("🦀".repeat(COMMENT_CHARS))).toBe("🦀".repeat(COMMENT_CHARS));
     expect([...fitComment("🦀".repeat(COMMENT_CHARS + 1))].length).toBe(COMMENT_CHARS);
+  });
+
+  it("aTextTooLongBeforeItsTailLosesItsEndAndKeepsTheTailWhole", () => {
+    expect(fitBefore("short", "\n<!-- m -->")).toBe("short\n<!-- m -->");
+    const fit = fitBefore("🦀".repeat(COMMENT_CHARS), "\n<!-- m -->");
+    expect([...fit].length).toBe(COMMENT_CHARS);
+    expect(fit.isWellFormed()).toBe(true);
+    expect(fit.endsWith("too long for GitHub)\n<!-- m -->")).toBe(true);
+    expect(fitBefore("🦀".repeat(COMMENT_CHARS - 11), "\n<!-- m -->")).toBe(
+      `${"🦀".repeat(COMMENT_CHARS - 11)}\n<!-- m -->`,
+    );
+  });
+
+  it("aTailNearTheLimitStaysWholeAndATailOverItIsRefused", () => {
+    const cut = [..."\n\n… (cut: too long for GitHub)"].length;
+    // Room for the cut's note: a text that fits it goes whole, a longer one is only the note.
+    expect(fitBefore("x".repeat(cut), "t".repeat(COMMENT_CHARS - cut))).toBe(
+      `${"x".repeat(cut)}${"t".repeat(COMMENT_CHARS - cut)}`,
+    );
+    const noted = fitBefore("x".repeat(cut + 1), "t".repeat(COMMENT_CHARS - cut));
+    expect(noted).toBe(`\n\n… (cut: too long for GitHub)${"t".repeat(COMMENT_CHARS - cut)}`);
+    // Less room than the note: the text cut to the room, no note.
+    expect(fitBefore("🦀🦀🦀", "t".repeat(COMMENT_CHARS - 2))).toBe(
+      `🦀🦀${"t".repeat(COMMENT_CHARS - 2)}`,
+    );
+    // The tail at the limit: nothing of the text.
+    expect(fitBefore("abc", "t".repeat(COMMENT_CHARS))).toBe("t".repeat(COMMENT_CHARS));
+    expect(fitBefore("", "t".repeat(COMMENT_CHARS))).toBe("t".repeat(COMMENT_CHARS));
+    expect(fitBefore("", "")).toBe("");
+    expect(() => fitBefore("", "t".repeat(COMMENT_CHARS + 1))).toThrow(RangeError);
   });
 
   it("aReviewBodyHoldsWholeCommentsWhileTheyFitAndPointsAtTheRest", () => {

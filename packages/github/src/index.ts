@@ -50,6 +50,7 @@ export { Reads } from "./Reads.ts";
 export {
   CODEOWNERS,
   COMMENT_CHARS,
+  fitBefore,
   fitComment,
   Reviewing,
   type ReviewThread,

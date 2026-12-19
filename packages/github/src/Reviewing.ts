@@ -187,12 +187,23 @@ export const COMMENT_CHARS = 65_536;
 
 const CUT = "\n\n… (cut: too long for GitHub)";
 
-/** A comment GitHub takes: one too long loses its end, which says so. Counted as Rust's `char`s. */
-export const fitComment = (text: string): string => {
+/**
+ * `text` then `tail`, as a comment GitHub takes: when too long, `text` loses its end, which says
+ * so where there is room to, and `tail` stays whole. Counted as Rust's `char`s, so cut on a whole
+ * code point. A `tail` longer than GitHub takes is refused: no caller has one.
+ */
+export const fitBefore = (text: string, tail: string): string => {
+  const room = COMMENT_CHARS - [...tail].length;
+  if (room < 0) throw new RangeError(`a comment's tail of ${-room} characters over GitHub's limit`);
   const chars = [...text];
-  if (chars.length <= COMMENT_CHARS) return text;
-  return `${chars.slice(0, COMMENT_CHARS - [...CUT].length).join("")}${CUT}`;
+  if (chars.length <= room) return `${text}${tail}`;
+  const cut = [...CUT].length;
+  if (room < cut) return `${chars.slice(0, room).join("")}${tail}`;
+  return `${chars.slice(0, room - cut).join("")}${CUT}${tail}`;
 };
+
+/** A comment GitHub takes: one too long loses its end, which says so. Counted as Rust's `char`s. */
+export const fitComment = (text: string): string => fitBefore(text, "");
 
 /** A comment that starts a review thread: on `line` of `path`, or on the whole file. */
 export interface ThreadComment {

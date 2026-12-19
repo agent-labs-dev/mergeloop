@@ -74,6 +74,7 @@ import {
   TICKS,
   WOKE_AT,
 } from "./QueueStore.ts";
+import { runnersUnlessDev } from "./Runners.ts";
 import { secretKeyAtRuntime } from "./Secrets.ts";
 import { storesOn } from "./Services.ts";
 
@@ -228,6 +229,10 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
     const state = yield* Cloudflare.DurableObjectState;
     const d1 = yield* Cloudflare.D1.QueryDatabase(Database);
     const sql = yield* SQL.D1(d1);
+    // The Sandbox's runners, outside dev: what the queue's jobs are asked of, where the switch lets
+    // it (`Runners.ts`). Bound here, the Api's Worker carries the binding; nothing else reaches it.
+    const runners = yield* runnersUnlessDev;
+    void runners;
     // Runs on activation, inside the object's `blockConcurrencyWhile`: no call is served before
     // the database is migrated. A migration that fails fails every call.
     return Effect.gen(function* () {

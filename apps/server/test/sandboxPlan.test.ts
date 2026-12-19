@@ -8,6 +8,7 @@ import { DurableObjectApplication } from "@alchemy.run/cloudflare/Containers/Dur
 import { describe, expect, it } from "@effect/vitest";
 import * as Alchemy from "alchemy";
 import * as Command from "alchemy/Command";
+import * as Output from "alchemy/Output";
 import * as Plan from "alchemy/Plan";
 import * as Provider from "alchemy/Provider";
 import { Stack } from "alchemy/Stack";
@@ -20,6 +21,7 @@ import * as Layer from "effect/Layer";
 import { STACK } from "../../../alchemy.run.ts";
 import { DEV_ROUTES } from "../src/DevRoutes.ts";
 import { JOBBOX, PUBLISHER } from "../src/Images.ts";
+import { SANDBOX_SWITCH } from "../src/Runners.ts";
 import { COMPATIBILITY_DATE, CPU_MS, SLOTS_CRON } from "../src/Sandbox.ts";
 import { SECRET_KEY } from "../src/Secrets.ts";
 
@@ -66,7 +68,7 @@ interface Planned {
  * The stack's body registered, and planned over `PROVIDERS`. The Cloudflare providers its type
  * asks for are what `PROVIDERS` stands in for.
  */
-const planned = (dev: boolean) =>
+const planned = (dev: boolean, set: Record<string, string> = {}) =>
   Effect.gen(function* () {
     const stack = { name: "MergeLoop", stage: "prod", bindings: {}, resources: {}, actions: {} };
     const within = <A, E, R>(e: Effect.Effect<A, E, R>) =>
@@ -79,6 +81,7 @@ const planned = (dev: boolean) =>
               ALCHEMY_PHASE: "plan",
               [SECRET_KEY]: KEY,
               MERGELOOP_PUBLIC_URL: "https://mergeloop.example.com",
+              ...set,
             }),
           ),
         ),
@@ -195,6 +198,58 @@ describe("the stack's Sandbox, planned", () => {
       const { registered, plan } = yield* planned(true);
       expect(Object.keys(registered.resources).sort()).toEqual(["Api", "Database"]);
       expect(Object.keys(plan.resources).sort()).toEqual(["Api", "Database"]);
+    }),
+  );
+});
+
+describe("the Api's reach of the runners, planned", () => {
+  /** The Api's planned binding `sid`'s items. */
+  const itemsOf = (plan: Planned, sid: string) =>
+    (plan.resources.Api?.bindings.find((b) => b.sid === sid)?.data?.bindings ?? []) as Array<
+      Record<string, unknown>
+    >;
+
+  it.effect("binds the Sandbox's runners by its script name, hosting none of its own", () =>
+    Effect.gen(function* () {
+      const { plan } = yield* planned(false);
+      const [runners, ...more] = itemsOf(plan, "JobRunner");
+      expect(more).toEqual([]);
+      expect(runners?.type).toBe("durable_object_namespace");
+      expect(runners?.className).toBe("JobRunner");
+      // The Sandbox's own script, as it is planned: never the Api's.
+      expect(Output.isOutput(runners?.scriptName)).toBe(true);
+      expect(
+        Object.values(Output.upstreamAny(runners?.scriptName)).map(
+          (r) => (r as { FQN: string }).FQN,
+        ),
+      ).toEqual(["Sandbox"]);
+      expect(Object.keys(plan.resources.Api?.props.exports ?? {})).not.toContain("JobRunner");
+    }),
+  );
+
+  it.effect("binds no runners in a dev stack", () =>
+    Effect.gen(function* () {
+      const { plan } = yield* planned(true);
+      expect(itemsOf(plan, "JobRunner")).toEqual([]);
+    }),
+  );
+
+  it.effect("binds the sandbox's switch off, unless the deployer set it on, and never in dev", () =>
+    Effect.gen(function* () {
+      const off = { type: "plain_text", name: SANDBOX_SWITCH, text: "false" };
+      const on = { type: "plain_text", name: SANDBOX_SWITCH, text: "true" };
+      expect(itemsOf((yield* planned(false)).plan, SANDBOX_SWITCH)).toEqual([off]);
+      for (const value of ["TRUE", "1", "yes", "", "true "])
+        expect(
+          itemsOf((yield* planned(false, { [SANDBOX_SWITCH]: value })).plan, SANDBOX_SWITCH),
+          JSON.stringify(value),
+        ).toEqual([off]);
+      expect(
+        itemsOf((yield* planned(false, { [SANDBOX_SWITCH]: "true" })).plan, SANDBOX_SWITCH),
+      ).toEqual([on]);
+      expect(
+        itemsOf((yield* planned(true, { [SANDBOX_SWITCH]: "true" })).plan, SANDBOX_SWITCH),
+      ).toEqual([off]);
     }),
   );
 });

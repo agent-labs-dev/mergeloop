@@ -12,6 +12,7 @@ import { DEV_ROUTES, devRoutesAtRuntime } from "./DevRoutes.ts";
 import { DEV_SEAMS, devSeamsForStack } from "./DevSeams.ts";
 import { QUEUE_SWITCH } from "./Hosted.ts";
 import { PUBLIC_URL, publicUrlForStack } from "./PublicUrl.ts";
+import { SANDBOX_SWITCH, sandboxSwitchForStack } from "./Runners.ts";
 
 export { SECRET_KEY_ENV as SECRET_KEY, SETUP_TOKEN_ENV as SETUP_TOKEN };
 
@@ -125,7 +126,7 @@ export const queueSwitchForStack = (dev: boolean) =>
 
 /**
  * What the plan binds into the Worker: the dev routes' switch, always, so a deploy reads false;
- * the queues' switch; the public URL; the master key and a setup token as secrets; the repo
+ * the queues' switch; the sandbox's (`Runners.ts`); the public URL; the master key and a setup token as secrets; the repo
  * defaults as given; Stripe's, when billing is on.
  */
 export const bindingsForStack = (dev: boolean) =>
@@ -134,6 +135,7 @@ export const bindingsForStack = (dev: boolean) =>
     return {
       [DEV_ROUTES]: dev ? "true" : "false",
       [QUEUE_SWITCH]: yield* queueSwitchForStack(dev),
+      [SANDBOX_SWITCH]: yield* sandboxSwitchForStack(dev),
       [DEV_SEAMS]: yield* devSeamsForStack(dev),
       [PUBLIC_URL]: yield* publicUrlForStack(dev),
       [SECRET_KEY_ENV]: yield* secretKeyForStack(dev),

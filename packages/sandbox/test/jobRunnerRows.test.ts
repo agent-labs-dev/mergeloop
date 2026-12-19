@@ -63,6 +63,22 @@ describe("the runner's rows with no tables", () => {
     }).pipe(Effect.provide(Db)),
   );
 
+  it.effect("owe a command at its time, as tried as many times as it is owed as tried", () =>
+    Effect.gen(function* () {
+      const { storage } = yield* Rows.make;
+      yield* storage.transaction(
+        Effect.gen(function* () {
+          yield* storage.owe([{ _tag: "Purge", attempt: 1 }], 5_000, 3);
+          yield* storage.owe([{ _tag: "Purge", attempt: 2 }], 7_000);
+        }),
+      );
+      expect((yield* storage.owed).map((o) => [o.at, o.tries])).toEqual([
+        [5_000, 3],
+        [7_000, 0],
+      ]);
+    }).pipe(Effect.provide(Db)),
+  );
+
   it.effect(
     "make them on the first insert, and run an update and a delete after it in its transaction",
     () =>

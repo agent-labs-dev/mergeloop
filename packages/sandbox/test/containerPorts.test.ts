@@ -717,6 +717,18 @@ describe("a refusal the platform reports after a start", () => {
     }),
   );
 
+  it.effect("telling the runner, keeps whatever befalls it to itself, a defect included", () =>
+    Effect.gen(function* () {
+      const w = world();
+      const port = CP.make({ ...w.deps, refused: () => Effect.die("the runner broke") });
+      expect(yield* port.start(startOf("jobbox"))).toEqual(JR.Did());
+      const told = yield* Effect.exit((w.jobbox.refused[0] as () => Effect.Effect<void>)());
+      expect(told._tag).toBe("Success");
+      // The try is marked all the same.
+      expect(w.row().runs?.jobbox?.refused).toBe(true);
+    }),
+  );
+
   it.effect("tells the runner once, for its own try alone", () =>
     Effect.gen(function* () {
       const w = world();

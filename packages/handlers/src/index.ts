@@ -230,10 +230,13 @@ export {
 } from "./Limiter.ts";
 export { laneView, repoLanes, STEP_EVENTS } from "./laneViews.ts";
 export {
+  answerOf,
   CredentialsFailed,
   FRESH_FOR_SECS,
   type ModelCredential,
   ModelCredentials,
+  type RenewalAnswer,
+  RenewalFailed,
   Renewals,
 } from "./ModelCredentials.ts";
 export { Callers, Middlewares, mounted } from "./Mount.ts";

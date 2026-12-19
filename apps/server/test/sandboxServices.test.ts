@@ -156,6 +156,7 @@ describe("the proxy's credential, as the workspace keeps it", () => {
       const credentials = Layer.succeed(
         ModelCredentials,
         ModelCredentials.of({
+          renewedLogin: () => Effect.die("not asked here"),
           credential: (scope, provider) =>
             Effect.sync(() => {
               asked.push(`${JSON.stringify(scope)} ${provider}`);

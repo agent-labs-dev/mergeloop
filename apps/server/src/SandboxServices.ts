@@ -18,13 +18,14 @@ import {
   type Scope as VaultScope,
 } from "@mergeloop/vault";
 import * as Context from "effect/Context";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import { HttpClient } from "effect/http";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
 import * as Schema from "effect/Schema";
-import * as Semaphore from "effect/Semaphore";
 
 const decodeCredentials = Schema.decodeUnknownEffect(Schema.fromJsonString(User.AppCredentials));
 
@@ -112,18 +113,25 @@ export const writerCredentials: Layer.Layer<
   Layer.provide(Layer.mergeAll(ModelProviders.layer, Renewals.memory)),
 );
 
-/** The stored login's refresh token, as the vault holds it now: none with none, or unreadable. */
-const refreshOf = (vault: Vault["Service"], scope: VaultScope) =>
-  Effect.map(Effect.option(vault.get(scope, CHATGPT_LOGIN)), (row) => {
-    if (Option.isNone(row) || Option.isNone(row.value)) return undefined;
+/** A digest of the stored login's refresh token, as the vault holds it now: none, or unreadable. */
+const refreshDigestOf = (vault: Vault["Service"], scope: VaultScope) =>
+  Effect.flatMap(Effect.option(vault.get(scope, CHATGPT_LOGIN)), (row) => {
+    if (Option.isNone(row) || Option.isNone(row.value)) return Effect.succeed(undefined);
+    let refresh: unknown;
     try {
-      const login = JSON.parse(Redacted.value(row.value.value.value)) as {
-        refresh_token?: unknown;
-      };
-      return typeof login.refresh_token === "string" ? login.refresh_token : undefined;
+      refresh = (JSON.parse(Redacted.value(row.value.value.value)) as { refresh_token?: unknown })
+        .refresh_token;
     } catch {
-      return undefined;
+      return Effect.succeed(undefined);
     }
+    return typeof refresh === "string" ? digestOf(refresh) : Effect.succeed(undefined);
+  });
+
+/** SHA-256 of `text`, in hex: what the writer keeps of a refused token, never the token. */
+const digestOf = (text: string) =>
+  Effect.promise(async () => {
+    const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
+    return Array.from(new Uint8Array(bytes), (b) => b.toString(16).padStart(2, "0")).join("");
   });
 
 /**
@@ -135,49 +143,78 @@ const refusal = (a: RenewalAnswer): a is Extract<RenewalAnswer, { _tag: "Refused
   a._tag === "Refused";
 
 /**
- * What the writer answers of `scope`'s login, over its own credentials and the vault: read again,
- * and renewed if still due, the refresh and the vault's write run to their end whatever becomes of
- * the caller. A login whose refresh token the provider refused (`RefreshRefused`) is answered that
- * refusal again, the provider not asked, while the stored login holds that same token; signed in
- * again, the new login is renewed. Any other failure is answered as it is and kept by nobody.
+ * The one writer of installation `installationId`'s login, over its own credentials and the vault:
+ * its login read again, and renewed if still due.
+ *
+ * - One piece of work at a time, which every caller awaits: the first call starts it as the
+ *   object's own (`hold`: the object's `waitUntil`), so it runs to its end, the vault's write
+ *   included, whatever becomes of its callers; a call while it runs awaits the same work, and the
+ *   provider is asked once for all of them.
+ * - A login whose refresh token the provider refused (`RefreshRefused`) is answered that refusal
+ *   again, the provider not asked, while the stored login holds that same token, known by its
+ *   digest; signed in again, the new login is renewed. Nothing else is kept.
+ *
+ * The refusal is kept in memory: an object evicted forgets it, and asks the provider once more
+ * with a refresh token it already refused, which refuses it again. Kept in storage, it would add a
+ * write that can fail to the path that answers every waiting caller.
  */
-export const writerOver = (credentials: Context.Context<ModelCredentials | Vault>) => {
+export const writerOver = <R>(
+  installationId: number,
+  credentials: Context.Context<ModelCredentials | Vault>,
+  hold: (work: Effect.Effect<void>) => Effect.Effect<void, never, R>,
+) => {
+  const scope = Scope.installation(installationId);
   const vault = Context.get(credentials, Vault);
-  // In memory: an object evicted forgets it, and asks the provider once more with a refresh token
-  // it already refused, which refuses it again. Kept in storage, it would add a write that can fail
-  // to the path that answers every waiting caller.
-  const refused = new Map<
-    string,
-    { readonly refresh: string; readonly answer: Extract<RenewalAnswer, { _tag: "Refused" }> }
-  >();
-  // One ask of a scope at a time, so one that waited reads the refusal the one before it left.
-  const locks = new Map<string, Semaphore.Semaphore>();
-  const lockOf = (key: string) => {
-    let lock = locks.get(key);
-    if (lock === undefined) {
-      lock = Semaphore.makeUnsafe(1);
-      locks.set(key, lock);
-    }
-    return lock;
-  };
-  return (scope: VaultScope): Effect.Effect<RenewalAnswer> =>
-    Effect.uninterruptible(
-      lockOf(Scope.key(scope)).withPermits(1)(
-        Effect.gen(function* () {
-          const key = Scope.key(scope);
-          const was = refused.get(key);
-          const refresh = yield* refreshOf(vault, scope);
-          if (was !== undefined && refresh === was.refresh) return was.answer;
-          const login = Effect.gen(function* () {
-            return yield* (yield* ModelCredentials).renewedLogin(scope);
-          });
-          const answer = answerOf(yield* Effect.exit(Effect.provide(login, credentials)));
-          if (refusal(answer) && refresh !== undefined) refused.set(key, { refresh, answer });
-          else refused.delete(key);
-          return answer;
-        }),
-      ),
-    );
+  let refused:
+    | {
+        readonly digest: string;
+        readonly answer: Extract<RenewalAnswer, { _tag: "Refused" }>;
+      }
+    | undefined;
+  let running: Deferred.Deferred<RenewalAnswer> | undefined;
+  const work = Effect.gen(function* () {
+    const digest = yield* refreshDigestOf(vault, scope);
+    if (refused !== undefined && digest === refused.digest) return refused.answer;
+    const login = Effect.gen(function* () {
+      return yield* (yield* ModelCredentials).renewedLogin(scope);
+    });
+    const answer = answerOf(yield* Effect.exit(Effect.provide(login, credentials)));
+    if (refusal(answer) && digest !== undefined) refused = { digest, answer };
+    return answer;
+  });
+  return (asked: number): Effect.Effect<RenewalAnswer, never, R> =>
+    Effect.suspend(() => {
+      if (asked !== installationId)
+        return Effect.succeed<RenewalAnswer>({
+          _tag: "Failed",
+          kind: "read",
+          message: "another installation's login was asked of this writer",
+        });
+      const had = running;
+      if (had !== undefined) return Deferred.await(had);
+      const done = Deferred.makeUnsafe<RenewalAnswer>();
+      running = done;
+      return Effect.andThen(
+        hold(
+          Effect.flatMap(Effect.exit(work), (exit) =>
+            Effect.sync(() => {
+              running = undefined;
+              Deferred.doneUnsafe(
+                done,
+                Exit.isSuccess(exit)
+                  ? exit
+                  : Exit.succeed<RenewalAnswer>({
+                      _tag: "Failed",
+                      kind: "read",
+                      message: "the workspace's ChatGPT login could not be renewed",
+                    }),
+              );
+            }),
+          ),
+        ),
+        Deferred.await(done),
+      );
+    });
 };
 
 /**

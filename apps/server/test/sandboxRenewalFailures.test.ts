@@ -1,10 +1,10 @@
 // What the writer of a workspace's login renewals remembers of a failed renewal: only the
 // provider's refusal of the login's refresh token itself (`REFRESH_REFUSALS`), until the login is
 // signed in again. Every other failure (an outage, a rate limit, a timeout, a lost connection, an
-// answer that does not read, a vault that does not read) fails that call alone, and the next call
-// asks the provider again.
+// answer that does not read, a vault that does not read) fails that call alone: the writer backs
+// off (`RENEWAL_BACKOFF_SECS`), and the first call past it asks the provider again.
 import { describe, expect, it } from "@effect/vitest";
-import { ModelCredentials, REFRESH_REFUSALS } from "@mergeloop/handlers";
+import { ModelCredentials, REFRESH_REFUSALS, RENEWAL_BACKOFF_SECS } from "@mergeloop/handlers";
 import { CHATGPT_LOGIN, Scope, SecretRows, Vault } from "@mergeloop/vault";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -13,12 +13,8 @@ import * as Layer from "effect/Layer";
 import * as Redacted from "effect/Redacted";
 import { TestClock } from "effect/testing";
 import { jwt } from "../../../packages/handlers/test/fixtures/providers/cases.ts";
-import {
-  LoginWriter,
-  modelCredentials,
-  writerCredentials,
-  writerOver,
-} from "../src/SandboxServices.ts";
+import { LoginWriter, modelCredentials, writerCredentials } from "../src/SandboxServices.ts";
+import { writersOver } from "./loginWriters.ts";
 
 const KEYS = Vault.layerFromKeys(
   Redacted.make("AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="),
@@ -73,7 +69,7 @@ const expired = (refresh: string) =>
 /** One isolate over the vault, its renewals by one writer over `client`; its credential call. */
 const worldOf = (vault: Vault["Service"], client: HttpClient.HttpClient) =>
   Effect.gen(function* () {
-    const writer = writerOver(
+    const writer = writersOver(
       yield* Layer.build(
         writerCredentials.pipe(
           Layer.provideMerge(Layer.succeed(Vault, vault)),
@@ -85,7 +81,7 @@ const worldOf = (vault: Vault["Service"], client: HttpClient.HttpClient) =>
       modelCredentials.pipe(
         Layer.provide(Layer.succeed(Vault, vault)),
         Layer.provide(Layer.succeed(HttpClient.HttpClient, client)),
-        Layer.provide(Layer.succeed(LoginWriter, { renew: writer })),
+        Layer.provide(Layer.succeed(LoginWriter, writer)),
       ),
     );
     return Effect.exit(
@@ -101,6 +97,18 @@ const started = (refresh: string) =>
     const vault = yield* Vault;
     yield* vault.setWithHint(SCOPE, CHATGPT_LOGIN, expired(refresh), "acct");
     return vault;
+  });
+
+/**
+ * The writer's backoff after a failure: within it, the login (expired here) fails at once, the
+ * provider not asked; past it, the provider is asked again.
+ */
+const pastTheBackoff = (sent: ReadonlyArray<string>) =>
+  Effect.gen(function* () {
+    const before = sent.length;
+    yield* TestClock.adjust(`${RENEWAL_BACKOFF_SECS - 1} seconds`);
+    expect(sent).toHaveLength(before);
+    yield* TestClock.adjust("1 second");
   });
 
 describe("a renewal that fails for now", () => {
@@ -121,6 +129,7 @@ describe("a renewal that fails for now", () => {
         const provider = providerOf([first]);
         const ask = yield* worldOf(vault, provider.client);
         expect((yield* ask)._tag).toBe("Failure");
+        yield* pastTheBackoff(provider.sent);
         expect((yield* ask)._tag).toBe("Success");
         expect(provider.sent).toHaveLength(2);
       }).pipe(Effect.provide(KEYS), Effect.scoped),
@@ -135,6 +144,7 @@ describe("a renewal that fails for now", () => {
       // Past the request's own timeout, a second at a time, so the request is asleep on it first.
       for (let s = 0; s < 20; s++) yield* TestClock.adjust("1 second");
       expect((yield* Fiber.join(hung))._tag).toBe("Failure");
+      yield* pastTheBackoff(provider.sent);
       expect((yield* ask)._tag).toBe("Success");
       expect(provider.sent).toHaveLength(2);
     }).pipe(Effect.provide(KEYS), Effect.scoped),

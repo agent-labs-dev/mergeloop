@@ -233,11 +233,15 @@ export {
   answerOf,
   CredentialsFailed,
   FRESH_FOR_SECS,
+  fromAnswer,
+  type LoginGrant,
   type ModelCredential,
   ModelCredentials,
+  RENEWAL_BACKOFF_SECS,
   type RenewalAnswer,
   RenewalFailed,
   Renewals,
+  WRITE_RETRIES,
 } from "./ModelCredentials.ts";
 export { Callers, Middlewares, mounted } from "./Mount.ts";
 export { EVENTS_READ, MAX_WAIT, NeedLive, type NeedRead, POLL_MS } from "./need.ts";

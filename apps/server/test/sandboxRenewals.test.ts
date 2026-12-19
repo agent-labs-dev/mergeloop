@@ -17,12 +17,8 @@ import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
 import { FakeProviders } from "../../../packages/handlers/test/fakeProviders.ts";
 import { jwt } from "../../../packages/handlers/test/fixtures/providers/cases.ts";
-import {
-  LoginWriter,
-  modelCredentials,
-  writerCredentials,
-  writerOver,
-} from "../src/SandboxServices.ts";
+import { LoginWriter, modelCredentials, writerCredentials } from "../src/SandboxServices.ts";
+import { writersOver } from "./loginWriters.ts";
 
 const KEYS = Vault.layerFromKeys(
   Redacted.make("AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="),
@@ -53,7 +49,7 @@ const writerOf = (vault: Vault["Service"], fake: FakeProviders) =>
         Layer.provide(Layer.succeed(HttpClient.HttpClient, fake.client)),
       ),
     );
-    const write = writerOver(context);
+    const write = writersOver(context);
     const seen = { asked: 0, now: 0, most: 0 };
     const writer = LoginWriter.of({
       renew: (scope) =>
@@ -61,7 +57,7 @@ const writerOf = (vault: Vault["Service"], fake: FakeProviders) =>
           seen.asked++;
           seen.now++;
           seen.most = Math.max(seen.most, seen.now);
-          return write(scope);
+          return write.renew(scope);
         }).pipe(Effect.ensuring(Effect.sync(() => void seen.now--))),
     });
     return { writer, seen };
@@ -151,8 +147,10 @@ describe("the Sandbox's production renewal wiring", () => {
       // The provider is asked, and the caller hangs up before it answers.
       while (tokenRequests(fake).length === 0) yield* Effect.sleep("5 millis");
       yield* Fiber.interrupt(call);
-      // The refresh and the write ran to their end: the vault holds the renewed login.
-      expect(Option.getOrThrow(yield* storedRefresh(vault, scope))).not.toBe("rt_hung_up");
+      // The refresh and the write run to their end, the object's own work: the vault comes to
+      // hold the renewed login, with no caller left.
+      while (Option.getOrThrow(yield* storedRefresh(vault, scope)) === "rt_hung_up")
+        yield* Effect.sleep("5 millis");
       expect(tokenRequests(fake)).toHaveLength(1);
     }).pipe(Effect.provide(KEYS), Effect.scoped);
   });

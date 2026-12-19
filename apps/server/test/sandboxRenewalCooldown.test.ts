@@ -8,12 +8,8 @@ import * as Redacted from "effect/Redacted";
 import { TestClock } from "effect/testing";
 import { FakeProviders } from "../../../packages/handlers/test/fakeProviders.ts";
 import { jwt } from "../../../packages/handlers/test/fixtures/providers/cases.ts";
-import {
-  LoginWriter,
-  modelCredentials,
-  writerCredentials,
-  writerOver,
-} from "../src/SandboxServices.ts";
+import { LoginWriter, modelCredentials, writerCredentials } from "../src/SandboxServices.ts";
+import { writersOver } from "./loginWriters.ts";
 
 const KEYS = Vault.layerFromKeys(
   Redacted.make("AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8="),
@@ -53,7 +49,7 @@ describe("the renewal writer's cooldown", () => {
         modelCredentials.pipe(
           Layer.provide(Layer.succeed(Vault, vault)),
           Layer.provide(Layer.succeed(HttpClient.HttpClient, fake.client)),
-          Layer.provide(Layer.succeed(LoginWriter, { renew: writerOver(writerContext) })),
+          Layer.provide(Layer.succeed(LoginWriter, writersOver(writerContext))),
         ),
       );
       const ask = Effect.gen(function* () {

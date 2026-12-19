@@ -14,6 +14,8 @@
 // Headers are kept per route by name; a header whose value says what the request asks for
 // (`VALUE_HEADERS`) by its values too, a comma-separated one (`LIST_HEADERS`) by each item.
 
+import shapesJson from "./shapes.json" with { type: "json" };
+
 /** Keys whose string values are what the request does: each value seen, and no other. */
 export const ENUM_KEYS: ReadonlySet<string> = new Set([
   "type",
@@ -100,6 +102,9 @@ export interface RouteShape {
 
 /** Every route seen, by `METHOD /path`. */
 export type Shapes = Readonly<Record<string, RouteShape>>;
+
+/** The closed shape of every route the proxy serves, as recorded (`shapes.json`). */
+export const SHAPES: Shapes = shapesJson as unknown as Shapes;
 
 /** A request as recorded. */
 export interface Recorded {

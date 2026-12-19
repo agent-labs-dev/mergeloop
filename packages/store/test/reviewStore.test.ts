@@ -985,8 +985,10 @@ describe("ReviewStore's record of the attempts sent", () => {
       expect(yield* store.isAttemptAwaited(at)).toBe(true);
       // Another claim's attempt, or none while the review does not run: not recorded.
       expect(yield* store.attemptAwaited({ ...at, attempt: at.attempt + 1 }, T0 + 2)).toBe(false);
+      // Its review stale: a replay is told it is not recorded, though its row stands.
       yield* store.staleReview(r.id, at.attempt, T0 + 3);
-      expect(yield* store.attemptAwaited({ ...at, attempt: at.attempt }, T0 + 4)).toBe(true);
+      expect(yield* store.attemptAwaited({ ...at, attempt: at.attempt }, T0 + 4)).toBe(false);
+      expect(yield* store.attemptHolds(at)).toBe(false);
       const after = yield* store.startReview(8, "h", Option.none(), Option.none(), T0);
       expect(
         yield* store.attemptAwaited({ review: after.id, kind: "review", attempt: 1 }, T0 + 4),
@@ -1029,7 +1031,7 @@ describe("ReviewStore's record of the attempts sent", () => {
     }).pipe(Effect.provide(Stores)),
   );
 
-  it.effect("listsTheAttemptsAwaitingOldestFirstAnAnswersAmongThem", () =>
+  it.effect("listsTheAttemptsAwaitingOldestFirst", () =>
     Effect.gen(function* () {
       const store = yield* ReviewStore;
       const r = yield* store.startReview(7, "h", Option.none(), Option.none(), T0);
@@ -1040,20 +1042,19 @@ describe("ReviewStore's record of the attempts sent", () => {
       const second = Option.getOrThrow(yield* store.claimReview(STALE, T0 + STALE));
       const two = { review: r.id, kind: "review", attempt: second.claim } as const;
       yield* store.attemptAwaited(two, T0 + STALE + 1);
-      const q = yield* store.addQuestion(r.id, "f1", "why?", "mona", T0);
-      const answer = { review: r.id, kind: "answer", question: q.id, attempt: 1 } as const;
-      expect(yield* store.attemptAwaited(answer, T0 + STALE + 2)).toBe(true);
       expect(yield* store.attemptsAwaiting(r.id)).toEqual([
         { attempt: one, awaitedAt: T0 + 1 },
         { attempt: two, awaitedAt: T0 + STALE + 1 },
-        { attempt: answer, awaitedAt: T0 + STALE + 2 },
       ]);
-      // An answer's attempt of a question answered, or of none, is not recorded.
-      yield* exec("UPDATE review_questions SET error = 'it failed' WHERE id = ?", q.id);
-      expect(yield* store.attemptAwaited({ ...answer, attempt: 2 }, T0 + STALE + 3)).toBe(false);
-      expect(yield* store.attemptAwaited({ ...answer, question: "q9" }, T0 + STALE + 3)).toBe(
-        false,
-      );
+      // An answer's attempt of a review that does not ask is not recorded.
+      const q = yield* store.addQuestion(r.id, "f1", "why?", "mona", T0);
+      const answer = {
+        review: r.id,
+        kind: "answer",
+        question: q.id,
+        attempt: second.claim,
+      } as const;
+      expect(yield* store.attemptAwaited(answer, T0 + STALE + 2)).toBe(false);
     }).pipe(Effect.provide(Stores)),
   );
 
@@ -1069,6 +1070,173 @@ describe("ReviewStore's record of the attempts sent", () => {
         store.attemptForgotten(at, 0),
       ])
         expect((yield* Effect.flip(bad))._tag).toBe("StoreError");
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  /** A review that asks, its question claimed: the claim the answer's attempt runs under. */
+  const askingClaimed = (pr: number) =>
+    Effect.gen(function* () {
+      const store = yield* ReviewStore;
+      const r = yield* store.startReview(pr, "h", Option.none(), Option.none(), T0);
+      const held = get(yield* store.claimReview(STALE, T0));
+      yield* store.finishReview(r.id, held.claim, asksDone(), T0);
+      const q = yield* store.addQuestion(r.id, "f1", "why?", "mona", T0);
+      const [taken] = get(yield* store.claimQuestion(STALE, T0 + 1));
+      const at = { review: r.id, kind: "answer", question: q.id, attempt: taken.claim } as const;
+      return { store, r, q, at };
+    });
+
+  it.effect("tellsAReplayPastItsFenceOrItsConclusionThatItIsNotRecorded", () =>
+    Effect.gen(function* () {
+      const { store, r, at } = yield* claimed;
+      expect(yield* store.attemptAwaited(at, T0 + 1)).toBe(true);
+      yield* store.attemptConcluded(at, T0 + 2);
+      // Concluded: a replay is not recorded, whatever its claim.
+      expect(yield* store.attemptAwaited(at, T0 + 3)).toBe(false);
+      // Its claim superseded by a later one: a replay of the first is not recorded.
+      yield* store.staleReview(r.id, at.attempt, T0 + 4);
+      const r2 = yield* store.startReview(7, "h", Option.none(), Option.none(), T0 + 5);
+      const again = get(yield* store.claimReview(STALE, T0 + 5));
+      expect(again.claim).toBeGreaterThan(at.attempt);
+      expect(yield* store.attemptAwaited({ ...at, review: r2.id }, T0 + 6)).toBe(false);
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("fencesAnAnswersAttemptByItsReviewsClaimAndItsOpenQuestion", () =>
+    Effect.gen(function* () {
+      const { store, r, q, at } = yield* askingClaimed(7);
+      expect(yield* store.attemptHolds(at)).toBe(true);
+      expect(yield* store.attemptAwaited(at, T0 + 2)).toBe(true);
+      // An older claim's worker records nothing beside it, and forgets nothing of it.
+      const stale = { ...at, attempt: at.attempt - 1 };
+      expect(yield* store.attemptAwaited(stale, T0 + 3)).toBe(false);
+      expect(yield* store.attemptForgotten(at, at.attempt - 1)).toBe(false);
+      expect(yield* store.isAttemptAwaited(at)).toBe(true);
+      // Answered: the question no longer open, nothing more recorded under it.
+      yield* exec(
+        "UPDATE review_questions SET answer = 'it holds' WHERE review = ? AND id = ?",
+        r.id,
+        q.id,
+      );
+      expect(yield* store.attemptAwaited({ ...at, attempt: at.attempt }, T0 + 4)).toBe(false);
+      expect(yield* store.attemptHolds(at)).toBe(false);
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("recordsNoAnswersAttemptOnAReviewNoLongerAsking", () =>
+    Effect.gen(function* () {
+      const { store, r, at } = yield* askingClaimed(7);
+      yield* exec("UPDATE reviews SET status = 'approved' WHERE id = ?", r.id);
+      expect(yield* store.attemptAwaited(at, T0 + 2)).toBe(false);
+      // The same question id on another review is not this one's.
+      const other = yield* askingClaimed(8);
+      expect(yield* store.attemptAwaited({ ...other.at, review: r.id }, T0 + 3)).toBe(false);
+      expect(yield* store.attemptAwaited(other.at, T0 + 3)).toBe(true);
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("recordsNoFreshAttemptOnAReviewNotRunningThoughItsClaimMatches", () =>
+    Effect.gen(function* () {
+      const { store, r, at } = yield* claimed;
+      yield* store.staleReview(r.id, at.attempt, T0 + 1);
+      expect(yield* store.attemptAwaited(at, T0 + 2)).toBe(false);
+      expect(yield* store.attemptsAwaiting(r.id)).toEqual([]);
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("forgetsAndConcludesOnlyTheAttemptItNames", () =>
+    Effect.gen(function* () {
+      const store = yield* ReviewStore;
+      // Two reviews, each with attempt 1 awaited, and the first's second attempt.
+      const a = yield* store.startReview(7, "h", Option.none(), Option.none(), T0);
+      const b = yield* store.startReview(8, "h", Option.none(), Option.none(), T0);
+      const ca = get(yield* store.claimReview(STALE, T0));
+      const cb = get(yield* store.claimReview(STALE, T0));
+      const at = (review: number, attempt: number) =>
+        ({ review, kind: "review", attempt }) as const;
+      yield* store.attemptAwaited(at(a.id, ca.claim), T0 + 1);
+      yield* store.attemptAwaited(at(b.id, cb.claim), T0 + 1);
+      const ca2 = get(yield* store.claimReview(STALE, T0 + STALE));
+      const cb2 = get(yield* store.claimReview(STALE, T0 + STALE));
+      expect([ca2.id, cb2.id]).toEqual([a.id, b.id]);
+      yield* store.attemptAwaited(at(a.id, ca2.claim), T0 + STALE + 1);
+      // Forgetting the first's attempt 1 under its current claim takes neither its attempt 2 nor
+      // the second review's attempt 1.
+      expect(yield* store.attemptForgotten(at(a.id, ca.claim), ca2.claim)).toBe(true);
+      expect((yield* store.attemptsAwaiting(a.id)).map((x) => x.attempt.attempt)).toEqual([
+        ca2.claim,
+      ]);
+      expect((yield* store.attemptsAwaiting(b.id)).map((x) => x.attempt.attempt)).toEqual([
+        cb.claim,
+      ]);
+      // Concluding the second's attempt concludes nothing of the first's.
+      expect(yield* store.attemptConcluded(at(b.id, cb.claim), T0 + STALE + 2)).toBe(true);
+      expect((yield* store.attemptsAwaiting(a.id)).map((x) => x.attempt.attempt)).toEqual([
+        ca2.claim,
+      ]);
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("concludesNoEarlierThanItWasAwaitedAndRefusesATimeThatIsNone", () =>
+    Effect.gen(function* () {
+      const { store, at } = yield* claimed;
+      yield* store.attemptAwaited(at, T0 + 50);
+      // A clock read behind the record's: concluded at the record's own time.
+      expect(yield* store.attemptConcluded(at, T0 + 10)).toBe(true);
+      expect(yield* exec("SELECT awaited_at, concluded_at FROM review_attempts")).toEqual([
+        { awaited_at: T0 + 50, concluded_at: T0 + 50 },
+      ]);
+      expect((yield* Effect.flip(store.attemptConcluded(at, -1)))._tag).toBe("StoreError");
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("listsAttemptsAwaitedInTheSameMillisecondByTheirAttempt", () =>
+    Effect.gen(function* () {
+      const { store, r, at } = yield* askingClaimed(7);
+      // The review's own run at the answer's claim, beside the answer's attempt, both at once.
+      yield* exec(
+        "INSERT INTO review_attempts (review, kind, question, attempt, awaited_at) VALUES (?, 'review', '', ?, ?)",
+        r.id,
+        at.attempt + 1,
+        T0 + 9,
+      );
+      yield* store.attemptAwaited(at, T0 + 9);
+      expect(
+        (yield* store.attemptsAwaiting(r.id)).map((x) => [x.attempt.kind, x.attempt.attempt]),
+      ).toEqual([
+        ["answer", at.attempt],
+        ["review", at.attempt + 1],
+      ]);
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("concludesOnlyItsOwnReviewsAttempt", () =>
+    Effect.gen(function* () {
+      const store = yield* ReviewStore;
+      const a = yield* store.startReview(7, "h", Option.none(), Option.none(), T0);
+      const b = yield* store.startReview(8, "h", Option.none(), Option.none(), T0);
+      const ca = get(yield* store.claimReview(STALE, T0));
+      const cb = get(yield* store.claimReview(STALE, T0));
+      const at = (review: number, attempt: number) =>
+        ({ review, kind: "review", attempt }) as const;
+      yield* store.attemptAwaited(at(a.id, ca.claim), T0 + 1);
+      yield* store.attemptAwaited(at(b.id, cb.claim), T0 + 1);
+      expect(ca.claim).toBe(cb.claim);
+      expect(yield* store.attemptConcluded(at(b.id, cb.claim), T0 + 2)).toBe(true);
+      expect(yield* store.isAttemptAwaited(at(a.id, ca.claim))).toBe(true);
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("recordsNoAnswersAttemptOnceItsReviewsClaimEnded", () =>
+    Effect.gen(function* () {
+      const { store, r, q, at } = yield* askingClaimed(7);
+      // Another question waits; the first is answered, which ends the review's claim, its number
+      // kept: an attempt under that number, for the other question, is not recorded.
+      const q2 = yield* store.addQuestion(r.id, "f1", "and this?", "mona", T0);
+      expect(
+        yield* store.answerQuestion(r.id, at.attempt, q.id, { answer: "it holds" }, T0 + 2),
+      ).toBe(true);
+      expect(yield* store.attemptAwaited({ ...at, question: q2.id }, T0 + 3)).toBe(false);
     }).pipe(Effect.provide(Stores)),
   );
 });

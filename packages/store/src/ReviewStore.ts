@@ -399,15 +399,17 @@ export class ReviewStore extends Context.Service<
     ) => Effect.Effect<void, StoreError>;
     /** A human answered the review's asks, or reviewed a PR whose review failed. False if it no longer waits on one. */
     /**
-     * Records `at` as awaited before its run is sent: only while its review runs under that
-     * attempt as its claim (an answer's, while its question is open). Whether it is recorded; a
-     * replay writes nothing new, and keeps its first time.
+     * Records `at` as awaited before its run is sent: only while it holds (`attemptHolds`): its
+     * review runs under that attempt as its claim; an answer's, while its review asks or sends
+     * back, claimed under it, and the question is open. Whether it is recorded now: there, not
+     * concluded, and still holding. A replay writes nothing new, and keeps its first time.
      */
     readonly attemptAwaited: (at: ReviewAttempt, now: number) => Effect.Effect<boolean, StoreError>;
     /**
      * Forgets `at`, not concluded: called only once its count was taken back, as a run the runner
      * never held, so that no later start takes it back again. Only while its review runs under
-     * `claim` (an answer's, while its question is open). Whether it was there.
+     * `claim` (an answer's, while its review is claimed under it and the question open). Whether
+     * it was there.
      */
     readonly attemptForgotten: (
       at: ReviewAttempt,
@@ -418,6 +420,12 @@ export class ReviewStore extends Context.Service<
       at: ReviewAttempt,
       now: number,
     ) => Effect.Effect<boolean, StoreError>;
+    /**
+     * Whether `at` is still its review's (or its question's) current attempt: the review runs under
+     * it as its claim (an answer's: the review asks or sends back, claimed under it, the question
+     * open).
+     */
+    readonly attemptHolds: (at: ReviewAttempt) => Effect.Effect<boolean, StoreError>;
     /** Whether `at` is awaited: recorded, and no delivery concluded it. */
     readonly isAttemptAwaited: (at: ReviewAttempt) => Effect.Effect<boolean, StoreError>;
     /** The attempts of review `review` awaited and not concluded, oldest first. */
@@ -655,9 +663,10 @@ export class ReviewStore extends Context.Service<
         at.kind === "review"
           ? sql`EXISTS (SELECT 1 FROM reviews
               WHERE id = ${at.review} AND status = 'running' AND claim = ${claim})`
-          : sql`EXISTS (SELECT 1 FROM review_questions
-              WHERE review = ${at.review} AND id = ${at.question}
-                AND answer IS NULL AND error IS NULL)`;
+          : sql`EXISTS (SELECT 1 FROM reviews r JOIN review_questions q ON q.review = r.id
+              WHERE r.id = ${at.review} AND r.status IN ('asks', 'changes')
+                AND r.claimed_at IS NOT NULL AND r.claim = ${claim}
+                AND q.id = ${at.question} AND q.answer IS NULL AND q.error IS NULL)`;
       /** Whether `at` has a row that holds `also`. */
       const recorded = (at: ReviewAttempt, also: Statement.Fragment) =>
         Effect.map(
@@ -892,11 +901,17 @@ export class ReviewStore extends Context.Service<
             yield* attemptArgs(at, { now });
             const { question } = keyOf(at);
             yield* fits("review_attempts", { kind: at.kind, question });
-            yield* sql`INSERT INTO review_attempts (review, kind, question, attempt, awaited_at)
-              SELECT ${at.review}, ${at.kind}, ${question}, ${at.attempt}, ${now}
-              WHERE ${fence(at, at.attempt)}
-              ON CONFLICT (review, kind, question, attempt) DO NOTHING`;
-            return yield* recorded(at, sql`1 = 1`);
+            // Written, and read back, in one transaction: recorded only where its fence holds now
+            // and no delivery concluded it, a replay past either recording nothing.
+            return yield* sql.withTransaction(
+              Effect.andThen(
+                sql`INSERT INTO review_attempts (review, kind, question, attempt, awaited_at)
+                  SELECT ${at.review}, ${at.kind}, ${question}, ${at.attempt}, ${now}
+                  WHERE ${fence(at, at.attempt)}
+                  ON CONFLICT (review, kind, question, attempt) DO NOTHING`,
+                recorded(at, sql`concluded_at IS NULL AND ${fence(at, at.attempt)}`),
+              ),
+            );
           }).pipe(wrap("record an attempt awaited")),
         attemptForgotten: (at, claim) =>
           Effect.gen(function* () {
@@ -920,6 +935,13 @@ export class ReviewStore extends Context.Service<
               RETURNING review`;
             return rows.length === 1;
           }).pipe(wrap("conclude an attempt")),
+        attemptHolds: (at) =>
+          Effect.andThen(
+            attemptArgs(at, {}),
+            Effect.map(sql<{ n: number }>`SELECT ${fence(at, at.attempt)} AS n`, (rows) =>
+              Boolean(rows[0]?.n),
+            ),
+          ).pipe(wrap("read an attempt's claim")),
         isAttemptAwaited: (at) =>
           Effect.andThen(attemptArgs(at, {}), recorded(at, sql`concluded_at IS NULL`)).pipe(
             wrap("read an attempt"),

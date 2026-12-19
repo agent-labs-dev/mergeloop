@@ -173,6 +173,7 @@ const REVIEW_STORE_READS = new Set([
   "reviewsSince",
   "reviewsOfPrsSince",
   "isAttemptAwaited",
+  "attemptHolds",
   "attemptsAwaiting",
 ]);
 

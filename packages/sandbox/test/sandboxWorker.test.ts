@@ -19,6 +19,7 @@ import type * as GF from "../src/gateFetch.ts";
 import * as JR from "../src/JobRunner.ts";
 import * as JO from "../src/JobRunnerObject.ts";
 import * as J from "../src/job.ts";
+import type * as Models from "../src/models.ts";
 import type * as R from "../src/runner.ts";
 import * as RP from "../src/runnerPorts.ts";
 import * as S from "../src/sender.ts";
@@ -26,10 +27,22 @@ import * as Spec from "../src/spec.ts";
 import { PR, requestOf } from "../src/testing.ts";
 import * as W from "../src/Worker.ts";
 
-/** A runner that passes every grant, and dies at anything else. */
-const runnerOf = (log: Array<string>): GF.Runner<unknown> => {
+/** A runner that passes every grant, holds no run the proxy may serve, and dies at anything else. */
+const runnerOf = (log: Array<string>): GF.Runner<unknown> & Models.Runner => {
   const no = () => Effect.die("not asked here");
   return {
+    proxyAccess: (caller) =>
+      Effect.sync(() => {
+        log.push(`access ${caller.attempt}/${caller.run}`);
+        return undefined;
+      }),
+    proxyAdmit: no,
+    proxyWithdraw: no,
+    proxySettle: no,
+    proxyCut: no,
+    proxyAnswered: no,
+    proxyEvent: no,
+    proxyEnded: no,
     grant: () =>
       Effect.sync(() => {
         log.push("grant");
@@ -52,6 +65,13 @@ const namespace = (log: Array<string>): W.RunnerNamespace => ({
     return runnerOf(log);
   },
 });
+
+/** The model proxy's dependencies: no credential, no provider reached, nothing kept past. */
+const MODELS: W.ModelsDeps = {
+  credential: () => Effect.succeed(null),
+  fetch: () => Promise.reject(new Error("no provider here")),
+  waitUntil: Effect.succeed(() => {}),
+};
 
 /** The Worker's own fetch, as the platform calls it with `props`. */
 const served = (gate: ReturnType<typeof W.gateOf>, props: unknown, request: Request) =>
@@ -76,7 +96,7 @@ describe("the Worker's own fetch", () => {
   it.effect("has no public route: without props that name a run, a bare 404, no runner asked", () =>
     Effect.gen(function* () {
       const log: Array<string> = [];
-      const gate = W.gateOf(namespace(log));
+      const gate = W.gateOf(namespace(log), MODELS);
       for (const props of [
         {},
         { host: "job.mergeloop.internal" },
@@ -94,45 +114,38 @@ describe("the Worker's own fetch", () => {
     }),
   );
 
-  it.effect("refuses the model proxy's host with one fixed answer, its body let go of", () =>
-    Effect.gen(function* () {
-      const log: Array<string> = [];
-      const gate = W.gateOf(namespace(log), () => Promise.reject(new Error("no internet here")));
-      const s = { cancelled: false };
-      const body = new ReadableStream<Uint8Array>({
-        start: (c) => c.enqueue(new Uint8Array(4)),
-        cancel: () => {
-          s.cancelled = true;
-        },
-      });
-      const response = yield* served(
-        gate,
-        { ...RUN, host: "models.mergeloop.internal" },
-        new Request("http://models.mergeloop.internal/anthropic/v1/messages", {
-          method: "POST",
-          body,
-          headers: { "content-type": "application/json" },
-          duplex: "half",
-        } as RequestInit),
-      );
-      expect([response.status, yield* Effect.promise(() => response.text())]).toEqual([
-        503,
-        "mergeloop: the model proxy is not served",
-      ]);
-      expect(log).toContain("runner fake-runner-key");
-      expect(s.cancelled).toBe(true);
-      const head = yield* served(
-        gate,
-        { ...RUN, host: "models.mergeloop.internal" },
-        new Request("http://models.mergeloop.internal/anthropic/api/hello", { method: "HEAD" }),
-      );
-      expect(head.status).toBe(503);
-    }),
+  it.effect(
+    "serves the model proxy's host by the proxy, over the props' run's own record in the object",
+    () =>
+      Effect.gen(function* () {
+        const log: Array<string> = [];
+        const gate = W.gateOf(namespace(log), MODELS, () =>
+          Promise.reject(new Error("no internet here")),
+        );
+        const response = yield* served(
+          gate,
+          { ...RUN, host: "models.mergeloop.internal" },
+          new Request("http://models.mergeloop.internal/anthropic/v1/messages", {
+            method: "POST",
+            body: "{}",
+            headers: { "content-type": "application/json", "x-api-key": "fake-token" },
+          }),
+        );
+        // The run has no access the object knows of: the proxy's own refusal, nothing sent on.
+        expect(response.status).toBe(400);
+        // Every object asked, by the gate and by the proxy, is the props' own.
+        const asked = log.filter((l) => l.startsWith("runner "));
+        expect(asked.length).toBeGreaterThan(1);
+        expect(new Set(asked)).toEqual(new Set(["runner fake-runner-key"]));
+        expect(log).toContain("access 1/1");
+      }),
   );
 
   it.effect("refuses, by the gate, a route on the model proxy's host the gate does not allow", () =>
     Effect.gen(function* () {
-      const gate = W.gateOf(namespace([]), () => Promise.reject(new Error("no internet here")));
+      const gate = W.gateOf(namespace([]), MODELS, () =>
+        Promise.reject(new Error("no internet here")),
+      );
       const response = yield* served(
         gate,
         { ...RUN, host: "models.mergeloop.internal" },

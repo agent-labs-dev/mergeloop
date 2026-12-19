@@ -8,22 +8,33 @@
 // (cancels its body). The gate stops their work a timer's turn after the signal and cancels what
 // it is handed within its bound; past that bound nothing holds the answer but the call that made
 // it. The mailbox does so for the one answer it streams, a stored part (`mailboxHttp.ts`); its
-// other answers hold no stream. The model proxy is not served yet: its host is refused with one
-// fixed answer, the request's body cancelled unread.
+// other answers hold no stream; the model proxy (`models.ts`) for every answer it makes.
+//
+// The model proxy's host is served by the proxy (`models.ts`), its record the runner object's for
+// the run the props name, its credential the workspace's, its writes past the response kept by
+// the platform for the request being served.
 import * as Cloudflare from "@alchemy.run/cloudflare";
 import type { RuntimeContext } from "alchemy/RuntimeContext";
 import * as Effect from "effect/Effect";
 import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
 import * as GateFetch from "./gateFetch.ts";
+import * as Models from "./models.ts";
 
-/** The runners' namespace, as the gate reaches the one a props' key names. */
+/** The runners' namespace, as the gate and the proxy reach the one a props' key names. */
 export interface RunnerNamespace {
-  readonly getByName: (key: string) => GateFetch.Runner<unknown>;
+  readonly getByName: (key: string) => GateFetch.Runner<unknown> & Models.Runner;
 }
 
-/** What the model proxy's host answers until the proxy is served. */
-export const MODELS_REFUSED = { status: 503, body: "mergeloop: the model proxy is not served" };
+/** What the model proxy is given: the workspace's credential, and in a test, the rest. */
+export type ModelsDeps = Pick<Models.Deps, "credential"> &
+  Partial<Pick<Models.Deps, "fetch" | "waitUntil" | "upstreams" | "clock">>;
+
+/** The platform's own keeping, past the response, of the request being served. */
+const waitUntilHere: Models.Deps["waitUntil"] = Effect.map(
+  Cloudflare.WorkerExecutionContext,
+  (ctx) => (p) => ctx.raw.waitUntil(p),
+);
 
 type Internet = GateFetch.Deps<unknown, never>["fetch"];
 
@@ -62,17 +73,27 @@ export const internet: Internet = (url, init) => {
   }
 };
 
-/** The gate, over the runners and the internet; the model proxy's host refused. */
-export const gateOf = (runners: RunnerNamespace, fetch: Internet = internet) =>
-  GateFetch.make<unknown, never>({
+/** The gate, over the runners, the model proxy and the internet. */
+export const gateOf = (
+  runners: RunnerNamespace,
+  models: ModelsDeps,
+  fetch: Internet = internet,
+) => {
+  const proxy = Models.make({
+    fetch: (url, init) => globalThis.fetch(url, init),
+    waitUntil: waitUntilHere,
+    ...models,
+  });
+  return GateFetch.make<unknown, never>({
     runner: (key) => Effect.try(() => runners.getByName(key)),
-    models: (_props, request) =>
-      Effect.as(
-        Effect.promise(() => request.body?.cancel().catch(() => {}) ?? Promise.resolve()),
-        new Response(MODELS_REFUSED.body, { status: MODELS_REFUSED.status }),
+    models: (props, request) =>
+      Effect.flatMap(
+        Effect.try(() => runners.getByName(props.key)),
+        (runner) => proxy(runner, props, request),
       ),
     fetch,
   });
+};
 
 /** The Worker's default fetch: the request through the gate, with the props it came with. */
 export const fetchOf = <R>(

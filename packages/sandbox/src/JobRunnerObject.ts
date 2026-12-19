@@ -20,6 +20,7 @@ import type * as CP from "./containerPorts.ts";
 import * as JR from "./JobRunner.ts";
 import * as Rows from "./JobRunnerRows.ts";
 import type * as Mailbox from "./mailbox.ts";
+import type * as Models from "./models.ts";
 import type * as O from "./RunnerObject.ts";
 import type * as R from "./runner.ts";
 import * as RP from "./runnerPorts.ts";
@@ -140,13 +141,27 @@ export type JobRunnerShape = Pick<
 > & {
   readonly status: () => Activated["status"];
   readonly alarm: () => Activated["alarm"];
-};
+} & Models.Runner<never>;
 
 export class JobRunnerObject extends Cloudflare.DurableObject<JobRunnerObject, JobRunnerShape>()(
   "JobRunner",
   // Its calls' typed failures, so a caller across the object's boundary gets each as its class.
   { errors: [JR.InvalidRequest, JR.DeliveryUnreadable, JR.Unanswered] },
 ) {}
+
+/** The model proxy's record of a run, kept by the runner (`models.ts`): the object's calls for it. */
+export const proxyCalls = (
+  runner: Pick<Effect.Success<ReturnType<typeof JR.make>>, "access" | "meter">,
+): Models.Runner<never> => ({
+  proxyAccess: runner.access,
+  proxyAdmit: runner.meter.admit,
+  proxyWithdraw: runner.meter.withdraw,
+  proxySettle: runner.meter.settle,
+  proxyCut: runner.meter.cut,
+  proxyAnswered: runner.meter.answered,
+  proxyEvent: runner.meter.event,
+  proxyEnded: runner.meter.ended,
+});
 
 /** The Worker's own default fetch, the gate, as a binding handed `props` with each request. */
 export const gateOf =
@@ -194,6 +209,7 @@ export const implementation = <Rq>(bindings: Effect.Effect<RP.Bindings, never, R
           reconcile: runner.reconcile,
           destroy: runner.destroy,
           alarm: () => Effect.andThen(wakes.alarm, runner.alarm),
+          ...proxyCalls(runner),
         } satisfies JobRunnerShape;
       });
     }),

@@ -178,11 +178,11 @@ export const mainsOwn = (
 
 /**
  * Main's own on the job path, kept failing as the control: a job's replay of a stack's `ejecting`
- * judges from its own read of each PR, and the tick's sync from the snapshot. A read behind the
- * ejection's trigger removal queues the stack again, and the next read takes the queue's own
- * removal for a person's (`the label was removed`). A person who took the trigger off, or closed
- * the PRs with the PR read current, leaves nothing for it to misread; a job's ejection of one PR
- * passes every lag.
+ * judges from its own read of each PR. A PR's read behind the ejection's trigger removal queues the
+ * stack again, and the next read takes the queue's own removal for a person's (`the label was
+ * removed`). A person who took the trigger off leaves nothing for it to misread; a snapshot behind
+ * alone does not either, once the replay's writes are finished; a job's ejection of one PR passes
+ * every lag.
  */
 const jobsLaggingReplay = (
   m: Making,
@@ -191,9 +191,8 @@ const jobsLaggingReplay = (
 ): boolean =>
   m.job === true &&
   m.scenario === "aStackWhoseChecksFailIsEjectedWhole" &&
-  (lag.snapshot !== "current" || lag.pull !== "current") &&
-  a !== "untrigger" &&
-  !(a === "close" && lag.pull === "current");
+  lag.pull !== "current" &&
+  a !== "untrigger";
 
 export type Act =
   | "none"

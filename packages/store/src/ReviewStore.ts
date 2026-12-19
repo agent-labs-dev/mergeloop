@@ -361,14 +361,27 @@ export class ReviewStore extends Context.Service<
       done: ReviewDone,
       now: number,
     ) => Effect.Effect<boolean, StoreError>;
-    /** Puts a running review back to wait `after` milliseconds, once more, for an error outside the PR. */
+    /**
+     * Puts a running review back to wait `after` milliseconds, once more, for an error outside the
+     * PR, an attempt spent. False if it is no longer running, or the worker no longer holds `claim`.
+     */
     readonly retryReview: (
       id: number,
       claim: number,
       error: string,
       after: number,
       now: number,
-    ) => Effect.Effect<void, StoreError>;
+    ) => Effect.Effect<boolean, StoreError>;
+    /**
+     * Gives a running review's claim back to be taken again `after` milliseconds on, no attempt
+     * spent and no error kept: it waits for what it needs. False as `retryReview`.
+     */
+    readonly waitReview: (
+      id: number,
+      claim: number,
+      after: number,
+      now: number,
+    ) => Effect.Effect<boolean, StoreError>;
     /** The PR moved on before the review finished. */
     readonly staleReview: (
       id: number,
@@ -397,7 +410,6 @@ export class ReviewStore extends Context.Service<
       after: string,
       now: number,
     ) => Effect.Effect<void, StoreError>;
-    /** A human answered the review's asks, or reviewed a PR whose review failed. False if it no longer waits on one. */
     /**
      * Records `at` as awaited before its run is sent: only while it holds (`attemptHolds`): its
      * review runs under that attempt as its claim; an answer's, while its review asks or sends
@@ -432,6 +444,7 @@ export class ReviewStore extends Context.Service<
     readonly attemptsAwaiting: (
       review: number,
     ) => Effect.Effect<ReadonlyArray<AttemptRecord>, StoreError>;
+    /** A human answered the review's asks, or reviewed a PR whose review failed. False if it no longer waits on one. */
     readonly answerReview: (
       id: number,
       answers: ReviewAnswers,
@@ -804,16 +817,31 @@ export class ReviewStore extends Context.Service<
           Effect.gen(function* () {
             yield* naturals({ id, after, now });
             yield* integers({ claim });
-            yield* sql.withTransaction(
+            return yield* sql.withTransaction(
               Effect.andThen(
                 fits("reviews", { error }, review(id)),
-                sql`UPDATE reviews SET status = 'pending', error = ${error},
-                    attempts = attempts + 1, claimed_at = NULL, retry_at = ${now + after},
-                    updated_at = ${now}
-                  WHERE id = ${id} AND status = 'running' AND claim = ${claim}`,
+                Effect.map(
+                  sql<{ id: number }>`UPDATE reviews SET status = 'pending', error = ${error},
+                      attempts = attempts + 1, claimed_at = NULL, retry_at = ${now + after},
+                      updated_at = ${now}
+                    WHERE id = ${id} AND status = 'running' AND claim = ${claim}
+                    RETURNING id`,
+                  one,
+                ),
               ),
             );
           }).pipe(wrap("retry a review")),
+        waitReview: (id, claim, after, now) =>
+          Effect.gen(function* () {
+            yield* naturals({ id, after, now });
+            yield* integers({ claim });
+            const rows = yield* sql<{ id: number }>`UPDATE reviews
+              SET status = 'pending', claimed_at = NULL, retry_at = ${now + after},
+                  updated_at = ${now}
+              WHERE id = ${id} AND status = 'running' AND claim = ${claim}
+              RETURNING id`;
+            return one(rows);
+          }).pipe(wrap("let a review wait")),
 
         staleReview: (id, claim, now) =>
           Effect.gen(function* () {

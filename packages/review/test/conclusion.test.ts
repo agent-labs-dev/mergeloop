@@ -113,7 +113,7 @@ const world = (o: { head?: string; fork?: boolean; requested?: boolean; trunk?: 
                 pr: r.number,
                 kind: line[0],
                 message: line[1],
-                key: `review:${r.id}:claim:${r.claim}`,
+                key: `review:${r.id}:end:${r.ends + 1}`,
               },
         ),
     });
@@ -554,7 +554,7 @@ describe("an end due, concluded", () => {
                   pr: r.number,
                   kind: line[0],
                   message: line[1],
-                  key: `review:${r.id}:claim:${r.claim}`,
+                  key: `review:${r.id}:end:${r.ends + 1}`,
                 },
               ),
       });
@@ -662,7 +662,7 @@ describe("an end due, concluded", () => {
                 pr: r.number,
                 kind: line[0],
                 message: line[1],
-                key: `review:${r.id}:claim:${r.claim}`,
+                key: `review:${r.id}:end:${r.ends + 1}`,
               },
             ),
         });

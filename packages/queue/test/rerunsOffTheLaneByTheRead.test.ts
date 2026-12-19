@@ -885,10 +885,16 @@ const placesOf = (read: Loop.RepoRead, n: number) =>
   );
 
 describe("the read's units taken in, left and behind", () => {
-  it.effect("have each labelled PR in one of them, however the read lags", () =>
+  it.effect("have each labelled PR where the read puts it; one behind is in no other", () =>
     Effect.gen(function* () {
+      // Each labelled PR's units: [taken in, left, behind].
       const cases: ReadonlyArray<
-        readonly [string, (s: State) => void, ((s: State) => void) | undefined, Array<number>]
+        readonly [
+          string,
+          (s: State) => void,
+          ((s: State) => void) | undefined,
+          Record<number, readonly [number, number, number]>,
+        ]
       > = [
         [
           "a stack's listing behind its PR",
@@ -903,23 +909,48 @@ describe("the read's units taken in, left and behind", () => {
             s.stacks.set(pr(10), [pr(2), pr(1)]);
             s.staleStacks.set(pr(10), [[pr(2)], 5]);
           },
-          [1, 2],
+          { 1: [0, 0, 1], 2: [1, 0, 0] },
         ],
-        ["a PR's own read behind the listings", oneIn20Beside10, movedTo10ListingsAhead, [1, 2, 3]],
+        [
+          "a PR's own read behind the listings",
+          oneIn20Beside10,
+          movedTo10ListingsAhead,
+          { 1: [1, 0, 0], 2: [1, 0, 0], 3: [1, 0, 0] },
+        ],
         [
           "its stack left, its own read behind",
           oneOver2In10Beside20,
           tenLeftAs1ReadsIn20,
-          [1, 2, 3],
+          { 1: [0, 1, 0], 2: [0, 1, 0], 3: [1, 0, 0] },
         ],
         [
           "a stack numbered as the PR, the PR behind",
           (s) => oneTwoAndStack20(s, "Pending"),
           (s) => stack1As1Stacks(s, 5),
-          [1, 2, 3],
+          { 1: [0, 0, 1], 2: [1, 0, 0], 3: [1, 0, 0] },
+        ],
+        [
+          // Taken in and left at once: a left stack's listing newer than the PR's own read.
+          "a lone PR a left stack's listing shows",
+          (s) => {
+            failedOn1(s);
+            s.addPr(pr(2));
+            s.pr(pr(2)).stack = Option.some({ number: pr(10), baseRefName: "main" });
+            s.addPr(pr(4));
+            s.pr(pr(4)).labels = [];
+            s.pr(pr(4)).baseRefName = s.pr(pr(2)).headRefName;
+            s.pr(pr(4)).stack = Option.some({ number: pr(10), baseRefName: "main" });
+            s.stacks.set(pr(10), [pr(2), pr(4)]);
+            s.refusingLabelsOn.push(pr(4));
+          },
+          (s) => {
+            s.stacks.set(pr(10), [pr(2), pr(1), pr(4)]);
+            s.refusingLabelsOn.push(pr(4));
+          },
+          { 1: [1, 1, 0], 2: [0, 1, 0] },
         ],
       ];
-      for (const [name, start, then, labelled] of cases) {
+      for (const [name, start, then, places] of cases) {
         const run = Run.new(new Fake(start)).jobsBesideTheLane(true);
         yield* Effect.provide(
           Effect.gen(function* () {
@@ -928,13 +959,9 @@ describe("the read's units taken in, left and behind", () => {
             const read = Option.getOrThrow(
               yield* Loop.readRepo(REPO, new Pending("read", 0), true),
             );
-            for (const n of labelled) {
-              expect(run.gh.state.pr(pr(n)).labels, `${name}: PR ${n}`).toContain(TRIGGER);
-              const at = placesOf(read, n);
-              expect(
-                at.reduce((a, b) => a + b, 0),
-                `${name}: PR ${n} in ${at}`,
-              ).toBe(1);
+            for (const [n, at] of Object.entries(places)) {
+              expect(run.gh.state.pr(pr(Number(n))).labels, `${name}: PR ${n}`).toContain(TRIGGER);
+              expect(placesOf(read, Number(n)), `${name}: PR ${n}`).toEqual(at);
             }
           }),
           run.layer,

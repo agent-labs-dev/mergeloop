@@ -417,6 +417,15 @@ const REVIEW_POST_DDL = [
   "CREATE INDEX reviews_post_due ON reviews (id) WHERE post_due = 1",
 ];
 
+/**
+ * How many ends a review has had (`ends`): moved on by each end the agent's review writes, and by
+ * nothing else. A post owed is of the end it names, so a post fenced by it is settled for that
+ * end alone, whatever else moves the review's claim.
+ */
+const REVIEW_ENDS_DDL = [
+  "ALTER TABLE reviews ADD COLUMN ends INTEGER NOT NULL DEFAULT 0 CHECK (ends >= 0)",
+];
+
 /** By `<id>_<name>`, as `Migrator.fromRecord` reads them: no files, so a Durable Object can run them. */
 export const migrations = {
   "1_repo_store": statements(...REPO_STORE_DDL),
@@ -430,6 +439,7 @@ export const migrations = {
   "9_review_attempts": statements(...REVIEW_ATTEMPTS_DDL),
   "10_attempt_delivery": statements(...ATTEMPT_DELIVERY_DDL),
   "11_review_post": statements(...REVIEW_POST_DDL),
+  "12_review_ends": statements(...REVIEW_ENDS_DDL),
 };
 
 /**

@@ -301,6 +301,15 @@ export interface Queued {
   readonly behind: boolean;
 }
 
+/**
+ * The rerun rows a tick worked, and the trunks whose lanes it synced and whose rerun rows its
+ * pass then visited to the last, across its passes.
+ */
+export interface RerunTick {
+  readonly worked: Set<string>;
+  readonly synced: Set<string>;
+}
+
 /** What a step of the jobs beside the lane reads of the tick: the Rust's `Wanted`, for a trunk. */
 export interface Beside {
   readonly repo: RepoName;
@@ -312,8 +321,12 @@ export interface Beside {
    * committed: one the sync ejected or let go is gone, its job with it.
    */
   readonly units: ReadonlyArray<PrepUnit>;
-  /** The entries of the lane as committed, by number: the units in it, the ones left for later too. */
-  readonly entries: ReadonlySet<PrNumber>;
+  /**
+   * The entries of the lane as committed, by number, each with its PRs as committed: the units in
+   * it, the ones left for later too. A stack's entry held for another lane has only the layers no
+   * other lane holds.
+   */
+  readonly entries: ReadonlyMap<PrNumber, ReadonlySet<PrNumber>>;
   /** Those it holds for getting ready: the units a rerun may ask for. */
   readonly gettingReady: ReadonlySet<PrNumber>;
   readonly settings: RepoConfig.RepoSettings;
@@ -331,10 +344,18 @@ export interface Beside {
   /**
    * Each PR of a unit the tick read queued into a trunk with a queue, a unit it left for later
    * among them, and a PR whose stack's listing does not list it yet, as a unit of its own, with its
-   * unit and that trunk: where a rerun's PR is now. A PR retargeted onto a branch with no queue,
+   * unit and that trunk: where a rerun's PR is now. Every unit of the read with the PR, read once
+   * for the tick: taken in, then left, then behind. A PR retargeted onto a branch with no queue,
    * unlabelled, closed or merged is in none.
    */
-  readonly queued: ReadonlyMap<PrNumber, Queued>;
+  readonly queued: ReadonlyMap<PrNumber, ReadonlyArray<Queued>>;
+  /** What the tick's passes share: each rerun row is worked once a tick (`rerunStep`). */
+  readonly tick: RerunTick;
+  /**
+   * After every trunk's pass: works only the rerun rows no lane held, its other fields those of the
+   * default branch's lane.
+   */
+  readonly rest?: true;
   /** What each job names of the repo and its trunk, as the lane's jobs do, but the trunk's head. */
   readonly context: Omit<JobContext, "number" | "base" | "stacked" | "layers" | "trunkSha">;
   /** The trunk's head each job is asked onto, read once a job is to be asked. */
@@ -719,13 +740,33 @@ const rerunStep = (
     // `stillAsAsked`: a rerun publishes nothing, and GitHub runs the commit's jobs whatever the
     // stack.
     const pr = (asked.layers[r.layer] ?? row.pr) as PrNumber;
-    const queued = b.queued.get(pr);
-    // Worked once a tick: in the pass of the trunk the read queues its PR into, or, queued
-    // nowhere, in the pass of the trunk it was asked on. That pass synced no lane: untouched.
-    const own =
-      asked.trunk === b.trunk || (b.trunk === b.trunks[0] && !b.trunks.includes(asked.trunk));
-    if (queued === undefined ? !own : queued.trunk !== b.trunk) return false;
-    if (!b.synced) return false;
+    // Worked once a tick, with one unit: in the first pass whose lane, as its sync committed it,
+    // has the PR in the entry of a unit the read has it in, judged with that unit, one taken in
+    // before one left; held by no lane, after every pass, out of its lane. Its lane not synced:
+    // untouched.
+    if (b.tick.worked.has(row.id)) return false;
+    const units = b.queued.get(pr) ?? [];
+    let queued: Queued | undefined;
+    if (b.rest === undefined) {
+      if (!b.synced) return false;
+      const held = units.filter(
+        (q) => q.trunk === b.trunk && !q.behind && b.entries.get(q.unit.number)?.has(pr) === true,
+      );
+      // A unit taken in before a left one, as `queued` has them.
+      queued = held[0];
+      if (queued === undefined) return false;
+    } else {
+      queued = units[0];
+      const own = b.trunks.includes(asked.trunk) ? asked.trunk : b.trunks[0];
+      const lanes = units.length === 0 ? [own] : units.map((q) => q.trunk);
+      if (!lanes.every((t) => t !== undefined && b.tick.synced.has(t))) return false;
+    }
+    b.tick.worked.add(row.id);
+    // The row that takes its place, worked already this tick.
+    const worked = (id: string) => {
+      b.tick.worked.add(id);
+      return id;
+    };
     const unit = queued?.unit;
     const layer = unit?.layers.find((l) => l.number === pr);
     const one = new Pending(`${b.key}/beside:${b.trunk}/${row.id}`, b.now);
@@ -745,7 +786,7 @@ const rerunStep = (
     } else {
       // The lane as committed: its unit in it, held for getting ready, and billing's gate open. A PR
       // the read is behind for is in none: an entry of its number is another unit, or its old one.
-      const inLane = queued?.behind === false && b.entries.has(unit.number);
+      const inLane = b.rest === undefined;
       const mayAsk =
         inLane && b.gettingReady.has(unit.number) && !b.deferred.has(unit.number) && !b.gated;
       const prs = unit.layers.map((l) => l.number);
@@ -770,7 +811,7 @@ const rerunStep = (
           else if (answer.kind === "started") {
             // Its deadline as committed, as any row that gives way to another (`replaceJob`).
             one.replaceJob(row.id, {
-              id: `${row.id}/answered`,
+              id: worked(`${row.id}/answered`),
               trunk: PREP_KEY,
               pr: row.pr,
               spec: { ...row.spec, rerun: { ...r, answered: true } } satisfies Rerun,
@@ -785,7 +826,7 @@ const rerunStep = (
           } else {
             if (r.askFailed !== true)
               one.replaceJob(row.id, {
-                id: `${row.id}/failed`,
+                id: worked(`${row.id}/failed`),
                 trunk: PREP_KEY,
                 pr: row.pr,
                 spec: { ...row.spec, rerun: { ...r, askFailed: true } } satisfies Rerun,
@@ -817,6 +858,19 @@ const rerunStep = (
     return ended;
   });
 
+/** The rerun rows, each following its PR to whatever trunk it is in now, not the trunk asked. */
+const reruns = (b: Beside, firstAsks: ReadonlySet<string>) =>
+  Effect.gen(function* () {
+    let ended = false;
+    for (const row of yield* Effect.flatMap(QueueStore, (q) => q.jobsUnder(PREP_KEY))) {
+      if (!isRerun(row.spec)) continue;
+      const { id, pr, startedAt, deadline } = row;
+      const at = { id, pr, spec: row.spec, startedAt, deadline };
+      ended = (yield* rerunStep(b, at, firstAsks.has(row.id))) || ended;
+    }
+    return ended;
+  });
+
 export const beside = (
   b: Beside,
 ): Effect.Effect<
@@ -825,6 +879,7 @@ export const beside = (
   Analytics | GitHub | QueueStore | RepoStore | Sandbox | QueueConfig
 > =>
   Effect.gen(function* () {
+    if (b.rest !== undefined) return yield* reruns(b, new Set());
     const sandbox = yield* Sandbox;
     const timeout = Math.max(
       Duration.toMillis((yield* QueueConfig).jobTimeout),
@@ -985,13 +1040,11 @@ export const beside = (
         });
         if (!stood) yield* takeReported(job);
       });
-    // A rerun's row follows its PR to whatever trunk it is queued into now, not the trunk asked.
-    for (const row of yield* Effect.flatMap(QueueStore, (q) => q.jobsUnder(PREP_KEY))) {
-      if (!isRerun(row.spec)) continue;
-      const { id, pr, startedAt, deadline } = row;
-      const at = { id, pr, spec: row.spec, startedAt, deadline };
-      ended = (yield* rerunStep(b, at, firstAsks.has(row.id))) || ended;
-    }
+    ended = (yield* reruns(b, firstAsks)) || ended;
+    // Counted synced only once its rerun rows were all visited: a pass cut before that leaves
+    // them to its next pass, never to the step after the loop, which would take them for rows
+    // no lane holds.
+    if (b.synced) b.tick.synced.add(b.trunk);
     const waiting: Array<Started> = [];
     for (const row of yield* rowsOf(b)) {
       if (isRerun(row.spec)) continue;

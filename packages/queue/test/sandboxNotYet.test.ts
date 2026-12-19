@@ -60,13 +60,32 @@ describe("a start the sandbox has yet to take", () => {
         yield* until(run, (t) => t >= 41 * MIN);
         const ids = asked(run);
         const first = ids[0] ?? "";
-        // One job asked again until its deadline, 40 minutes, then one more run's.
+        // One job asked again until its deadline, 40 minutes; then the PR is ejected.
         expect(ids.filter((id) => id === first).length).toBeGreaterThanOrEqual(39);
         const job = Option.getOrThrow(yield* (yield* QueueStore).job(first));
         expect(Option.getOrThrow(job.result)).toMatchObject({
           kind: "error",
           reason: "the job could not start before its deadline",
         });
+      }),
+      run.layer,
+    );
+  });
+});
+
+describe("a start not yet taken at its deadline", () => {
+  it.effect("ejects its PR there, never asking a second job for another deadline", () => {
+    const run = Run.new(new Fake(behind));
+    run.rebase.notYet = Number.POSITIVE_INFINITY;
+    return Effect.provide(
+      Effect.gen(function* () {
+        // Its deadline is 40 minutes; well past it, and past the clock of failures.
+        yield* until(run, (t) => t >= 75 * MIN);
+        // One job, asked again until its deadline, and no other after it.
+        expect(new Set(asked(run)).size).toBe(1);
+        const kinds = yield* run.kinds(1);
+        expect(kinds.filter((k) => k === "rebasing")).toHaveLength(1);
+        expect(kinds.at(-1)).toBe("ejected");
       }),
       run.layer,
     );

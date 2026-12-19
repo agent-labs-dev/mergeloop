@@ -1,6 +1,7 @@
 // A job beside the lane starts only for its unit as it was asked: retargeted onto a branch with
-// no queue of its own, reshaped as a stack, or stacked where it stood alone, an ask is dropped
-// and a job the sandbox has yet to take is dropped by its id, nothing of the old unit started.
+// no queue of its own, reshaped as a stack, or stacked where it stood alone, an ask is dropped,
+// a job the sandbox has yet to take is dropped by its id, nothing of the old unit started, and a
+// job running is stopped, its result not taken.
 // And none starts while billing cannot be checked, though the PR stays in the lane meanwhile.
 import { describe, expect, it } from "@effect/vitest";
 import { Lane, type PrNumber } from "@mergeloop/core";
@@ -161,6 +162,36 @@ describe("a job beside the lane the sandbox has yet to take, whose unit changed"
           expect(run.rebase.started).toEqual([]);
           expect(run.rebase.cancelled).toEqual([job?.id]);
           expect((yield* prepRows).map((r) => r.id)).not.toContain(job?.id);
+        }),
+        run.layer,
+      );
+    });
+});
+
+describe("a job running beside the lane whose unit changed", () => {
+  for (const c of changes)
+    it.effect(`is stopped, and its result is not taken: ${c.what}`, () => {
+      const run = Run.new(new Fake(c.world)).jobsBesideTheLane(true);
+      // Its run ends in ten minutes, saying so: taken, it would leave the PR to the lane.
+      run.rebase.custom = () => ({
+        result: { kind: "error", reason: "the stale run", agentUnavailable: null },
+        after: Duration.minutes(10),
+      });
+      return Effect.provide(
+        Effect.gen(function* () {
+          yield* run.tick();
+          const [job] = run.rebase.started;
+          expect(job).toBeDefined();
+          run.rebase.custom = undefined;
+          c.change(run.gh.state);
+          yield* TestClock.adjust(Duration.minutes(1));
+          yield* run.tick();
+          expect(run.rebase.cancelled).toEqual([job]);
+          // Its run's result, when the runner delivers it, finds no row, and is not taken.
+          yield* TestClock.adjust(Duration.minutes(10));
+          yield* run.tick();
+          expect(yield* run.messages(n(1), "prep-left")).not.toContain("the stale run");
+          expect(run.rebase.started.filter((id) => id === job)).toHaveLength(1);
         }),
         run.layer,
       );

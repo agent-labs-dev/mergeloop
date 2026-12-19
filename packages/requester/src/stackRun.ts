@@ -176,7 +176,7 @@ const decodeSettings = Schema.decodeUnknownSync(RepoConfig.RepoSettings);
 /** How many actions one step takes at most: far more than any stack asks. Hit, it fails. */
 const STEPS = 1_000;
 /** The runner's states of an attempt that no longer runs. */
-const STOPPED: ReadonlySet<string> = new Set(["Notifying", "Delivered", "Undeliverable"]);
+export const STOPPED: ReadonlySet<string> = new Set(["Notifying", "Delivered", "Undeliverable"]);
 const RESOLVED = Spend.eventKind("rebase", true);
 
 export class StackDefect extends Error {}
@@ -598,6 +598,27 @@ export const make = (deps: StackDeps) => {
       (cause) => Effect.logWarning("a stack's cancel left something owed", cause),
     );
 
+  /**
+   * Stops the run of queue job `id`, as `cancel` does: whether it has stopped, the runner saying
+   * every layer it asked no longer runs, with no step of it failed and nothing of it owed. Not
+   * yet: the queue asks again.
+   */
+  const stop = (id: string): Effect.Effect<boolean> =>
+    Effect.match(
+      deps.lock.exclusively(
+        id,
+        Effect.gen(function* () {
+          const r = yield* records.read(id);
+          if (r === undefined) return true;
+          yield* write(id, r, cancelled(r));
+          yield* settle(id, undefined);
+          const now = yield* records.read(id);
+          return now === undefined || settled(now);
+        }),
+      ),
+      { onFailure: () => false, onSuccess: (stopped) => stopped },
+    );
+
   /** Settles queue job `id`'s run again, or cancels it if its job closed: the sweep's call. */
   const sweep = (id: string): Effect.Effect<void, unknown> =>
     deps.lock.exclusively(
@@ -608,5 +629,5 @@ export const make = (deps: StackDeps) => {
       }),
     );
 
-  return { begin, delivered, started, cancel, sweep };
+  return { begin, delivered, started, cancel, stop, sweep };
 };

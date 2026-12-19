@@ -3,5 +3,5 @@ import { describe } from "@effect/vitest";
 import { todo } from "../../../support/conformance.ts";
 
 describe("timeout_token_regression", () => {
-  todo("aTimeoutFallbackFetchesWithAFreshReadToken", "prep");
+  todo("aTimeoutFallbackFetchesWithAFreshReadToken", "git cache");
 });

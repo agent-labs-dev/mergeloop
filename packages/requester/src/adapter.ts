@@ -74,11 +74,12 @@ import {
   type Variant,
 } from "./request.ts";
 import { nextOf, noKey, notRun, validTitle } from "./result.ts";
+import { stillQueued } from "./stillQueued.ts";
 
 export { noKey } from "./result.ts";
 
 import { ending } from "./stackEnd.ts";
-import { make as makeStack, type StackRecords } from "./stackRun.ts";
+import { make as makeStack, STOPPED, type StackRecords } from "./stackRun.ts";
 
 export {
   DELIVERY_MARGIN_MS,
@@ -100,7 +101,7 @@ export interface Deps {
   readonly lock: JobLock;
   readonly github: Pick<
     GitHub["Service"],
-    "behind" | "branchRules" | "branchSha" | "commitTree" | "commit"
+    "behind" | "branchRules" | "branchSha" | "commitTree" | "commit" | "pullRequest" | "stackLayers"
   >;
   readonly gitData: Pick<
     GitData["Service"],
@@ -342,6 +343,35 @@ export const make = (deps: Deps) => {
           stack.cancel(id),
         );
 
+  /**
+   * Asks job `id` to stop, as `cancel` does: whether it has stopped, the runner saying no request of
+   * it still runs, with no call to it failed, and a stack's run stopped too (`stackRun.ts`). Not
+   * yet: the queue asks again. A request in a phase that takes no cancel (its run ending, its
+   * publish) is not stopped until it ends: the limit accepted is that one PR's own publish, which
+   * the runner makes itself, may still land as it ends.
+   */
+  const stop = (id: string): Effect.Effect<boolean> =>
+    partsOf(id) === undefined
+      ? Effect.succeed(true)
+      : Effect.match(
+          Effect.gen(function* () {
+            const ones = yield* deps.lock.exclusively(
+              id,
+              Effect.forEach(VARIANTS, (v) =>
+                Effect.gen(function* () {
+                  const s = yield* runner.status(jobNamed(id, v));
+                  if (s === undefined || STOPPED.has(s.state)) return true;
+                  yield* runner.cancel(jobNamed(id, v), s.digest);
+                  return false;
+                }),
+              ),
+            );
+            const stackStopped = yield* stack.stop(id);
+            return ones.every(Boolean) && stackStopped;
+          }),
+          { onFailure: () => false, onSuccess: (stopped) => stopped },
+        );
+
   /** Whether `who` names a job of this requester, installation and repository. */
   const oursOf = (who: Who): Named | undefined => {
     const named = fromRequesterId(who.requesterId);
@@ -488,6 +518,9 @@ export const make = (deps: Deps) => {
                   })
                 : yield* Effect.gen(function* () {
                     if (!(yield* open(named))) return undefined;
+                    // Beside the lane, a PR no longer queued as asked keeps its title, as the Rust's.
+                    if (!(yield* stillQueued(deps.github, repo, job)))
+                      return event({ kind: "HeadMoved" });
                     yield* deps.gitData.setTitle(repo, layerOf(job).number, next.title);
                     yield* deps.history.record(
                       pr,
@@ -508,7 +541,7 @@ export const make = (deps: Deps) => {
     });
 
   return {
-    sandbox: { start, cancel, waitsMs: JOB_WAIT_MS } satisfies Sandbox["Service"],
+    sandbox: { start, cancel, stop, waitsMs: JOB_WAIT_MS } satisfies Sandbox["Service"],
     delivered,
     started,
     /** Settles a stack's run again, or cancels it: the sweep's, over `Deps.stacks.owing`. */

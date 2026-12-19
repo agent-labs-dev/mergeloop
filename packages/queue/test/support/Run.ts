@@ -176,11 +176,14 @@ export class Run {
     );
   }
 
-  /** The jobs getting ready asked for on `trunk` and that have not started: Rust's `asked`. */
+  /**
+   * The jobs getting ready asked for on `trunk` and that have not started: Rust's `asked`. A stop
+   * still asked of a job is none.
+   */
   prepAsked(trunk = "main") {
     return Effect.map(this.prepRows(trunk), (rows) =>
       rows
-        .filter((r) => !r.started)
+        .filter((r) => !r.started && !("stopping" in (r.spec as object)))
         .map((r) => [r.pr, (r.spec as { asked: GettingReady.Asked }).asked.work] as const),
     );
   }
@@ -413,6 +416,11 @@ export class Run {
           ),
         // Not a call a fault is placed at: a cancel is best effort, and changes nothing here.
         cancel: (id) => (through === undefined ? this.rebase.cancel(id) : through.cancel(id)),
+        ...(through === undefined
+          ? { stop: (id: string) => this.rebase.stop(id) }
+          : through.stop === undefined
+            ? {}
+            : { stop: through.stop }),
         ...((through?.waitsMs ?? this.rebase.waitsMs) === undefined
           ? {}
           : { waitsMs: through?.waitsMs ?? this.rebase.waitsMs }),

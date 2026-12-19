@@ -265,6 +265,24 @@ type Started = SandboxJob & { readonly asked: Asked };
 const isStarted = (spec: unknown): spec is Started =>
   typeof (spec as { task?: unknown } | null)?.task === "string";
 
+/**
+ * A job beside the lane asked to stop, as its row keeps it once its PR left: in the job's place,
+ * it holds the PR until the sandbox took the stop, at most to the job's deadline.
+ */
+type Stopping = { readonly stopping: string; readonly asked: Asked };
+
+/** The id of the row a stop of job `id` keeps in the job's place. */
+export const stoppingOf = (id: string): string => `${id}/stopping`;
+
+const isStopping = (spec: unknown): spec is Stopping =>
+  typeof (spec as { stopping?: unknown } | null)?.stopping === "string";
+
+/** Asks the sandbox to stop job `id`: whether it took the ask. */
+const stop = (id: string) =>
+  Effect.flatMap(Sandbox, (sandbox) =>
+    sandbox.stop === undefined ? Effect.as(sandbox.cancel(id), true) : sandbox.stop(id),
+  );
+
 const recordAll = (p: Pending, prs: ReadonlyArray<PrNumber>, kind: string, message: string) => {
   for (const n of prs) p.record(n, kind, message);
 };
@@ -410,10 +428,10 @@ const take = (p: Pending, job: Started, result: JobResult) =>
     // A fix's own: a rebase before a fix is a job that only rebases, and gives up on nothing.
     if ((e.kind === "FixGaveUp" || e.kind === "Retitled") && work.kind === "fix") {
       const trunk = job.asked.trunk;
+      // Kept on the PR's entry: a job's result is taken only while its unit is queued as asked, in
+      // the lane of the trunk it was asked on.
       const lane = yield* p.loadLane(trunk);
-      // Kept on the PR's entry, where the lane has one: no lane row is written for a trunk with none.
-      if (lane.entries.some((entry) => entry.number === job.number))
-        p.saveLane(trunk, Lane.setGaveUp(lane, job.number, heads, work.layer, work.failed));
+      p.saveLane(trunk, Lane.setGaveUp(lane, job.number, heads, work.layer, work.failed));
     }
     switch (e.kind) {
       case "Rebased":
@@ -505,7 +523,7 @@ export const beside = (
     const first = runs;
     let trunkSha: string | undefined;
     for (const row of yield* rowsOf(b)) {
-      if (isStarted(row.spec)) continue;
+      if (isStarted(row.spec) || isStopping(row.spec)) continue;
       const asked = askedOf(row.spec);
       const unit = asked === undefined ? undefined : queuedAsAsked(b, asked, row.pr);
       // It left the queue or its trunk, or its unit changed, since the tick asked: no agent for that.
@@ -624,8 +642,51 @@ export const beside = (
       });
     const waiting: Array<Started> = [];
     for (const row of yield* rowsOf(b)) {
+      // A job asked to stop: forgotten once the sandbox took the stop, or past its deadline, by
+      // which the sandbox has ended it. Its PR waits meanwhile.
+      if (isStopping(row.spec)) {
+        const taken = yield* stop(row.spec.stopping);
+        if (taken || b.now >= row.deadline) {
+          const one = new Pending(`${b.key}/beside:${b.trunk}/${row.id}`, b.now);
+          // Past its deadline only as the row is now: a run given more time since holds it on.
+          if (!taken) one.whileDue(row.id, row.deadline);
+          one.dropJob(row.id);
+          yield* one.commit(Option.none());
+          // Its PR let go: the tick goes on at once, for the job it may now have.
+          if (one.stood) ended = true;
+        }
+        continue;
+      }
       if (!isStarted(row.spec)) continue;
       const job = row.spec;
+      // Its PR left the queue, or the trunk it was asked on (unlabeled, closed, retargeted, a trunk
+      // the tick no longer visits), or its unit is no longer as asked (reshaped, stacked, or
+      // unstacked): its run is asked to stop, as the Rust's job, which pushed nothing for a PR no
+      // longer queued, and nothing is said of it; its result, if one came, is not taken.
+      // The stop is kept until the sandbox took it: the job ends, refusing any later result, and a
+      // row in its place holds the PR while the stop is asked, again at each tick if need be.
+      if (queuedAsAsked(b, job.asked, job.number) === undefined) {
+        const one = new Pending(`${b.key}/beside:${b.trunk}/${job.id}/left`, b.now);
+        // Its row gone, any later result of it finds none, and is refused. The stop's row takes
+        // the deadline the job has as this commits; a later one goes to it (`Queue.jobExtended`).
+        one.replaceJob(job.id, {
+          id: stoppingOf(job.id),
+          trunk: PREP_KEY,
+          pr: job.number,
+          spec: { stopping: job.id, asked: job.asked } satisfies Stopping,
+          startedAt: b.now,
+        });
+        yield* one.commit(Option.none());
+        // Asked at once; one the sandbox did not take is asked again at the next tick.
+        if (one.stood && (yield* stop(job.id))) {
+          const done = new Pending(`${b.key}/beside:${b.trunk}/${job.id}/stopped`, b.now);
+          done.dropJob(stoppingOf(job.id));
+          yield* done.commit(Option.none());
+        }
+        // Ended: the tick goes on at once, for the trunk the PR went to.
+        ended = true;
+        continue;
+      }
       // The sandbox took back the run of an agent the provider would not run, as it delivered it.
       if (Option.isSome(row.result)) {
         yield* end(job, row.result.value as JobResult);
@@ -638,24 +699,7 @@ export const beside = (
         yield* end(job, { kind: "error", reason, agentUnavailable: null }, { due: row.deadline });
         continue;
       }
-      if (row.started) continue;
-      // Not yet taken, its PR no longer queued as asked: dropped as its ask would be, nothing
-      // started. Its run, if the sandbox takes it yet, is asked to stop.
-      if (queuedAsAsked(b, job.asked, job.number) === undefined) {
-        const gone = new Pending(`${b.key}/beside:${b.trunk}/${job.id}`, b.now);
-        // One that reported since the read is not dropped: its result is taken as any.
-        gone.whileUnfinished(job.id);
-        gone.finishJob(
-          job.id,
-          { kind: "error", reason: "its PR left the queue", agentUnavailable: null },
-          true,
-        );
-        gone.dropJob(job.id);
-        yield* gone.commit(Option.none());
-        if (!gone.stood) yield* takeReported(job);
-        continue;
-      }
-      if (!b.gated) waiting.push(job);
+      if (!row.started && !b.gated) waiting.push(job);
     }
     // Every job waiting starts now: at the runner's cap, the jobs of one tick may pass it, as the
     // Rust's getting ready's did. Each start's writes commit on their own.

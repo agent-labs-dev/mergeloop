@@ -109,6 +109,10 @@ const world = (
     takeBackFails?: boolean;
     /** GitHub fails to read the trunk's rules. */
     rulesFail?: boolean;
+    /** The PR left the queue: GitHub reads it closed. */
+    left?: boolean;
+    /** How else GitHub reads the PR now: its label off, retargeted, a layer of a stack, or gone. */
+    now?: "unlabeled" | "retargeted" | "stacked" | "gone";
     /** The trunk's head as GitHub has it now, if not where the job was asked. */
     trunkNow?: string;
     /** The queue fails to extend a job this many times, as a step that dies before it does. */
@@ -164,6 +168,23 @@ const world = (
         ),
     },
     github: {
+      // The PR as GitHub reads it: open on the trunk and labeled, unless the test says it left.
+      pullRequest: (_, number) =>
+        o.now === "gone"
+          ? Effect.fail(new GitHubNotFound({ what: `#${number}` }))
+          : Effect.succeed({
+              number,
+              state: o.left === true ? "CLOSED" : "OPEN",
+              isCrossRepository: false,
+              headRefName: `pr-${number}`,
+              baseRefName: o.now === "retargeted" ? "release" : "main",
+              stack:
+                o.now === "stacked"
+                  ? Option.some({ number: 9, baseRefName: "main" })
+                  : Option.none(),
+              labels: o.now === "unlabeled" ? [] : ["mergeloop"],
+            } as never),
+      stackLayers: () => Effect.die("a PR not stacked reads no stack"),
       behind: (_, base, head) =>
         (o.unrelated ?? []).includes(`${base}..${head}`)
           ? Effect.fail(new GitHubNotFound({ what: "compare" }))
@@ -1327,5 +1348,71 @@ describe("a merge asked again that the runner took", () => {
     for (let i = 0; i < 5; i++) await run(take(w, d));
     expect(new Set(extensions(w))).toEqual(new Set([UNTIL]));
     expect(w.runner.began).toBe(2);
+  });
+});
+
+// The Rust's `still_queued` before a publish beside the lane: the title a fix proposed is not set on
+// a PR that left the queue as it ran.
+describe("a fix beside the lane that proposes a title", () => {
+  const beside = (job: SandboxJob): SandboxJob =>
+    ({
+      ...(job as object),
+      asked: {
+        trunk: "main",
+        hold: { kind: "prep_fixing" },
+        work: { kind: "fix", layer: 0, failed: ["ci"] },
+        heads: [HEAD],
+      },
+    }) as unknown as SandboxJob;
+
+  it("sets it on a PR still queued, and on none that left", async () => {
+    for (const left of [false, true]) {
+      const w = world({ behind: [], left });
+      await w.open(beside(fixJob()));
+      const why = `${RETITLED}feat: what the PR does`;
+      await run(take(w, w.runner.delivery(RID, failure("Unfinished"), unfinished("failed", why))));
+      expect(w.titles, `${left}`).toEqual(left ? [] : ["feat: what the PR does"]);
+      expect(w.finished.at(-1)?.[1], `${left}`).toMatchObject({
+        event: { kind: left ? "HeadMoved" : "Retitled" },
+      });
+    }
+  });
+
+  it("sets none on a PR no longer queued as asked: unlabeled, retargeted, stacked or gone", async () => {
+    for (const now of ["unlabeled", "retargeted", "stacked", "gone"] as const) {
+      const w = world({ behind: [], now });
+      await w.open(beside(fixJob()));
+      const why = `${RETITLED}feat: what the PR does`;
+      await run(take(w, w.runner.delivery(RID, failure("Unfinished"), unfinished("failed", why))));
+      expect(w.titles, now).toEqual([]);
+      expect(w.finished.at(-1)?.[1], now).toMatchObject({ event: { kind: "HeadMoved" } });
+    }
+  });
+});
+
+describe("a stop the queue asks of a job", () => {
+  const stopOf = (w: ReturnType<typeof world>) => () =>
+    run(Effect.suspend(() => w.adapter.sandbox.stop?.(ID) ?? Effect.succeed(true)));
+
+  it("is taken once the runner says it stopped: not while a cancel did not reach it, nor before", async () => {
+    const w = world();
+    await w.open(rebaseJob());
+    const stop = stopOf(w);
+    w.runner.cancelsLost = 1;
+    expect(await stop(), "the cancel lost").toBe(false);
+    expect(await stop(), "asked, not yet stopped").toBe(false);
+    w.runner.delivery(RID, failure("Unfinished"));
+    expect(await stop(), "ended").toBe(true);
+  });
+
+  it("is not taken while the request is in a phase that takes no cancel, until it ends", async () => {
+    const w = world();
+    w.runner.startsIn = "Accepting";
+    await notYetOf(w.open(rebaseJob()));
+    const stop = stopOf(w);
+    expect(await stop()).toBe(false);
+    expect(await stop()).toBe(false);
+    w.runner.rollsBack(RID);
+    expect(await stop()).toBe(true);
   });
 });

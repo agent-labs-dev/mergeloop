@@ -33,6 +33,7 @@ import { FIRST, fromRequesterId } from "./request.ts";
 import { nextOf, validTitle } from "./result.ts";
 import { layerFailure } from "./stack.ts";
 import type { StackOutcome } from "./stackMachine.ts";
+import { stillQueued } from "./stillQueued.ts";
 
 type Created = Extract<StackOutcome, { readonly kind: "created" }>;
 type Failed = Extract<StackOutcome, { readonly kind: "failed" }>;
@@ -142,7 +143,7 @@ export const failedOf = (job: SandboxJob, o: Failed): JobResult => {
 export interface EndDeps {
   readonly repo: RepoName;
   readonly repoNodeId: Effect.Effect<string, unknown>;
-  readonly github: Pick<GitHub["Service"], "branchSha">;
+  readonly github: Pick<GitHub["Service"], "branchSha" | "pullRequest" | "stackLayers">;
   readonly git: Pick<GitData["Service"], "updateBranches" | "setTitle">;
   readonly history: History;
   /** The queue's `jobFinished`. */
@@ -162,6 +163,9 @@ export const ending =
         return yield* deps.finished(id, failedOf(job, outcome));
       }
       if (outcome.progress.moved.length === 0) return yield* deps.finished(id, rebasedOf(outcome));
+      // Beside the lane, a stack no longer queued as asked has nothing of it moved, as the Rust's.
+      if (!(yield* stillQueued(deps.github, deps.repo, job)))
+        return yield* deps.finished(id, event({ kind: "HeadMoved" }));
       const moved = yield* Effect.result(
         deps.git.updateBranches(yield* deps.repoNodeId, movesOf(job, outcome)),
       );
@@ -228,6 +232,8 @@ const retitled = (deps: EndDeps, id: string, job: SandboxJob, o: Failed, title: 
       .pipe(Effect.catchTag("GitHubNotFound", () => Effect.succeed(undefined)));
     // No heads: the author's push is read afresh at the queue's next tick.
     if (now !== asked) return event({ kind: "HeadMoved" });
+    // Beside the lane, a stack no longer queued as asked keeps its title.
+    if (!(yield* stillQueued(deps.github, deps.repo, job))) return event({ kind: "HeadMoved" });
     yield* deps.git.setTitle(deps.repo, layer.number, title);
     yield* deps.history.record(
       layer.number,

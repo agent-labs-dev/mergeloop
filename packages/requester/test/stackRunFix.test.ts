@@ -544,3 +544,78 @@ describe("a stack's fix and re-check and the fair-use count of their runs", () =
     }),
   );
 });
+
+// The Rust's `still_queued` before a publish beside the lane: a stack whose fix ran beside the
+// lane, which left the queue as it ran, has nothing of it moved.
+describe("a stack's fix beside the lane", () => {
+  const beside = (job: SandboxJob): SandboxJob =>
+    ({
+      ...(job as object),
+      asked: {
+        trunk: "main",
+        hold: { kind: "prep_fixing" },
+        work: { kind: "fix", layer: 0, failed: ["ci"] },
+        heads: [H1, H2, H3],
+      },
+    }) as unknown as SandboxJob;
+
+  // As the queue judges it still queued (`GettingReady.stillAsAsked`), read as the run's last
+  // layer ends: any change of these, and nothing moves.
+  const changes: ReadonlyArray<readonly [string, (q: World["queue"]) => void]> = [
+    [
+      "closed",
+      (q) => {
+        q.left = true;
+      },
+    ],
+    ["its bottom unlabeled", (q) => void q.unlabeled.add(1)],
+    ["a layer above unlabeled", (q) => void q.unlabeled.add(3)],
+    ["its bottom retargeted", (q) => void q.bases.set(1, "release")],
+    ["a layer above retargeted", (q) => void q.bases.set(3, "pr-1")],
+    ["a layer out of the stack", (q) => void q.unstacked.add(2)],
+    [
+      "reshaped",
+      (q) => {
+        q.layers = [1, 2];
+      },
+    ],
+    ["a layer gone", (q) => void q.gone.add(2)],
+  ];
+  for (const [what, change] of changes)
+    it.effect(`whose stack left the queue as it ran moves no branch: ${what}`, () =>
+      Effect.gen(function* () {
+        const w = world(ON_TRUNK);
+        yield* begin(w, beside(fixOf(0)));
+        yield* w.deliver(1, out(F1));
+        yield* w.deliver(2, out(C2));
+        change(w.queue);
+        yield* w.deliver(3, out(C3));
+        expect(w.updates).toEqual([]);
+        expect(branches(w)).toEqual([H1, H2, H3]);
+        expect(told(w)).toEqual([{ kind: "HeadMoved" }]);
+      }),
+    );
+
+  it.effect("whose stack left the queue as it ran sets no title it proposed", () =>
+    Effect.gen(function* () {
+      const w = world();
+      yield* begin(w, beside(fixOf(1)));
+      w.queue.left = true;
+      yield* w.deliver(2, failure("Unfinished", `${RETITLED}feat: what the PR does`));
+      expect(w.titles).toEqual([]);
+      expect(told(w)).toEqual([{ kind: "HeadMoved" }]);
+    }),
+  );
+
+  it.effect("still queued moves its branches as one in the lane does", () =>
+    Effect.gen(function* () {
+      const w = world(ON_TRUNK);
+      yield* begin(w, beside(fixOf(0)));
+      yield* w.deliver(1, out(F1));
+      yield* w.deliver(2, out(C2));
+      yield* w.deliver(3, out(C3));
+      expect(w.updates).toHaveLength(1);
+      expect(told(w)).toEqual([{ kind: "Fixed", head: C3 }]);
+    }),
+  );
+});

@@ -774,6 +774,8 @@ describe("the review's requester and the queue's", () => {
           behind: nothing,
           branchRules: nothing,
           branchSha: nothing,
+          pullRequest: nothing,
+          stackLayers: nothing,
           commitTree: nothing,
           commit: nothing,
         },

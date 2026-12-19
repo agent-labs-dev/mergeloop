@@ -60,7 +60,8 @@ describe("a job beside the lane ends as its row is committed", () => {
     );
   });
 
-  it.effect("a result delivered after the rows were read is taken, though its PR left", () => {
+  // Its PR left: the job gives way to its stop, and its result, come or not, is not taken.
+  it.effect("a result delivered after the rows were read is not taken once its PR left", () => {
     const run = failing();
     let deliver: (() => Effect.Effect<void, unknown>) | undefined;
     let reads = 0;
@@ -69,7 +70,7 @@ describe("a job beside the lane ends as its row is committed", () => {
         Effect.gen(function* () {
           const rows = yield* q.jobsUnder(key);
           // The tick's read, the asks pass, then the jobs pass: the result commits right after
-          // this last read, before the job is dropped as its PR left.
+          // this last read, before the job gives way to its stop as its PR left.
           if (deliver !== undefined && key === GettingReady.PREP_KEY && ++reads === 3)
             yield* Effect.orDie(deliver());
           return rows;
@@ -86,8 +87,8 @@ describe("a job beside the lane ends as its row is committed", () => {
         run.gh.state.pr(one).labels = [];
         yield* run.tick();
         expect(reads).toBeGreaterThanOrEqual(3);
-        expect(yield* run.messages(one, "prep-left")).toEqual(["a flaky test"]);
-        expect(yield* (yield* QueueStore).jobsUnder(GettingReady.PREP_KEY)).toEqual([]);
+        expect(yield* run.messages(one, "prep-left")).toEqual([]);
+        expect(run.rebase.cancelled).toContain(job?.id);
       }),
       run.layer,
     );

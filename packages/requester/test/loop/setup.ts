@@ -42,6 +42,14 @@ const THE_SCRIPTS_ANSWER_AT_ONCE =
  */
 const THE_SCRIPTS_RESULT = "through the adapter, a job's result is the runner's, not the script's";
 
+/**
+ * The script's own sandbox refusing a stop, then taking it: through the adapter, a stop is taken
+ * only once the runner says the job stopped, and a job the script lost never says so. The
+ * adapter's own tests hold when a stop is taken.
+ */
+const THE_SCRIPTS_STOP =
+  "through the adapter, a stop is taken only once the runner says the job stopped, which a lost job never does";
+
 const DIFFER = new Map([
   ["a job not yet taken waits while the gate holds, and is not asked again", THE_SCRIPTS_NOT_YET],
   [
@@ -83,6 +91,24 @@ const DIFFER = new Map([
   [
     "answered at its start is taken at once, and the tick goes on at once",
     THE_SCRIPTS_ANSWER_AT_ONCE,
+  ],
+  [
+    "is to the millisecond: a job lost is not taken for lost a millisecond before",
+    THE_RUNNERS_DEADLINE,
+  ],
+  ["passed before the sandbox took the job says it could not start", THE_SCRIPTS_NOT_YET],
+  [
+    "is asked again to stop until the sandbox takes it, and its PR gets no job meanwhile",
+    THE_SCRIPTS_STOP,
+  ],
+  ["keeps a deadline extended after the tick read the job", THE_SCRIPTS_STOP],
+  [
+    "a run given more time after its job gave way to the stop holds the PR to then",
+    THE_SCRIPTS_STOP,
+  ],
+  [
+    "a stop's row past its deadline, given more time while its stop is asked, holds on",
+    THE_SCRIPTS_STOP,
   ],
 ]);
 

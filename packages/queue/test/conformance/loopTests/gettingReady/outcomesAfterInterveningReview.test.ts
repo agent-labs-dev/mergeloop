@@ -3,6 +3,6 @@ import { describe } from "@effect/vitest";
 import { todo } from "../../../support/conformance.ts";
 
 describe("outcomes_after_intervening_review", () => {
-  todo("aFixAfterEscalationSettlesTheRequestsSentBackBeforeIt", "prep");
-  todo("aFixAfterAnInterveningFailedReviewSettlesTheOriginalRequest", "prep");
+  todo("aFixAfterEscalationSettlesTheRequestsSentBackBeforeIt", "reviews");
+  todo("aFixAfterAnInterveningFailedReviewSettlesTheOriginalRequest", "reviews");
 });

@@ -53,6 +53,10 @@ const did = (run: Run, n: number, kind: string) =>
 const started = new Set<string>();
 const ended = new Set<string>();
 
+// Through the requester's adapter and a stack's run, in `packages/requester/test/loop/
+// gettingReadyThroughTheRun.test.ts`: `aStackSLowerLayerIsFixedOffTheLaneAndTheLayerAboveGoesOntoIt`,
+// `aRestackThatFailsAfterTheFixLeavesTheStackToTheLane` (differing from the Rust on purpose),
+// `aPushToTheLayerAboveWhileAFixRunsStopsItsPush` and `aRebaseThatRunsOutOfTimeMergesTheTrunkInInstead`.
 describe("getting_ready", () => {
   test(
     "aConflictTheLaneFindsIsRebasedOffItThenMerges",
@@ -258,30 +262,29 @@ describe("getting_ready", () => {
 
   todo("aBranchThatMergedTheTrunkInIsMergedAgainWithNoAgentAndNoForce", "prep");
   todo("aRepoThatMergesByRebasingGetsARebase", "prep");
-  todo("aRebaseThatRunsOutOfTimeMergesTheTrunkInInstead", "prep");
   todo("aRebaseThatRunsOutOfTimeWhereItCannotMergeRunsAgainNotEjected", "prep");
   todo("aRebaseWhoseAgentRunsOutOfTimeRunsAgainNotEjected", "prep");
   todo("aLayerOverARebasedOneIsRebasedToo", "prep");
   todo("aLayerOverAMergedOneMayMergeToo", "prep");
-  todo("aFlakyJobRunsAgainOffTheLaneAndMergesWithNoFix", "prep");
-  todo("aJobThatFailsAgainWithoutAModelKeyEjectsWithNoAgent", "prep");
+  todo("aFlakyJobRunsAgainOffTheLaneAndMergesWithNoFix", "reruns");
+  todo("aJobThatFailsAgainWithoutAModelKeyEjectsWithNoAgent", "reruns");
   todo("aFixWhoseAgentRunsOutOfTimeRunsAgainNotEjected", "prep");
-  todo("aReviewSFindingsGoBackToTheAuthorAndAreNeverFixed", "prep");
-  todo("aPrThatLeavesWhileItsCheckFixRunsGetsNoPush", "prep");
-  todo("aPrThatLeavesWhileItsCheckFixWaitsForTheCacheGetsNoPush", "prep");
-  todo("aPrThatLeavesWhileItsRebaseRunsGetsNoPush", "prep");
-  todo("aPushWhileARebaseWaitsForASlotDropsItBeforeItsSandbox", "prep");
-  todo("aJobWaitsForTheCacheButTheAgentDoesNotHoldIt", "prep");
-  todo("jobsOnTwoPrsRunAtOnceOnOneCache", "prep");
-  todo("aStackSLowerLayerIsFixedOffTheLaneAndTheLayerAboveGoesOntoIt", "prep");
-  todo("aPushToTheLayerAboveWhileAFixRunsStopsItsPush", "prep");
-  todo("aRestackThatFailsAfterTheFixLeavesTheStackToTheLane", "prep");
-  todo("onlyTheLayerWhoseConflictTheAgentResolvedLosesItsApproval", "prep");
-  todo("aCleanRebaseKeepsEveryLayersApproval", "prep");
-  todo("aPrPushedToDuringTheReviewGetsNoOutOfDateReview", "prep");
-  todo("aPushWhileAReviewWaitsOrRunsDropsItForTheNewHead", "prep");
-  todo("aReviewThatReachesALimitFailsOnceAndItsNextHeadDoesNotRunAgain", "prep");
-  todo("theNextReviewSaysWhatBecameOfWhatTheLastSentBack", "prep");
-  todo("aReviewThatClearsEverythingResolvesAndDismissesWhatItFoundFixed", "prep");
-  todo("aReviewThatAsksAHumanCommentsAndDismissesWhatItSentBack", "prep");
+  todo("aReviewSFindingsGoBackToTheAuthorAndAreNeverFixed", "reviews");
+  // One PR's branch is moved by the job runner, which cannot see the queue: the stack's single
+  // update and a retitle, which the requester makes, are held by its own tests (`stackRunFix`,
+  // `adapter`).
+  todo("aPrThatLeavesWhileItsCheckFixRunsGetsNoPush", "a runner's publish that asks the queue");
+  todo("aPrThatLeavesWhileItsCheckFixWaitsForTheCacheGetsNoPush", "git cache");
+  todo("aPrThatLeavesWhileItsRebaseRunsGetsNoPush", "a runner's publish that asks the queue");
+  todo("aPushWhileARebaseWaitsForASlotDropsItBeforeItsSandbox", "job slots");
+  todo("aJobWaitsForTheCacheButTheAgentDoesNotHoldIt", "git cache");
+  todo("jobsOnTwoPrsRunAtOnceOnOneCache", "git cache");
+  todo("onlyTheLayerWhoseConflictTheAgentResolvedLosesItsApproval", "reviews");
+  todo("aCleanRebaseKeepsEveryLayersApproval", "reviews");
+  todo("aPrPushedToDuringTheReviewGetsNoOutOfDateReview", "reviews");
+  todo("aPushWhileAReviewWaitsOrRunsDropsItForTheNewHead", "reviews");
+  todo("aReviewThatReachesALimitFailsOnceAndItsNextHeadDoesNotRunAgain", "reviews");
+  todo("theNextReviewSaysWhatBecameOfWhatTheLastSentBack", "reviews");
+  todo("aReviewThatClearsEverythingResolvesAndDismissesWhatItFoundFixed", "reviews");
+  todo("aReviewThatAsksAHumanCommentsAndDismissesWhatItSentBack", "reviews");
 });

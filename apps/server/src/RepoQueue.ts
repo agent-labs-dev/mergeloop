@@ -246,7 +246,22 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
     return Effect.gen(function* () {
       const number = (o: Option.Option<string>) => Option.map(o, Number);
       const queueStore = yield* buildStore(state);
-      const { store, alarms, context } = queueStore;
+      const { store, context } = queueStore;
+      /**
+       * Whether an alarm was set since the running one began: a wake-up the queue's facts or a
+       * delivery called for while it ran, which its own last set keeps. Known by the set itself,
+       * never by comparing times.
+       */
+      let setWhileRunning = false;
+      const alarms = {
+        ...queueStore.alarms,
+        set: (at: number) =>
+          Effect.tap(queueStore.alarms.set(at), () =>
+            Effect.sync(() => {
+              setWhileRunning = true;
+            }),
+          ),
+      };
       const on = yield* queueSwitchAtRuntime;
       const sandboxOn = yield* sandboxSwitchAtRuntime;
       // This activation's platform context, where it has one: what a job's fact handed over is run
@@ -520,8 +535,8 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
       const alarm = Semaphore.withPermit(
         alarmLock,
         Effect.gen(function* () {
-          // The time this alarm fired at, as it begins: a pending alarm still at it is its own.
-          const firing = yield* Effect.orElseSucceed(alarms.get, () => null);
+          // As it begins, no alarm has been set since: one set from here on stands.
+          setWhileRunning = false;
           const exit = yield* Effect.exit(runAlarm);
           // What failed outside the steps: the workspace's records, read first, or a defect.
           const ran: Ran = Exit.isSuccess(exit)
@@ -544,9 +559,9 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
               if (Option.isSome(next.failing)) {
                 yield* store.setMeta(FAILING, JSON.stringify(next.failing.value));
               } else if (Option.isSome(was)) yield* store.setMeta(FAILING, "");
-              // A pending alarm still at the time this one fired is its own; any other stands.
+              // A pending alarm set while this one ran stands, however soon; any other is its own.
               const pending = yield* alarms.get;
-              const at = heldAfter(next.at, pending, firing, now);
+              const at = heldAfter(next.at, pending, setWhileRunning, now);
               if (at !== null && at !== pending) yield* alarms.set(at);
               return next.failing;
             }),

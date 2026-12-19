@@ -75,20 +75,21 @@ describe("a job's fact and its wake-up", () => {
 
 describe("the alarm held once one ran", () => {
   const LATER = 6_000_000;
-  it("keeps a wake-up set at now while it ran", () => {
-    // The alarm fired at 900; a fact set 1 000 while it ran; it ends at 1 000.
-    expect(heldAfter(LATER, 1_000, 900, 1_000)).toBe(1_000);
-    // One set past now while it ran, too.
-    expect(heldAfter(LATER, 999, 900, 1_000)).toBe(999);
-    // Where the platform shows no alarm while one runs, any pending one was set since.
-    expect(heldAfter(LATER, 1_000, null, 1_000)).toBe(1_000);
+  it("keeps a wake-up set while it ran, however soon, the same millisecond included", () => {
+    // The alarm fired at 900 and ends at 1 000; a fact set a wake-up while it ran.
+    expect(heldAfter(LATER, 1_000, true, 1_000)).toBe(1_000);
+    expect(heldAfter(LATER, 999, true, 1_000)).toBe(999);
+    // Set while it ran at the very time it fired at: still the fact's, not the alarm's own.
+    expect(heldAfter(LATER, 900, true, 1_000)).toBe(900);
   });
 
-  it("drops the running alarm's own, and keeps one still to come", () => {
-    expect(heldAfter(LATER, 900, 900, 1_000)).toBe(LATER);
-    expect(heldAfter(LATER, null, 900, 1_000)).toBe(LATER);
-    expect(heldAfter(LATER, 5_000, 900, 1_000)).toBe(5_000);
-    expect(heldAfter(null, 900, 900, 1_000)).toBeNull();
-    expect(heldAfter(null, 5_000, 900, 1_000)).toBe(5_000);
+  it("drops its own, and keeps one still to come", () => {
+    // Nothing set while it ran: a pending alarm at or before now is the one that fired.
+    expect(heldAfter(LATER, 900, false, 1_000)).toBe(LATER);
+    expect(heldAfter(LATER, 1_000, false, 1_000)).toBe(LATER);
+    expect(heldAfter(LATER, null, false, 1_000)).toBe(LATER);
+    expect(heldAfter(LATER, 5_000, false, 1_000)).toBe(5_000);
+    expect(heldAfter(null, 900, false, 1_000)).toBeNull();
+    expect(heldAfter(null, 5_000, false, 1_000)).toBe(5_000);
   });
 });

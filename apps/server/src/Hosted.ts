@@ -143,17 +143,17 @@ export const keepEarlier = (at: number | null, pending: number | null): number |
   at === null ? pending : pending === null ? at : Math.min(at, pending);
 
 /**
- * The alarm to hold once one has run: `at`, or an earlier one set while it ran. The pending alarm
- * is the running one's own only while it is the time that alarm fired at (`firing`), read as it
- * began; one set since stands, a wake-up due at once included.
+ * The alarm to hold once one has run: `at`, or an earlier one pending. A pending alarm set while
+ * it ran (`setWhileRunning`) stands, a wake-up due at once included; else one at or before now is
+ * the running one's own, and only a later one stands.
  */
 export const heldAfter = (
   at: number | null,
   pending: number | null,
-  firing: number | null,
+  setWhileRunning: boolean,
   now: number,
 ): number | null =>
-  keepEarlier(at, pending !== null && (pending > now || pending !== firing) ? pending : null);
+  keepEarlier(at, pending !== null && (pending > now || setWhileRunning) ? pending : null);
 
 /**
  * The alarm a job's fact calls for: as `alarmFor`, but a wake-up the queue has due already is set

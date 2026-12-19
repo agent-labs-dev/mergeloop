@@ -170,6 +170,34 @@ describe("QueueStore", () => {
     }).pipe(Effect.provide(Stores)),
   );
 
+  it.effect("refuses a stack's record write that would not move it on, writing nothing", () =>
+    Effect.gen(function* () {
+      const q = yield* QueueStore;
+      const at = (version: number, tag: string) => ({
+        version,
+        settled: false,
+        record: { version, tag },
+      });
+      yield* q.writeStackRecord("j", 0, at(1, "one"));
+      yield* q.writeStackRecord("j", 1, at(2, "two"));
+      // To its own version, or back: refused, as every door refuses what is no version at all.
+      for (const [version, next] of [
+        [2, 2],
+        [2, 1],
+        [0, 0],
+        [-1, 1],
+        [1.5, 3],
+        [2, 2.5],
+      ] as const) {
+        const refused = yield* Effect.flip(q.writeStackRecord("j", version, at(next, "bad")));
+        expect(refused._tag, `${version} -> ${next}`).toBe("StoreError");
+      }
+      expect(yield* q.stackRecord("j")).toEqual(Option.some({ version: 2, tag: "two" }));
+      // Moved on, it is written.
+      expect(yield* q.writeStackRecord("j", 2, at(3, "three"))).toBe(true);
+    }).pipe(Effect.provide(Stores)),
+  );
+
   it.effect("keeps a stack's record whatever became of its job's row", () =>
     Effect.gen(function* () {
       const q = yield* QueueStore;

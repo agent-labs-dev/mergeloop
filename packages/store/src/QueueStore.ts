@@ -8,7 +8,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as SqlClient from "effect/sql/SqlClient";
-import { naturals, option, parseJson, rowFits, stringify } from "./internal.ts";
+import { integers, naturals, option, parseJson, rowFits, stringify } from "./internal.ts";
 import { type StoreError, wrap } from "./StoreError.ts";
 
 export interface Wakeup {
@@ -564,6 +564,9 @@ export class QueueStore extends Context.Service<
           ),
         writeStackRecord: (id, version, next) =>
           Effect.gen(function* () {
+            // A write moves the record on: never to its own version, nor back.
+            yield* naturals({ version });
+            yield* integers({ "the next version": next.version }, version + 1);
             const json = yield* stringify(next.record, "stack record");
             yield* fits("stack_records", { id, record: json });
             const settled = next.settled ? 1 : 0;
@@ -576,7 +579,8 @@ export class QueueStore extends Context.Service<
                     ON CONFLICT (id) DO NOTHING RETURNING id`
                 : yield* sql<{ id: string }>`UPDATE stack_records
                     SET version = ${next.version}, record = ${json}, settled = ${settled}
-                    WHERE id = ${id} AND version = ${version} RETURNING id`;
+                    WHERE id = ${id} AND version = ${version} AND version < ${next.version}
+                    RETURNING id`;
             return rows.length === 1;
           }).pipe(wrap("write stack record")),
         unsettledStacks: sql<{

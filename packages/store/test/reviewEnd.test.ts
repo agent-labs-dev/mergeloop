@@ -8,7 +8,8 @@ import * as Option from "effect/Option";
 import { RepoStore } from "../src/RepoStore.ts";
 import { type ReviewDone, ReviewStore } from "../src/ReviewStore.ts";
 import { finishReviewSaying } from "../src/reviewEnd.ts";
-import { Stores, T0 } from "./support.ts";
+import { StoreError } from "../src/StoreError.ts";
+import { exec, Stores, T0 } from "./support.ts";
 
 const LEASE = 600_000;
 const PR = 7 as PrNumber;
@@ -52,6 +53,34 @@ describe("a review's end said in the same commit", () => {
       expect([now.status, now.claim]).toEqual(["running", second.claim]);
       expect(yield* repo.events(Option.some(PR), 10)).toEqual([]);
     }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect(
+    "ends nothing where its line's write fails: the review still runs, nothing written",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* ReviewStore;
+        const repo = yield* RepoStore;
+        const r = yield* claimed;
+        const failing = {
+          ...repo,
+          record: () => Effect.fail(new StoreError({ message: "the activity is full" })),
+        };
+        const said = {
+          pr: PR,
+          kind: "review-failed",
+          message: "it failed",
+          key: `review:${r.id}:end:1`,
+        };
+        const exit = yield* Effect.exit(
+          finishReviewSaying(store, failing)(r.id, r.claim, failed, T0 + 1, said),
+        );
+        expect(exit._tag).toBe("Failure");
+        expect(
+          yield* exec("SELECT status, claim, error, updated_at FROM reviews WHERE id = ?", r.id),
+        ).toEqual([{ status: "running", claim: r.claim, error: null, updated_at: T0 }]);
+        expect(yield* repo.events(Option.some(PR), 10)).toEqual([]);
+      }).pipe(Effect.provide(Stores)),
   );
 
   it.effect("ends the review with nothing to say: it ended, and the activity is as it was", () =>

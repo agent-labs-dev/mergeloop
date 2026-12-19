@@ -375,6 +375,28 @@ describe("how a review keeps a failure", () => {
     );
   });
 
+  it("makes a failure well formed: a lone surrogate at the cut, before it, or a run of them", () => {
+    // A lone high surrogate where the cut falls: replaced, then cut at the bound.
+    const atCut = said(new Error(`${"a".repeat(SAID_MAX - 1)}\uD800tail`));
+    expect(atCut).toBe(`${"a".repeat(SAID_MAX - 1)}\uFFFD…`);
+    expect(atCut.isWellFormed()).toBe(true);
+    // Lone ones before any cut, a low one first, and a run: each replaced, a whole pair kept.
+    expect(said(new Error("\uDC00x"))).toBe("\uFFFDx");
+    expect(said(new Error("\uD800\uD800\uDC00\uDBFF"))).toBe("\uFFFD\uD800\uDC00\uFFFD");
+    // A pair straddling the bound, at either end of the high range: dropped whole.
+    for (const high of ["\uD800", "\uDBFF"]) {
+      const cut = said(new Error(`${"a".repeat(SAID_MAX - 1)}${high}\uDC00tail`));
+      expect(cut, high).toBe(`${"a".repeat(SAID_MAX - 1)}…`);
+      expect(cut.isWellFormed(), high).toBe(true);
+    }
+  });
+
+  it("reads a failure of only whitespace as nothing said", () => {
+    expect(said(new Error(" \n\t"))).toBe(SAID_NOTHING);
+    expect(said(new GitHubFailed({ reason: "  " }))).toBe(SAID_NOTHING);
+    expect(said(" ")).toBe(SAID_NOTHING);
+  });
+
   it("still says something of a failure that says nothing of itself", () => {
     expect(said(new GitHubFailed({ reason: "" }))).toBe(SAID_NOTHING);
     expect(said("")).toBe(SAID_NOTHING);
@@ -873,6 +895,27 @@ describe("a review's run, started", () => {
       });
       expect(Option.getOrThrow(yield* store.review(r.id)).attempts).toBe(0);
     }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect(
+    "keeps a start's reason as a failure is kept: none, or too long, never as it came",
+    () =>
+      Effect.gen(function* () {
+        // Refused for good with no reason: handed on saying nothing said.
+        const none = world({ started: { kind: "refused", why: "" } });
+        const { store } = yield* started();
+        expect(yield* startedRun(none, store)).toMatchObject({
+          kind: "unreviewed",
+          unreviewed: { why: SAID_NOTHING, refused: false },
+        });
+        // Failed for now with a reason past the bound: retried, its reason kept cut.
+        const long = world({ started: { kind: "for now", why: "x".repeat(SAID_MAX + 9) } });
+        const r = yield* store.startReview(91 as PrNumber, HEAD, Option.none(), Option.none(), T0);
+        expect((yield* startedRun(long, store)).kind).toBe("retried");
+        expect(Option.getOrThrow(yield* store.review(r.id)).error).toEqual(
+          Option.some(`${"x".repeat(SAID_MAX)}…`),
+        );
+      }).pipe(Effect.provide(stores)),
   );
 
   it.effect(

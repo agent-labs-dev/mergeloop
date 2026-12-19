@@ -79,7 +79,8 @@ export const NO_STARTS = "the sandbox's switch is off: no job starts";
 /** Any failure of the binding or the call: the runner not reached, which the adapter retries. */
 const unreached = (e: unknown) =>
   new RunnerUnavailable({
-    reason: e instanceof Error ? e.message : "the job's runner could not be reached",
+    reason:
+      e instanceof Error && e.message !== "" ? e.message : "the job's runner could not be reached",
   });
 
 /** `e`, where it is the runner's own answer `own` keeps; else the runner not reached. */
@@ -114,7 +115,10 @@ export const frontOver = (runners: RunnerNamespace, starts = true, tag = REQUEST
                 isInvalid(e)
                   ? e
                   : new StartUnanswered({
-                      reason: e instanceof Error ? e.message : "the start's answer never came",
+                      reason:
+                        e instanceof Error && e.message !== ""
+                          ? e.message
+                          : "the start's answer never came",
                     }),
             ),
       status: Effect.mapError(

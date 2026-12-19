@@ -78,6 +78,25 @@ describe("a comment GitHub takes", () => {
     );
   });
 
+  it("aTailNearTheLimitStaysWholeAndATailOverItIsRefused", () => {
+    const cut = [..."\n\n… (cut: too long for GitHub)"].length;
+    // Room for the cut's note: a text that fits it goes whole, a longer one is only the note.
+    expect(fitBefore("x".repeat(cut), "t".repeat(COMMENT_CHARS - cut))).toBe(
+      `${"x".repeat(cut)}${"t".repeat(COMMENT_CHARS - cut)}`,
+    );
+    const noted = fitBefore("x".repeat(cut + 1), "t".repeat(COMMENT_CHARS - cut));
+    expect(noted).toBe(`\n\n… (cut: too long for GitHub)${"t".repeat(COMMENT_CHARS - cut)}`);
+    // Less room than the note: the text cut to the room, no note.
+    expect(fitBefore("🦀🦀🦀", "t".repeat(COMMENT_CHARS - 2))).toBe(
+      `🦀🦀${"t".repeat(COMMENT_CHARS - 2)}`,
+    );
+    // The tail at the limit: nothing of the text.
+    expect(fitBefore("abc", "t".repeat(COMMENT_CHARS))).toBe("t".repeat(COMMENT_CHARS));
+    expect(fitBefore("", "t".repeat(COMMENT_CHARS))).toBe("t".repeat(COMMENT_CHARS));
+    expect(fitBefore("", "")).toBe("");
+    expect(() => fitBefore("", "t".repeat(COMMENT_CHARS + 1))).toThrow(RangeError);
+  });
+
   it("aReviewBodyHoldsWholeCommentsWhileTheyFitAndPointsAtTheRest", () => {
     const patch = (c: string) => `\`\`\`diff\n${c.repeat(35_000)}\n\`\`\``;
     const all = withComments("**MergeLoop's review**", [

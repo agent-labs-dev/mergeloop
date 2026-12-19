@@ -189,13 +189,17 @@ const CUT = "\n\n… (cut: too long for GitHub)";
 
 /**
  * `text` then `tail`, as a comment GitHub takes: when too long, `text` loses its end, which says
- * so, and `tail` stays whole. Counted as Rust's `char`s, so cut on a whole code point.
+ * so where there is room to, and `tail` stays whole. Counted as Rust's `char`s, so cut on a whole
+ * code point. A `tail` longer than GitHub takes is refused: no caller has one.
  */
 export const fitBefore = (text: string, tail: string): string => {
-  const chars = [...text];
   const room = COMMENT_CHARS - [...tail].length;
+  if (room < 0) throw new RangeError(`a comment's tail of ${-room} characters over GitHub's limit`);
+  const chars = [...text];
   if (chars.length <= room) return `${text}${tail}`;
-  return `${chars.slice(0, Math.max(0, room - [...CUT].length)).join("")}${CUT}${tail}`;
+  const cut = [...CUT].length;
+  if (room < cut) return `${chars.slice(0, room).join("")}${tail}`;
+  return `${chars.slice(0, room - cut).join("")}${CUT}${tail}`;
 };
 
 /** A comment GitHub takes: one too long loses its end, which says so. Counted as Rust's `char`s. */

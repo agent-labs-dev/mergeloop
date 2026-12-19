@@ -6,7 +6,8 @@
 // Once: every comment it writes ends in the mark of its review and its end (`postMark`). A plan
 // built again after a post was cut short leaves out what that end already wrote: a thread it
 // opened, and a reply it made anywhere in a thread (a person may have replied after it). Only
-// MergeLoop's own comments are read for its marks, and a mark counts only at a comment's end.
+// MergeLoop's own comments are read for its marks, a mark counts only at a comment's end, and a
+// thread is about one of its findings only where MergeLoop started it.
 // Every body is fitted to what GitHub takes before its marks go on, so no cut loses them.
 //
 // Unlike the Rust, on purpose: a review that did not judge (its error set, whatever its status
@@ -100,8 +101,12 @@ export interface PostInput {
   readonly firstFile: Option.Option<string>;
 }
 
-/** The finding title a thread of MergeLoop's is about. */
-const titleOf = (t: PostThread) => Review.findingTitle(t.comments[0]?.body ?? "");
+/** Whether MergeLoop started the thread: only then is it about one of its findings. */
+const started = (t: PostThread) => t.comments[0]?.ours === true;
+
+/** The finding title a thread is about: none where MergeLoop did not start it. */
+const titleOf = (t: PostThread) =>
+  started(t) ? Review.findingTitle(t.comments[0]?.body ?? "") : Option.none();
 
 /** The thread among `threads` about `f`'s title, if any. */
 const threadOf = (f: Review.Judged, threads: ReadonlyArray<PostThread>) => {
@@ -118,8 +123,43 @@ export const threadedAmong = (
 
 const chars = (s: string) => [...s].length;
 
+/** `text` less `end`, the marks it ends in. */
+const without = (text: string, end: string) =>
+  text.endsWith(end) ? text.slice(0, text.length - end.length) : text;
+
+/** The mark a finding's thread text ends in. */
+const findingMark = (f: Review.Judged) => `\n\n${MARK}${Review.threadTitle(f.finding.title)} -->`;
+
 /** Where a finding about the whole PR goes in the review's body, as the sender's fallback puts one. */
 const WHOLE_PR = "\n\n**`the whole PR`**\n";
+
+/**
+ * The review's body: `summary`, then each finding about the whole PR, then `tail`, its marks.
+ * The findings come first: room is kept for each one's title, then each goes in whole while room
+ * is left, and the summary takes what remains, cut at its end.
+ */
+const reviewText = (
+  summary: string,
+  folded: ReadonlyArray<{ readonly whole: string; readonly title: string }>,
+  tail: string,
+): string => {
+  const room = COMMENT_CHARS - chars(tail);
+  let used = 0;
+  const parts: Array<string> = [];
+  for (const p of folded) {
+    if (used + chars(p.title) > room) break;
+    parts.push(p.title);
+    used += chars(p.title);
+  }
+  for (const [n, p] of folded.slice(0, parts.length).entries()) {
+    const more = chars(p.whole) - chars(p.title);
+    if (used + more <= room) {
+      parts[n] = p.whole;
+      used += more;
+    }
+  }
+  return fitBefore(summary, `${parts.join("")}${tail}`);
+};
 
 /**
  * The steps of the post of `i.review`'s end `i.end`: what the Rust's `post` writes, less what
@@ -130,23 +170,21 @@ export const planPost = (i: PostInput): ReadonlyArray<PostStep> => {
   const r = i.review;
   const mark = postMark(r.id, i.end);
   // `text` ends in `end`, its own marks: the rest is fitted, then `end` and this end's mark go on.
-  const marked = (text: string, end: string) =>
-    fitBefore(
-      text.endsWith(end) ? text.slice(0, text.length - end.length) : text,
-      `${end}\n${mark}`,
-    );
-  const ours = (t: PostThread) => t.comments.some((c) => c.ours && c.body.endsWith(mark));
+  const marked = (text: string, end: string) => fitBefore(without(text, end), `${end}\n${mark}`);
+  // GitHub may leave whitespace after a comment's text.
+  const wrote = (t: PostThread) =>
+    t.comments.some((c) => c.ours && c.body.trimEnd().endsWith(mark));
   const short = r.headSha.slice(0, 7);
   const judged = Option.isNone(r.error);
   const holding = held(r.findings);
   const steps: Array<PostStep> = [];
   const comments: Array<ThreadComment> = [];
-  const whole: Array<readonly [Review.Judged, string]> = [];
+  const folded: Array<{ readonly whole: string; readonly title: string }> = [];
   for (const f of holding) {
     const t = threadOf(f, i.threads);
     if (t !== undefined) {
       // A thread this end opened, or replied in already, is done.
-      if (ours(t)) continue;
+      if (wrote(t)) continue;
       if (t.resolved) steps.push({ kind: "reopen", finding: f.finding.id, thread: t.id });
       steps.push({
         kind: "reply",
@@ -156,47 +194,39 @@ export const planPost = (i: PostInput): ReadonlyArray<PostStep> => {
       });
       continue;
     }
-    const body = marked(
-      threadBody(f, short),
-      `\n\n${MARK}${Review.threadTitle(f.finding.title)} -->`,
-    );
-    // A finding about the whole PR goes on its first file; with none, in the review's body.
+    // A finding about the whole PR goes on its first file; with none, in the review's body,
+    // without its marks: the body carries the review's, at its end.
     const path = Option.orElse(f.finding.file, () => i.firstFile);
-    if (Option.isNone(path)) whole.push([f, body]);
+    if (Option.isNone(path))
+      folded.push({
+        whole: `${WHOLE_PR}${without(threadBody(f, short), findingMark(f))}`,
+        title: `${WHOLE_PR}**${Review.clip(f.finding.title, Review.TITLE_CHARS)}**: too long to show here with the rest; the PR's review in MergeLoop shows it whole.`,
+      });
     else
       comments.push({
         path: path.value,
         line: Option.isSome(f.finding.file) ? f.finding.line : Option.none(),
-        body,
+        body: marked(threadBody(f, short), findingMark(f)),
       });
   }
-  if (!i.posted && (!judged || holding.length > 0)) {
-    const end = `\n\n${REVIEW_MARKS[0]}`;
-    const room = COMMENT_CHARS - chars(`${end}\n${mark}`);
-    // Each whole while it fits, else its title, as the sender's fallback puts a comment.
-    let body = reviewBody(i.mention, i.repo, i.number, r);
-    for (const [f, w] of whole) {
-      const brief = `**${Review.clip(f.finding.title, Review.TITLE_CHARS)}**: too long to show here with the rest; the PR's review in MergeLoop shows it whole.`;
-      for (const text of [w, brief])
-        if (chars(body) + chars(WHOLE_PR + text) <= room) {
-          body += WHOLE_PR + text;
-          break;
-        }
-    }
+  if (!i.posted && (!judged || holding.length > 0))
     steps.push({
       kind: "review",
       head: r.headSha,
       verdict: holding.some((f) => f.sent_back) ? "REQUEST_CHANGES" : "COMMENT",
-      body: fitBefore(body, `${end}\n${mark}`),
+      body: reviewText(
+        reviewBody(i.mention, i.repo, i.number, r, folded.length > 0),
+        folded,
+        `\n\n${REVIEW_MARKS[0]}\n${mark}`,
+      ),
       comments,
     });
-  }
   // What no longer holds: the review found it fixed, or took the author's answer.
   for (const t of clears(
     r,
-    i.threads.map((t) => ({ ...t, body: t.comments[0]?.body ?? "" })),
+    i.threads.filter(started).map((t) => ({ ...t, body: t.comments[0]?.body ?? "" })),
   )) {
-    if (!ours(t))
+    if (!wrote(t))
       steps.push({
         kind: "clear",
         commentId: t.commentId,

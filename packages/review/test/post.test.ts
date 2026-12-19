@@ -1,9 +1,9 @@
 // The plan of a concluded review's post (`Post.ts`): every step, in order, as the Rust's `post`
 // and `publish` write them, less what the same end wrote already. Each test of a plan asserts it
-// whole; the bounds test asserts every body's length and its marks.
+// whole, but the bounds tests, which assert every body's length and its marks.
 import { describe, expect, it } from "@effect/vitest";
 import { type PrNumber, RepoName, Review } from "@mergeloop/core";
-import { COMMENT_CHARS } from "@mergeloop/github";
+import { COMMENT_CHARS, fitBefore } from "@mergeloop/github";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { REVIEW_MARKS } from "../src/Pass.ts";
@@ -49,20 +49,29 @@ const ours = (body: string): PostComment => ({ body, ours: true });
 /** A comment of a person's. */
 const theirs = (body: string): PostComment => ({ body, ours: false });
 
-/** A thread of MergeLoop's about `title`, started by `commentId`, its later comments after. */
+/**
+ * A thread about `title`, started by `commentId` (MergeLoop's comment, unless `person`), its later
+ * comments after.
+ */
 const thread = (
   id: string,
   title: string,
-  o: { resolved?: boolean; replies?: ReadonlyArray<PostComment>; first?: string } = {},
-): PostThread => ({
-  id,
-  resolved: o.resolved ?? false,
-  commentId: Number(id.slice(1)),
-  comments: [
-    ours(o.first ?? `a finding\n\n${Review.FINDING_MARKS[0]}${Review.threadTitle(title)} -->`),
-    ...(o.replies ?? []),
-  ],
-});
+  o: {
+    resolved?: boolean;
+    replies?: ReadonlyArray<PostComment>;
+    first?: string;
+    person?: boolean;
+  } = {},
+): PostThread => {
+  const first =
+    o.first ?? `a finding\n\n${Review.FINDING_MARKS[0]}${Review.threadTitle(title)} -->`;
+  return {
+    id,
+    resolved: o.resolved ?? false,
+    commentId: Number(id.slice(1)),
+    comments: [o.person === true ? theirs(first) : ours(first), ...(o.replies ?? [])],
+  };
+};
 
 const input = (
   o: Omit<Partial<PostInput>, "review"> & {
@@ -187,9 +196,38 @@ describe("the post of a review that sends findings back", () => {
 describe("a finding about the whole PR", () => {
   // A line with no file is none, as the Rust's `file.and(line)`.
   const whole = judged("f4", "The PR as a whole", { sent_back: true, file: null, line: 5 });
+  const TAIL = `\n\n${REVIEW_MARKS[0]}\n${MARK}`;
+  const ends = (f: Review.Judged) =>
+    `\n\n${Review.FINDING_MARKS[0]}${Review.threadTitle(f.finding.title)} -->`;
+  /** Its text in the review's body: without its own marks. */
+  const inBody = (f: Review.Judged) => {
+    const text = threadBody(f, SHORT);
+    expect(text.endsWith(ends(f))).toBe(true);
+    return `\n\n**\`the whole PR\`**\n${text.slice(0, text.length - ends(f).length)}`;
+  };
+  const byTitle = (title: string) =>
+    `\n\n**\`the whole PR\`**\n**${title}**: too long to show here with the rest; the PR's review in MergeLoop shows it whole.`;
+  /** The summary, saying some findings are in the review's body. */
+  const said = (i: PostInput) => reviewBody(i.mention, i.repo, i.number, i.review, true);
+  const review = (body: string) =>
+    ({ kind: "review", head: HEAD, verdict: "REQUEST_CHANGES", body, comments: [] }) as const;
+  const noFiles = (...findings: ReadonlyArray<Review.Judged>) =>
+    input({ findings, firstFile: Option.none() });
+  /** A finding about the whole PR whose text in the review's body is `n` characters. */
+  const sized = (title: string, n: number) => {
+    const of = (k: number) => judged("x".repeat(k), title, { sent_back: true, file: null });
+    const per = [...inBody(of(2))].length - [...inBody(of(1))].length;
+    const k = (n - [...inBody(of(1))].length) / per + 1;
+    expect(Number.isInteger(k) && k > 0).toBe(true);
+    const f = of(k);
+    expect([...inBody(f)].length).toBe(n);
+    return f;
+  };
+  const ROOM = COMMENT_CHARS - [...TAIL].length;
 
-  it("goes on the PR's first file", () => {
+  it("goes on the PR's first file, the summary saying so in the Rust's words", () => {
     const i = input({ findings: [whole] });
+    expect(summary(i)).toContain("each in a thread on its line. For each");
     expect(planPost(i)).toEqual([
       {
         kind: "review",
@@ -205,60 +243,57 @@ describe("a finding about the whole PR", () => {
 
   it("differs from the Rust on purpose: on a PR with no files, it goes in the review's body", () => {
     // The Rust gave it no thread, and it was nowhere a person reads.
-    const i = input({ findings: [whole], firstFile: Option.none() });
-    const said = reviewBody(i.mention, i.repo, i.number, i.review);
-    expect(planPost(i)).toEqual([
-      {
-        kind: "review",
-        head: HEAD,
-        verdict: "REQUEST_CHANGES",
-        body: marked(
-          `${said}\n\n**\`the whole PR\`**\n${marked(threadBody(whole, SHORT))}\n\n${REVIEW_MARKS[0]}`,
-        ),
-        comments: [],
-      },
-    ]);
+    const i = noFiles(whole);
+    expect(said(i)).toContain(
+      "each in a thread on its line, or below where it is about the whole PR, as this PR has no file to start a thread on",
+    );
+    expect(said(i)).toContain("One below holds the PR until a push fixes it");
+    const body = `${said(i)}${inBody(whole)}${TAIL}`;
+    // The review's marks, once, at its end; none of the finding's.
+    expect(body).not.toContain(Review.FINDING_MARKS[0]);
+    expect(body.split(MARK).length).toBe(2);
+    expect(planPost(i)).toEqual([review(body)]);
     // It has no thread.
     expect(threadedAmong([whole], i.threads)).toEqual([]);
   });
 
-  it("too long to go in the review's body whole, goes in it by its title", () => {
-    const huge = judged("x".repeat(70_000), "The PR as a whole", { sent_back: true, file: null });
-    const i = input({ findings: [huge], firstFile: Option.none() });
-    const said = reviewBody(i.mention, i.repo, i.number, i.review);
-    expect(planPost(i)).toEqual([
-      {
-        kind: "review",
-        head: HEAD,
-        verdict: "REQUEST_CHANGES",
-        body: marked(
-          `${said}\n\n**\`the whole PR\`**\n**The PR as a whole**: too long to show here with the rest; the PR's review in MergeLoop shows it whole.\n\n${REVIEW_MARKS[0]}`,
-        ),
-        comments: [],
-      },
-    ]);
+  it("goes in whole when it fills the room exactly, the summary taking none, and by its title one over", () => {
+    const exact = noFiles(sized("The PR as a whole", ROOM));
+    const [f] = exact.review.findings;
+    if (f === undefined) throw new Error("no finding");
+    expect(planPost(exact)).toEqual([review(`${inBody(f)}${TAIL}`)]);
+    const over = noFiles(sized("The PR as a whole", ROOM + 1));
+    expect(planPost(over)).toEqual([review(`${said(over)}${byTitle("The PR as a whole")}${TAIL}`)]);
   });
-  it("goes in whole only with room left for the review's marks", () => {
-    // Its id's length sets how long the body is with it whole: one character over the room.
-    const at = (n: number) => {
-      const f = judged("x".repeat(n), "The PR as a whole", { sent_back: true, file: null });
-      const i = input({ findings: [f], firstFile: Option.none() });
-      const said = reviewBody(i.mention, i.repo, i.number, i.review);
-      return {
-        i,
-        n: [...`${said}\n\n**\`the whole PR\`**\n${marked(threadBody(f, SHORT))}`].length,
-      };
-    };
-    const per = at(2).n - at(1).n;
-    const room = COMMENT_CHARS - [...`\n\n${REVIEW_MARKS[0]}\n${MARK}`].length;
-    const over = (room + 1 - at(1).n) / per + 1;
-    expect(Number.isInteger(over)).toBe(true);
-    const { i, n } = at(over);
-    expect(n).toBe(room + 1);
-    const [review] = planPost(i);
-    if (review?.kind !== "review") throw new Error("no review");
-    expect(review.body).toContain("**The PR as a whole**: too long to show here with the rest");
-    expect(review.body.endsWith(`\n\n${REVIEW_MARKS[0]}\n${MARK}`)).toBe(true);
+
+  it("goes in by its title clipped to its bound", () => {
+    const title = "T".repeat(1_000);
+    const i = noFiles(judged("x".repeat(70_000), title, { sent_back: true, file: null }));
+    const clipped = Review.clip(title, Review.TITLE_CHARS);
+    expect([...clipped].length).toBeLessThan(1_000);
+    expect(planPost(i)).toEqual([review(`${said(i)}${byTitle(clipped)}${TAIL}`)]);
+  });
+
+  it("keeps its room before the summary's: a summary over the room is cut, the finding whole", () => {
+    const noted = Array.from({ length: 60 }, (_, n) =>
+      judged(`n${n}`, `An old bug ${n}`, { lean: "pre_existing", finding: "x".repeat(1_200) }),
+    );
+    const i = noFiles(whole, ...noted);
+    expect([...said(i)].length).toBeGreaterThan(ROOM);
+    const body = fitBefore(said(i), `${inBody(whole)}${TAIL}`);
+    expect([...body].length).toBe(COMMENT_CHARS);
+    expect(body).toContain("**The PR as a whole**");
+    expect(planPost(i)).toEqual([review(body)]);
+  });
+
+  it("keeps room for every one's title: where the first fills the room, the next goes by its title", () => {
+    const second = judged("f5", "Second whole", { sent_back: true, file: null });
+    const first = sized("First whole", ROOM - [...byTitle("Second whole")].length - 10);
+    const i = noFiles(first, second);
+    const body = fitBefore(said(i), `${inBody(first)}${byTitle("Second whole")}${TAIL}`);
+    expect(body).toContain("**First whole**");
+    expect(body).toContain("**Second whole**: too long");
+    expect(planPost(i)).toEqual([review(body)]);
   });
 });
 
@@ -390,6 +425,22 @@ describe("a post built again after it was cut short", () => {
     ]);
   });
 
+  it("reads a mark at a comment's end past whitespace GitHub may leave after it", () => {
+    const i = input({
+      findings: [back, again],
+      posted: true,
+      threads: [
+        thread("t11", "The loop never ends", { first: `${marked(threadBody(back, SHORT))}\n` }),
+        thread("t21", "The lock is held twice", {
+          resolved: true,
+          replies: [ours(`${marked(stillHolds(again, SHORT))} \r\n`)],
+        }),
+        thread("t31", "Fixed since", { replies: [ours(`${cleared}\n\n`)] }),
+      ],
+    });
+    expect(planPost(i)).toEqual([{ kind: "resolve", thread: "t31" }]);
+  });
+
   it("takes another end's marks for that end's: this end's post still writes its own", () => {
     const i = input({
       findings: [again],
@@ -402,6 +453,36 @@ describe("a post built again after it was cut short", () => {
     expect(planPost(i)).toEqual([
       { kind: "reply", finding: "f2", commentId: 21, body: marked(stillHolds(again, SHORT)) },
       { kind: "review", head: HEAD, verdict: "REQUEST_CHANGES", body: summary(i), comments: [] },
+    ]);
+  });
+});
+
+describe("a thread a person started", () => {
+  const back = judged("f1", "The loop never ends", { sent_back: true });
+
+  it("is about none of MergeLoop's findings, whatever finding's mark it quotes", () => {
+    const i = input({
+      findings: [back],
+      threads: [
+        thread("t11", "The loop never ends", { person: true, resolved: true }),
+        thread("t31", "Fixed since", { person: true }),
+      ],
+    });
+    expect(threadedAmong([back], i.threads)).toEqual([]);
+    // Not reopened, replied in, cleared or resolved: the finding gets a thread of its own.
+    expect(planPost(i)).toEqual([
+      {
+        kind: "review",
+        head: HEAD,
+        verdict: "REQUEST_CHANGES",
+        body: summary(i),
+        comments: [
+          { path: "src/a.rs", line: Option.some(3), body: marked(threadBody(back, SHORT)) },
+        ],
+      },
+    ]);
+    expect(planPost(input({ threads: [thread("t31", "Fixed since", { person: true })] }))).toEqual([
+      dismiss,
     ]);
   });
 });
@@ -431,8 +512,7 @@ describe("the marks and bounds of a post", () => {
           expect(Option.isSome(Review.findingTitle(c.body))).toBe(true);
         }
       }
-      if (s.kind === "reply" || s.kind === "clear")
-        bodies.push([s.body, `\n\n${REPLY_MARK}\n${MARK}`]);
+      if (s.kind === "reply") bodies.push([s.body, `\n\n${REPLY_MARK}\n${MARK}`]);
     }
     for (const [b, end] of bodies) {
       expect([...b].length).toBeLessThanOrEqual(COMMENT_CHARS);
@@ -442,17 +522,12 @@ describe("the marks and bounds of a post", () => {
     return bodies.map(([b]) => [...b].length);
   };
 
-  it("fits a finding's long id, in a new thread and in a reply, before its marks", () => {
-    const id = "🦀".repeat(70_000);
-    const fresh = judged(id, "The loop never ends", { sent_back: true });
-    const held = judged(id, "The lock is held twice", { sent_back: true });
-    const steps = planPost(
-      input({ findings: [fresh, held], threads: [thread("t21", "The lock is held twice")] }),
-    );
-    expect(steps.map((s) => s.kind)).toEqual(["reply", "review"]);
-    const [, comment] = bounded(steps).slice(1);
-    expect(comment).toBe(COMMENT_CHARS);
-    const [, review] = steps;
+  it("fits a finding's long id in a new thread before its marks", () => {
+    const fresh = judged("🦀".repeat(70_000), "The loop never ends", { sent_back: true });
+    const steps = planPost(input({ findings: [fresh] }));
+    expect(steps.map((s) => s.kind)).toEqual(["review"]);
+    expect(bounded(steps)).toEqual([expect.any(Number), COMMENT_CHARS]);
+    const [review] = steps;
     if (review?.kind !== "review") throw new Error("no review");
     expect(Review.findingTitle(review.comments[0]?.body ?? "")).toEqual(
       Option.some(Review.threadTitle("The loop never ends")),

@@ -13,8 +13,9 @@ import type { Price } from "@mergeloop/core";
 import type { Custody, Gate, Rows } from "@mergeloop/gate";
 import {
   type Admission,
+  type Answered,
+  capsSpent,
   type Kept,
-  type Outcome,
   type ProxyEvent,
   rules,
   type Unit,
@@ -917,14 +918,25 @@ export const make = <B extends Mailbox.Body = Mailbox.Body>(
       /**
        * What the model proxy reads of the job for a call from the run the platform bound to its
        * intercept: the attempt's token, and whether that run may call, until when, with which
-       * model. Read in one transaction, at its time.
+       * model, and whether its caps are spent, as its proxy record says (`capsSpent`). Read in one
+       * transaction, at its time.
        */
       access: (caller: Mailbox.Caller) =>
         storage.transaction(
           Effect.gen(function* () {
             const job = yield* storage.job;
             const held = yield* storage.proxy;
-            return P.accessOf(job, held, caller, yield* now);
+            const access = P.accessOf(job, held, caller, yield* now);
+            if (access === undefined || job === undefined) return access;
+            // A record that cannot be read says nothing: the call is refused by its admission.
+            const row = yield* storage.meter;
+            let spent: ReturnType<typeof capsSpent> | undefined;
+            try {
+              spent = capsSpent(Meter.keptFor(row, caller.attempt));
+            } catch {
+              spent = undefined;
+            }
+            return spent === undefined ? access : { ...access, spent };
           }),
         ),
       /**
@@ -957,7 +969,7 @@ export const make = <B extends Mailbox.Body = Mailbox.Body>(
         settle: (caller: Mailbox.Caller, id: number, amount: number, usage?: Price.Usage) =>
           onMeter(caller, (r) => r.settle(id, amount, usage)),
         cut: (caller: Mailbox.Caller, id: number) => onMeter(caller, (r) => r.cut(id)),
-        answered: (caller: Mailbox.Caller, outcome: Outcome) =>
+        answered: (caller: Mailbox.Caller, outcome: Answered) =>
           onMeter(caller, (r) => r.answered(outcome)),
         event: (caller: Mailbox.Caller, event: ProxyEvent) =>
           onMeter(caller, (r) => r.event(event)),

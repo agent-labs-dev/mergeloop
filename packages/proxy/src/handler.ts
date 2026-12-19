@@ -265,6 +265,10 @@ const OVER = { status: 400, type: "invalid_request_error" } as const;
 const NO_CREDENTIAL = { status: 401, type: "authentication_error" } as const;
 const CAPPED = { status: 400, type: "invalid_request_error" } as const;
 
+/** Which of the job's caps a call to `path` is admitted under. */
+const routeOf = (path: string): Route =>
+  path.split("?")[0]?.endsWith("/count_tokens") ? "count" : "generation";
+
 /** A job's call to the model proxy, answered. */
 export const handle = async (proxy: ModelProxy, request: Request): Promise<Response> => {
   const url = new URL(request.url);
@@ -291,6 +295,24 @@ export const handle = async (proxy: ModelProxy, request: Request): Promise<Respo
     const token = headers["x-api-key"] ?? headers.authorization?.replace(/^Bearer /, "") ?? "";
     if (!same(token, access.token)) return await held.leave(over());
     if (front?._tag === "Refused") return await held.refused(front);
+    // A job whose caps are spent, as its record said just now, is refused before anything is read
+    // of the call or for it: its body, its credential.
+    const spent = access.spent?.[routeOf(path)];
+    if (spent !== undefined) {
+      // As the admission tells it: the cap the job reached, in its events. Calls refused for want
+      // of a credential are refusals already recorded, each.
+      if (spent !== "credential") await held.event({ kind: "proxy-cap", cap: spent });
+      return await held.leave(
+        answer(
+          api,
+          CAPPED.status,
+          CAPPED.type,
+          spent === "credential"
+            ? "proxy-cap: credential: the workspace's credential could not be used too many times"
+            : `proxy-cap: ${spent}: the job reached its cap`,
+        ),
+      );
+    }
 
     const stated = headers["content-length"];
     if (stated === undefined)
@@ -412,6 +434,10 @@ export class Held {
         () => {},
       ),
     );
+  }
+  /** A call refused for want of a usable credential, recorded: a refusal, and counted as one. */
+  async noCredential(): Promise<void> {
+    await this.write(() => this.proxy.record.answered("no-credential").catch(() => {}));
   }
   /** One of the job's events, recorded. */
   async event(event: ProxyEvent): Promise<void> {
@@ -708,7 +734,7 @@ const prepare = async (
   const credential = await held.credential(access.provider).catch((): "unusable" => "unusable");
   if (credential === null || credential === "unusable") {
     held.drop();
-    await held.answered("refusal");
+    await held.noCredential();
     return await held.leave(
       answer(
         api,
@@ -758,7 +784,7 @@ const forward = async (
   if (ready instanceof Response) return ready;
   const [{ api: sent, url: to, headers: upstreamHeaders, reservation }, grant] = ready;
 
-  const route: Route = a.path.split("?")[0]?.endsWith("/count_tokens") ? "count" : "generation";
+  const route: Route = routeOf(a.path);
   const [first, last] = a.waitStepsMs;
   // Waiting for room, in turn: never past the deadline; a CLI that hangs up leaves its place.
   let admitted: Admission;

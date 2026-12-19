@@ -2,6 +2,7 @@
 // machine event or is dropped, each command runs on its port, the mailbox stores in this object,
 // and the slots are answered while a start waits on them.
 import { describe, expect, it } from "@effect/vitest";
+import { NO_CREDENTIAL_MAX } from "@mergeloop/proxy";
 import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -340,7 +341,22 @@ describe("the runner's object, from outside", () => {
           deadline,
           provider: "anthropic",
           model: "claude-opus-5-5",
+          // Nothing spent yet, as the attempt's proxy record says.
+          spent: { generation: undefined, count: undefined },
         });
+        // Its caps as its proxy record says: spent once calls refused for no credential reach the
+        // bound; nothing said of a record that cannot be read, so its admission decides.
+        for (let i = 0; i < NO_CREDENTIAL_MAX; i++)
+          yield* runner.meter.answered(caller, "no-credential");
+        expect((yield* runner.access(caller))?.spent).toEqual({
+          generation: "credential",
+          count: "credential",
+        });
+        const row = yield* m.storage.meter;
+        yield* m.storage.putMeter({ attempt: 1, kept: { torn: true } } as never);
+        expect((yield* runner.access(caller))?.spent).toBeUndefined();
+        expect((yield* runner.access(caller))?.token).toBe(token);
+        yield* m.storage.putMeter(row);
         // Only the running run calls: another run of the attempt does not, another attempt is none.
         expect((yield* runner.access({ attempt: 1, run: caller.run + 1 }))?.running).toBe(false);
         expect(yield* runner.access({ attempt: 2, run: caller.run })).toBeUndefined();

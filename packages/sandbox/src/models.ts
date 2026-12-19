@@ -19,12 +19,12 @@ import type { Rows } from "@mergeloop/gate";
 import {
   type Access,
   type Admission,
+  type Answered,
   Bodies,
   type Credential,
   handle,
   type JobRecord,
   type ModelProxy,
-  type Outcome,
   type Provider,
   type ProxyEvent,
   SHAPES,
@@ -55,7 +55,7 @@ export interface Runner<E = unknown, R = never> {
     usage?: Price.Usage,
   ) => Effect.Effect<void, E, R>;
   readonly proxyCut: (caller: Mailbox.Caller, id: number) => Effect.Effect<void, E, R>;
-  readonly proxyAnswered: (caller: Mailbox.Caller, outcome: Outcome) => Effect.Effect<void, E, R>;
+  readonly proxyAnswered: (caller: Mailbox.Caller, outcome: Answered) => Effect.Effect<void, E, R>;
   readonly proxyEvent: (caller: Mailbox.Caller, event: ProxyEvent) => Effect.Effect<void, E, R>;
   readonly proxyEnded: (caller: Mailbox.Caller) => Effect.Effect<boolean, E, R>;
 }

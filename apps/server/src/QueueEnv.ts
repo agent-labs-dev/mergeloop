@@ -355,7 +355,7 @@ const sandboxOf = (given: Given, billed: Layer.Layer<Billing>) => {
 };
 
 /** The repo's `Billing`, as `given.billing` says (`billingSetup`). */
-const billing = (held: Held, given: Given) =>
+export const billing = (held: Held, given: Pick<Given, "billing" | "publicUrl">) =>
   Effect.gen(function* () {
     if (given.billing === "off") return Billing.off;
     if (given.billing === "set wrong")

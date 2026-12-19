@@ -134,6 +134,7 @@ const probing = (report: ProbeReport) =>
       status: () => Effect.die("unused"),
       probe: Effect.succeed(report),
       deliver: () => Effect.die("unused"),
+      notice: () => Effect.die("unused"),
       door: () => Effect.die("unused"),
       lanes: () => Effect.die("unused"),
       read: () => Effect.die("unused"),

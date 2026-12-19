@@ -26,6 +26,8 @@ import {
   type SandboxNotYet,
 } from "@mergeloop/queue";
 import {
+  consumer,
+  dispatch,
   type History,
   make as makeAdapter,
   type memoryJobLock,
@@ -216,11 +218,12 @@ export interface PortDeps {
 
 /** The adapter over the runners, and the queue's `Sandbox` over it: one PR's jobs alone. */
 export const portOf = (deps: PortDeps) => {
+  const front = frontOver(deps.runners);
   const adapter = makeAdapter({
     place: deps.place,
     repo: deps.repo,
     repoNodeId: deps.repoNodeId,
-    runner: frontOver(deps.runners),
+    runner: front,
     lock: deps.lock,
     github: deps.github,
     gitData: deps.gitData,
@@ -250,5 +253,19 @@ export const portOf = (deps: PortDeps) => {
         ? Effect.fail(new NotPorted({ feature: "sandbox", where: "a stack's run" }))
         : adapter.sandbox.start(job),
   };
-  return { sandbox, adapter };
+  return { sandbox, adapter, front };
 };
+
+/**
+ * A runner's notice, as its text, read through the requester's consumer over `port`: its result
+ * fetched from the runner, taken into the queue by the adapter (only for a queue job still open
+ * whose latest request it is), then acked to the runner. Each step is safe to do again.
+ */
+export const noticeOver = (port: ReturnType<typeof portOf>) =>
+  dispatch([
+    consumer({
+      runner: port.front,
+      delivered: port.adapter.delivered,
+      started: port.adapter.started,
+    }),
+  ]);

@@ -10,6 +10,7 @@ import {
   QueueWake,
   type ReviewRead,
 } from "@mergeloop/handlers";
+import type { Consumed } from "@mergeloop/requester";
 import type { ProbeReport } from "@mergeloop/store/probe";
 import { DoorMessage, type DoorMessageEncoded } from "@mergeloop/webhooks";
 import { isOn, Workspaces } from "@mergeloop/workspace";
@@ -31,6 +32,9 @@ import {
   type Started,
   TICK_AFTER_MS,
 } from "./RepoQueue.ts";
+
+/** What a repository's object made of a runner's notice (`Consumed`), or "off": no runners there. */
+export type Noticed = Consumed | "off";
 
 /** A repo's queue actor could not be reached or failed to answer: worth a retry. */
 export class QueueUnavailable extends Data.TaggedError("QueueUnavailable")<{
@@ -109,6 +113,11 @@ export class RepoQueues extends Context.Service<
     ) => Effect.Effect<Applied, QueueUnavailable>;
     /** What the door's messages left in the repository's object. */
     readonly door: (repoId: number) => Effect.Effect<DoorView, QueueUnavailable>;
+    /**
+     * Hands a runner's notice of a job's end, as its text, to the object of the repository it
+     * names (`RepoQueue`'s `jobNotice`): what became of it, or "off" with no runners asked there.
+     */
+    readonly notice: (repoId: number, text: string) => Effect.Effect<Noticed, QueueUnavailable>;
     /** A dev stack's test drives the repository's object by hand (`RepoQueue`'s dev RPCs). */
     readonly dev: (repoId: number) => DevDriver;
     /** The repository's lanes, as the queue's route shows them (`repoLanes`). */
@@ -172,6 +181,7 @@ export class RepoQueues extends Context.Service<
         deliver: (repoId, message) =>
           onRepo(repoId)((name) => queues.getByName(name).deliver(message)),
         door: (repoId) => onRepo(repoId)((name) => queues.getByName(name).door()),
+        notice: (repoId, text) => onRepo(repoId)((name) => queues.getByName(name).notice(text)),
         lanes: (repoId, repo) =>
           onRepo(repoId)((name) => queues.getByName(name).lanes(repo.toString())),
         read: (repoId, repo, prs) =>
@@ -231,6 +241,8 @@ export class RepoQueues extends Context.Service<
           },
       );
     return RepoQueues.of({
+      // No runners in memory: a notice changes nothing.
+      notice: () => Effect.succeed("off" as const),
       wake: (repoId) =>
         Effect.gen(function* () {
           const now = yield* Clock.currentTimeMillis;
@@ -278,6 +290,7 @@ export class RepoQueues extends Context.Service<
       deliver: (repoId) =>
         Effect.fail(new QueueUnavailable({ key: nameOf(repoId), cause: "down" })),
       door: (repoId) => Effect.fail(new QueueUnavailable({ key: nameOf(repoId), cause: "down" })),
+      notice: (repoId) => Effect.fail(new QueueUnavailable({ key: nameOf(repoId), cause: "down" })),
       lanes: (repoId) => Effect.fail(new QueueUnavailable({ key: nameOf(repoId), cause: "down" })),
       read: (repoId) => Effect.fail(new QueueUnavailable({ key: nameOf(repoId), cause: "down" })),
       events: (repoId) => Effect.fail(new QueueUnavailable({ key: nameOf(repoId), cause: "down" })),

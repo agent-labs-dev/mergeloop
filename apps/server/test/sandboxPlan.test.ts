@@ -16,11 +16,13 @@ import { StackContext } from "alchemy/StackContext";
 import { Stage } from "alchemy/Stage";
 import { inMemoryState } from "alchemy/State/InMemoryState";
 import * as ConfigProvider from "effect/ConfigProvider";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import { STACK } from "../../../alchemy.run.ts";
 import { DEV_ROUTES } from "../src/DevRoutes.ts";
 import { JOBBOX, PUBLISHER } from "../src/Images.ts";
+import { NOTICE_RETRIES, NOTICE_RETRY_DELAY } from "../src/Notices.ts";
 import { SANDBOX_SWITCH } from "../src/Runners.ts";
 import { COMPATIBILITY_DATE, CPU_MS, SLOTS_CRON } from "../src/Sandbox.ts";
 import { SECRET_KEY } from "../src/Secrets.ts";
@@ -51,6 +53,7 @@ const PROVIDERS = Layer.mergeAll(
   stub(ContainerPlatform, { applicationName: "c", accountId: "a" }),
   stub(DurableObjectApplication, { applicationName: "o", accountId: "a", className: "JobRunner" }),
   stub(Command.Build, { outdir: "dist", hash: "h" }),
+  stub(Cloudflare.Queues.Consumer, { consumerId: "c", queueId: "q", scriptName: "w" }),
 );
 
 interface Planned {
@@ -104,6 +107,7 @@ describe("the stack's Sandbox, planned", () => {
       const { plan } = yield* planned(false);
       expect(Object.keys(plan.resources).sort()).toEqual([
         "Api",
+        "Api/JobResultsConsumer",
         "Dashboard",
         "Database",
         "JobBox",
@@ -250,6 +254,33 @@ describe("the Api's reach of the runners, planned", () => {
       expect(
         itemsOf((yield* planned(true, { [SANDBOX_SWITCH]: "true" })).plan, SANDBOX_SWITCH),
       ).toEqual([off]);
+    }),
+  );
+});
+
+describe("the runners' notices, planned", () => {
+  const upstream = (value: unknown) =>
+    Object.values(Output.upstreamAny(value)).map((r) => (r as { FQN: string }).FQN);
+
+  it.effect("are consumed by the Api from the runners' queue, retried, with no dead letters", () =>
+    Effect.gen(function* () {
+      const { plan } = yield* planned(false);
+      const consumer = plan.resources["Api/JobResultsConsumer"]?.props ?? {};
+      expect(upstream(consumer.queueId)).toEqual(["JobResults"]);
+      expect(upstream(consumer.scriptName)).toEqual(["Api"]);
+      expect(consumer.settings).toEqual({
+        maxRetries: NOTICE_RETRIES,
+        retryDelay: Duration.toSeconds(NOTICE_RETRY_DELAY),
+      });
+      expect(consumer.deadLetterQueue).toBeUndefined();
+    }),
+  );
+
+  it.effect("are not consumed in a dev stack, which has no runners' queue", () =>
+    Effect.gen(function* () {
+      const { plan } = yield* planned(true);
+      expect(plan.resources).not.toHaveProperty("Api/JobResultsConsumer");
+      expect(plan.resources).not.toHaveProperty("JobResults");
     }),
   );
 });

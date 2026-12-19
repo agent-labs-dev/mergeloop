@@ -26,14 +26,14 @@ import * as Option from "effect/Option";
 import { Database } from "./Database.ts";
 import { devRoutesAtRuntime } from "./DevRoutes.ts";
 import { IMAGES } from "./Images.ts";
+import { JobResults } from "./JobResults.ts";
 import { once } from "./Runs.ts";
 import { mintFromVault, modelCredentials, workspaceCredential } from "./SandboxServices.ts";
 import { Sandbox } from "./SandboxTag.ts";
 import { sandboxBindingsForStack, secretKeyAtRuntime, secretKeyForStack } from "./Secrets.ts";
 import { storesOn } from "./Services.ts";
 
-/** The queue each runner tells its results on, for the requesters' consumer. */
-export const JobResults = Cloudflare.Queues.Queue("JobResults");
+export { JobResults } from "./JobResults.ts";
 
 /** The slots' reconcile: every ten minutes, a round over every lease, within nine. */
 export const SLOTS_CRON = "*/10 * * * *";

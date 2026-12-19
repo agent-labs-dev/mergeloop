@@ -13,7 +13,7 @@ import {
   repoLanes,
   reviewRead,
 } from "@mergeloop/handlers";
-import { type JobResult, Queue, type QueueEnv } from "@mergeloop/queue";
+import { Billing, type JobResult, Queue, type QueueEnv, type Sandbox } from "@mergeloop/queue";
 import { memoryJobLock, type RunCounts } from "@mergeloop/requester";
 import { retryForAuthor } from "@mergeloop/review";
 import * as Store from "@mergeloop/store";
@@ -58,12 +58,14 @@ import { publicUrlAtRuntime } from "./PublicUrl.ts";
 import {
   type AppNow,
   appClients,
+  billing,
   billingSetup,
   doorEnv,
   nodeIdKept,
   onPlanOf,
   queueEnv,
   readApp,
+  runCountsOf,
   webhooksOn,
 } from "./QueueEnv.ts";
 import {
@@ -80,7 +82,7 @@ import {
   WOKE_AT,
 } from "./QueueStore.ts";
 import { runnersFor, runnersUnlessDev, sandboxSwitchAtRuntime } from "./Runners.ts";
-import { portOf, type RunnerNamespace } from "./SandboxPort.ts";
+import { noticeOver, portOf, type RunnerNamespace } from "./SandboxPort.ts";
 import { secretKeyAtRuntime } from "./Secrets.ts";
 import { storesOn } from "./Services.ts";
 
@@ -332,7 +334,7 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
       /** The repository's node id, by its id, once read in this activation. */
       const nodeIds = new Map<number, string>();
 
-      /** The runners' sandbox for `held`, over the alarm's App clients (`SandboxPort.ts`). */
+      /** The runners' port for `held`, over the App's clients and the repo's runs (`SandboxPort.ts`). */
       const portFor =
         (
           held: {
@@ -366,7 +368,7 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
             events: (pr, events, key) =>
               inActivation(withDoorQueue((queue) => queue.jobEvents(pr as PrNumber, events, key))),
             lock: jobLock,
-          }).sandbox;
+          });
 
       /**
        * The App's client as last built, kept while App, key and installation stay, for its tokens.
@@ -444,9 +446,12 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
         // The runners' sandbox, where the switch lets it and the stack binds them: never beside a
         // dev stack's fakes. The App's clients are this alarm's.
         const asked = runnersFor(sandboxOn, runners, fakes !== undefined);
-        const port = Option.isSome(asked)
-          ? portFor(held, github.success, asked.value, yield* Vault, yield* Projection)
-          : undefined;
+        // The vault and the projection are read only for a port: with the switch off, nothing new.
+        let port: ((runs: RunCounts) => Sandbox["Service"]) | undefined;
+        if (Option.isSome(asked)) {
+          const of = portFor(held, github.success, asked.value, yield* Vault, yield* Projection);
+          port = (runs) => of(runs).sandbox;
+        }
         const given = {
           github: fakes?.github ?? github.success.github,
           webhooks: webhooksOn(app.success.webhookSecret, publicUrl, dev),
@@ -466,6 +471,41 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
           ),
         );
       }).pipe(Effect.provide(world));
+
+      /**
+       * A runner's notice that a job of this repository's ended (`JobResults`), read through the
+       * requester's consumer over the runners' port, as the alarm's port is built: the result taken
+       * into the queue, then acked to the runner. "off" where the switch or the stack gives no
+       * runners; "dropped" where the object holds no repository of a workspace's, or the notice is
+       * not of a job it asked. A failure is the caller's to retry: nothing was taken.
+       */
+      const jobNotice = (text: string) =>
+        Effect.gen(function* () {
+          const asked = runnersFor(sandboxOn, runners, Option.isSome(seams));
+          if (Option.isNone(asked)) return "off" as const;
+          const repoId = number(yield* store.meta(REPO_ID));
+          if (Option.isNone(repoId)) return "dropped" as const;
+          const record = yield* (yield* Workspaces).liveRepo(repoId.value);
+          if (Option.isNone(record)) return "dropped" as const;
+          const held = {
+            repo: record.value.repo,
+            repoId: repoId.value,
+            installationId: record.value.installationId,
+          };
+          const app = yield* readApp;
+          const clients = yield* gitHubFor(app, held.installationId);
+          const billed = yield* Layer.build(
+            yield* billing(held, { billing: yield* billingSetup, publicUrl }),
+          );
+          const port = portFor(
+            held,
+            clients,
+            asked.value,
+            yield* Vault,
+            yield* Projection,
+          )(runCountsOf(Context.get(billed, Billing)));
+          return yield* noticeOver(port)(text);
+        }).pipe(Effect.scoped, Effect.provide(world));
 
       /**
        * The platform's alarm: what it ran, then the next alarm, set in one transaction with what
@@ -568,6 +608,8 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
          * the alarm they call for commit together; a delivery applied already sets the alarm too,
          * so one a crash cut short between the two is whole once GitHub sends it again.
          */
+        /** A runner's notice of a job's end, as its text: what became of it (`jobNotice`). */
+        notice: (text: string) => jobNotice(text),
         deliver: (message: unknown) =>
           withDoorQueue((queue) =>
             provideStore(

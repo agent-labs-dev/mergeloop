@@ -233,6 +233,7 @@ export const makeWorld = async (options: Options = {}) => {
       wake: () => Effect.die("unused"),
       status: () => Effect.die("unused"),
       probe: Effect.die("unused"),
+      notice: () => Effect.die("unused"),
       start: () => Effect.die("unused"),
       startCursor: Effect.die("unused"),
       setStartCursor: () => Effect.die("unused"),

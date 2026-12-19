@@ -2658,8 +2658,8 @@ const syncLane = (
     for (const u of us) if (!admitted.has(u.number)) p.drop(unitPrs(u));
     const queued = new Set(candidates.flatMap((c) => prsOf(c.number)));
     const billing = yield* Billing;
-    // What each PR is to be told: the last word of this sync on it.
-    const say = new Map<PrNumber, string>();
+    // What each PR is to be told, and of which entry: the last word of this sync on it.
+    const say = new Map<PrNumber, readonly [PrNumber, string]>();
     // An entry no run holds waits, whatever its stored state says (a run dropped, a merge given
     // up): held for another lane, it is held as any other entry is.
     const heldHere = new Set(held.map(([n]) => n));
@@ -2763,7 +2763,7 @@ const syncLane = (
       }
       if (kind === "held") enqueueJoined(number);
       recordAll(p, on ?? prsOf(number), kind, message);
-      if (Option.isSome(said)) for (const n of prsOf(number)) say.set(n, said.value);
+      if (Option.isSome(said)) for (const n of prsOf(number)) say.set(n, [number, said.value]);
     }
     // The layers that joined or left a stack that stays, which its own changes do not cover.
     for (const e of lane.entries) {
@@ -2786,15 +2786,15 @@ const syncLane = (
       // A layer new to the stack was told nothing of it yet: told where the stack stands.
       for (const n of joined) {
         const said = standing(told(e.state), gate);
-        if (Option.isSome(said)) say.set(n, said.value);
+        if (Option.isSome(said)) say.set(n, [e.number, said.value]);
       }
     }
     // Told once: a PR is told only what differs from what it was last told of its entry. One new
     // to its entry (a new entry's PRs among them: a sync keeps each number's entry) was told
     // nothing of it.
-    for (const [n, body] of say) {
-      const after = lane.entries.find((e) => Lane.prs(e).includes(n));
-      const before = lane0.entries.find((e) => e.number === after?.number);
+    for (const [n, [number, body]] of say) {
+      const after = lane.entries.find((e) => e.number === number);
+      const before = lane0.entries.find((e) => e.number === number);
       if (
         after !== undefined &&
         before !== undefined &&

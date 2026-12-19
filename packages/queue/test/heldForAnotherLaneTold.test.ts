@@ -205,6 +205,90 @@ describe("a stack held for another lane over a hold of its own", () => {
         expect(yield* run.kinds(pr(3))).toContain("released");
         expect(yield* run.kinds(pr(4))).not.toContain("released");
         yield* letGo;
+        // Every PR, as it ends: what merged, its labels, its events and its comments, in order.
+        expect(run.merged()).toEqual([5, 2, 1, 3, 4]);
+        const ends = {
+          1: {
+            labels: [],
+            kinds: [
+              "enqueued",
+              "rebasing",
+              "published",
+              "restarted",
+              "dequeued",
+              "enqueued",
+              "rebasing",
+              "published",
+              "merged",
+            ],
+            comments: [
+              "Added to the queue. Waiting in its place.",
+              "Rebasing onto `release`.",
+              "Rebased to pr-2-r2. Waiting for checks.",
+              "Added to the queue. Waiting in its place.",
+              "Rebasing onto `main`.",
+              "Rebased to pr-3-r4. Waiting for checks.",
+              "Merged as merge-3.",
+            ],
+          },
+          2: {
+            labels: [],
+            kinds: [
+              "enqueued",
+              "rebasing",
+              "published",
+              "restarted",
+              "rebasing",
+              "published",
+              "merged",
+            ],
+            comments: [
+              "Added to the queue. Waiting in its place.",
+              "Rebasing onto `release`.",
+              "Rebased to pr-2-r2. Waiting for checks.",
+              "Rebasing onto `release`.",
+              "Rebased to pr-2-r3. Waiting for checks.",
+              "Merged as merge-2.",
+            ],
+          },
+          3: {
+            labels: [],
+            kinds: ["enqueued", "held", "held", "released", "rebasing", "published", "merged"],
+            comments: [
+              "On hold: #3 is not ready: the PR is a draft. It keeps its place in the queue, and goes on once GitHub would merge it.",
+              "No longer on hold. Waiting in its place in the queue.",
+              "Rebasing onto `main`.",
+              "Rebased to pr-3-r4. Waiting for checks.",
+              "Merged as merge-3.",
+            ],
+          },
+          4: {
+            labels: [],
+            kinds: [
+              "enqueued",
+              "dequeued",
+              "enqueued",
+              "held",
+              "enqueued",
+              "dequeued",
+              "rebasing",
+              "published",
+            ],
+            comments: [
+              "Added to the queue. Waiting in its place.",
+              "On hold: #3 is not ready: the PR is a draft. It keeps its place in the queue, and goes on once GitHub would merge it.",
+              "Added to the queue. Waiting in its place.",
+              "Rebasing onto `main`.",
+              "Rebased to pr-4-r5. Waiting for checks.",
+              "Merged as merge-4.",
+            ],
+          },
+        };
+        for (const [n, end] of Object.entries(ends)) {
+          expect(run.labels(pr(Number(n))), `PR ${n}`).toEqual(end.labels);
+          expect(yield* run.kinds(pr(Number(n))), `PR ${n}`).toEqual(end.kinds);
+          expect(run.commentsOn(pr(Number(n))), `PR ${n}`).toEqual(end.comments);
+        }
       }),
       run.layer,
     );
@@ -226,6 +310,47 @@ describe("a stack held for another lane over a hold of its own", () => {
         expect(run.labels(pr(7))).toContain(TRIGGER);
         expect(yield* run.kinds(pr(7))).toEqual(["enqueued", "held"]);
         expect((yield* run.flakes()).filter((f) => f.pr === 7)).toEqual([]);
+        // Every PR, as it ends: what merged, its labels, its events and its comments, in order.
+        expect(run.merged()).toEqual([5]);
+        const ends = {
+          1: {
+            labels: ["mergeloop"],
+            kinds: ["enqueued", "rebasing", "published", "restarted"],
+            comments: [
+              "Added to the queue. Waiting in its place.",
+              "Rebasing onto `release`.",
+              "Rebased to pr-2-r2. Waiting for checks.",
+            ],
+          },
+          2: {
+            labels: ["mergeloop"],
+            kinds: ["enqueued", "rebasing", "published", "restarted"],
+            comments: [
+              "Added to the queue. Waiting in its place.",
+              "Rebasing onto `release`.",
+              "Rebased to pr-2-r2. Waiting for checks.",
+            ],
+          },
+          3: {
+            labels: ["mergeloop"],
+            kinds: ["enqueued", "held", "held"],
+            comments: [
+              "On hold: #3 is not ready: the PR is a draft. It keeps its place in the queue, and goes on once GitHub would merge it.",
+            ],
+          },
+          7: {
+            labels: ["mergeloop"],
+            kinds: ["enqueued", "held"],
+            comments: [
+              "On hold: #3 is not ready: the PR is a draft. It keeps its place in the queue, and goes on once GitHub would merge it.",
+            ],
+          },
+        };
+        for (const [n, end] of Object.entries(ends)) {
+          expect(run.labels(pr(Number(n))), `PR ${n}`).toEqual(end.labels);
+          expect(yield* run.kinds(pr(Number(n))), `PR ${n}`).toEqual(end.kinds);
+          expect(run.commentsOn(pr(Number(n))), `PR ${n}`).toEqual(end.comments);
+        }
       }),
       run.layer,
     );
@@ -276,6 +401,75 @@ describe("a stack getting ready, held for another lane", () => {
           rebased("pr-2-r3"),
           GETTING_READY,
         ]);
+      }),
+      run.layer,
+    );
+  });
+});
+
+describe("a PR in two entries of one lane in one tick", () => {
+  it.effect("moved from a stack whose removal waits into a held one: told that hold", () => {
+    const run = Run.onTheLane(
+      new Fake((s) => {
+        s.config = Option.some("version: 1\nbranches: [release]\n");
+        s.addBranch("release");
+        s.required = ["ci"];
+        s.checks.set("ci", "Passed");
+        // Release runs stack 90 of PRs 9 and 11; main has priority PR 5, stack 10 of PRs 1 and 2,
+        // and stack 20 of PR 3, a draft.
+        s.addStack(pr(90), [pr(9), pr(11)], [pr(9), pr(11)]);
+        s.pr(9).baseRefName = "release";
+        for (const n of [9, 11])
+          s.pr(n).stack = Option.some({ number: pr(90), baseRefName: "release" });
+        s.addPr(pr(5));
+        s.pr(5).labels = [TRIGGER, "mergeloop:priority"];
+        s.addStack(pr(10), [pr(1), pr(2)], [pr(1), pr(2)]);
+        s.addStack(pr(20), [pr(3)], [pr(3)]);
+        s.pr(3).isDraft = true;
+      }),
+    );
+    const seen = slowFirst(run, { release: 20, main: 20 });
+    return Effect.provide(
+      Effect.gen(function* () {
+        yield* run.webhook();
+        yield* run.alarms(Effect.sync(() => seen.size === 2));
+        const s = run.gh.state;
+        // PR 9, which release holds, joins stack 10: main holds stack 10 for release.
+        s.pr(9).stack = Option.some({ number: pr(10), baseRefName: "main" });
+        s.pr(9).baseRefName = "main";
+        s.stacks.set(pr(90), [pr(11)]);
+        s.stacks.set(pr(10), [pr(9), pr(1), pr(2)]);
+        s.pr(1).baseRefName = s.pr(9).headRefName;
+        yield* TestClock.adjust(Duration.minutes(1));
+        yield* run.tick();
+        expect(yield* run.lane()).toContainEqual([
+          10,
+          'Held(OtherQueue { trunk: "release", number: 9 })',
+        ]);
+        // PR 2's label off: stack 10's removal waits half done, its entry kept with PR 1. In the
+        // same tick PR 1 moves into stack 20, held on its draft: two entries of main have PR 1.
+        s.pr(2).labels = [];
+        s.stacks.set(pr(10), [pr(9), pr(2)]);
+        s.pr(2).baseRefName = s.pr(9).headRefName;
+        s.pr(1).stack = Option.some({ number: pr(20), baseRefName: "main" });
+        s.pr(1).baseRefName = "main";
+        s.stacks.set(pr(20), [pr(1), pr(3)]);
+        s.pr(3).baseRefName = s.pr(1).headRefName;
+        yield* TestClock.adjust(Duration.minutes(1));
+        yield* run.tick();
+        yield* ticks(run, 25, () => run.merged().includes(11));
+        yield* TestClock.adjust(Duration.minutes(1));
+        yield* run.tick();
+        expect(yield* run.lane()).toEqual([[20, "Held(Layer { number: 3, hold: Draft })"]]);
+        expect(run.commentsOn(pr(1))).toEqual([ENQUEUED, HELD_ON_DRAFT]);
+        expect(run.commentsOn(pr(2))).toEqual([
+          ENQUEUED,
+          "Left the queue: the `mergeloop` label was removed. Add it again to queue it.",
+        ]);
+        expect(run.commentsOn(pr(3))).toEqual([HELD_ON_DRAFT]);
+        expect(yield* run.kinds(pr(1))).toEqual(["enqueued", "held", "enqueued", "dequeued"]);
+        expect(yield* run.kinds(pr(2))).toEqual(["enqueued", "held", "dequeued"]);
+        expect(yield* run.kinds(pr(3))).toEqual(["enqueued", "held"]);
       }),
       run.layer,
     );

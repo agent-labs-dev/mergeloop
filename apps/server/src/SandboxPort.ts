@@ -52,6 +52,7 @@ import {
 } from "@mergeloop/requester";
 import {
   AttemptClaimOver,
+  keptOf,
   type RunAsk,
   type reviewDeliveriesOf,
   type StartAnswer,
@@ -390,7 +391,7 @@ export const reviewDeliveriesOver = (
       named,
       ended,
       d.request.expectedHead,
-      JSON.stringify({ ended, metered: d.metered, events: d.ran?.events ?? [] }),
+      keptOf(ended, d.request.trunk, d.metered, d.ran?.events ?? []),
     ),
   answered: noReviewWorker.store.answered,
 });

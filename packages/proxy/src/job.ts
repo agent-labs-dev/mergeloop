@@ -67,7 +67,28 @@ export interface Access {
   readonly deadline: number;
   readonly provider: Provider;
   readonly model: string;
+  /**
+   * Whether the job's caps are spent, by route, as its record says when the access is read: a call
+   * on a spent route is refused before anything is read of it or for it (`capsSpent`). None where
+   * the record does not say, which holds nothing back.
+   */
+  readonly spent?: CapsSpent;
 }
+
+/** What a call was, as the record counts it: the relay's outcome, or refused for no credential. */
+export type Answered = Outcome | "no-credential";
+
+/** A cap a job spent, so that no further call can be admitted: its calls, its spend, or its credential. */
+export type SpentCap = "requests" | "spend" | "credential";
+
+/** Of each route, the cap that admits no further call for the job; none while one may be. */
+export interface CapsSpent {
+  readonly generation: SpentCap | undefined;
+  readonly count: SpentCap | undefined;
+}
+
+/** How many calls of a job may be refused for want of a usable credential before none is read. */
+export const NO_CREDENTIAL_MAX = 10;
 
 /**
  * A job's token: `job_` and 32 random bytes in base64url (47 characters). Never all digits, and
@@ -132,7 +153,7 @@ export interface JobRecord {
   readonly settle: (id: number, amount: number, usage?: Price.Usage) => Promise<void>;
   /** The call ended unsettled: its reservation is spent. None once it ended. */
   readonly cut: (id: number) => Promise<void>;
-  readonly answered: (outcome: Outcome) => Promise<void>;
+  readonly answered: (outcome: Answered) => Promise<void>;
   readonly event: (event: ProxyEvent) => Promise<void>;
   /** Whether the job has left `running`: its calls in flight are then aborted. */
   readonly ended: () => Promise<boolean>;
@@ -154,6 +175,8 @@ export interface Memory {
   tokens: Price.Usage;
   refusals: number;
   responses: number;
+  /** Calls refused for want of a usable credential, up to `NO_CREDENTIAL_MAX`. */
+  noCredential: number;
   /** Calls that ended without the provider's usage, each spending what it reserved. */
   cut: number;
   readonly events: Array<ProxyEvent>;
@@ -161,6 +184,29 @@ export interface Memory {
 
 /** How long a waiting call may go without asking again before its place is forgotten. */
 export const STALE_MS = 10_000;
+
+/**
+ * Of each route, whether `k`'s record can admit no further call for the job under `caps`: its
+ * count of that route's calls at its cap, its spend at its unit's cap, or its calls refused for want
+ * of a credential at `NO_CREDENTIAL_MAX`. Read by the same numbers `admit` refuses by.
+ */
+export const capsSpent = (
+  k: Pick<Kept, "requests" | "counts" | "unit" | "spent" | "noCredential">,
+  caps: Caps = CAPS,
+): CapsSpent => {
+  const spend = k.unit !== undefined && k.spent >= (k.unit === "usd" ? caps.usd : caps.tokens);
+  const unusable = k.noCredential >= NO_CREDENTIAL_MAX;
+  return {
+    generation: unusable
+      ? "credential"
+      : k.requests >= caps.requests
+        ? "requests"
+        : spend
+          ? "spend"
+          : undefined,
+    count: unusable ? "credential" : k.counts >= caps.counts ? "requests" : undefined,
+  };
+};
 
 /** The refund rule: a provider refused at least once and no model ever answered. */
 export const unavailable: (m: Pick<Memory, "refusals" | "responses">) => boolean =
@@ -245,6 +291,7 @@ export const emptyKept = (): Kept => ({
   tokens: Price.EMPTY_USAGE,
   refusals: 0,
   responses: 0,
+  noCredential: 0,
   cut: 0,
   events: [],
   waiting: new Map(),
@@ -339,8 +386,11 @@ export const rules = (k: Kept, caps: Caps = CAPS) => {
       for (const id of [...k.inFlight.keys()]) release(id, k.inFlight.get(id) ?? 0);
       k.closed = true;
     },
-    answered: (outcome: Outcome) => {
-      if (outcome === "refusal" && k.refusals < REFUSALS_MAX) k.refusals++;
+    answered: (outcome: Answered) => {
+      // A call refused for want of a credential is a refusal too: no model ran it.
+      if (outcome === "no-credential" && k.noCredential < NO_CREDENTIAL_MAX) k.noCredential++;
+      if ((outcome === "refusal" || outcome === "no-credential") && k.refusals < REFUSALS_MAX)
+        k.refusals++;
       if (outcome === "model-response") k.responses++;
     },
     /** An event kept with each of its texts cut to `EVENT_TEXT_MAX`, whoever wrote it. */
@@ -414,6 +464,7 @@ const ROW_FIELDS: Readonly<Record<keyof KeptRow, (v: unknown) => boolean>> = {
     TOKEN_KINDS.every((kind) => isNumber(v[kind])),
   refusals: isNumber,
   responses: isNumber,
+  noCredential: isNumber,
   cut: isNumber,
   events: (v) => Array.isArray(v) && v.every((e) => isObject(e) && typeof e.kind === "string"),
   waiting: isPairs,
@@ -429,9 +480,11 @@ const ROW_FIELDS: Readonly<Record<keyof KeptRow, (v: unknown) => boolean>> = {
  * as a record that spent nothing. A field a later version adds is added here with its own default,
  * by name.
  */
-export const decodeKept = (row: unknown): Kept => {
-  if (row === undefined) return emptyKept();
-  if (!isObject(row)) throw new KeptUnreadable("the proxy's record is not a record");
+export const decodeKept = (given: unknown): Kept => {
+  if (given === undefined) return emptyKept();
+  if (!isObject(given)) throw new KeptUnreadable("the proxy's record is not a record");
+  // Added later: a row written before it had none refused.
+  const row = "noCredential" in given ? given : { ...given, noCredential: 0 };
   const fields = Object.keys(ROW_FIELDS) as Array<keyof KeptRow>;
   for (const key of Object.keys(row))
     if (!(key in ROW_FIELDS)) throw new KeptUnreadable(`the proxy's record has no ${key}`);
@@ -458,7 +511,10 @@ export const memoryRecord = (
   const memory: Memory & Kept = { access, ...emptyKept() };
   const r = rules(memory, caps);
   const record: JobRecord = {
-    access: async () => memory.access,
+    access: async () =>
+      memory.access === undefined
+        ? undefined
+        : { ...memory.access, spent: capsSpent(memory, caps) },
     admit: async (route, unit, amount, now, ticket) =>
       r.admit(memory.access, route, unit, amount, now, ticket),
     withdraw: async (ticket) => r.withdraw(ticket),

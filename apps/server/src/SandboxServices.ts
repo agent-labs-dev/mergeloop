@@ -10,12 +10,7 @@ import {
   Renewals,
 } from "@mergeloop/handlers";
 import type { Credential, Provider } from "@mergeloop/proxy";
-import {
-  GITHUB_APP,
-  Scope,
-  Vault,
-  type Scope as VaultScope,
-} from "@mergeloop/vault";
+import { GITHUB_APP, Scope, Vault, type Scope as VaultScope } from "@mergeloop/vault";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";

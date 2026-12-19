@@ -244,4 +244,28 @@ describe("the Sandbox's production renewal wiring", () => {
       expect(tokenRequests(fake)).toHaveLength(2);
     }).pipe(Effect.provide(KEYS), Effect.scoped);
   });
+
+  it.live(
+    "asks the writer once for the callers of one isolate that find the login due together",
+    () => {
+      const fake = new FakeProviders({ exchange: "slow" });
+      const scope = Scope.installation(7);
+      fake.refreshable.add("rt_together");
+      return Effect.gen(function* () {
+        const vault = yield* Vault;
+        yield* vault.setWithHint(scope, CHATGPT_LOGIN, dueLogin("rt_together"), "acct");
+        const { writer, seen } = yield* writerOf(vault, fake);
+        const context = yield* isolateOf(vault, fake, writer);
+        yield* Effect.all(
+          [1, 2, 3].map(() =>
+            Effect.gen(function* () {
+              return yield* (yield* ModelCredentials).credential(scope, "openai");
+            }).pipe(Effect.provide(context)),
+          ),
+          { concurrency: "unbounded" },
+        );
+        expect([seen.asked, tokenRequests(fake).length]).toEqual([1, 1]);
+      }).pipe(Effect.provide(KEYS), Effect.scoped);
+    },
+  );
 });

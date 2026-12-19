@@ -3,17 +3,59 @@
 // the review's requester and the log.
 import * as SqliteClient from "@effect/sql-sqlite-node/SqliteClient";
 import { describe, expect, it } from "@effect/vitest";
-import type { PrNumber } from "@mergeloop/core";
+import { type PrNumber, Review } from "@mergeloop/core";
 import * as Store from "@mergeloop/store";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
-import { type DeliveredEnd, endOf, reviewDeliveriesOf } from "../src/Deliveries.ts";
+import * as Schema from "effect/Schema";
+import {
+  type DeliveredEnd,
+  endOf,
+  keptEnd,
+  keptOf,
+  reviewDeliveriesOf,
+} from "../src/Deliveries.ts";
 import { ATTEMPTS, NO_KEY, RETRY_AFTER_MS } from "../src/Worker.ts";
 
 const stores = Store.layer.pipe(Layer.provideMerge(SqliteClient.layer({ filename: ":memory:" })));
 const HEAD = "h".repeat(40);
+const RAN_OUT: Review.RanOut = {
+  limit: "time",
+  budget: {
+    provider: "anthropic",
+    model: "opus",
+    effort: "high",
+    depth: "standard",
+    timeout_secs: 900,
+    max_turns: 101,
+  },
+};
+
+describe("a delivery kept on its attempt's row", () => {
+  it("reads back as it was written, a finding's absent fields absent, and none for another text", () => {
+    const finding = Schema.decodeUnknownSync(Review.Finding)({
+      id: "f1",
+      kind: "other",
+      title: "t",
+      file: "a.rs",
+      confidence: 90,
+      lean: "change",
+      finding: "f",
+      unsure: "u",
+      checked: [],
+      would_clear: "w",
+      suggestion: "s",
+    });
+    const ended: DeliveredEnd = { kind: "reviewed", output: { summary: "s", findings: [finding] } };
+    const kept = keptOf(ended, { calls: 1 }, [{ kind: "x" }]);
+    expect(keptEnd(kept)).toEqual(Option.some(ended));
+    expect(JSON.parse(kept)).toMatchObject({ metered: { calls: 1 }, events: [{ kind: "x" }] });
+    expect(keptEnd('{"ended":{"kind":"nothing"}}')).toEqual(Option.none());
+    expect(keptEnd("not json")).toEqual(Option.none());
+  });
+});
 
 describe("what a review's delivery comes to", () => {
   it("drops it for a moved head, runs a failure again, and hands the rest to the conclusion", () => {
@@ -30,8 +72,8 @@ describe("what a review's delivery comes to", () => {
       // A run's failure is retried whatever it says: a missing key is caught before a run.
       [{ kind: "failed", why: `${NO_KEY} in it` }, retry(`${NO_KEY} in it`)],
       [{ kind: "unavailable", why: `${NO_KEY} for it` }, retry(`${NO_KEY} for it`)],
-      [{ kind: "reviewed" }, { kind: "conclude" }],
-      [{ kind: "ranOut", why: "time" }, { kind: "conclude" }],
+      [{ kind: "reviewed", output: { summary: "s", findings: [] } }, { kind: "conclude" }],
+      [{ kind: "ranOut", ranOut: RAN_OUT, why: "time" }, { kind: "conclude" }],
     ];
     for (const [d, end] of cases) expect(endOf(d), d.kind).toEqual(end);
   });

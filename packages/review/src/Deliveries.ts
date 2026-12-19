@@ -6,20 +6,47 @@
 // What it comes to, as the Rust's run of a review reads a job's end: a head that moved drops the
 // review for its newer head (stale); a failure outside the PR, or a provider that would not run
 // the agent, runs it again later while it has attempts left; anything else (its findings, a
-// limit it reached, a failure past its attempts) is the conclusion's to judge, post and say, handed on with the delivery kept on the attempt's row. One transaction concludes the
-// attempt and does that to the review, before the requester acks the delivery.
+// limit it reached, a failure past its attempts) is the conclusion's to judge, post and say,
+// handed on with the delivery kept on the attempt's row (`keptOf`, read back by `keptEnd`). One
+// transaction concludes the attempt and does that to the review, before the requester acks it.
+import { Review } from "@mergeloop/core";
 import type { DeliveryEnd, DeliveryTaken, ReviewStore } from "@mergeloop/store";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 import { ATTEMPTS, RETRY_AFTER_MS } from "./Worker.ts";
 
 /** What a delivered review attempt came to, as the review's requester reads it. */
-export type DeliveredEnd =
-  | { readonly kind: "reviewed" }
-  | { readonly kind: "ranOut"; readonly why: string }
-  | { readonly kind: "outdated" }
-  | { readonly kind: "unavailable"; readonly why: string }
-  | { readonly kind: "failed"; readonly why: string };
+export const DeliveredEnd = Schema.Union([
+  Schema.Struct({
+    kind: Schema.Literal("reviewed"),
+    output: Schema.Struct({ summary: Schema.String, findings: Schema.Array(Review.Finding) }),
+  }),
+  Schema.Struct({ kind: Schema.Literal("ranOut"), ranOut: Review.RanOut, why: Schema.String }),
+  Schema.Struct({ kind: Schema.Literal("outdated") }),
+  Schema.Struct({ kind: Schema.Literal("unavailable"), why: Schema.String }),
+  Schema.Struct({ kind: Schema.Literal("failed"), why: Schema.String }),
+]);
+export type DeliveredEnd = typeof DeliveredEnd.Type;
+
+/** What a delivery keeps on its attempt's row: its end by its schema, its spend and its events. */
+const Kept = Schema.Struct({
+  ended: DeliveredEnd,
+  metered: Schema.Unknown,
+  events: Schema.Array(Schema.Unknown),
+});
+
+/**
+ * The delivery kept, as JSON: its end encoded by its schema, so that a finding's absent fields
+ * read back as they were written.
+ */
+export const keptOf = (ended: DeliveredEnd, metered: unknown, events: ReadonlyArray<unknown>) =>
+  JSON.stringify(Schema.encodeSync(Kept)({ ended, metered, events }));
+
+/** The end a kept delivery came to; none where the text is not one `keptOf` wrote. */
+export const keptEnd = (kept: string): Option.Option<DeliveredEnd> =>
+  Option.map(Schema.decodeUnknownOption(Schema.fromJsonString(Kept))(kept), (k) => k.ended);
 
 /** What a delivery does to its review, where the review still waits on it. */
 export const endOf = (d: DeliveredEnd): DeliveryEnd => {

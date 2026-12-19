@@ -280,11 +280,18 @@ describe("a label taken off a held stack's layer", () => {
       Effect.gen(function* () {
         yield* held;
         const s = run.gh.state;
+        // PR 1's own record of its labelling, which the cancel of a stack it left keeps.
+        yield* seed((yield* RepoStore).setLabelHead(pr(1), TRIGGER, "pr-1-v0"));
         // PR 2's author ends stack 10, which no longer lists PR 1.
         s.pr(2).labels = [];
         yield* run.alarms(Effect.map(run.kinds(pr(2)), (ks) => ks.includes("cancelled")));
         expect(s.pr(1).labels).toContain(TRIGGER);
         expect(yield* run.kinds(pr(1))).not.toContain("cancelled");
+        expect(yield* (yield* RepoStore).labelHead(pr(1), TRIGGER)).toEqual(Option.some("pr-1-v0"));
+        expect(run.commentsOn(pr(1)).filter((c) => c.includes("label was removed"))).toEqual([]);
+        expect(run.commentsOn(pr(2)).filter((c) => c.includes("label was removed"))).toHaveLength(
+          1,
+        );
         yield* run.quiet();
         expect(run.merged()).toEqual(expect.arrayContaining([1, 3]));
         expect(run.merged()).not.toContain(2);
@@ -328,6 +335,54 @@ describe("a label taken off a held stack's layer", () => {
       );
     },
   );
+});
+
+describe("the moved PR's label off, the other lane's read of its stack failing", () => {
+  it.effect("that lane's stack goes on: nothing of it unlabelled, cancelled or dequeued", () => {
+    const run = Run.onTheLane(
+      new Fake((s) => {
+        twoStacks(s);
+        s.addPr(pr(5));
+        s.pr(5).labels = [TRIGGER, "mergeloop:priority"];
+      }),
+    );
+    const seen = slowFirst(run, { release: 15, main: 15 });
+    // Fails release's job's read of stack 10 once, right after it read the stack's PRs.
+    let failing = false;
+    const last: Array<string> = [];
+    run.onCall = (_, name, args) =>
+      Effect.sync(() => {
+        const at = `${name} ${String(args[1])}`;
+        if (failing && at === "stackLayers 10" && last.join() === "pullRequest 1,pullRequest 2") {
+          failing = false;
+          run.gh.state.failNext.push("stackLayers");
+        }
+        last.push(at);
+        if (last.length > 2) last.shift();
+      });
+    return Effect.provide(
+      Effect.gen(function* () {
+        yield* run.webhook();
+        yield* run.alarms(Effect.sync(() => seen.size === 2));
+        const s = run.gh.state;
+        oneJoins20(s);
+        yield* run.alarms(Effect.map(run.kinds(pr(3)), (ks) => ks.includes("held")));
+        s.pr(1).labels = [];
+        failing = true;
+        yield* run.quiet();
+        expect(failing).toBe(false);
+        expect(run.merged()).toEqual([5, 2]);
+        expect(yield* run.kinds(pr(2))).not.toContain("cancelled");
+        expect(yield* run.kinds(pr(2))).not.toContain("dequeued");
+        expect(run.commentsOn(pr(2)).filter((c) => c.includes("label was removed"))).toEqual([]);
+        expect(run.commentsOn(pr(1)).filter((c) => c.includes("label was removed"))).toHaveLength(
+          1,
+        );
+        yield* onePrOneLane;
+      }),
+      run.layer,
+    );
+  });
 });
 
 describe("a lane that syncs first, and another lane's held entry left by its read", () => {

@@ -508,6 +508,12 @@ const units = (
  * taken off by a person: the stack leaves the queue, and its other layers lose the label too. A
  * stack with a PR from a fork is left as it is: its sync ejects it.
  *
+ * A layer another lane holds is that lane's: no label of it is written, put on or taken off, and
+ * it counts as labeled before. So a person taking its label off takes this stack out, and the
+ * other lane reads that removal for itself. A label taken off another layer leaves its label on,
+ * and the removal half done: the stack is left, its entry kept, until that lane lets it go and a
+ * tick takes its label off too. Nothing a person took off is put back.
+ *
  * Its writes are a tick's (`write`): a read while a job runs makes none, and a stack it would write
  * to is left for the tick, as one whose write GitHub refuses is left for the next tick. A stack left
  * is no unit of this read, and the lane keeps its entry as it was, if it has one: nothing is
@@ -524,6 +530,7 @@ const labelLayers = (
   us: ReadonlyArray<Unit>,
   lanes: ReadonlyArray<readonly [string, Lane.Lane]>,
   write: boolean,
+  trunkOf: (base: string) => string,
 ): Effect.Effect<
   { readonly kept: ReadonlyArray<Unit>; readonly left: ReadonlyArray<PrNumber> },
   GitHubRateLimited,
@@ -538,13 +545,21 @@ const labelLayers = (
         kept.push(unit);
         continue;
       }
-      const queued = lanes.flatMap(([, lane]) =>
-        lane.entries.filter((e) => e.number === unit.number).flatMap((e) => e.labeled),
+      const trunk = trunkOf(unit.base);
+      const elsewhere = new Set(
+        lanes.flatMap(([t, lane]) => (t === trunk ? [] : lane.entries.flatMap((e) => Lane.prs(e)))),
       );
+      const ours = (pr: PullRequest.PullRequest) => !elsewhere.has(pr.number);
+      const queued = [
+        ...lanes.flatMap(([, lane]) =>
+          lane.entries.filter((e) => e.number === unit.number).flatMap((e) => e.labeled),
+        ),
+        ...unit.layers.filter((pr) => !ours(pr)).map((pr) => pr.number),
+      ];
       const on = (pr: PullRequest.PullRequest) => PullRequest.hasLabel(pr, labels.trigger);
       const removed = unit.layers.some((pr) => !on(pr) && queued.includes(pr.number));
-      const unlabeled = unit.layers.filter((pr) => !on(pr));
-      const stale = unit.layers.filter((pr) => PullRequest.hasLabel(pr, labels.failed));
+      const unlabeled = unit.layers.filter((pr) => !on(pr) && ours(pr));
+      const stale = unit.layers.filter((pr) => PullRequest.hasLabel(pr, labels.failed) && ours(pr));
       if (!removed && unlabeled.length === 0 && stale.length === 0) {
         kept.push(unit);
         continue;
@@ -555,8 +570,9 @@ const labelLayers = (
       }
       const written = yield* Effect.result(
         removed
-          ? Effect.forEach(unit.layers.filter(on), (pr) =>
-              gh.removeLabel(repo, pr.number, labels.trigger),
+          ? Effect.forEach(
+              unit.layers.filter((pr) => on(pr) && ours(pr)),
+              (pr) => gh.removeLabel(repo, pr.number, labels.trigger),
             )
           : Effect.andThen(
               Effect.forEach(unlabeled, (pr) => gh.addLabel(repo, pr.number, labels.trigger)),
@@ -569,14 +585,20 @@ const labelLayers = (
         left.push(unit.number);
         continue;
       }
+      // Taken out once no layer of it keeps the label; one another lane holds keeps it for now.
+      if (removed && unit.layers.some((pr) => on(pr) && !ours(pr))) left.push(unit.number);
       if (removed) continue;
-      const layers = unit.layers.map((pr) => ({
-        ...pr,
-        labels: [
-          ...pr.labels.filter((l) => l !== labels.failed && l !== labels.trigger),
-          labels.trigger,
-        ],
-      }));
+      const layers = unit.layers.map((pr) =>
+        !ours(pr)
+          ? pr
+          : {
+              ...pr,
+              labels: [
+                ...pr.labels.filter((l) => l !== labels.failed && l !== labels.trigger),
+                labels.trigger,
+              ],
+            },
+      );
       kept.push({ ...unit, layers });
     }
     return { kept, left };
@@ -624,9 +646,22 @@ const trunks = (read: RepoRead): Array<string> => {
   return [read.snap.defaultBranch, ...[...others].sort()];
 };
 
-/** Whether the entry waits for another lane to let a PR go (`contestedInto`). */
-const heldForAnother = (e: Lane.Entry): boolean =>
-  e.state.kind === "held" && e.state.hold.kind === "other_queue";
+/**
+ * What each PR of an entry in `state` was told of it, as a state. A wait for another lane tells
+ * nothing: its PRs were told of the hold of its own it outranked (`Hold.over`), or that they wait.
+ */
+const told = (state: Lane.EntryState): Lane.EntryState =>
+  state.kind !== "held" || state.hold.kind !== "other_queue"
+    ? state
+    : state.hold.over === undefined
+      ? { kind: "waiting" }
+      : { kind: "held", hold: state.hold.over };
+
+/** Whether a PR told `a` is told nothing new by `b`: the same hold, getting ready again, waiting. */
+const toldAlready = (a: Lane.EntryState, b: Lane.EntryState): boolean =>
+  a.kind === "held" && b.kind === "held"
+    ? Hold.equals(a.hold, b.hold) || (Hold.ofPrep(a.hold) && Hold.ofPrep(b.hold))
+    : a.kind === "waiting" && b.kind === "waiting";
 
 /** The hold of its own an entry had, that one held for another lane keeps (`Hold.over`). */
 const overOf = (e: Lane.Entry): { readonly over?: Hold.Hold } => {
@@ -876,7 +911,9 @@ export const readRepo = (
     }
     const lagging = all.filter((u) => u.layers.some((pr) => merged.includes(pr.number)));
     const read = all.filter((u) => !lagging.includes(u));
-    const labelled = yield* labelLayers(repo, labels, read, lanes, tick);
+    const labelled = yield* labelLayers(repo, labels, read, lanes, tick, (base) =>
+      RepoConfig.queues(settings, base, snap.defaultBranch) ? base : snap.defaultBranch,
+    );
     const us = labelled.kept;
     const left = [...labelled.left, ...lagging.map((u) => u.number)];
     const builders = yield* Builders;
@@ -2537,7 +2574,8 @@ const syncLane = (
         hold: Option.some({ kind: "other_queue", trunk: there, number: n, ...overOf(e) }),
         summary: { ...e.summary, stack },
         layers: layers.map((l) => l.number),
-        labeled: layers
+        // Each layer labeled, another lane's too: its label taken off is a removal (`labelLayers`).
+        labeled: unit.layers
           .filter((pr) => PullRequest.hasLabel(pr, labels.trigger))
           .map((pr) => pr.number),
       });
@@ -2563,13 +2601,9 @@ const syncLane = (
     // refused, set aside) is shown nothing of its review in this step: `GateStep.afterCommit`.
     for (const u of us) if (!admitted.has(u.number)) p.drop(unitPrs(u));
     const queued = new Set(candidates.flatMap((c) => prsOf(c.number)));
-    const gettingReady = new Set(
-      lane0.entries
-        .filter((e) => e.state.kind === "held" && Hold.ofPrep(e.state.hold))
-        .map((e) => e.number),
-    );
     const billing = yield* Billing;
-    const comments: Array<readonly [PrNumber, string]> = [];
+    // What each PR is to be told: the last word of this sync on it.
+    const say = new Map<PrNumber, string>();
     // An entry no run holds waits, whatever its stored state says (a run dropped, a merge given
     // up): held for another lane, it is held as any other entry is.
     const heldHere = new Set(held.map(([n]) => n));
@@ -2642,17 +2676,8 @@ const syncLane = (
           number = change.number;
           kind = "held";
           message = Hold.display(reason);
-          const was = lane0.entries.find((e) => e.number === number);
-          const over = was === undefined ? {} : overOf(was);
-          // The queue's own move: nothing for its author to do, and nothing said. A hold of its
-          // own it was told of before that wait, the same again, is not told twice.
-          if (
-            reason.kind === "other_queue" ||
-            (over.over !== undefined &&
-              was !== undefined &&
-              heldForAnother(was) &&
-              Hold.equals(over.over, reason))
-          ) {
+          // The queue's own move: nothing for its author to do, and nothing said.
+          if (reason.kind === "other_queue") {
             said = Option.none();
           } else if (Option.isSome(gate) && Hold.equals(gate.value.reason, reason)) {
             said = Option.some(gate.value.comment);
@@ -2663,7 +2688,7 @@ const syncLane = (
           ) {
             said = Option.none();
           } else if (Hold.ofPrep(reason)) {
-            said = gettingReady.has(number) ? Option.none() : Option.some(GETTING_READY);
+            said = Option.some(GETTING_READY);
           } else {
             said = Option.some(onHold(reason));
           }
@@ -2674,12 +2699,7 @@ const syncLane = (
           kind = "released";
           message = "can merge again";
           const was = lane0.entries.find((e) => e.number === number);
-          // A wait for another lane alone ends with nothing said; one over a hold of its own that
-          // its author was told of ends that hold, told once.
-          said =
-            was !== undefined && heldForAnother(was) && overOf(was).over === undefined
-              ? Option.none()
-              : Option.some("No longer on hold. Waiting in its place in the queue.");
+          said = Option.some("No longer on hold. Waiting in its place in the queue.");
           // Of the PRs it held: one let in only now joins it (below), never held.
           if (was !== undefined) on = Lane.prs(was).filter((n) => prsOf(number).includes(n));
           break;
@@ -2687,14 +2707,9 @@ const syncLane = (
       }
       if (kind === "held") enqueueJoined(number);
       recordAll(p, on ?? prsOf(number), kind, message);
-      if (Option.isSome(said)) {
-        const i = comments.findIndex(([n]) => n === number);
-        if (i >= 0) comments.splice(i, 1);
-        comments.push([number, said.value]);
-      }
+      if (Option.isSome(said)) for (const n of prsOf(number)) say.set(n, said.value);
     }
     // The layers that joined or left a stack that stays, which its own changes do not cover.
-    const joinedComments: Array<readonly [ReadonlyArray<PrNumber>, string]> = [];
     for (const e of lane.entries) {
       const before = lane0.entries.find((b) => b.number === e.number);
       if (before === undefined) continue;
@@ -2712,16 +2727,27 @@ const syncLane = (
         );
       }
       enqueueJoined(e.number);
-      if (joined.length > 0) {
-        // The stack's own comment covers its layers before; a layer new to it says it joined.
-        const said = standing(e.state, gate);
-        if (Option.isSome(said)) joinedComments.push([joined, said.value]);
+      // A layer new to the stack was told nothing of it yet: told where the stack stands.
+      for (const n of joined) {
+        const said = standing(told(e.state), gate);
+        if (Option.isSome(said)) say.set(n, said.value);
       }
     }
-    for (const [number, body] of comments) {
-      for (const n of prsOf(number)) comment(p, n, body);
+    // Told once: a PR is told only what differs from what it was last told of its entry. One new
+    // to its entry (a new entry's PRs among them: a sync keeps each number's entry) was told
+    // nothing of it.
+    for (const [n, body] of say) {
+      const after = lane.entries.find((e) => Lane.prs(e).includes(n));
+      const before = lane0.entries.find((e) => e.number === after?.number);
+      if (
+        after !== undefined &&
+        before !== undefined &&
+        Lane.prs(before).includes(n) &&
+        toldAlready(told(before.state), told(after.state))
+      )
+        continue;
+      comment(p, n, body);
     }
-    for (const [prs, body] of joinedComments) for (const n of prs) comment(p, n, body);
     // Saved when it changed, or has no row yet: the default branch's shows, empty, on the dashboard.
     if (!sameLane(laneIn, lane) || !read.lanes.some(([t]) => t === trunk)) p.saveLane(trunk, lane);
     return [lane, more, aside] as const;
@@ -2733,8 +2759,6 @@ const standing = (state: Lane.EntryState, gate: RepoRead["gate"]): Option.Option
     case "waiting":
       return Option.some(ENQUEUED);
     case "held":
-      // A layer joining a stack that waits for another lane joins it as it would a queued one.
-      if (state.hold.kind === "other_queue") return Option.some(ENQUEUED);
       if (Option.isSome(gate) && Hold.equals(gate.value.reason, state.hold)) {
         return Option.some(gate.value.comment);
       }

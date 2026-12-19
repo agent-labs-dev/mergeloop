@@ -152,10 +152,15 @@ describe("billing of a unit another lane holds a PR of", () => {
     return Effect.provide(
       Effect.gen(function* () {
         yield* heldOnMain();
-        // The label off PR 3 alone: stack 20 leaves, PR 1 with it, as a stack does; release's
-        // stack 10, which no longer lists PR 1, goes on with PR 2.
+        // The label off PR 3 alone: release's stack 10, which no longer lists PR 1, goes on with
+        // PR 2, PR 1's label left on; once release lets PR 1 go, stack 20 leaves, PR 1 with it.
         const s = run.gh.state;
         s.pr(3).labels = [];
+        yield* TestClock.adjust(Duration.minutes(1));
+        yield* run.tick();
+        expect(s.pr(1).labels).toContain(TRIGGER);
+        expect(yield* kindsOf(3)).not.toContain("dequeued");
+        yield* ticks(30, () => run.merged().includes(2));
         yield* TestClock.adjust(Duration.minutes(1));
         yield* run.tick();
         expect(yield* kindsOf(3)).toContain("dequeued");

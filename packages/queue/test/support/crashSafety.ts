@@ -1166,6 +1166,72 @@ export const scenarios: ReadonlyArray<Scenario> = [
         expect(kinds).toContain("released");
       }),
   },
+  // The same move, and then the label taken off the held stack's own layer: the removal waits half
+  // done while release holds PR 1, and ends the tick after release lets it go, whatever pass a cut
+  // falls in. No label of PR 1 is written while release holds it, and none is put back.
+  {
+    name: "aHeldStacksLabelOffWhileAnotherLaneHoldsItsLayerEndsOnceLetGo",
+    lanes: true,
+    make: () => {
+      const run = Run.new(
+        new Fake((s) => {
+          s.addBranch("release");
+          s.config = Option.some("version: 1\nbranches: [release]\n");
+          s.required = ["ci"];
+          s.addPr(5);
+          s.pr(5).labels = [TRIGGER, PRIORITY];
+          s.addStack(10, [1, 2], [1, 2]);
+          s.pr(1).baseRefName = "release";
+          for (const n of [1, 2])
+            s.pr(n).stack = Option.some({ number: 10, baseRefName: "release" });
+          s.addStack(20, [3], [3]);
+        }),
+      );
+      run.rebase.maxRebases = 20;
+      run.rebase.custom = (job) => {
+        rebaseOnly(run)(job.task);
+        const result = run.rebase.rebase(job, "resolve");
+        return job.number === 5 ? { result, after: Duration.minutes(10) } : { result };
+      };
+      // The move when release's job first reads its rebased stack's checks, still running; PR 3's
+      // label off on the read after, which finds them passed.
+      let running: string | undefined;
+      run.onCall = (_, name, args) =>
+        Effect.sync(() => {
+          const s = run.gh.state;
+          const sha = String(args[1]);
+          if (name !== "checks") return;
+          if (sha === running && s.pr(1).baseRefName === "main") {
+            s.checksOn.delete(sha);
+            s.pr(3).labels = [];
+            running = "";
+            return;
+          }
+          if (running !== undefined || !/^pr-2-r/.test(sha)) return;
+          running = sha;
+          s.checksOn.set(sha, new Map([["ci", "Pending"]]));
+          s.pr(1).stack = Option.some({ number: 20, baseRefName: "main" });
+          s.pr(1).baseRefName = "main";
+          s.stacks.set(10, [2]);
+          s.pr(2).baseRefName = "release";
+          s.stacks.set(20, [1, 3]);
+          s.pr(3).baseRefName = s.pr(1).headRefName;
+        });
+      return run;
+    },
+    check: (run) =>
+      Effect.gen(function* () {
+        expect([...run.merged()].sort()).toEqual([2, 5]);
+        for (const n of [1, 3]) expect(run.labels(n)).not.toContain(TRIGGER);
+        expect(run.gh.log.filter(([k, n]) => k === "addLabel" && (n === 1 || n === 3))).toEqual([]);
+        expect(yield* run.kinds(2)).not.toContain("cancelled");
+        expect(run.commentsOn(2).filter((c) => c.startsWith("Merged as "))).toHaveLength(1);
+        const kinds = yield* run.kinds(3);
+        expect(kinds.filter((k) => k === "dequeued")).toHaveLength(1);
+        expect(kinds).not.toContain("released");
+        expect(run.commentsOn(3).filter((c) => c.includes("label was removed"))).toHaveLength(1);
+      }),
+  },
   // Two waiting stacks that each come to want a PR the other's lane holds: the lanes sync one
   // after another, so one is held and the other goes on, whatever pass a cut falls in.
   {

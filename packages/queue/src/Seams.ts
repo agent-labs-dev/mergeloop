@@ -312,7 +312,11 @@ export class Prep extends Context.Service<
     /** Why the unit waits off the lane, asking for what it needs. */
     readonly hold: (
       ask: PrepAsk,
-    ) => Effect.Effect<Option.Option<Hold.Hold>, GitHubError | NotPorted, GitHub>;
+    ) => Effect.Effect<
+      Option.Option<Hold.Hold>,
+      GitHubError | NotPorted | StoreError,
+      GitHub | QueueStore
+    >;
     /**
      * Whether the unit's agent work is for getting ready to do, not for its job in the lane: never
      * a fork's, nor one getting ready left to the lane at that head.

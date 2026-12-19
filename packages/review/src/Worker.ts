@@ -61,9 +61,9 @@ export interface PullNow {
 }
 
 /**
- * Whether the PR is told to merge under the repo's settings and, where it is, those settings and
- * the review's bars: read after, as the Rust reads them, so a PR no longer told to merge goes
- * stale without them.
+ * Whether the PR is told to merge and, where it is, the repo's settings and the review's bars.
+ * Read in the Rust's order: the repo's settings first (whether the PR is told to merge is read
+ * under them), and only the bars after, so a PR no longer told to merge goes stale without them.
  */
 export type Told =
   | { readonly requested: false }
@@ -223,9 +223,13 @@ export type Prepared =
 /** The most of a failure's text a review keeps: a store's row holds it whole. */
 export const SAID_MAX = 4_000;
 
+/** What a failure that says nothing of itself is kept as, so a review never ends saying nothing. */
+export const SAID_NOTHING = "it failed, saying nothing of why";
+
 /**
  * A failure as a review keeps it: a call of GitHub's by its tag, as the queue's loop says one;
- * any other by its message, or as it reads where it has none; cut to `SAID_MAX`.
+ * any other by its message, or as it reads where it has none; `SAID_NOTHING` where that is
+ * empty; cut to `SAID_MAX`, on a whole code point.
  */
 export const said = (e: unknown): string => {
   const text = isGitHubError(e)
@@ -233,7 +237,12 @@ export const said = (e: unknown): string => {
     : e instanceof Error && e.message !== ""
       ? e.message
       : String(e);
-  return text.length > SAID_MAX ? `${text.slice(0, SAID_MAX)}…` : text;
+  if (text === "") return SAID_NOTHING;
+  if (text.length <= SAID_MAX) return text;
+  // Never half of a surrogate pair: a lone one is no text a strict JSON reader takes.
+  const last = text.charCodeAt(SAID_MAX - 1);
+  const end = last >= 0xd800 && last <= 0xdbff ? SAID_MAX - 1 : SAID_MAX;
+  return `${text.slice(0, end)}…`;
 };
 
 export const worker = (deps: WorkerDeps) => {

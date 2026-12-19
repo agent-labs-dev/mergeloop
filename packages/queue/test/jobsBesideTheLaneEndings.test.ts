@@ -283,6 +283,23 @@ describe("one PR's trouble beside the lane", () => {
     },
   );
 
+  it.effect("GitHub not finding what a PR's ask reads leaves it to the lane, saying what", () => {
+    const run = Run.new(new Fake(failing(1)));
+    return Effect.provide(
+      Effect.gen(function* () {
+        yield* run.tick();
+        run.jobsBesideTheLane(true);
+        run.gh.state.notFoundNext = ["checkFailures"];
+        yield* run.tick();
+        expect(starts(run)).toBe(0);
+        expect(yield* run.messages(1 as never, "prep-left")).toEqual([
+          "repo, at checkFailures: not found",
+        ]);
+      }),
+      run.layer,
+    );
+  });
+
   it.effect("GitHub's rate limit on one PR's ask stops the pass, and leaves no PR", () => {
     const run = Run.new(new Fake(failing(1, 2)));
     return Effect.provide(

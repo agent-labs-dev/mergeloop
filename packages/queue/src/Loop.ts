@@ -624,21 +624,57 @@ const trunks = (read: RepoRead): Array<string> => {
   return [read.snap.defaultBranch, ...[...others].sort()];
 };
 
+/** Whether the entry waits for another lane to let a PR go (`contestedInto`). */
+const heldForAnother = (e: Lane.Entry): boolean =>
+  e.state.kind === "held" && e.state.hold.kind === "other_queue";
+
+/** The hold of its own an entry had, that one held for another lane keeps (`Hold.over`). */
+const overOf = (e: Lane.Entry): { readonly over?: Hold.Hold } => {
+  if (e.state.kind !== "held") return {};
+  const hold = e.state.hold;
+  if (hold.kind !== "other_queue") return { over: hold };
+  return hold.over === undefined ? {} : { over: hold.over };
+};
+
+/** Each PR another lane than `trunk`'s holds, with that lane's trunk. */
+const elsewhereOf = (read: RepoRead, trunk: string): Map<PrNumber, string> =>
+  new Map(
+    read.lanes.flatMap(([t, lane]) =>
+      t === trunk ? [] : lane.entries.flatMap((e) => Lane.prs(e).map((n) => [n, t] as const)),
+    ),
+  );
+
 /**
  * The units the read gives `trunk`'s lane: none of whose PRs another lane holds, as an entry or a
  * layer of one. A PR is in one lane at a time. A unit another lane holds a PR of waits for that lane
- * to let it go, as its next sync does, or the end of its running job; one this lane held leaves it
- * meanwhile, so no two lanes wait on each other. The Rust's `units_into` asks only of the PR
- * itself: its lanes ran one job at a time and read the repo again after each. A layer still
- * settling is in no unit at all (`readRepo`).
+ * to let it go, as its next sync does, or the end of its running job (`contestedInto`). The Rust's
+ * `units_into` asks only of the PR itself: its lanes ran one job at a time and read the repo again
+ * after each. A layer still settling is in no unit at all (`readRepo`).
  */
 const unitsInto = (read: RepoRead, trunk: string): Array<Unit> => {
-  const elsewhere = new Set(
-    read.lanes.flatMap(([t, lane]) => (t === trunk ? [] : lane.entries.flatMap(Lane.prs))),
-  );
+  const elsewhere = elsewhereOf(read, trunk);
   return read.units.filter(
     (u) => laneOf(read, u.base) === trunk && !unitPrs(u).some((n) => elsewhere.has(n)),
   );
+};
+
+/**
+ * The stacks of `trunk`'s lane another lane holds a PR of, each with that PR and its lane's trunk;
+ * a lone PR another lane holds is that lane's. One this lane has an entry of keeps it, held, until
+ * that lane lets the PR go: it keeps its place,
+ * and is not queued again. It holds only the layers no other lane holds, so a PR is in one lane's
+ * entries at a time, and the lanes sync one after another, each reading the lanes as the one before
+ * committed them: of two waiting stacks that want each other's PR, the earlier lane's is held, and
+ * the later one, its PR given up, goes on.
+ */
+const contestedInto = (read: RepoRead, trunk: string): Array<readonly [Unit, PrNumber, string]> => {
+  const elsewhere = elsewhereOf(read, trunk);
+  return read.units.flatMap((u) => {
+    if (!u.stacked || laneOf(read, u.base) !== trunk) return [];
+    const n = unitPrs(u).find((n) => elsewhere.has(n));
+    const there = n === undefined ? undefined : elsewhere.get(n);
+    return n === undefined || there === undefined ? [] : [[u, n, there] as const];
+  });
 };
 
 /**
@@ -2481,6 +2517,32 @@ const syncLane = (
     for (const e of lane0.entries.filter((e) => running.includes(e.number))) {
       candidates.push({ ...stay(e), hold: Option.none() });
     }
+    const held: Array<readonly [PrNumber, Array<PrNumber>]> = [];
+    const elsewhere = elsewhereOf(read, trunk);
+    for (const [unit, n, there] of contestedInto(read, trunk)) {
+      // The stack's own entry: one of no layers is a lone PR's.
+      const e = lane0.entries.find((e) => e.number === unit.number && e.layers.length > 0);
+      if (e === undefined || candidates.some((c) => c.number === e.number)) continue;
+      // Held as the read shows the stack, less a layer another lane holds. An entry left with none
+      // of its layers is the stack no more, and leaves.
+      const layers = unit.layers.filter((l) => !elsewhere.has(l.number));
+      if (layers.length === 0) continue;
+      const stack: Array<Lane.LayerSummary> = [];
+      for (const pr of layers) {
+        const layer = yield* builders.summary(pr.number, PullRequest.summary(pr));
+        stack.push(Lane.layerSummary(pr.number, layer));
+      }
+      candidates.push({
+        ...stay(e),
+        hold: Option.some({ kind: "other_queue", trunk: there, number: n, ...overOf(e) }),
+        summary: { ...e.summary, stack },
+        layers: layers.map((l) => l.number),
+        labeled: layers
+          .filter((pr) => PullRequest.hasLabel(pr, labels.trigger))
+          .map((pr) => pr.number),
+      });
+      held.push([unit.number, layers.map((l) => l.number)]);
+    }
     const leaving = lane0.entries.filter(
       (e) => !running.includes(e.number) && !candidates.some((c) => c.number === e.number),
     );
@@ -2495,6 +2557,7 @@ const syncLane = (
       lane0.entries.map((e) => [e.number, Lane.prs(e)]),
     );
     for (const u of us) prsOf0.set(u.number, unitPrs(u));
+    for (const [n, prs] of held) prsOf0.set(n, prs);
     const prsOf = (n: PrNumber): Array<PrNumber> => prsOf0.get(n) ?? [n];
     // A unit this sync did not take in as it read it (leaving, left to the tick, its labels
     // refused, set aside) is shown nothing of its review in this step: `GateStep.afterCommit`.
@@ -2507,12 +2570,43 @@ const syncLane = (
     );
     const billing = yield* Billing;
     const comments: Array<readonly [PrNumber, string]> = [];
-    const [lane, changes] = Lane.sync(lane0, candidates);
+    // An entry no run holds waits, whatever its stored state says (a run dropped, a merge given
+    // up): held for another lane, it is held as any other entry is.
+    const heldHere = new Set(held.map(([n]) => n));
+    const [lane, changes] = Lane.sync(
+      {
+        ...lane0,
+        entries: lane0.entries.map((e) =>
+          heldHere.has(e.number) && e.state.kind === "active"
+            ? { ...e, state: { kind: "waiting" } }
+            : e,
+        ),
+      },
+      candidates,
+    );
+    // The layers that joined a stack that stays, each enqueued once, before the stack's hold is
+    // recorded on it. A layer joining brings no note of another queueing, as one enqueued.
+    const joinedOf = new Map<PrNumber, Array<PrNumber>>();
+    for (const e of lane.entries) {
+      const before = lane0.entries.find((b) => b.number === e.number);
+      if (before === undefined) continue;
+      joinedOf.set(
+        e.number,
+        Lane.prs(e).filter((n) => !Lane.prs(before).includes(n)),
+      );
+    }
+    const enqueueJoined = (number: PrNumber) => {
+      const joined = joinedOf.get(number) ?? [];
+      joinedOf.delete(number);
+      recordAll(p, joined, "enqueued", "added to the queue");
+      for (const n of joined) p.forgetFlakes(n);
+    };
     for (const change of changes) {
       let number: PrNumber;
       let kind: string;
       let message: string;
       let said: Option.Option<string>;
+      let on: ReadonlyArray<PrNumber> | undefined;
       switch (change.kind) {
         case "enqueued": {
           const unit = us.find((u) => u.number === change.number);
@@ -2548,7 +2642,19 @@ const syncLane = (
           number = change.number;
           kind = "held";
           message = Hold.display(reason);
-          if (Option.isSome(gate) && Hold.equals(gate.value.reason, reason)) {
+          const was = lane0.entries.find((e) => e.number === number);
+          const over = was === undefined ? {} : overOf(was);
+          // The queue's own move: nothing for its author to do, and nothing said. A hold of its
+          // own it was told of before that wait, the same again, is not told twice.
+          if (
+            reason.kind === "other_queue" ||
+            (over.over !== undefined &&
+              was !== undefined &&
+              heldForAnother(was) &&
+              Hold.equals(over.over, reason))
+          ) {
+            said = Option.none();
+          } else if (Option.isSome(gate) && Hold.equals(gate.value.reason, reason)) {
             said = Option.some(gate.value.comment);
           } else if (
             Hold.ofReview(reason) &&
@@ -2567,11 +2673,20 @@ const syncLane = (
           number = change.number;
           kind = "released";
           message = "can merge again";
-          said = Option.some("No longer on hold. Waiting in its place in the queue.");
+          const was = lane0.entries.find((e) => e.number === number);
+          // A wait for another lane alone ends with nothing said; one over a hold of its own that
+          // its author was told of ends that hold, told once.
+          said =
+            was !== undefined && heldForAnother(was) && overOf(was).over === undefined
+              ? Option.none()
+              : Option.some("No longer on hold. Waiting in its place in the queue.");
+          // Of the PRs it held: one let in only now joins it (below), never held.
+          if (was !== undefined) on = Lane.prs(was).filter((n) => prsOf(number).includes(n));
           break;
         }
       }
-      recordAll(p, prsOf(number), kind, message);
+      if (kind === "held") enqueueJoined(number);
+      recordAll(p, on ?? prsOf(number), kind, message);
       if (Option.isSome(said)) {
         const i = comments.findIndex(([n]) => n === number);
         if (i >= 0) comments.splice(i, 1);
@@ -2596,10 +2711,8 @@ const syncLane = (
           left.filter((n) => !queued.has(n) && !dropped.has(n)),
         );
       }
+      enqueueJoined(e.number);
       if (joined.length > 0) {
-        recordAll(p, joined, "enqueued", "added to the queue");
-        // A layer joining brings no note of another queueing, as one enqueued.
-        for (const n of joined) p.forgetFlakes(n);
         // The stack's own comment covers its layers before; a layer new to it says it joined.
         const said = standing(e.state, gate);
         if (Option.isSome(said)) joinedComments.push([joined, said.value]);
@@ -2620,6 +2733,8 @@ const standing = (state: Lane.EntryState, gate: RepoRead["gate"]): Option.Option
     case "waiting":
       return Option.some(ENQUEUED);
     case "held":
+      // A layer joining a stack that waits for another lane joins it as it would a queued one.
+      if (state.hold.kind === "other_queue") return Option.some(ENQUEUED);
       if (Option.isSome(gate) && Hold.equals(gate.value.reason, state.hold)) {
         return Option.some(gate.value.comment);
       }
@@ -3346,9 +3461,9 @@ const judge = (
 ): Effect.Effect<Result.Result<Unit, StepResult>, LoopError, LoopEnv> =>
   Effect.gen(function* () {
     const gh = yield* GitHub;
-    const ended = (outcome: Outcome) => {
+    const ended = (outcome: Outcome, unit: Unit = now) => {
       if (deciding !== undefined) deciding.value = true;
-      return Effect.map(finish(c, Option.some(now), outcome), (r) => Result.fail(r));
+      return Effect.map(finish(c, Option.some(unit), outcome), (r) => Result.fail(r));
     };
     // The merge whose intent is recorded may have landed, its answer lost: it is that merge, and
     // is never asked for again. GitHub may still show the PR open for a moment.
@@ -3357,7 +3472,21 @@ const judge = (
       const sha = yield* gh.mergedAs(c.repo, merge.top, merge.head);
       if (Option.isSome(sha)) return yield* ended({ kind: "merged", sha: sha.value });
     }
-    if (!unitHasLabel(now, c.settings.label)) {
+    // The stack as GitHub lists it now, read once: a layer it lists no more is no layer of it, and
+    // its label says nothing of the stack (another lane's stack may hold it now); that it left is
+    // the reshape below. An ejection whose read of the stack fails goes ahead on the stack the run
+    // holds, as its own read of the PRs does.
+    const listed = now.stacked
+      ? ejecting
+        ? yield* bestEffort(
+            gh.stackLayers(c.repo, now.number),
+            unitPrs(now),
+            "could not read an ejected stack's layers",
+          )
+        : yield* gh.stackLayers(c.repo, now.number)
+      : unitPrs(now);
+    const still = { ...now, layers: now.layers.filter((l) => listed.includes(l.number)) };
+    if (!unitHasLabel(still, c.settings.label)) {
       // The trigger an ejection was taking off when its step was cut, or GitHub refused the
       // rest, is no person's doing: the job ends as that ejection, for its reason and at the
       // heads it judged, differing from the Rust on purpose, whose next tick reads a
@@ -3365,25 +3494,22 @@ const judge = (
       // of that, a person did.
       const cut = c.run.ejecting;
       const failed = RepoConfig.labels(c.settings).failed;
-      return yield* ended(
-        cut !== undefined && now.layers.every((pr) => PullRequest.hasLabel(pr, failed))
-          ? { kind: "ejected", reason: decodeReason(cut.reason), heads: cut.heads }
-          : { kind: "cancelled" },
-      );
+      if (cut !== undefined && now.layers.every((pr) => PullRequest.hasLabel(pr, failed))) {
+        return yield* ended({
+          kind: "ejected",
+          reason: decodeReason(cut.reason),
+          heads: cut.heads,
+        });
+      }
+      // Of the layers the stack still lists: one gone to another stack keeps its label.
+      return yield* ended({ kind: "cancelled" }, still);
     }
     if (!now.layers.every(PullRequest.isOpen)) return yield* ended({ kind: "left" });
     // Rust's `reshaped`: a PR joined or left the stack since the job read it. A PR that was not
     // stacked when its job began and is a layer now restarts too, differing from the Rust on
-    // purpose: the tick reads its stack whole, a fork layer included. An ejection whose read of
-    // the stack fails goes ahead on the stack the run holds, as its own read of the PRs does.
-    if (now.stacked) {
-      const read = gh.stackLayers(c.repo, now.number);
-      const layers = ejecting
-        ? yield* bestEffort(read, unitPrs(now), "could not read an ejected stack's layers")
-        : yield* read;
-      if (layers.join() !== unitPrs(now).join()) {
-        return yield* ended({ kind: "restarted", why: `the stack of ${refs(now)} changed` });
-      }
+    // purpose: the tick reads its stack whole, a fork layer included.
+    if (now.stacked && listed.join() !== unitPrs(now).join()) {
+      return yield* ended({ kind: "restarted", why: `the stack of ${refs(now)} changed` });
     }
     if (!now.stacked && Option.isSome(top(now).stack)) {
       return yield* ended({ kind: "restarted", why: `${refs(now)} is now a layer of a stack` });
@@ -4722,9 +4848,14 @@ const finish = (
             discard: true,
           }),
         );
-        for (const n of prs) p.clearLabelHead(n, settings.label);
+        // Of the layers the read still lists: one another stack took is not of this one.
+        const ended = Option.match(now, {
+          onNone: () => prs,
+          onSome: (u) => u.layers.map((pr) => pr.number),
+        });
+        for (const n of ended) p.clearLabelHead(n, settings.label);
         lane = leaveLane(p, trunk, lane, number);
-        for (const n of prs) {
+        for (const n of ended) {
           exit(
             p,
             summaries,
@@ -4736,7 +4867,7 @@ const finish = (
             Option.none(),
           );
         }
-        yield* commentLeft(repo, p, settings.label, prs, prs);
+        yield* commentLeft(repo, p, settings.label, ended, ended);
         break;
       }
       case "left": {

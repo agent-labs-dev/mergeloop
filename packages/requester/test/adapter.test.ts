@@ -870,6 +870,17 @@ describe("a job's fair-use count", () => {
     expect(w.takenBack).toEqual([[runKeyOf(ID, BEFORE_FIX), "not held"]]);
   });
 
+  it("is kept as its job ends where one of its runners cannot say what it holds", async () => {
+    const w = world();
+    w.record(rebaseJob());
+    w.runner.startsLost = 1;
+    expect(JSON.stringify(await w.start(rebaseJob()))).toContain("SandboxNotYet");
+    // One of the job's runners not reached, the others holding nothing: it may have run.
+    w.runner.statusesLost = 1;
+    await run(w.adapter.sandbox.cancel(ID));
+    expect(w.takenBack).toEqual([]);
+  });
+
   it("is taken back as its job ends without a run, its runner holding none; kept if it cannot say", async () => {
     for (const reachable of [true, false]) {
       const w = world();

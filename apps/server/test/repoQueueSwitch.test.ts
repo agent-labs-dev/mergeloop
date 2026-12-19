@@ -41,6 +41,10 @@ const fixture = vi.hoisted(() => ({
   asked: [] as Array<string>,
   /** What each runner tells of its job's end: gone, a delivery, or a failure to answer. */
   told: "gone" as "gone" | "delivered" | "fails",
+  /** The last port's deps, as the object built them. */
+  deps: undefined as
+    | { asked: (id: string, r: string | undefined) => Effect.Effect<void, unknown> }
+    | undefined,
   /** The delivered request's own runner's key: the one that holds its attempt. */
   ownKey: "",
   /** Run while the alarm runs, its run then failing; none for a run as the door's. */
@@ -79,6 +83,7 @@ vi.mock("../src/SandboxPort.ts", async (original) => {
     ...actual,
     portOf: (deps: Parameters<typeof actual.portOf>[0]) => {
       fixture.starts.push(deps.starts);
+      fixture.deps = deps;
       return actual.portOf(deps);
     },
   };
@@ -410,6 +415,38 @@ describe("the alarm's own next alarm", () => {
       // the failed run's retry a minute out.
       expect(result.finished).toBe(true);
       expect(result.alarm).toBe(0);
+    }),
+  );
+
+  it.effect("records on a job's row what its runner is about to be asked, through its door", () =>
+    Effect.gen(function* () {
+      const asked = yield* objectWith({ sandbox: "true", runners: true }, (obj) =>
+        Effect.gen(function* () {
+          const store = Context.get(
+            (fixture.store as { context: Context.Context<Store.QueueStore> }).context,
+            Store.QueueStore,
+          );
+          yield* Effect.orDie(
+            (fixture.store as { store: Store.RepoStore["Service"] }).store.transaction(
+              store.addJob({
+                id: "R_node/main/2/1/0",
+                trunk: "main",
+                pr: 2,
+                spec: { ...rebaseJob(), id: "R_node/main/2/1/0" },
+                startedAt: 0,
+                deadline: 3_600_000,
+              }),
+            ),
+          );
+          // A notice builds the object's port: its deps are the object's own.
+          yield* Effect.exit(obj.notice(NOTICE));
+          const deps = fixture.deps;
+          if (deps === undefined) throw new Error("no port built");
+          yield* Effect.orDie(deps.asked("R_node/main/2/1/0", "q/2/1/0"));
+          return Option.getOrThrow(yield* Effect.orDie(store.job("R_node/main/2/1/0"))).asked;
+        }),
+      );
+      expect(asked).toEqual(Option.some("q/2/1/0"));
     }),
   );
 });

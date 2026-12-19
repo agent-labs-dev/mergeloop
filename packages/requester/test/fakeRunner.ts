@@ -77,6 +77,8 @@ export class FakeRunner {
   invalid = false;
   /** A start's runner cannot be found, though its status was read: the start is never sent. */
   startsUnreached = false;
+  /** How many status reads fail, the first ones, as one runner of a job's not reached. */
+  statusesLost = 0;
   /**
    * A new request stays in this state: `Accepting`, as a runner that has yet to lease it, its
    * start answered `Refused("Accepting")` until a test says it went through or rolled back.
@@ -145,12 +147,20 @@ export class FakeRunner {
           : answered;
       },
       status: reached(
-        Effect.sync((): Status | undefined => {
-          const at = this.held.get(k);
-          return at === undefined
-            ? undefined
-            : { attempt: at.attempt, digest: at.digest, state: at.state };
+        Effect.suspend(() => {
+          if (this.statusesLost <= 0) return Effect.void;
+          this.statusesLost -= 1;
+          return Effect.fail(new RunnerUnavailable({ reason: "this runner cannot be found" }));
         }),
+      ).pipe(
+        Effect.andThen(
+          Effect.sync((): Status | undefined => {
+            const at = this.held.get(k);
+            return at === undefined
+              ? undefined
+              : { attempt: at.attempt, digest: at.digest, state: at.state };
+          }),
+        ),
       ),
       cancel: (digest) =>
         Effect.suspend(() => {

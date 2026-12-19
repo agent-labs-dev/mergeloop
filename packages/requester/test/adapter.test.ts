@@ -130,6 +130,8 @@ const world = (
     countFails?: boolean;
     /** The plan's store is down as a count is taken back. */
     takeBackFails?: boolean;
+    /** The job's row cannot record what its runner is about to be asked. */
+    askedFails?: boolean;
     /** GitHub fails to read the trunk's rules. */
     rulesFail?: boolean;
     /** The PR left the queue: GitHub reads it closed. */
@@ -289,13 +291,15 @@ const world = (
       ),
     // What its runner is about to be asked, on the job's row while it is open, as the queue's.
     asked: (id, requesterId) =>
-      Effect.sync(() => {
-        log.push(`asked ${id} ${requesterId ?? "none"}`);
-        const j = jobs.get(id);
-        if (j === undefined || !j.open) return;
-        if (requesterId === undefined) delete j.asked;
-        else j.asked = requesterId;
-      }),
+      o.askedFails === true
+        ? Effect.fail(new Unavailable({ reason: "the job's row cannot be written" }))
+        : Effect.sync(() => {
+            log.push(`asked ${id} ${requesterId ?? "none"}`);
+            const j = jobs.get(id);
+            if (j === undefined || !j.open) return;
+            if (requesterId === undefined) delete j.asked;
+            else j.asked = requesterId;
+          }),
     finished: (id, result) =>
       Effect.sync(() => {
         log.push(`finished ${id}`);
@@ -870,6 +874,65 @@ describe("a job's fair-use count", () => {
     expect(w.takenBack).toEqual([[runKeyOf(ID, BEFORE_FIX), "not held"]]);
   });
 
+  it("is taken back once, its record cleared once, as the same request asked again is refused", async () => {
+    const w = world();
+    w.record(rebaseJob());
+    w.runner.startsLost = 1;
+    expect(JSON.stringify(await w.start(rebaseJob()))).toContain("SandboxNotYet");
+    // Replayed, the runner holds nothing; asked again as the same request, it refuses for now.
+    w.runner.refusing = "AtCapacity";
+    expect(Exit.isFailure(await w.start(rebaseJob()))).toBe(true);
+    expect(w.takenBack).toEqual([[runKeyOf(ID, RID), "refused"]]);
+    expect(w.log.filter((l) => l === `asked ${ID} none`)).toHaveLength(1);
+    expect(w.jobs.get(ID)?.asked).toBeUndefined();
+  });
+
+  it("stays recorded while its take-back fails, and a later start takes it back", async () => {
+    const o = { takeBackFails: false };
+    const w = world(o);
+    w.record(rebaseJob());
+    w.runner.startsLost = 1;
+    expect(JSON.stringify(await w.start(rebaseJob()))).toContain("SandboxNotYet");
+    // Replayed, the runner holds nothing and nothing is asked, but the plan's store is down.
+    w.setBranch(TRUNK_SHA);
+    o.takeBackFails = true;
+    expect(Exit.isSuccess(await w.start(rebaseJob()))).toBe(true);
+    expect([w.takenBack, w.jobs.get(ID)?.asked]).toEqual([[], RID]);
+    // Up again: the next start takes it back, and only then is its record cleared.
+    o.takeBackFails = false;
+    expect(Exit.isSuccess(await w.start(rebaseJob()))).toBe(true);
+    expect([w.takenBack, w.jobs.get(ID)?.asked]).toEqual([
+      [[runKeyOf(ID, RID), "not held"]],
+      undefined,
+    ]);
+  });
+
+  it("stays recorded while the take-back of a refusal fails, for a later start to take back", async () => {
+    const o = { takeBackFails: true };
+    const w = world(o);
+    w.record(rebaseJob());
+    w.runner.refusing = "AtCapacity";
+    expect(Exit.isFailure(await w.start(rebaseJob()))).toBe(true);
+    expect([w.takenBack, w.jobs.get(ID)?.asked]).toEqual([[], RID]);
+    o.takeBackFails = false;
+    w.runner.refusing = undefined;
+    w.setBranch(TRUNK_SHA);
+    expect(Exit.isSuccess(await w.start(rebaseJob()))).toBe(true);
+    expect([w.takenBack, w.jobs.get(ID)?.asked]).toEqual([
+      [[runKeyOf(ID, RID), "not held"]],
+      undefined,
+    ]);
+  });
+
+  it("asks nothing and takes its count back where the job's row cannot record the ask", async () => {
+    const w = world({ askedFails: true });
+    w.record(rebaseJob());
+    expect(Exit.isFailure(await w.start(rebaseJob()))).toBe(true);
+    expect(w.counted.map(([k]) => k)).toEqual([runKeyOf(ID, RID)]);
+    expect(w.takenBack).toEqual([[runKeyOf(ID, RID), "refused"]]);
+    expect(w.runner.calls.filter((c) => c.startsWith("start"))).toEqual([]);
+  });
+
   it("is kept as its job ends where one of its runners cannot say what it holds", async () => {
     const w = world();
     w.record(rebaseJob());
@@ -882,18 +945,21 @@ describe("a job's fair-use count", () => {
   });
 
   it("is taken back as its job ends without a run, its runner holding none; kept if it cannot say", async () => {
-    for (const reachable of [true, false]) {
-      const w = world();
-      w.record(rebaseJob());
-      w.runner.startsLost = 1;
-      expect(JSON.stringify(await w.start(rebaseJob()))).toContain("SandboxNotYet");
-      // Unlabelled before the replay: the queue ends the job, and asks its runner to stop.
-      w.runner.down = !reachable;
-      await run(w.adapter.sandbox.cancel(ID));
-      expect(w.takenBack, `${reachable}`).toEqual(
-        reachable ? [[runKeyOf(ID, RID), "not held"]] : [],
-      );
-    }
+    for (const reachable of [true, false])
+      for (const isPrivate of [false, true]) {
+        const w = world();
+        const job = rebaseJob({ private: isPrivate });
+        w.record(job);
+        w.runner.startsLost = 1;
+        expect(JSON.stringify(await w.start(job))).toContain("SandboxNotYet");
+        // Unlabelled before the replay: the queue ends the job, and asks its runner to stop.
+        w.runner.down = !reachable;
+        await run(w.adapter.sandbox.cancel(ID));
+        expect(w.takenBack, `${reachable}`).toEqual(
+          reachable ? [[runKeyOf(ID, RID), "not held"]] : [],
+        );
+        if (reachable) expect(w.privately.at(-1)).toEqual(["takenBack", isPrivate]);
+      }
   });
 
   it("is not taken back for a start the runner is still taking: that run counts", async () => {

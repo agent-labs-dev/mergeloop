@@ -75,7 +75,7 @@ export const ask = (
  *
  * `asked`, where given, records the request once it is counted and before it is sent (record
  * first): a record that cannot be written sends nothing and takes the count back. It records none
- * again where the start certainly never began.
+ * again where the start certainly never began and its count was taken back.
  */
 export const askCounted = (
   runner: RunnerPort,
@@ -87,13 +87,14 @@ export const askCounted = (
 ) => {
   const run = runKeyOf(queueJobId, request.requesterId);
   // A take-back that fails leaves the count standing: the refusal is the start's answer.
-  const takeBack = Effect.ignore(runs.takenBack(run, isPrivate, "refused"));
+  const takeBack = runs.takenBack(run, isPrivate, "refused");
   return Effect.andThen(
     Effect.andThen(
       runs.counted(run, isPrivate),
-      Effect.tapError(asked(request.requesterId), () => takeBack),
+      Effect.tapError(asked(request.requesterId), () => Effect.ignore(takeBack)),
     ),
-    ask(runner, request, Effect.andThen(takeBack, Effect.ignore(asked(undefined)))),
+    // Its record stays while its count does, for a later start to take back.
+    ask(runner, request, Effect.ignore(Effect.andThen(takeBack, Effect.ignore(asked(undefined))))),
   );
 };
 

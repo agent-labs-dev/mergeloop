@@ -251,10 +251,13 @@ export const make = (deps: Deps) => {
 
   /**
    * The count of request `requesterId` of queue job `id` taken back, the runner holding none of
-   * the job's runs: it never reached the runner.
+   * the job's runs: it never reached the runner. Whether it was; never fails.
    */
   const notHeld = (id: string, requesterId: string, isPrivate: boolean) =>
-    Effect.ignore(deps.runs.takenBack(runKeyOf(id, requesterId), isPrivate, "not held"));
+    Effect.match(deps.runs.takenBack(runKeyOf(id, requesterId), isPrivate, "not held"), {
+      onFailure: () => false,
+      onSuccess: () => true,
+    });
 
   /**
    * A rebase of the PR onto the trunk's head as the job starts. As the Rust's `restack`, which reads
@@ -333,20 +336,28 @@ export const make = (deps: Deps) => {
       if (holds) return undefined;
       // The runner holds none of the job's runs. What this start asks, if anything, its row records
       // first (`asked`), and its own ask settles its own count (`askCounted`).
+      // What the row records now, and the last request this start recorded on it.
       let now: string | undefined;
+      let sent: string | undefined;
       const mark: Mark = (requesterId) =>
         Effect.andThen(
           deps.asked(job.id, requesterId),
           Effect.sync(() => {
             now = requesterId;
+            if (requesterId !== undefined) sent = requesterId;
           }),
         );
       const tried = yield* Effect.exit(unheld(job, mark));
-      // A request asked before and not again now never reached the runner: its count goes, and
-      // where nothing is asked now, its row records none.
-      if (earlier !== undefined && earlier !== now) {
-        yield* notHeld(job.id, earlier, job.private ?? false);
-        if (now === undefined) yield* Effect.ignore(deps.asked(job.id, undefined));
+      // A request asked before and not again now never reached the runner: its count goes, once.
+      // The same request asked again and refused had it taken back by its own ask already.
+      if (earlier !== undefined && earlier !== now && earlier !== sent) {
+        const back = yield* notHeld(job.id, earlier, job.private ?? false);
+        // Where nothing is asked now, the row records the request until its count is taken back,
+        // so a later start takes it back still.
+        const recorded = sent === undefined ? earlier : undefined;
+        const kept = back ? undefined : earlier;
+        if (now === undefined && kept !== recorded)
+          yield* Effect.ignore(deps.asked(job.id, kept));
       }
       return yield* tried;
     });

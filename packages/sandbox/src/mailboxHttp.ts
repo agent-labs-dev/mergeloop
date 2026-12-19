@@ -230,7 +230,8 @@ const publisher = <E, R>(
       if (a._tag !== "Part") return text(500, "mergeloop mailbox: not a part");
       // Not asked once the request is given up; once asked, the read and the letting go of what
       // it hands back are one step no interruption splits, so a stream not handed on is always
-      // cancelled. The gate fetch's stop bound still bounds a read that never answers.
+      // cancelled. A read that never answers is waited on no longer than the gate fetch's stop
+      // bound, whether the request was interrupted or the container hung up.
       if (request.signal.aborted) return text(502, "mergeloop mailbox: the request was given up");
       const stored = yield* Effect.uninterruptible(
         Effect.gen(function* () {

@@ -41,11 +41,14 @@ const platform = () => {
     destroys: 0,
     /** Calls that never answer. */
     hang: false,
+    /** The running flag cannot be read. */
+    runningFails: false,
     log: [] as Array<string>,
   };
   const never = () => new Promise<never>(() => {});
   const binding = {
     get running() {
+      if (s.runningFails) throw new Error("the flag cannot be read");
       return s.running;
     },
     get images() {
@@ -562,6 +565,94 @@ describe("a late refusal, through the port to the runner", () => {
       expect(yield* w.port.start(startOf("jobbox", 2))).toEqual(JR.Did());
       yield* settle(w.s, "refused");
       expect(w.told).toEqual(["1/2"]);
+    }),
+  );
+});
+
+describe("a start, past its bound or beside another", () => {
+  /** Five refusals for the rate, then one for the instance, over and over. */
+  const mixed = (n: number) => (n % 6 === 0 ? NO_INSTANCE : RATE_LIMITED);
+
+  it.effect("past its bound with the container up: started, and watched", () =>
+    Effect.gen(function* () {
+      const w = yield* world();
+      w.s.refuse = mixed;
+      const start = yield* Effect.forkChild(w.handles.jobbox.start("1/1", counter().hook));
+      yield* TestClock.adjust(CH.START_MS - 1);
+      // Up as the bound passes, whatever the platform's tries said.
+      w.s.running = true;
+      yield* TestClock.adjust(1);
+      expect(yield* Fiber.join(start)).toBe("started");
+      expect(w.s.monitors).toHaveLength(1);
+    }),
+  );
+
+  it.effect('past its bound, what runs unreadable: fails, never "did not start"', () =>
+    Effect.gen(function* () {
+      const w = yield* world();
+      w.s.refuse = mixed;
+      const start = yield* Effect.forkChild(w.handles.jobbox.start("1/1", counter().hook));
+      yield* TestClock.adjust(CH.START_MS - 1);
+      w.s.runningFails = true;
+      yield* TestClock.adjust(1);
+      expect((yield* Fiber.await(start))._tag).toBe("Failure");
+    }),
+  );
+
+  it.effect(
+    "refused by the platform as something else comes up: no watch for the refused try",
+    () =>
+      Effect.gen(function* () {
+        const w = yield* world();
+        w.s.refuse = () => RATE_LIMITED;
+        const start = yield* Effect.forkChild(w.handles.jobbox.start("1/1", counter().hook));
+        yield* TestClock.adjust(9_000);
+        w.s.running = true;
+        yield* TestClock.adjust(2_000);
+        expect(yield* Fiber.join(start)).toBe("rateLimited");
+        expect(w.s.monitors).toEqual([]);
+      }),
+  );
+
+  it.effect("beside another start on the container: the watch it finds held is ended first", () =>
+    Effect.gen(function* () {
+      const p = platform();
+      const ended: Array<number> = [];
+      let watches = 0;
+      const own = (key: string): CH.Client => {
+        const real = fromContainer(() => p.binding as never, key);
+        return {
+          ...real,
+          monitor: () => {
+            const n = ++watches;
+            return Effect.onInterrupt(Effect.never, () =>
+              Effect.sync(() => {
+                ended.push(n);
+              }),
+            );
+          },
+        };
+      };
+      const handles = yield* Effect.provideService(
+        CH.make({
+          clients: { jobbox: own("JobBox"), publisher: own("Publisher") },
+          gate: () => Effect.succeed({} as Fetcher),
+        }),
+        RuntimeContext,
+        {} as never,
+      );
+      // The JobBox's first try finds no instance, and waits to try again.
+      p.s.refuse = (n) => (n === 1 ? NO_INSTANCE : undefined);
+      const first = yield* Effect.forkChild(handles.jobbox.start("1/1", counter().hook));
+      yield* Effect.yieldNow;
+      // The Publisher's start, meanwhile, brings the container up and is watched.
+      expect(yield* handles.publisher.start("1/2", counter().hook)).toBe("started");
+      expect([watches, ended]).toEqual([1, []]);
+      // The JobBox's next try finds the container up and returns; its watch replaces the one it
+      // finds.
+      yield* TestClock.adjust(300);
+      expect(yield* Fiber.join(first)).toBe("started");
+      expect([watches, ended]).toEqual([2, [1]]);
     }),
   );
 });

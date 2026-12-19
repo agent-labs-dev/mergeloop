@@ -14,7 +14,12 @@
 // Every write is the store's, fenced by the claim: one made after its review was claimed again,
 // or ended, writes nothing. Nothing here runs a review yet: the worker is woken in a later step.
 import { type PrNumber, Provider, RepoConfig, Review, type ReviewSettings } from "@mergeloop/core";
-import { describeGitHub, isGitHubError } from "@mergeloop/github";
+import {
+  describeGitHub,
+  GitHubRateLimited,
+  isBudgetExceeded,
+  isGitHubError,
+} from "@mergeloop/github";
 import type { ReviewDone, ReviewRecord, ReviewStore } from "@mergeloop/store";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -316,8 +321,26 @@ export const worker = (deps: WorkerDeps) => {
     });
 
   /**
+   * MergeLoop's threads on the PR, for the run's request. Unlike the Rust, on purpose: GitHub's
+   * rate limit, or the calls' budget, spent fails the read as the run's other reads fail (tried
+   * again, then handed on), so the run is never asked with the author's replies erased by a limit.
+   * Only a plain failure, or none found, is no threads, said once.
+   */
+  const threadsOf = (r: ReviewRecord) =>
+    Effect.catch(deps.threads(r.number), (e: unknown) =>
+      e instanceof GitHubRateLimited || isBudgetExceeded(e)
+        ? Effect.fail(e)
+        : Effect.as(
+            Effect.logWarning("the review goes on without MergeLoop's threads on the PR").pipe(
+              Effect.annotateLogs({ review: r.id, why: said(e) }),
+            ),
+            [] as ReadonlyArray<ThreadRead>,
+          ),
+    );
+
+  /**
    * What a ready review's run goes on from, in the Rust's order: the earlier heads' reviews, their
-   * threads (none, where GitHub cannot say), the base's head, and the workspace's credential. No
+   * threads (`threadsOf`), the base's head, and the workspace's credential. No
    * credential, or a limit an earlier head's run reached on this very budget: no run.
    */
   const prepare = (t: Extract<Taken, { readonly kind: "ready" }>, now: number) =>
@@ -330,7 +353,7 @@ export const worker = (deps: WorkerDeps) => {
           earlier: Effect.map(store.reviewsOf(r.number, Number.MAX_SAFE_INTEGER), (all) =>
             earlierOf(r, all),
           ),
-          threads: Effect.orElseSucceed(deps.threads(r.number), () => []),
+          threads: threadsOf(r),
           onto: deps.headOf(t.pull.base),
           credential: deps.credential(provider),
         }),

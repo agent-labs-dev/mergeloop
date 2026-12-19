@@ -304,6 +304,26 @@ describe("the writer's own work", () => {
     }).pipe(Effect.provide(KEYS), Effect.scoped);
   });
 
+  it.live("is launched though its only caller is interrupted while handing it over", () => {
+    const fake = new FakeProviders();
+    fake.refreshable.add("rt_cut");
+    return Effect.gen(function* () {
+      const vault = yield* Vault;
+      yield* vault.setWithHint(Scope.installation(7), CHATGPT_LOGIN, dueLogin("rt_cut"), "acct");
+      // A hand-over that takes a moment, during which the caller is interrupted.
+      const write = writerOver(7, yield* credentialsOf(vault, fake), (work) =>
+        Effect.andThen(Effect.sleep("20 millis"), held(work)),
+      );
+      const first = yield* Effect.forkChild(write(7));
+      yield* Effect.sleep("5 millis");
+      yield* Fiber.interrupt(first);
+      // Not wedged: the work was launched, and the next call is answered.
+      const next = yield* write(7).pipe(Effect.timeout("2 seconds"));
+      expect(next._tag).toBe("Login");
+      expect(tokenRequests(fake)).toHaveLength(1);
+    }).pipe(Effect.provide(KEYS), Effect.scoped);
+  });
+
   it.live("keeps a refused refresh token by its digest, taken of the very login it sent", () => {
     const fake = new FakeProviders();
     // Not refreshable: the provider refuses it.

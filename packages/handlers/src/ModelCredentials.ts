@@ -421,7 +421,6 @@ export class ModelCredentials extends Context.Service<
                     return yield* unreachable();
                   }
                   backoff.delete(k);
-                  refused.delete(k);
                   const result = tried.success;
                   if (result.wrote) {
                     yield* Effect.logInfo("a ChatGPT login was renewed");

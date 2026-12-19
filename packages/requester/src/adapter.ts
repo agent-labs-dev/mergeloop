@@ -125,6 +125,11 @@ export interface Deps {
   /** The queue's `jobFinished`. */
   readonly finished: (id: string, result: JobResult) => Effect.Effect<void, unknown>;
   /**
+   * Records, on queue job `id`'s row, the request its runner is about to be asked (a requester's
+   * id), or none where nothing was sent after all: written before the ask is sent.
+   */
+  readonly asked: (id: string, requesterId: string | undefined) => Effect.Effect<void, unknown>;
+  /**
    * Whether a new job may start: not while the deployment's sandbox is switched off, when a
    * delivery's next job (a merge of the trunk in) ends its job instead. A job started still has
    * its results taken.
@@ -138,6 +143,10 @@ export interface Deps {
 }
 
 const decodeSettings = Schema.decodeUnknownSync(RepoConfig.RepoSettings);
+
+/** What a start records of the request it is about to ask: none where nothing was sent after all. */
+type Mark = (requesterId: string | undefined) => Effect.Effect<void, unknown>;
+const noMark: Mark = () => Effect.void;
 
 /** Why a rebase whose next step is a merge of the trunk in ends instead, the switch off. */
 export const NO_MERGE_RETRY =
@@ -227,8 +236,25 @@ export const make = (deps: Deps) => {
    * Asks `request` of the runner as a run of `job`, counted first. A job with no `private` in its
    * spec, written before the spec said, counts as public.
    */
-  const asked = (job: SandboxJob, request: Front.Asked, runs: RunCounts = deps.runs) =>
-    askCounted(runner, runs, job.id, job.private ?? false, request);
+  const asked = (job: SandboxJob, request: Front.Asked, mark: Mark = noMark) =>
+    askCounted(runner, deps.runs, job.id, job.private ?? false, request, mark);
+
+  /** The request queue job `id`'s runner was last asked, as its row records it: none if none. */
+  const earlierOf = (id: string) => {
+    const parts = partsOf(id);
+    return parts === undefined
+      ? Effect.succeed(undefined)
+      : Effect.map(deps.job({ ...parts, variant: FIRST }), (r) =>
+          Option.isSome(r) ? r.value.asked : undefined,
+        );
+  };
+
+  /**
+   * The count of request `requesterId` of queue job `id` taken back, the runner holding none of
+   * the job's runs: it never reached the runner.
+   */
+  const notHeld = (id: string, requesterId: string, isPrivate: boolean) =>
+    Effect.ignore(deps.runs.takenBack(runKeyOf(id, requesterId), isPrivate, "not held"));
 
   /**
    * A rebase of the PR onto the trunk's head as the job starts. As the Rust's `restack`, which reads
@@ -236,7 +262,7 @@ export const make = (deps: Deps) => {
    * (`HeadMoved`), and one already on its trunk is kept as it is, asked of no runner and counted
    * nothing. A fix's rebase first was asked because its head, read then, is behind.
    */
-  const rebase = (job: SandboxJob, variant: Variant, runs: RunCounts = deps.runs) =>
+  const rebase = (job: SandboxJob, variant: Variant, mark: Mark = noMark) =>
     Effect.gen(function* () {
       const onto = yield* deps.github.branchSha(repo, job.trunk);
       if (!variant.beforeFix) {
@@ -253,7 +279,7 @@ export const make = (deps: Deps) => {
       const plan = yield* planOf(job, "rebase");
       const mayMerge = yield* mayMergeOf(deps.github, repo, job);
       // Counted only once nothing is left to read before the runner is asked.
-      yield* asked(job, rebaseRequest(place, job, variant, mayMerge, onto, plan), runs);
+      yield* asked(job, rebaseRequest(place, job, variant, mayMerge, onto, plan), mark);
       return undefined;
     });
 
@@ -292,45 +318,36 @@ export const make = (deps: Deps) => {
         return yield* recheck(job).pipe(Effect.mapError(transient("the re-check's commit")));
       if (pr.isCrossRepository)
         return yield* new NotPorted({ feature: "sandbox", where: "a job on a PR from a fork" });
-      // A runner that cannot say whether it holds the job may hold it: a start sent before, whose
-      // answer never came, is not known here once the object has been evicted. Not yet, then, until
-      // the job's deadline: never a second job beside the first.
+      // What its row says it was asked before, if anything: a start sent, its answer maybe lost.
+      const earlier = yield* earlierOf(job.id).pipe(Effect.mapError(transient("the job's record")));
+      // A runner that cannot say whether it holds a job it was asked may hold it: not yet, the same
+      // job, until its deadline, never a second job beside the first. One never asked is the
+      // runner not reached, as any start's.
       const holds = yield* held(job.id).pipe(
         Effect.catchIf(
-          (e) => e instanceof RunnerUnavailable,
+          (e) => e instanceof RunnerUnavailable && earlier !== undefined,
           () => Effect.fail(notYet(UNANSWERED)),
         ),
         Effect.mapError(kept("the runner could not be asked")),
       );
       if (holds) return undefined;
-      // The runner holds none of the job's runs. One that then asks nothing, or whose ask the
-      // runner did not take, leaves no run: a count an earlier ask of it took, its answer lost, is
-      // taken back. One still being taken (not yet) keeps it.
-      let askedHere = false;
-      const runs: RunCounts = {
-        ...deps.runs,
-        counted: (run, isPrivate) =>
-          Effect.suspend(() => {
-            askedHere = true;
-            return deps.runs.counted(run, isPrivate);
+      // The runner holds none of the job's runs. What this start asks, if anything, its row records
+      // first (`asked`), and its own ask settles its own count (`askCounted`).
+      let now: string | undefined;
+      const mark: Mark = (requesterId) =>
+        Effect.andThen(
+          deps.asked(job.id, requesterId),
+          Effect.sync(() => {
+            now = requesterId;
           }),
-      };
-      const tried = yield* Effect.exit(unheld(job, runs));
-      // This start's own ask settles its own count (`askCounted`), and is the only way it is still
-      // being taken: one that asked nothing leaves an earlier ask's count to take back.
-      if (!askedHere)
-        yield* Effect.forEach(
-          VARIANTS,
-          (v) =>
-            Effect.ignore(
-              deps.runs.takenBack(
-                runKeyOf(job.id, requesterIdOf(job.id, v)),
-                job.private ?? false,
-                "not held",
-              ),
-            ),
-          { discard: true },
         );
+      const tried = yield* Effect.exit(unheld(job, mark));
+      // A request asked before and not again now never reached the runner: its count goes, and
+      // where nothing is asked now, its row records none.
+      if (earlier !== undefined && earlier !== now) {
+        yield* notHeld(job.id, earlier, job.private ?? false);
+        if (now === undefined) yield* Effect.ignore(deps.asked(job.id, undefined));
+      }
       return yield* tried;
     });
 
@@ -338,11 +355,11 @@ export const make = (deps: Deps) => {
    * One PR's rebase or fix of queue job `job`, the runner holding none of its runs: what it reads
    * first, then its ask, or the answer that it needs none.
    */
-  const unheld = (job: Exclude<SandboxJob, { readonly task: "recheck" }>, runs: RunCounts) =>
+  const unheld = (job: Exclude<SandboxJob, { readonly task: "recheck" }>, mark: Mark) =>
     Effect.gen(function* () {
       const pr = layerOf(job);
       if (job.task === "rebase")
-        return yield* rebase(job, FIRST, runs).pipe(Effect.mapError(kept("the rebase's start")));
+        return yield* rebase(job, FIRST, mark).pipe(Effect.mapError(kept("the rebase's start")));
       // As the Rust's `fix_and_publish`: the head first, then the trunk, then the key.
       if (
         (yield* deps.github
@@ -359,7 +376,7 @@ export const make = (deps: Deps) => {
         .pipe(Effect.catchTag("GitHubNotFound", () => Effect.succeed(true)))
         .pipe(Effect.mapError(transient("the fix's start")));
       if (behind)
-        return yield* rebase(job, { beforeFix: true, merge: false }, runs).pipe(
+        return yield* rebase(job, { beforeFix: true, merge: false }, mark).pipe(
           Effect.mapError(kept("the fix's start")),
         );
       const settings = decodeSettings(job.settings);
@@ -371,7 +388,7 @@ export const make = (deps: Deps) => {
           reason: noKey(provider, settingsUrlOf(place, job, pr.isCrossRepository)),
         });
       const plan = yield* planOf(job, "fix").pipe(Effect.mapError(transient("the key")));
-      yield* asked(job, fixRequest(place, job, plan), runs).pipe(
+      yield* asked(job, fixRequest(place, job, plan), mark).pipe(
         Effect.mapError(kept("the fix's start")),
       );
       return undefined;
@@ -389,14 +406,28 @@ export const make = (deps: Deps) => {
         Effect.andThen(
           deps.lock.exclusively(
             id,
-            Effect.forEach(
-              VARIANTS,
-              (v) =>
+            Effect.gen(function* () {
+              const seen = yield* Effect.forEach(VARIANTS, (v) =>
                 Effect.flatMap(runner.status(jobNamed(id, v)), (s) =>
-                  s === undefined ? Effect.void : runner.cancel(jobNamed(id, v), s.digest),
-                ).pipe(Effect.ignore),
-              { discard: true },
-            ),
+                  s === undefined
+                    ? Effect.succeed("none" as const)
+                    : Effect.as(runner.cancel(jobNamed(id, v), s.digest), "held" as const),
+                ).pipe(Effect.orElseSucceed(() => "unknown" as const)),
+              );
+              // Each read, none of its runs held: a request its row says was asked never reached
+              // the runner, and its count goes. One the runner could not answer for may have run.
+              if (seen.every((x) => x === "none")) {
+                const parts = partsOf(id);
+                const record =
+                  parts === undefined
+                    ? Option.none()
+                    : yield* Effect.orElseSucceed(deps.job({ ...parts, variant: FIRST }), () =>
+                        Option.none(),
+                      );
+                if (Option.isSome(record) && record.value.asked !== undefined)
+                  yield* notHeld(id, record.value.asked, record.value.spec.private ?? false);
+              }
+            }),
           ),
           stack.cancel(id),
         );

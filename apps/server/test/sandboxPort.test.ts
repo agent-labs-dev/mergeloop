@@ -121,6 +121,8 @@ const portWith = (
   } = {},
 ) => {
   const counted: Array<string> = [];
+  /** What each job's runner was last asked, as its row records. */
+  const marks = new Map<string, string | undefined>();
   const r = runnersInMemory({
     ...(o.answersLost === undefined ? {} : { answersLost: o.answersLost }),
     ...(o.startsLost === undefined ? {} : { startsLost: o.startsLost }),
@@ -141,7 +143,32 @@ const portWith = (
     gitData: {} as GitData["Service"],
     repoNodeId: Effect.succeed("R"),
     events: () => Effect.die("not asked here"),
-    queueStore: { runs: Effect.succeed([]), jobsUnder: () => Effect.succeed([]) } as never,
+    // The queue's rows as far as a start reads them: what each job's runner was last asked.
+    queueStore: {
+      runs: Effect.succeed([]),
+      jobsUnder: () => Effect.succeed([]),
+      jobsOfPr: (pr: number) =>
+        Effect.sync(() =>
+          [...marks]
+            .filter(([id]) => id.split("/")[2] === String(pr))
+            .map(([id, asked]) => ({
+              id,
+              trunk: "main",
+              pr,
+              spec: {},
+              startedAt: 0,
+              deadline: 0,
+              started: false,
+              result: Option.none(),
+              finishedAt: Option.none(),
+              asked: Option.fromNullishOr(asked),
+            })),
+        ),
+    } as never,
+    asked: (id, requesterId) =>
+      Effect.sync(() => {
+        marks.set(id, requesterId);
+      }),
     projection: {} as never,
     hasKey: () => Effect.succeed(o.hasKey ?? true),
     onPlan: () => Effect.succeed(false),
@@ -163,7 +190,7 @@ const portWith = (
     }
     return [...now];
   };
-  return { port, counted, standing, keys: r.keys, made: r.made };
+  return { port, counted, standing, marks, keys: r.keys, made: r.made };
 };
 
 describe("the runners' sandbox", () => {
@@ -515,6 +542,7 @@ describe("a runner's notice, read over the port", () => {
       started: true,
       result: isOpen ? Option.none() : Option.some({}),
       finishedAt: Option.none(),
+      asked: Option.none(),
     });
     const port = portOf({
       place: PLACE,
@@ -538,6 +566,7 @@ describe("a runner's notice, read over the port", () => {
           isOpen = false;
         }),
       extended: () => Effect.void,
+      asked: () => Effect.void,
       lock: memoryJobLock(),
     });
     return { notice: noticeOver(port), asked, finished };
@@ -621,6 +650,7 @@ describe("a runner's notice, read over the port", () => {
               Effect.asVoid(store.finishJob(id, result, 1)),
             ),
           extended: () => Effect.void,
+          asked: (id, requesterId) => Effect.asVoid(store.markAsked(id, requesterId)),
           lock: memoryJobLock(),
           starts: may,
         });
@@ -739,10 +769,12 @@ describe("a rebase's end whose next step is a merge of the trunk in", () => {
                 pr: 1,
                 spec: job,
                 startedAt: 0,
-                deadline: 0,
+                // Still to come: its merge may yet be asked.
+                deadline: 3_600_000,
                 started: true,
                 result: Option.none(),
                 finishedAt: Option.none(),
+                asked: Option.none(),
               },
             ]),
         } as never,
@@ -752,6 +784,7 @@ describe("a rebase's end whose next step is a merge of the trunk in", () => {
         runs: { counted: () => Effect.void, takenBack: () => Effect.void },
         finished: (_id, result) => Effect.sync(() => void finished.push(result)),
         extended: () => Effect.void,
+        asked: () => Effect.void,
         lock: memoryJobLock(),
         starts,
       });

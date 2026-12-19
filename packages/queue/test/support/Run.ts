@@ -400,12 +400,13 @@ export class Run {
     this.rebase.runs = {
       counted: (run, isPrivate) =>
         Effect.suspend(() => this.billing?.jobStarted(isPrivate, run) ?? Effect.void),
-      // A refused run taken back as the billing's own refusal, never as a run not run.
+      // A run refused, or never held, taken back as the billing's own refusal; one not run, as
+      // the proxy's record says, as a run not run. As the server binds it.
       takenBack: (run, isPrivate, why) =>
         Effect.suspend(() =>
-          why === "refused"
-            ? (this.billing?.jobRefused(isPrivate, run) ?? Effect.void)
-            : (this.billing?.jobEnded(isPrivate, run) ?? Effect.void),
+          why === "not run"
+            ? (this.billing?.jobEnded(isPrivate, run) ?? Effect.void)
+            : (this.billing?.jobRefused(isPrivate, run) ?? Effect.void),
         ),
     };
     const through = jobsThrough.current?.sandbox(this);

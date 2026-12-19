@@ -19,6 +19,7 @@ import {
   type Delivered,
   type RunnerPort,
   RunnerUnavailable,
+  StartUnanswered,
   type Status,
 } from "../src/contract.ts";
 import { REQUESTER_TAG } from "../src/request.ts";
@@ -68,6 +69,14 @@ export class FakeRunner {
   /** How many cancels do not reach the runner, as when it is unavailable. */
   cancelsLost = 0;
   answersLost = false;
+  /** While on, the runner cannot be found to be asked anything: nothing reaches it. */
+  down = false;
+  /** How many starts are lost on their way there: the runner never has them. */
+  startsLost = 0;
+  /** The runner refuses each request itself, as one it will never take. */
+  invalid = false;
+  /** A start's runner cannot be found, though its status was read: the start is never sent. */
+  startsUnreached = false;
   /**
    * A new request stays in this state: `Accepting`, as a runner that has yet to lease it, its
    * start answered `Refused("Accepting")` until a test says it went through or rolled back.
@@ -78,10 +87,26 @@ export class FakeRunner {
   began = 0;
 
   /** The runner of the job of `key`. */
-  private runnerOf(k: string): Front.RunnerApi<RunnerUnavailable> {
+  private runnerOf(k: string): Front.RunnerApi<RunnerUnavailable | StartUnanswered> {
+    const reached = <A, E>(e: Effect.Effect<A, E>): Effect.Effect<A, E | RunnerUnavailable> =>
+      Effect.suspend(
+        (): Effect.Effect<A, E | RunnerUnavailable> =>
+          this.down
+            ? Effect.fail(new RunnerUnavailable({ reason: "the runner cannot be found" }))
+            : e,
+      );
     return {
       start: (input) => {
         const request = input as Job.Request;
+        if (this.down || this.startsUnreached)
+          return Effect.fail(new RunnerUnavailable({ reason: "the runner cannot be found" }));
+        if (this.invalid)
+          return Effect.fail(new JobRunner.InvalidRequest({ reason: "not a request it takes" }));
+        if (this.startsLost > 0) {
+          this.startsLost -= 1;
+          this.call(`start ${request.requesterId} lost`);
+          return Effect.fail(new StartUnanswered({ reason: "lost on its way there" }));
+        }
         const answered = Effect.flatMap(digestOf(request), (digest) =>
           Effect.sync(() => {
             this.call(`start ${request.requesterId}`);
@@ -115,16 +140,18 @@ export class FakeRunner {
         return this.answersLost
           ? Effect.andThen(
               answered,
-              Effect.fail(new RunnerUnavailable({ reason: "the start's answer was lost" })),
+              Effect.fail(new StartUnanswered({ reason: "the start's answer was lost" })),
             )
           : answered;
       },
-      status: Effect.sync((): Status | undefined => {
-        const at = this.held.get(k);
-        return at === undefined
-          ? undefined
-          : { attempt: at.attempt, digest: at.digest, state: at.state };
-      }),
+      status: reached(
+        Effect.sync((): Status | undefined => {
+          const at = this.held.get(k);
+          return at === undefined
+            ? undefined
+            : { attempt: at.attempt, digest: at.digest, state: at.state };
+        }),
+      ),
       cancel: (digest) =>
         Effect.suspend(() => {
           if (this.cancelsLost > 0) {

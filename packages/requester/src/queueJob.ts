@@ -71,6 +71,11 @@ export interface QueueJob {
   readonly startedAt: number;
   /** When the queue takes it for lost, in unix milliseconds, as its record has it now. */
   readonly deadline: number;
+  /**
+   * The request its runner was last asked, by its requester's id, as its row records before the
+   * ask is sent: none while none may have reached the runner.
+   */
+  readonly asked?: string;
 }
 
 /**

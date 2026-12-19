@@ -382,6 +382,8 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
             finished: (id, result) =>
               inActivation(jobFact((queue) => queue.jobFinished(id, result))),
             extended: (id, until) => inActivation(jobFact((queue) => queue.jobExtended(id, until))),
+            asked: (id, requesterId) =>
+              inActivation(withDoorQueue((queue) => queue.jobAsked(id, requesterId))),
             events: (pr, events, key) =>
               inActivation(withDoorQueue((queue) => queue.jobEvents(pr as PrNumber, events, key))),
             lock: jobLock,

@@ -124,6 +124,26 @@ describe("QueueStore", () => {
     }).pipe(Effect.provide(Stores)),
   );
 
+  it.effect("records what a job's sandbox is asked, while the job is open", () =>
+    Effect.gen(function* () {
+      const q = yield* QueueStore;
+      yield* q.addJob({ id: "j", trunk: "main", pr: 1, spec: {}, startedAt: T0, deadline: T0 + 9 });
+      // None until a start is about to be sent.
+      expect(Option.getOrThrow(yield* q.job("j")).asked).toEqual(Option.none());
+      expect(yield* q.markAsked("j", "q/1/1/0")).toBe(true);
+      expect(Option.getOrThrow(yield* q.job("j")).asked).toEqual(Option.some("q/1/1/0"));
+      // Nothing sent after all: none again.
+      expect(yield* q.markAsked("j", undefined)).toBe(true);
+      expect(Option.getOrThrow(yield* q.job("j")).asked).toEqual(Option.none());
+      // A finished job's row is no longer written; an unknown job's never was.
+      yield* q.markAsked("j", "q/1/1/0");
+      yield* q.finishJob("j", { event: "Rebased" }, T0 + 1);
+      expect(yield* q.markAsked("j", "q/1/1/0~merge")).toBe(false);
+      expect(Option.getOrThrow(yield* q.job("j")).asked).toEqual(Option.some("q/1/1/0"));
+      expect(yield* q.markAsked("nope", "q/1/1/0")).toBe(false);
+    }).pipe(Effect.provide(Stores)),
+  );
+
   it.effect("reads a PR's jobs under any key, the oldest first, and no other PR's", () =>
     Effect.gen(function* () {
       const q = yield* QueueStore;

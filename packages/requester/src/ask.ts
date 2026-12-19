@@ -33,15 +33,22 @@ export class RequestRefused extends SandboxError {}
 export const ask = (
   runner: RunnerPort,
   request: Front.Asked,
-  /** Run on the runner's own answer that it refused the start for now: the start never began. */
-  refusedForNow: Effect.Effect<void, never, never> = Effect.void,
+  /**
+   * Run where the start certainly never began: the runner refused it, for now or as a request it
+   * will never take, or could not be found to be asked at all.
+   */
+  notStarted: Effect.Effect<void, never, never> = Effect.void,
 ) =>
   Effect.flatMap(
     Effect.catchTags(runner.start(request), {
       InvalidRequest: (e) =>
-        Effect.fail(
-          new RequestRefused({ reason: `the job runner refused the request: ${e.reason}` }),
+        Effect.andThen(
+          notStarted,
+          Effect.fail(
+            new RequestRefused({ reason: `the job runner refused the request: ${e.reason}` }),
+          ),
         ),
+      RunnerUnavailable: (e) => Effect.andThen(notStarted, Effect.fail(e)),
       StartUnanswered: () => Effect.fail(notYet(UNANSWERED)),
     }),
     (reply): Effect.Effect<undefined, SandboxError | SandboxNotYet> => {
@@ -52,7 +59,7 @@ export const ask = (
         case "Refused":
           return reply.reason === "Accepting"
             ? Effect.fail(notYet())
-            : Effect.flatMap(refusedForNow, () =>
+            : Effect.flatMap(notStarted, () =>
                 Effect.fail(new SandboxError({ reason: REFUSED[reply.reason] })),
               );
       }
@@ -62,8 +69,13 @@ export const ask = (
 /**
  * Asks `request` of the runner as a run of queue job `queueJobId`, counted first: the Rust's
  * `counted` around a sandbox call. A count that fails asks nothing. Unlike the Rust, which kept the
- * count of a job its executor did not start: a run the runner refused for now, by its own answer,
- * has its count taken back, and the refusal fails the start as before.
+ * count of a job its executor did not start: a start that certainly never began (refused, or the
+ * runner not found) has its count taken back, and fails the start as before. One whose answer was
+ * lost, or that the runner is still taking, keeps it: it may run.
+ *
+ * `asked`, where given, records the request once it is counted and before it is sent (record
+ * first): a record that cannot be written sends nothing and takes the count back. It records none
+ * again where the start certainly never began.
  */
 export const askCounted = (
   runner: RunnerPort,
@@ -71,12 +83,17 @@ export const askCounted = (
   queueJobId: string,
   isPrivate: boolean,
   request: Front.Asked,
+  asked: (requesterId: string | undefined) => Effect.Effect<void, unknown> = () => Effect.void,
 ) => {
   const run = runKeyOf(queueJobId, request.requesterId);
+  // A take-back that fails leaves the count standing: the refusal is the start's answer.
+  const takeBack = Effect.ignore(runs.takenBack(run, isPrivate, "refused"));
   return Effect.andThen(
-    runs.counted(run, isPrivate),
-    // A take-back that fails leaves the count standing: the refusal is the start's answer.
-    ask(runner, request, Effect.ignore(runs.takenBack(run, isPrivate, "refused"))),
+    Effect.andThen(
+      runs.counted(run, isPrivate),
+      Effect.tapError(asked(request.requesterId), () => takeBack),
+    ),
+    ask(runner, request, Effect.andThen(takeBack, Effect.ignore(asked(undefined)))),
   );
 };
 

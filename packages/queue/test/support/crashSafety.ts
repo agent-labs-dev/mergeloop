@@ -737,14 +737,16 @@ export const scenarios: ReadonlyArray<Scenario> = [
   ...(
     [
       "aPrAskedForBesideTheLaneAGateRefusesIsEjected",
+      "aPrWhoseJobBesideTheLaneRunsAGateRefusesIsEjected",
       "aPrAGateRefusesInTheTickItsJobWouldStartIsEjected",
     ] as const
   ).map(
     (name): Scenario => ({
       // Getting ready on: billing's gate, which this deployment cannot check, begins to refuse a
       // PR held beside the lane, its `ci` failed: while its fix is only asked for, the gate first
-      // holding the workspace; or in the tick that would start its fix, which the sandbox has yet
-      // to take. The tick's sync ejects it, its job goes with it, and nothing of it starts.
+      // holding the workspace; while its fix runs; or in the tick that would start its fix, which
+      // the sandbox has yet to take. The tick's sync ejects it, and its job goes with it; nothing of
+      // it starts that had not.
       name,
       apart: true,
       // The outbox's disarm after the ejection's comment cut, with the run quiet: armed, empty.
@@ -787,7 +789,9 @@ export const scenarios: ReadonlyArray<Scenario> = [
           return run;
         }
         run.jobsBesideTheLane(true);
-        run.rebase.notYet = 1;
+        if (name === "aPrWhoseJobBesideTheLaneRunsAGateRefusesIsEjected")
+          run.rebase.delay = Duration.minutes(10);
+        else run.rebase.notYet = 1;
         return run;
       },
       check: (run) =>
@@ -797,7 +801,8 @@ export const scenarios: ReadonlyArray<Scenario> = [
           // Nothing of its job is taken after it.
           expect((yield* run.kinds(1)).at(-1)).toBe("ejected");
           expect(run.merged()).toEqual([]);
-          expect(run.rebase.started).toEqual([]);
+          if (name !== "aPrWhoseJobBesideTheLaneRunsAGateRefusesIsEjected")
+            expect(run.rebase.started).toEqual([]);
           expect(yield* (yield* QueueStore).jobsUnder(GettingReady.PREP_KEY)).toEqual([]);
         }),
     }),

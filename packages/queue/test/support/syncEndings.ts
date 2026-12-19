@@ -105,6 +105,7 @@ export const MAKINGS: ReadonlyArray<Making> = [
   },
   ...[
     "aPrAskedForBesideTheLaneAGateRefusesIsEjected",
+    "aPrWhoseJobBesideTheLaneRunsAGateRefusesIsEjected",
     "aPrAGateRefusesInTheTickItsJobWouldStartIsEjected",
   ].map((scenario) => ({
     scenario,

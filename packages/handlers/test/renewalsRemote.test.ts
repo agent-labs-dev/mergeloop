@@ -131,5 +131,37 @@ describe("a writer's answer, as an isolate reads it", () => {
         message: "x",
         transient,
       });
+    // A login that did not read where the writer is: said as one that does not read here.
+    expect(answerOf(Exit.fail({ _tag: "SecretRowsError" }))).toEqual({
+      _tag: "Failed",
+      kind: "credentials",
+      message: "the workspace's ChatGPT login could not be read",
+    });
   });
+
+  it.effect("tells a job the login could not be read where the writer's vault did not read", () =>
+    Effect.gen(function* () {
+      const unread = yield* isolate(() =>
+        Effect.succeed(answerOf(Exit.fail({ _tag: "SecretRowsError" }))),
+      );
+      const exit = yield* unread;
+      expect(said(exit)).toContain("the workspace's ChatGPT login could not be read");
+      expect(said(exit)).not.toContain("could not be reached");
+    }).pipe(
+      Effect.provide(Vault.layerFromKeys(Redacted.make(KEY))),
+      Effect.provide(SecretRows.memory()),
+    ),
+  );
+
+  it.effect("tells a job the provider was not reached where the writer could not be asked", () =>
+    Effect.gen(function* () {
+      const gone = yield* isolate(() => Effect.fail(new Error("the binding failed")));
+      const exit = yield* gone;
+      expect(said(exit)).toContain("could not be reached");
+      expect(said(exit)).not.toContain("the binding failed");
+    }).pipe(
+      Effect.provide(Vault.layerFromKeys(Redacted.make(KEY))),
+      Effect.provide(SecretRows.memory()),
+    ),
+  );
 });

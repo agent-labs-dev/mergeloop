@@ -42,6 +42,9 @@ const world = (
   o: {
     models?: Partial<W.ModelsDeps>;
     admit?: (go: Effect.Effect<unknown>) => Effect.Effect<unknown>;
+    settle?: (go: Effect.Effect<unknown>) => Effect.Effect<unknown, unknown>;
+    /** Each lookup of a runner by key, and each of the record's calls, as they are made. */
+    seen?: Array<string>;
   } = {},
 ) =>
   Effect.gen(function* () {
@@ -61,10 +64,35 @@ const world = (
         o.admit === undefined
           ? record.proxyAdmit(...a)
           : o.admit(record.proxyAdmit(...a))) as typeof record.proxyAdmit,
+      proxySettle: ((...a: Parameters<typeof record.proxySettle>) =>
+        o.settle === undefined
+          ? record.proxySettle(...a)
+          : o.settle(record.proxySettle(...a))) as unknown as typeof record.proxySettle,
     } as unknown as ReturnType<W.RunnerNamespace["getByName"]>;
+    const seen = o.seen;
+    const counted =
+      seen === undefined
+        ? object
+        : (Object.fromEntries(
+            Object.entries(object).map(([k, f]) => [
+              k,
+              k.startsWith("proxy")
+                ? (...a: Array<never>) =>
+                    Effect.suspend(() => {
+                      seen.push(`call ${k}`);
+                      return (f as (...a: Array<never>) => Effect.Effect<unknown>)(...a);
+                    })
+                : f,
+            ]),
+          ) as typeof object);
     const logs: Array<string> = [];
     const gate = W.gateOf(
-      { getByName: () => object },
+      {
+        getByName: (key) => {
+          o.seen?.push(`lookup ${key}`);
+          return counted;
+        },
+      },
       {
         credential: () => Effect.succeed(credential),
         fetch: async () => answered(),
@@ -333,5 +361,51 @@ describe("the object's calls for the proxy's record", () => {
         `ended [${c}]`,
       ]);
     }),
+  );
+});
+
+describe("the proxy's record, through the Worker's gate", () => {
+  it.live("looks the props' runner up anew for each of its calls", () =>
+    Effect.gen(function* () {
+      const seen: Array<string> = [];
+      const w = yield* world({ seen });
+      const body = bodyOf(w.access.model);
+      const response = yield* w.served(call(w.access.token, body, text(body).length));
+      yield* Effect.promise(() => response.text());
+      yield* turn(20);
+      const calls = seen.filter((s) => s.startsWith("call"));
+      const lookups = seen.filter((s) => s.startsWith("lookup"));
+      expect(calls.length).toBeGreaterThan(2);
+      expect(lookups.every((l) => l === `lookup ${KEY}`)).toBe(true);
+      // A lookup of its own for each record call, the gate's own beside them.
+      expect(lookups.length).toBeGreaterThan(calls.length);
+    }),
+  );
+
+  it.live(
+    "kept by the platform by default, leaves it nothing that rejects when a write fails",
+    () =>
+      Effect.gen(function* () {
+        const kept: Array<Promise<unknown>> = [];
+        let settles = 0;
+        const w = yield* world({
+          models: { waitUntil: undefined },
+          // The settle's first try fails, as an object reset mid-call would fail it.
+          settle: (go) => (++settles === 1 ? Effect.fail(new Error("the object was reset")) : go),
+        });
+        const body = bodyOf(w.access.model);
+        const response = yield* w.served(call(w.access.token, body, text(body).length)).pipe(
+          Effect.provideService(Cloudflare.WorkerExecutionContext, {
+            raw: { waitUntil: (p: Promise<unknown>) => void kept.push(p) },
+          } as never),
+        );
+        yield* Effect.promise(() => response.text());
+        yield* turn(50);
+        expect(settles).toBeGreaterThan(1);
+        expect(kept.length).toBeGreaterThan(0);
+        const settled = yield* Effect.promise(() => Promise.allSettled(kept));
+        expect(settled.filter((r) => r.status === "rejected")).toEqual([]);
+        expect(Meter.keptFor(yield* w.h.storage.meter, 1).inFlight.size).toBe(0);
+      }),
   );
 });

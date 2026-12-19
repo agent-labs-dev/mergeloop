@@ -6,7 +6,9 @@
 import { describe, expect, it } from "@effect/vitest";
 import type { Rows } from "@mergeloop/gate";
 import { type Credential, type Provider, REAL_CLOCK } from "@mergeloop/proxy";
+import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Redacted from "effect/Redacted";
 import * as JR from "../src/JobRunner.ts";
 import * as JO from "../src/JobRunnerObject.ts";
@@ -258,4 +260,35 @@ describe("an answer the proxy makes", () => {
     await new Promise((r) => setTimeout(r, 1));
     expect(live.s.cancelled).toBe(false);
   });
+});
+
+describe("a call the proxy cannot serve", () => {
+  it.effect("for a record call that fails, is that failure, never a defect", () =>
+    Effect.gen(function* () {
+      const proxy = Models.make({
+        credential: () => Effect.succeed(credential),
+        fetch: () => Promise.reject(new Error("no provider here")),
+        waitUntil: Effect.succeed(() => {}),
+      });
+      const unreachable = new Error("the object could not be reached");
+      const runner = {
+        proxyAccess: () => Effect.fail(unreachable),
+      } as unknown as Models.Runner;
+      const exit = yield* Effect.exit(
+        proxy(
+          Effect.succeed(runner),
+          { key: "k", nonce: "1/1" } as unknown as Rows.Props,
+          new Request("http://models.mergeloop.internal/anthropic/v1/messages", {
+            method: "POST",
+            body: "{}",
+          }),
+        ),
+      );
+      expect(Exit.isFailure(exit)).toBe(true);
+      if (Exit.isFailure(exit)) {
+        expect(Cause.hasDies(exit.cause)).toBe(false);
+        expect(Cause.hasFails(exit.cause)).toBe(true);
+      }
+    }),
+  );
 });

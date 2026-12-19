@@ -74,49 +74,67 @@ export interface Deps<R = never> {
   readonly upstreams?: Upstreams;
   /** The proxy's clock: the platform's, but in a test. */
   readonly clock?: ModelProxy["clock"];
+  /** The isolate's bound on request bodies: one made here, but in a test. */
+  readonly bodies?: Bodies;
 }
 
-/** The proxy's record of the run `caller`, over the runner object, run in `context`. */
+/**
+ * The proxy's record of the run `caller`, over the runner object, run in `context`. The object is
+ * looked up for each call (`runnerOf`), as the gate does: a call made after it was reset reaches
+ * it anew.
+ */
 export const recordOf = <R>(
-  runner: Runner<unknown, R>,
+  runnerOf: Effect.Effect<Runner<unknown, R>, unknown, R>,
   caller: Mailbox.Caller,
   context: Context.Context<R>,
 ): JobRecord => {
-  const run = <A>(e: Effect.Effect<A, unknown, R>) => Effect.runPromiseWith(context)(e);
+  const run = <A>(f: (runner: Runner<unknown, R>) => Effect.Effect<A, unknown, R>) =>
+    Effect.runPromiseWith(context)(Effect.flatMap(runnerOf, f));
   return {
-    access: () => run(runner.proxyAccess(caller)),
+    access: () => run((r) => r.proxyAccess(caller)),
     admit: (route, unit, amount, _now, ticket) =>
       // Judged by the object's own clock, not the time the proxy read.
-      run(runner.proxyAdmit(caller, route, unit, amount, ticket)),
-    withdraw: (ticket) => run(runner.proxyWithdraw(caller, ticket)),
-    settle: (id, amount, usage) => run(runner.proxySettle(caller, id, amount, usage)),
-    cut: (id) => run(runner.proxyCut(caller, id)),
-    answered: (outcome) => run(runner.proxyAnswered(caller, outcome)),
-    event: (event) => run(runner.proxyEvent(caller, event)),
-    ended: () => run(runner.proxyEnded(caller)),
+      run((r) => r.proxyAdmit(caller, route, unit, amount, ticket)),
+    withdraw: (ticket) => run((r) => r.proxyWithdraw(caller, ticket)),
+    settle: (id, amount, usage) => run((r) => r.proxySettle(caller, id, amount, usage)),
+    cut: (id) => run((r) => r.proxyCut(caller, id)),
+    answered: (outcome) => run((r) => r.proxyAnswered(caller, outcome)),
+    event: (event) => run((r) => r.proxyEvent(caller, event)),
+    ended: () => run((r) => r.proxyEnded(caller)),
   };
 };
 
-/** `answer`, let go of if `request` was given up: an answer made after that is no one's. */
+/**
+ * `answer`, handed on; if `request` was given up, its body let go of (the cancel started, never
+ * waited on) and none handed on in its place: an answer made then is no one's.
+ */
 export const handedOn =
   (request: Request) =>
   (answer: Response): Response => {
-    if (request.signal.aborted) void answer.body?.cancel().catch(() => {});
-    return answer;
+    if (!request.signal.aborted) return answer;
+    void answer.body?.cancel().catch(() => {});
+    return new Response(null, { status: answer.status });
   };
 
 /** The proxy behind the gate: a request to its host, for the runner of the props' run. */
 export const make = <R>(deps: Deps<R>) => {
-  const bodies = new Bodies();
-  return (runner: Runner<unknown, R>, props: Rows.Props, request: Request) =>
+  const bodies = deps.bodies ?? new Bodies();
+  return (
+    runnerOf: Effect.Effect<Runner<unknown, R>, unknown, R>,
+    props: Rows.Props,
+    request: Request,
+  ) =>
     Effect.gen(function* () {
       const caller = MailboxHttp.callerOf(props.nonce);
-      if (caller === undefined) return new Response(null, { status: 404 });
+      if (caller === undefined) {
+        void request.body?.cancel().catch(() => {});
+        return new Response(null, { status: 404 });
+      }
       const context = yield* Effect.context<R>();
       const waitUntil = yield* deps.waitUntil;
       const proxy: ModelProxy = {
         job: props.key,
-        record: recordOf(runner, caller, context),
+        record: recordOf(runnerOf, caller, context),
         credential: (provider) =>
           Effect.runPromiseWith(context)(deps.credential(props.key, provider)),
         shapes: SHAPES,
@@ -126,6 +144,9 @@ export const make = <R>(deps: Deps<R>) => {
         waitUntil,
         ...(deps.clock === undefined ? {} : { clock: deps.clock }),
       };
-      return yield* Effect.promise(() => handle(proxy, request).then(handedOn(request)));
+      return yield* Effect.tryPromise({
+        try: () => handle(proxy, request).then(handedOn(request)),
+        catch: (e) => e,
+      });
     });
 };

@@ -28,12 +28,22 @@ export interface RunnerNamespace {
 
 /** What the model proxy is given: the workspace's credential, and in a test, the rest. */
 export type ModelsDeps = Pick<Models.Deps, "credential"> &
-  Partial<Pick<Models.Deps, "fetch" | "waitUntil" | "upstreams" | "clock">>;
+  Partial<Pick<Models.Deps, "fetch" | "waitUntil" | "upstreams" | "clock" | "bodies">>;
 
-/** The platform's own keeping, past the response, of the request being served. */
+/**
+ * The platform's own keeping, past the response, of `ctx`'s request: the platform waits until
+ * `p` settles, and `p`'s rejection is left to its own caller, so a write its caller tries again
+ * leaves the platform nothing that rejects.
+ */
+export const waitUntilOf =
+  (ctx: { readonly raw: { readonly waitUntil: (p: Promise<unknown>) => void } }) =>
+  (p: Promise<unknown>) =>
+    ctx.raw.waitUntil(p.catch(() => {}));
+
+/** The platform's own keeping of the request being served. */
 const waitUntilHere: Models.Deps["waitUntil"] = Effect.map(
   Cloudflare.WorkerExecutionContext,
-  (ctx) => (p) => ctx.raw.waitUntil(p),
+  waitUntilOf,
 );
 
 type Internet = GateFetch.Deps<unknown, never>["fetch"];
@@ -80,16 +90,21 @@ export const gateOf = (
   fetch: Internet = internet,
 ) => {
   const proxy = Models.make({
-    fetch: (url, init) => globalThis.fetch(url, init),
-    waitUntil: waitUntilHere,
-    ...models,
+    credential: models.credential,
+    fetch: models.fetch ?? ((url, init) => globalThis.fetch(url, init)),
+    waitUntil: models.waitUntil ?? waitUntilHere,
+    ...(models.upstreams === undefined ? {} : { upstreams: models.upstreams }),
+    ...(models.clock === undefined ? {} : { clock: models.clock }),
+    ...(models.bodies === undefined ? {} : { bodies: models.bodies }),
   });
   return GateFetch.make<unknown, never>({
     runner: (key) => Effect.try(() => runners.getByName(key)),
+    // The object of the props' key, looked up anew for each of the record's calls.
     models: (props, request) =>
-      Effect.flatMap(
+      proxy(
         Effect.try(() => runners.getByName(props.key)),
-        (runner) => proxy(runner, props, request),
+        props,
+        request,
       ),
     fetch,
   });

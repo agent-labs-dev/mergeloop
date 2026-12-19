@@ -5,7 +5,7 @@
 
 import { describe, expect, it } from "@effect/vitest";
 import type { Rows } from "@mergeloop/gate";
-import type { Credential, Provider } from "@mergeloop/proxy";
+import { type Credential, type Provider, REAL_CLOCK } from "@mergeloop/proxy";
 import * as Effect from "effect/Effect";
 import * as Redacted from "effect/Redacted";
 import * as JR from "../src/JobRunner.ts";
@@ -53,7 +53,12 @@ describe("the proxy's record", () => {
         proxyEvent: said("event"),
         proxyEnded: said("ended", true),
       } as unknown as Models.Runner;
-      const record = Models.recordOf(runner, { attempt: 2, run: 3 }, yield* Effect.context());
+      let lookups = 0;
+      const runnerOf = Effect.sync(() => {
+        lookups += 1;
+        return runner;
+      });
+      const record = Models.recordOf(runnerOf, { attempt: 2, run: 3 }, yield* Effect.context());
       yield* Effect.promise(async () => {
         await record.access();
         await record.admit("generation", "usd", 1.5, 999, 4);
@@ -75,6 +80,8 @@ describe("the proxy's record", () => {
         'event 2/3 [{"kind":"proxy-cap","cap":"spend"}]',
         "ended 2/3 []",
       ]);
+      // The object looked up for each call, as the gate does.
+      expect(lookups).toBe(8);
     }),
   );
 });
@@ -92,6 +99,8 @@ describe("a call through the proxy", () => {
         if (access === undefined) throw new Error("no access");
         const sent: Array<{ url: string; key: string | null }> = [];
         const asked: Array<readonly [string, Provider]> = [];
+        const writes: Array<Promise<unknown>> = [];
+        let read = 0;
         const proxy = Models.make({
           credential: (key, provider) =>
             Effect.sync(() => {
@@ -102,7 +111,14 @@ describe("a call through the proxy", () => {
             sent.push({ url, key: new Headers(init.headers).get("x-api-key") });
             return answered();
           },
-          waitUntil: Effect.succeed(() => {}),
+          waitUntil: Effect.succeed((p) => void writes.push(p)),
+          clock: {
+            ...REAL_CLOCK,
+            now: () => {
+              read += 1;
+              return Date.now();
+            },
+          },
         });
         const props = {
           role: "job",
@@ -121,7 +137,7 @@ describe("a call through the proxy", () => {
           output_config: { effort: "high" },
         });
         const response = yield* proxy(
-          JO.proxyCalls(runner),
+          Effect.succeed(JO.proxyCalls(runner)),
           props,
           new Request("http://models.mergeloop.internal/anthropic/v1/messages?beta=true", {
             method: "POST",
@@ -148,11 +164,15 @@ describe("a call through the proxy", () => {
         expect([kept.requests, kept.responses, kept.inFlight.size]).toEqual([1, 1, 0]);
         expect(kept.spent).toBeGreaterThan(0);
         expect([kept.tokens.input, kept.tokens.output]).toEqual([10, 5]);
+        // The proxy's clock and keeping past its answer are the ones given.
+        expect(read).toBeGreaterThan(0);
+        expect(writes.length).toBeGreaterThan(0);
       }),
   );
 
-  it.effect("for props that name no run, reaches no record", () =>
+  it.effect("for props that name no run, reaches no record, and lets go of the body", () =>
     Effect.gen(function* () {
+      let cancelled = false;
       const touched: Array<string> = [];
       const runner = new Proxy(
         {},
@@ -169,11 +189,22 @@ describe("a call through the proxy", () => {
         waitUntil: Effect.succeed(() => {}),
       });
       const response = yield* proxy(
-        runner,
+        Effect.succeed(runner),
         { key: "k", nonce: "none" } as unknown as Rows.Props,
-        new Request("http://models.mergeloop.internal/anthropic/v1/messages"),
+        new Request("http://models.mergeloop.internal/anthropic/v1/messages", {
+          method: "POST",
+          body: new ReadableStream<Uint8Array>({
+            cancel: () => {
+              cancelled = true;
+            },
+          }),
+          duplex: "half",
+        } as RequestInit),
       );
       expect([response.status, touched]).toEqual([404, []]);
+      // Its body let go of, unread.
+      yield* Effect.promise(() => new Promise((r) => setTimeout(r, 1)));
+      expect(cancelled).toBe(true);
     }),
   );
 });
@@ -194,13 +225,13 @@ describe("an answer the proxy makes", () => {
     const gone = new AbortController();
     gone.abort();
     const late = answer();
-    expect(Models.handedOn(new Request("http://x", { signal: gone.signal }))(late.response)).toBe(
-      late.response,
-    );
+    const handed = Models.handedOn(new Request("http://x", { signal: gone.signal }))(late.response);
+    // None of it handed on: a response of the same status, with no body.
+    expect([handed === late.response, handed.status, handed.body]).toEqual([false, 200, null]);
     await new Promise((r) => setTimeout(r, 1));
     expect(late.s.cancelled).toBe(true);
     const live = answer();
-    Models.handedOn(new Request("http://x"))(live.response);
+    expect(Models.handedOn(new Request("http://x"))(live.response)).toBe(live.response);
     await new Promise((r) => setTimeout(r, 1));
     expect(live.s.cancelled).toBe(false);
   });

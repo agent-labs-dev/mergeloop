@@ -1,8 +1,9 @@
 // The Sandbox Worker's default fetch and the runner object's ports as the Worker builds them, over
 // fakes: a request with no props, or props that name no run, gets the gate's bare 404 and reaches
 // no runner, through the Worker's own fetch, which hands the gate the request's own signal; the
-// model proxy's host answers one fixed refusal, its request's body let go of, behind the gate's
-// own refusals; the internet is asked as the gate means it; the object's gate binding carries each
+// model proxy's host is served by the proxy over the props' own runner, behind the gate's own
+// refusals; the platform keeps the proxy's writes past its answer, none that rejects; the internet
+// is asked as the gate means it; the object's gate binding carries each
 // intercept's props; and the object's ports are each the one built for it, over the job the object
 // holds, done's check given by none of them.
 import * as Cloudflare from "@alchemy.run/cloudflare";
@@ -545,4 +546,29 @@ describe("the runner object's ports, as the Worker builds them", () => {
       expect(yield* b.wake).toEqual(JR.Did(false));
     }),
   );
+});
+
+describe("the platform's keeping of the proxy's writes", () => {
+  it("is handed each write, waits for it, and is left nothing that rejects", async () => {
+    const kept: Array<Promise<unknown>> = [];
+    const keep = W.waitUntilOf({ raw: { waitUntil: (p) => void kept.push(p) } });
+    // A first try of a write that fails, its caller to try again.
+    const failed = Promise.reject(new Error("the object was reset"));
+    failed.catch(() => {});
+    keep(failed);
+    // One still going.
+    const going = Promise.withResolvers<void>();
+    keep(going.promise);
+    expect(kept).toHaveLength(2);
+    await expect(kept[0]).resolves.toBeUndefined();
+    let settled = false;
+    void kept[1]?.then(() => {
+      settled = true;
+    });
+    await new Promise((r) => setTimeout(r, 5));
+    expect(settled).toBe(false);
+    going.resolve();
+    await new Promise((r) => setTimeout(r, 5));
+    expect(settled).toBe(true);
+  });
 });

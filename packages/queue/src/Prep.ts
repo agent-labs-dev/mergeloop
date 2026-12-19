@@ -789,7 +789,9 @@ const rerunStep = (
       const inLane = b.rest === undefined;
       const mayAsk =
         inLane && b.gettingReady.has(unit.number) && !b.deferred.has(unit.number) && !b.gated;
-      const prs = unit.layers.map((l) => l.number);
+      // Its notes on the layers its lane's entry has: a stack held for another lane has only some.
+      const has = b.entries.get(unit.number);
+      const prs = unit.layers.map((l) => l.number).filter((n) => has?.has(n) ?? true);
       const refuse = (why: string) => {
         Flakes.refusedRerun(one, pr, r.head);
         recordAll(one, prs, "rerun-failed", why);

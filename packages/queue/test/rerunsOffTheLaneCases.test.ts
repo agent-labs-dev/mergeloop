@@ -281,6 +281,36 @@ describe("a rerun beside the lane", () => {
     );
   });
 
+  it.effect(
+    "held by GitHub's limit past its deadline, never asked: dropped unasked, no refusal",
+    () => {
+      const run = Run.new(new Fake(flaky)).jobsBesideTheLane(true);
+      return Effect.provide(
+        Effect.gen(function* () {
+          // The limit at its first ask, until past its two minutes: GitHub is never asked.
+          const at = yield* Effect.clockWith((c) => c.currentTimeMillis);
+          run.gh.state.rateLimitNext = Option.some(["rerunFailedJobs", at + 150_000]);
+          // The pass waits the limit out: it lifts past the row's deadline.
+          yield* run.tryTick();
+          expect(yield* Effect.clockWith((c) => c.currentTimeMillis)).toBeGreaterThan(120_000);
+          expect(run.gh.state.refused).toBe(1);
+          expect(run.gh.state.reran).toEqual([]);
+          expect(yield* rerunRows).toHaveLength(1);
+          // The limit lifted, its deadline past: dropped unasked, nothing refused, no fix.
+          yield* minute(run);
+          expect(yield* run.messages(1, "rerun-failed")).toEqual([]);
+          expect(run.rebase.fixes).toEqual([]);
+          // Judged again, asked anew.
+          for (let i = 0; i < 2 && run.gh.state.reran.length === 0; i++) yield* minute(run);
+          expect(run.gh.state.reran).toEqual(["pr-1-v0"]);
+          expect(yield* run.messages(1, "rerun-failed")).toEqual([]);
+          expect(run.rebase.fixes).toEqual([]);
+        }),
+        run.layer,
+      );
+    },
+  );
+
   it.effect("stopped by GitHub's limit on its ask, visits no other trunk until it lifts", () => {
     const run = Run.new(
       new Fake((s) => {

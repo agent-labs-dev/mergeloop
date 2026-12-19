@@ -1,8 +1,8 @@
 // A rerun beside the lane is for one PR at one head, not for its unit's shape: GitHub runs that
 // commit's jobs again whatever stack the PR is in, and a rerun publishes nothing. Its row holds
 // whatever unit the PR is in now, on whatever trunk it is queued into, until GitHub shows the runs
-// going or `RERUN_STARTS_WITHIN` is up. It is dropped, nothing said, once the PR is out of every
-// queue or its head moved. A unit the read left for a later tick keeps its row as it is. While
+// going or `RERUN_STARTS_WITHIN` is up. It is dropped, nothing said, once the read shows the PR
+// in no queue or its head moved. A unit the read left for a later tick keeps its row as it is. While
 // billing's gate holds, a row not yet answered asks nothing. A job that publishes is still
 // dropped on a reshape.
 import { describe, expect, it } from "@effect/vitest";
@@ -165,6 +165,8 @@ describe("a rerun beside the lane, for one PR at one head", () => {
         yield* run.tick();
         expect(asks(run)).toHaveLength(1);
         run.gh.state.pr(pr(1)).baseRefName = "main";
+        yield* ticks(run, 1);
+        expect(yield* rerunRows).toHaveLength(1);
         yield* ticks(run, 15, () => run.merged().includes(1));
         yield* once(run, [1]);
       }),
@@ -177,15 +179,21 @@ describe("a rerun beside the lane, for one PR at one head", () => {
       new Fake((s) => {
         s.addPr(pr(1));
         flakyOn1(s);
+        // Taken, never started: only the label's removal ends the row before its deadline.
+        s.rerunNeverStarts = true;
       }),
     ).jobsBesideTheLane(true);
     return Effect.provide(
       Effect.gen(function* () {
         yield* run.tick();
+        expect(yield* rerunRows).toHaveLength(1);
         run.gh.state.pr(pr(1)).labels = [];
-        yield* ticks(run, 2);
+        yield* ticks(run, 1);
         expect(yield* rerunRows).toEqual([]);
+        yield* ticks(run, 2);
+        expect(asks(run)).toHaveLength(1);
         expect(yield* run.messages(1, "rerun-failed")).toEqual([]);
+        expect(run.rebase.fixes).toEqual([]);
       }),
       run.layer,
     );

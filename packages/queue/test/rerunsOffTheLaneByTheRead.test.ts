@@ -1,0 +1,393 @@
+// A rerun's row ends only on facts of the tick's read (its PR in no queued unit, or a fork; its
+// head moved) or at its deadline. Where its unit is in the lanes, as committed, decides only whether
+// it may ask now, and whether its deadline is a refusal or a silent drop. A lane that keeps its PR
+// out, or a trunk whose lane did not sync this tick, never ends it: no second ask on a head GitHub
+// is still running, no refusal, no fix.
+import { describe, expect, it } from "@effect/vitest";
+import type { PrNumber } from "@mergeloop/core";
+import { GettingReady } from "@mergeloop/queue";
+import { QueueStore, RepoStore } from "@mergeloop/store";
+import type * as Duration from "effect/Duration";
+import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
+import { TestClock } from "effect/testing";
+import { Fake, type State } from "./support/FakeGitHub.ts";
+import { Run, seed } from "./support/Run.ts";
+
+const pr = (n: number) => n as PrNumber;
+
+const asks = (run: Run) => run.gh.log.filter(([n]) => n === "rerunFailedJobs");
+
+const rerunRows = Effect.map(
+  Effect.flatMap(QueueStore, (q) => q.jobsUnder(GettingReady.PREP_KEY)),
+  (rows) => rows.filter((r) => r.id.includes("/rerun/")),
+);
+
+const stepBy = (run: Run, d: Duration.Input) =>
+  Effect.gen(function* () {
+    yield* TestClock.adjust(d);
+    yield* run.tick();
+  });
+
+/** PR 1's `ci` failed on an Actions run, on its head. */
+const failedOn1 = (s: State) => {
+  s.addPr(pr(1));
+  s.required = ["ci"];
+  s.checksOn.set(s.head(pr(1)), new Map([["ci", "Failed"]]));
+  s.actions = true;
+};
+
+const releaseToo = (s: State) => {
+  s.config = Option.some("version: 1\nbranches: [release]\n");
+  s.addBranch("release");
+};
+
+/** PR `n`, its `ci` passed, on `release`. */
+const onRelease = (s: State, n: number) => {
+  s.addPr(pr(n));
+  s.pr(pr(n)).baseRefName = "release";
+  s.checksOn.set(s.head(pr(n)), new Map([["ci", "Passed"]]));
+};
+
+/** PR 2 stacked onto PR 1, as stack 10 into `main`. */
+const stackOnto1 = (s: State) => {
+  s.pr(pr(2)).baseRefName = s.pr(pr(1)).headRefName;
+  s.stacks.set(pr(10), [pr(1), pr(2)]);
+  s.pr(pr(1)).stack = Option.some({ number: pr(10), baseRefName: "main" });
+  s.pr(pr(2)).stack = Option.some({ number: pr(10), baseRefName: "main" });
+};
+
+/** `trunk`'s lane mid-merge of PR 3, as a merge a cut left to resume. */
+const merging3 = (run: Run, trunk = "main") =>
+  seed(
+    Effect.gen(function* () {
+      const store = yield* RepoStore;
+      const lane = yield* store.loadLane(trunk);
+      yield* store.saveLane(trunk, {
+        ...lane,
+        merging: Option.some({
+          number: pr(3),
+          prs: [pr(3)],
+          top: pr(3),
+          head: run.gh.state.head(pr(3)),
+        }),
+      });
+    }),
+  );
+
+/** One ask, GitHub never asked twice, no refusal, no fix. */
+const askedOnce = (run: Run) =>
+  Effect.gen(function* () {
+    expect(asks(run)).toHaveLength(1);
+    expect(run.gh.state.rerunsAlreadyRunning).toBe(0);
+    expect(yield* run.messages(1, "rerun-failed")).toEqual([]);
+    expect(run.rebase.fixes).toEqual([]);
+  });
+
+describe("a rerun beside the lane ends by the read", () => {
+  it.effect("kept while another lane keeps its new stack out, then held by it", () => {
+    const run = Run.new(
+      new Fake((s) => {
+        releaseToo(s);
+        failedOn1(s);
+        s.rerunLag = 5;
+        // PR 2 waits on release, held by its review.
+        onRelease(s, 2);
+        s.pr(pr(2)).reviewDecision = Option.some("REVIEW_REQUIRED");
+      }),
+    ).jobsBesideTheLane(true);
+    return Effect.provide(
+      Effect.gen(function* () {
+        yield* run.tick();
+        expect(asks(run)).toHaveLength(1);
+        expect(Option.getOrThrow(yield* run.laneInto("release"))).toEqual([2]);
+        // PR 2 stacked onto PR 1: main keeps the stack out while release holds PR 2.
+        const s = run.gh.state;
+        stackOnto1(s);
+        s.pr(pr(2)).reviewDecision = Option.some("APPROVED");
+        yield* stepBy(run, "10 seconds");
+        expect(yield* rerunRows).toHaveLength(1);
+        for (let i = 0; i < 4; i++) yield* stepBy(run, "10 seconds");
+        expect(Option.getOrThrow(yield* run.laneInto("main"))).toContain(10);
+        expect(yield* rerunRows).toHaveLength(1);
+        yield* askedOnce(run);
+      }),
+      run.layer,
+    );
+  });
+
+  it.effect("kept through a tick whose lane resumes a merge and syncs nothing", () => {
+    const run = Run.new(
+      new Fake((s) => {
+        failedOn1(s);
+        s.rerunLag = 5;
+        s.addPr(pr(3));
+        s.checksOn.set(s.head(pr(3)), new Map([["ci", "Passed"]]));
+        s.pr(pr(3)).reviewDecision = Option.some("REVIEW_REQUIRED");
+      }),
+    ).jobsBesideTheLane(true);
+    return Effect.provide(
+      Effect.gen(function* () {
+        yield* run.tick();
+        expect(asks(run)).toHaveLength(1);
+        yield* merging3(run);
+        const s = run.gh.state;
+        s.pr(pr(3)).reviewDecision = Option.some("APPROVED");
+        s.mergePending = 2;
+        // PR 2 stacked onto PR 1 while main's lane is mid-merge: its tick syncs nothing.
+        s.addPr(pr(2));
+        s.checksOn.set(s.head(pr(2)), new Map([["ci", "Passed"]]));
+        stackOnto1(s);
+        yield* stepBy(run, "10 seconds");
+        expect(yield* rerunRows).toHaveLength(1);
+        for (let i = 0; i < 4; i++) yield* stepBy(run, "10 seconds");
+        expect(run.merged()).toContain(3);
+        expect(Option.getOrThrow(yield* run.laneInto("main"))).toContain(10);
+        expect(yield* rerunRows).toHaveLength(1);
+        yield* askedOnce(run);
+      }),
+      run.layer,
+    );
+  });
+
+  it.effect("kept when its new trunk's lane resumes a merge as release lets its PR go", () => {
+    const run = Run.new(
+      new Fake((s) => {
+        releaseToo(s);
+        failedOn1(s);
+        s.pr(pr(1)).baseRefName = "release";
+        s.rerunLag = 5;
+        s.addPr(pr(3));
+        s.checksOn.set(s.head(pr(3)), new Map([["ci", "Passed"]]));
+        s.pr(pr(3)).reviewDecision = Option.some("REVIEW_REQUIRED");
+      }),
+    ).jobsBesideTheLane(true);
+    return Effect.provide(
+      Effect.gen(function* () {
+        yield* run.tick();
+        expect(asks(run)).toHaveLength(1);
+        // Retargeted to main: release lets PR 1 go, main has not taken it in.
+        run.gh.state.retarget(pr(1), "main");
+        yield* stepBy(run, "10 seconds");
+        expect(yield* rerunRows).toHaveLength(1);
+        // Main mid-merge: its tick syncs nothing, and PR 1 is in no lane.
+        yield* merging3(run);
+        run.gh.state.pr(pr(3)).reviewDecision = Option.some("APPROVED");
+        run.gh.state.mergePending = 2;
+        yield* stepBy(run, "10 seconds");
+        expect(yield* rerunRows).toHaveLength(1);
+        for (let i = 0; i < 4; i++) yield* stepBy(run, "10 seconds");
+        expect(run.merged()).toContain(3);
+        expect(Option.getOrThrow(yield* run.laneInto("main"))).toContain(1);
+        expect(yield* rerunRows).toHaveLength(1);
+        yield* askedOnce(run);
+      }),
+      run.layer,
+    );
+  });
+
+  it.effect("never asked while billing's gate held: dropped unasked when it lifts late", () => {
+    let hold = false;
+    const run = Run.new(
+      new Fake((s) => {
+        failedOn1(s);
+        s.flaky = true;
+      }),
+    ).jobsBesideTheLane(true);
+    run.billing = {
+      gate: () =>
+        Effect.succeed(
+          hold
+            ? Option.some({ reason: { kind: "no_subscription" } as const, comment: "None." })
+            : Option.none(),
+        ),
+      queued: () => Effect.void,
+      jobStarted: () => Effect.void,
+      jobEnded: () => Effect.void,
+      jobRefused: () => Effect.void,
+    };
+    return Effect.provide(
+      Effect.gen(function* () {
+        // GitHub's limit at the failed-jobs read, before the ask: the row is recorded, unasked.
+        const at = yield* Effect.clockWith((c) => c.currentTimeMillis);
+        run.gh.state.rateLimitNext = Option.some(["failedJobs", at + 10_000]);
+        yield* run.tryTick();
+        expect(asks(run)).toEqual([]);
+        expect(yield* rerunRows).toHaveLength(1);
+        hold = true;
+        yield* stepBy(run, "1 minute");
+        expect(asks(run)).toEqual([]);
+        expect(yield* rerunRows).toHaveLength(1);
+        // The gate lifts just before the deadline's tick: never asked, so dropped unasked.
+        hold = false;
+        yield* stepBy(run, "1 minute");
+        expect(yield* run.messages(1, "rerun-failed")).toEqual([]);
+        for (let i = 0; i < 6 && !run.merged().includes(1); i++) yield* stepBy(run, "10 seconds");
+        expect(run.merged()).toEqual([1]);
+        expect(asks(run)).toHaveLength(1);
+        expect(yield* run.messages(1, "rerun-failed")).toEqual([]);
+        expect(run.rebase.fixes).toEqual([]);
+      }),
+      run.layer,
+    );
+  });
+});
+
+/**
+ * PR 1 on main; PRs 2 and 3 on release, held by their reviews. `hold` keeps PR 2 in release's
+ * lane: release resumes a merge of PR 3 that GitHub leaves pending that many times, and syncs
+ * nothing meanwhile. Once PR 2 is stacked onto PR 1, main keeps the stack out until then.
+ */
+const keptOut = (more: (s: State) => void) => {
+  const run = Run.new(
+    new Fake((s) => {
+      releaseToo(s);
+      failedOn1(s);
+      for (const n of [2, 3]) {
+        onRelease(s, n);
+        s.pr(pr(n)).reviewDecision = Option.some("REVIEW_REQUIRED");
+      }
+      more(s);
+    }),
+  ).jobsBesideTheLane(true);
+  const hold = (times: number) =>
+    Effect.gen(function* () {
+      yield* merging3(run, "release");
+      run.gh.state.pr(pr(3)).reviewDecision = Option.some("APPROVED");
+      run.gh.state.mergePending = times;
+      stackOnto1(run.gh.state);
+      run.gh.state.pr(pr(2)).reviewDecision = Option.some("APPROVED");
+    });
+  return [run, hold] as const;
+};
+
+describe("a rerun beside the lane, at its deadline out of its lane", () => {
+  it.effect("answered: dropped silently, nothing recorded, no fix", () => {
+    const [run, hold] = keptOut((s) => {
+      s.rerunNeverStarts = true;
+    });
+    return Effect.provide(
+      Effect.gen(function* () {
+        yield* run.tick();
+        expect((yield* rerunRows)[0]?.id.endsWith("/answered")).toBe(true);
+        yield* hold(30);
+        yield* stepBy(run, "1 minute");
+        expect(yield* rerunRows).toHaveLength(1);
+        expect(Option.getOrThrow(yield* run.laneInto("main"))).not.toContain(10);
+        yield* stepBy(run, "1 minute");
+        expect(yield* rerunRows).toEqual([]);
+        expect(yield* run.kinds(pr(1))).not.toContain("rerun-failed");
+        expect(yield* run.flakes()).toEqual([]);
+        expect(asks(run)).toHaveLength(1);
+        expect(run.rebase.fixes).toEqual([]);
+      }),
+      run.layer,
+    );
+  });
+
+  it.effect("asked and failed: dropped silently, nothing recorded, no fix", () => {
+    const [run, hold] = keptOut((s) => {
+      s.failNext = ["rerunFailedJobs"];
+    });
+    return Effect.provide(
+      Effect.gen(function* () {
+        yield* run.tick();
+        expect(asks(run)).toHaveLength(1);
+        expect((yield* rerunRows)[0]?.id.endsWith("/failed")).toBe(true);
+        yield* hold(30);
+        yield* stepBy(run, "1 minute");
+        expect(yield* rerunRows).toHaveLength(1);
+        yield* stepBy(run, "1 minute");
+        expect(yield* rerunRows).toEqual([]);
+        expect(yield* run.kinds(pr(1))).not.toContain("rerun-failed");
+        expect(yield* run.flakes()).toEqual([]);
+        expect(asks(run)).toHaveLength(1);
+        expect(run.rebase.fixes).toEqual([]);
+      }),
+      run.layer,
+    );
+  });
+
+  it.effect(
+    "answered, dropped silently, then in its lane while GitHub still runs the jobs: no second ask",
+    () => {
+      const [run, hold] = keptOut((s) => {
+        // GitHub ran the jobs again, and they keep running: its checks read pending from then.
+        s.rerunPending = true;
+        s.rerunLag = 1;
+      });
+      return Effect.provide(
+        Effect.gen(function* () {
+          yield* run.tick();
+          expect(asks(run)).toHaveLength(1);
+          yield* hold(3);
+          for (let i = 0; i < 3; i++) yield* stepBy(run, "1 minute");
+          expect(yield* rerunRows).toEqual([]);
+          // Release lets PR 2 go: main takes the stack in, PR 1 on the same head.
+          for (let i = 0; i < 4; i++) yield* stepBy(run, "1 minute");
+          expect(Option.getOrThrow(yield* run.laneInto("main"))).toContain(10);
+          expect(run.gh.state.head(pr(1))).toBe("pr-1-v0");
+          yield* askedOnce(run);
+        }),
+        run.layer,
+      );
+    },
+  );
+});
+
+describe("a rerun beside the lane, by what the read and the lane say of its PR", () => {
+  it.effect("answered, its PR a fork now: dropped at once, its checks not read", () => {
+    const run = Run.new(
+      new Fake((s) => {
+        failedOn1(s);
+        s.rerunNeverStarts = true;
+      }),
+    ).jobsBesideTheLane(true);
+    let reads = 0;
+    run.onCall = (_, name, args) =>
+      Effect.sync(() => {
+        if (name === "checks" && args[1] === "pr-1-v0") reads += 1;
+      });
+    return Effect.provide(
+      Effect.gen(function* () {
+        yield* run.tick();
+        expect((yield* rerunRows)[0]?.id.endsWith("/answered")).toBe(true);
+        run.gh.state.pr(pr(1)).isCrossRepository = true;
+        reads = 0;
+        yield* stepBy(run, "1 minute");
+        expect(yield* rerunRows).toEqual([]);
+        expect(reads).toBe(0);
+        yield* stepBy(run, "2 minutes");
+        expect(asks(run)).toHaveLength(1);
+        expect(yield* run.messages(1, "rerun-failed")).toEqual([]);
+        expect(run.rebase.fixes).toEqual([]);
+      }),
+      run.layer,
+    );
+  });
+
+  it.effect("its lane no longer holding it for getting ready: asks nothing", () => {
+    const run = Run.new(
+      new Fake((s) => {
+        failedOn1(s);
+        s.failNext = ["rerunFailedJobs"];
+      }),
+    ).jobsBesideTheLane(true);
+    return Effect.provide(
+      Effect.gen(function* () {
+        yield* run.tick();
+        expect(asks(run)).toHaveLength(1);
+        expect(yield* rerunRows).toHaveLength(1);
+        // Its check passed on its own (run again by hand): the lane lets it go on.
+        const s = run.gh.state;
+        s.checksOn.set(s.head(pr(1)), new Map([["ci", "Passed"]]));
+        for (let i = 0; i < 6 && !run.merged().includes(1); i++) yield* stepBy(run, "10 seconds");
+        expect(run.merged()).toEqual([1]);
+        expect(asks(run)).toHaveLength(1);
+        expect(yield* run.messages(1, "rerun-failed")).toEqual([]);
+        expect(run.rebase.fixes).toEqual([]);
+      }),
+      run.layer,
+    );
+  });
+});

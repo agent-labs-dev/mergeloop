@@ -599,8 +599,8 @@ export interface RepoRead {
   readonly units: ReadonlyArray<Unit>;
   /** The stacks whose labels this read left to a tick: each lane keeps their entries as they are. */
   readonly left: ReadonlyArray<PrNumber>;
-  /** The PRs of those stacks, as the read listed them. */
-  readonly leftPrs: ReadonlyArray<PrNumber>;
+  /** Those stacks, as the read listed them: still queued, read again at a later tick. */
+  readonly leftUnits: ReadonlyArray<Unit>;
   lanes: ReadonlyArray<readonly [string, Lane.Lane]>;
   readonly gate: Option.Option<{ readonly reason: Hold.Hold; readonly comment: string }>;
   /** The billing gate this deployment cannot check: every unit leaves, saying so. */
@@ -843,7 +843,7 @@ export const readRepo = (
     const labelled = yield* labelLayers(repo, labels, read, lanes, tick);
     const us = labelled.kept;
     const left = [...labelled.left, ...lagging.map((u) => u.number)];
-    const leftPrs = all.filter((u) => left.includes(u.number)).flatMap(unitPrs);
+    const leftUnits = all.filter((u) => left.includes(u.number));
     const builders = yield* Builders;
     const summaries = new Map<PrNumber, Lane.PrSummary>();
     for (const [, lane] of lanes) yield* entrySummaries(lane.entries, summaries);
@@ -865,7 +865,7 @@ export const readRepo = (
       snap,
       units: us,
       left,
-      leftPrs,
+      leftUnits,
       lanes,
       gate,
       refused,
@@ -1998,7 +1998,8 @@ export const tickStep = (
         const limited = yield* p.commit(Option.none());
         // PRs left to let go: the tick goes on with them at once. Armed by the tick's end, after
         // it takes the wakeup it ran for, which one armed now would be taken with.
-        if (ran.success) next = now;
+        const [more, synced] = ran.success;
+        if (more) next = now;
         // GitHub's limit, met by what the step said after its commit, holds every trunk too.
         if (Option.isSome(limited)) {
           next = Math.max(now, limited.value);
@@ -2016,21 +2017,24 @@ export const tickStep = (
             return yield* (yield* Prep).beside({
               repo,
               trunk,
+              synced,
               units: us,
+              entries: new Set(lane.entries.map((e) => e.number)),
+              gettingReady: new Set(
+                lane.entries
+                  .filter((e) => e.state.kind === "held" && Hold.ofPrep(e.state.hold))
+                  .map((e) => e.number),
+              ),
               settings: read.settings,
               // Billing's gate holding the workspace, or not to be checked: nothing new starts.
               gated: Option.isSome(read.gate) || Option.isSome(read.refused),
               deferred: new Set(read.left),
-              deferredPrs: new Set(read.leftPrs),
               queued: new Map(
-                read.units.flatMap((u) =>
+                [...read.units, ...read.leftUnits].flatMap((u) =>
                   laneOf(read, u.base) === u.base
                     ? u.layers.map((l) => [l.number, [u, u.base] as const] as const)
                     : [],
                 ),
-              ),
-              elsewhere: new Set(
-                read.lanes.flatMap(([t, l]) => (t === trunk ? [] : l.entries.flatMap(Lane.prs))),
               ),
               context: {
                 repo: repo.toString(),
@@ -2097,7 +2101,7 @@ const syncRunning = (
   read: RepoRead,
   trunk: string,
   p: Pending,
-): Effect.Effect<boolean, LoopError, LoopEnv> =>
+): Effect.Effect<readonly [boolean, boolean], LoopError, LoopEnv> =>
   Effect.gen(function* () {
     if (Option.isSome(read.planUnread)) return yield* read.planUnread.value;
     const lane = laneFor(read, trunk);
@@ -2111,16 +2115,19 @@ const syncRunning = (
       p,
       true,
     );
-    return more;
+    return [more, true] as const;
   });
 
-/** Rust's `tick_lane`, up to the start of a job. Whether PRs are left to let go. */
+/**
+ * Rust's `tick_lane`, up to the start of a job. Whether PRs are left to let go, and whether it synced
+ * the lane: a merge it is still resuming ends its tick before the sync.
+ */
 const tickLane = (
   repo: RepoName,
   read: RepoRead,
   trunk: string,
   p: Pending,
-): Effect.Effect<boolean, LoopError, LoopEnv> =>
+): Effect.Effect<readonly [boolean, boolean], LoopError, LoopEnv> =>
   Effect.gen(function* () {
     // A plan that could not be read holds nothing and merges nothing: the trunk tries again.
     if (Option.isSome(read.planUnread)) return yield* read.planUnread.value;
@@ -2133,12 +2140,12 @@ const tickLane = (
     if (Option.isSome(lane.merging)) {
       const merge = lane.merging.value;
       const resumed = yield* resumeMerge(repo, read, trunk, lane, us, merge, p);
-      if (resumed === "pending") return false;
+      if (resumed === "pending") return [false, false] as const;
       // A refusal learned here ends the lane's tick: the next, at once, reads it and ejects the
       // unit; nothing starts on this tick's older read.
-      if (resumed === "refused") return true;
+      if (resumed === "refused") return [true, false] as const;
       // The review's rows commit with this step, and the next tick merges from them, at once.
-      if (resumed === "committing") return true;
+      if (resumed === "committing") return [true, false] as const;
       lane = yield* p.loadLane(trunk);
       if (resumed === true) us = us.filter((u) => u.number !== merge.number);
       if (resumed === "screened") kept.push(merge.number);
@@ -2147,14 +2154,14 @@ const tickLane = (
     lane = synced;
     // Its entry is still the lane's active one, of a read the refusal was newer than: no job is
     // chosen from it. The next tick, at once, reads the PR again.
-    if (kept.length > 0) return true;
+    if (kept.length > 0) return [true, true] as const;
     if (Option.isSome(lane.batchBranch)) {
       return yield* new NotPorted({ feature: "batches", where: "a batch a restart cut short" });
     }
     const pickable = setAside(read, lane, aside);
     // An active entry set aside for this tick keeps its place: nothing else starts, as the Rust's
     // picks from the whole lane.
-    if (Lane.active(lane).some((n) => !Lane.isActive(pickable, n))) return more;
+    if (Lane.active(lane).some((n) => !Lane.isActive(pickable, n))) return [more, true] as const;
     let next = Lane.active(pickable);
     // Batches are not ported: one PR at a time, whatever `batch_size` says.
     if (next.length === 0) next = Lane.next(pickable, 1);
@@ -2162,7 +2169,7 @@ const tickLane = (
     if (number === undefined) {
       // The default branch's lane stays, empty, on the dashboard. Another goes once drained.
       if (trunk !== read.snap.defaultBranch && sameLane(lane, Lane.emptyLane)) p.deleteLane(trunk);
-      return more;
+      return [more, true] as const;
     }
     const unit = us.find((u) => u.number === number);
     if (unit === undefined) {
@@ -2223,7 +2230,7 @@ const tickLane = (
     };
     p.saveRun(trunk, run);
     p.arm(laneKey(trunk), p.now);
-    return more;
+    return [more, true] as const;
   });
 
 /**

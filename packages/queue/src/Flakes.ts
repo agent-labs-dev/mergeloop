@@ -52,6 +52,10 @@ const reranOn = (p: Pending, n: PrNumber, sha: string): R<Option.Option<typeof J
     ),
   );
 
+/** Whether GitHub Actions was asked to run some of PR `n`'s failed jobs again on `sha`. */
+export const ranAgainOn = (p: Pending, n: PrNumber, sha: string): R<boolean> =>
+  Effect.map(reranOn(p, n, sha), Option.isSome);
+
 /** GitHub Actions was asked to run `jobs` of the PRs `prs` again on `sha`: added to what was. */
 export const ranAgain = (
   p: Pending,

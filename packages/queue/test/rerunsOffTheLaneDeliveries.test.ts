@@ -1,14 +1,14 @@
-// A rerun beside the lane keeps a row of its own, which no sandbox runs: no delivery names it. Its
-// asks and its wait decide as they would whatever deliveries (a job's result, more time) commit for
-// the other jobs while the rerun is out asking GitHub.
+// A rerun beside the lane keeps a row of its own, which no sandbox runs: no delivery names it. PR
+// 2's fix runs beside the lane, started and not yet reported, while PR 1's failed jobs run again.
+// The fix's extensions, committed as the rerun reads the failed jobs and asks for them again, and
+// its result, committed as the rerun reads the checks, land on the fix's row, which publishes. PR
+// 1's rerun decides as it would without them.
 import { beforeEach, describe, expect, it } from "@effect/vitest";
 import type { PrNumber } from "@mergeloop/core";
 import { GettingReady, Queue } from "@mergeloop/queue";
 import { QueueStore } from "@mergeloop/store";
-import * as Clock from "effect/Clock";
-import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
-import * as TestClock from "effect/testing/TestClock";
+import * as Option from "effect/Option";
 import { Fake } from "./support/FakeGitHub.ts";
 import { jobsThrough, Run } from "./support/Run.ts";
 
@@ -17,58 +17,64 @@ beforeEach((ctx) => {
 });
 
 const one = 1 as PrNumber;
+const two = 2 as PrNumber;
 
-/**
- * What PR 1's rerun beside the lane comes to, with deliveries for PR 2's fix, running beside it, at
- * each of the rerun's GitHub calls.
- */
+const FIXED = { kind: "event", event: { kind: "Fixed", head: "pr-2-fixed" } } as const;
+
 const outcome = (deliver: boolean) => {
   const run = Run.new(
     new Fake((s) => {
-      s.addPr(one);
-      s.addPr(2 as PrNumber);
+      s.addPr(two);
       s.required = ["ci"];
       s.checks.set("ci", "Failed");
       s.actions = true;
       // PR 2's failed jobs ran again already: its failure is a fix's.
-      s.reran.push(s.head(2 as PrNumber));
+      s.reran.push(s.head(two));
+      s.flaky = true;
+      s.rerunLag = 1;
     }),
   ).jobsBesideTheLane(true);
-  // PR 2's job runs past the rerun's few minutes.
-  run.rebase.delay = Duration.hours(1);
-  let delivered = 0;
+  // PR 2's fix reports nothing of its own: its result is the one delivered.
+  run.rebase.lost = true;
+  const seen = { extended: [] as Array<[number, number]>, finished: false };
   return Effect.provide(
     Effect.gen(function* () {
       const queue = yield* Queue;
       const q = yield* QueueStore;
+      yield* run.tick();
+      const [fix] = yield* q.jobsUnder(GettingReady.PREP_KEY);
+      expect(fix?.started).toBe(true);
+      expect(Option.isNone(fix?.result ?? Option.none())).toBe(true);
+      const id = fix?.id as string;
+      run.gh.state.addPr(one);
       if (deliver)
         run.onCall = (_, name) =>
           Effect.gen(function* () {
-            if (name !== "rerunFailedJobs" && name !== "checks") return;
-            const now = yield* Clock.currentTimeMillis;
-            for (const job of yield* q.jobsUnder(GettingReady.PREP_KEY)) {
-              // No delivery names a rerun's row: no sandbox runs it.
-              if (job.id.includes("/rerun/")) continue;
-              yield* queue.jobExtended(job.id, now + 3_600_000);
-              yield* queue.jobFinished(job.id, {
-                kind: "error",
-                reason: "a late delivery",
-                agentUnavailable: null,
-              });
-              delivered += 1;
+            // Only while the fix runs: once its result is taken, its row is gone.
+            const row = Option.getOrUndefined(yield* q.job(id));
+            if (row === undefined || Option.isSome(row.result)) return;
+            if (name === "failedJobs" || name === "rerunFailedJobs") {
+              yield* queue.jobExtended(id, row.deadline + 60_000);
+              seen.extended.push([row.deadline, Option.getOrThrow(yield* q.job(id)).deadline]);
+            } else if (name === "checks" && run.gh.state.reran.length > 1) {
+              yield* queue.jobFinished(id, FIXED);
+              seen.finished = Option.isSome(Option.getOrThrow(yield* q.job(id)).result);
+              run.rebase.lost = false;
             }
           });
-      for (let i = 0; i < 2; i++) {
-        yield* run.tick();
-        yield* TestClock.adjust(Duration.seconds(30));
-      }
+      // The rerun's ask, then its wait, then the fix's result taken.
+      if (!deliver) run.rebase.lost = false;
+      yield* run.tick();
+      yield* run.tick();
+      yield* run.tick();
       return {
-        kinds: yield* run.kinds(one),
-        flakes: (yield* run.flakes()).filter((f) => f.pr === one).map((f) => [f.head, f.kind]),
-        rows: (yield* q.jobsUnder(GettingReady.PREP_KEY))
-          .filter((r) => r.id.includes("/rerun/"))
-          .map((r) => [r.id, r.deadline]),
-        delivered,
+        seen,
+        one: {
+          kinds: yield* run.kinds(one),
+          flakes: (yield* run.flakes()).filter((f) => f.pr === one).map((f) => [f.head, f.kind]),
+          asks: run.gh.log.filter(([n]) => n === "rerunFailedJobs").length,
+        },
+        two: yield* run.kinds(two),
       };
     }),
     run.layer,
@@ -76,13 +82,17 @@ const outcome = (deliver: boolean) => {
 };
 
 describe("a rerun beside the lane and the deliveries meanwhile", () => {
-  it.effect("decides as it would without them", () =>
+  it.effect("land on the fix beside it, and change nothing of the rerun", () =>
     Effect.gen(function* () {
       const quiet = yield* outcome(false);
       const busy = yield* outcome(true);
-      expect(busy.delivered).toBeGreaterThan(0);
-      expect(quiet.kinds).toContain("rerunning");
-      expect({ ...busy, delivered: 0 }).toEqual({ ...quiet, delivered: 0 });
+      expect(busy.seen.extended).toHaveLength(2);
+      for (const [before, after] of busy.seen.extended) expect(after).toBeGreaterThan(before);
+      expect(busy.seen.finished).toBe(true);
+      expect(busy.two).toContain("published");
+      expect(quiet.one.kinds).toContain("rerunning");
+      expect(quiet.one.asks).toBe(1);
+      expect(busy.one).toEqual(quiet.one);
     }),
   );
 });

@@ -2016,6 +2016,10 @@ export const tickStep = (
               settings: read.settings,
               // Billing's gate holding the workspace, or not to be checked: nothing new starts.
               gated: Option.isSome(read.gate) || Option.isSome(read.refused),
+              deferred: new Set(read.left),
+              placed: read.units.flatMap((u) =>
+                laneOf(read, u.base) === u.base ? [[u, u.base] as const] : [],
+              ),
               context: {
                 repo: repo.toString(),
                 private: read.snap.private,

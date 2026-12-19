@@ -56,6 +56,8 @@ export type Work =
       readonly layer: number;
       readonly failed: ReadonlyArray<string>;
       readonly runs: ReadonlyArray<number>;
+      /** Its PR's notes show a run of it asked on that head already: GitHub's doubt is running. */
+      readonly again?: boolean;
     }
   | { readonly kind: "fix"; readonly layer: number; readonly failed: ReadonlyArray<string> };
 
@@ -74,7 +76,10 @@ export interface Asked {
 
 /** What getting ready holds and knows, read once for a lane's sync. */
 export interface PrepRead {
-  /** The job each PR is held for, asked or running, whatever its trunk. */
+  /**
+   * The job each PR is held for, asked or running, whatever its trunk: under the unit's number and
+   * each of the layers it was asked on, so a layer moved to another unit is still held by it.
+   */
   readonly held: ReadonlyMap<PrNumber, Asked>;
   readonly marks: ReadonlyMap<PrNumber, ReadonlyMap<PrepMarkKind, PrepMark>>;
 }
@@ -116,8 +121,9 @@ export const read = (p: Pending): Effect.Effect<PrepRead, StoreError, QueueStore
     const held = new Map<PrNumber, Asked>();
     for (const row of yield* (yield* QueueStore).jobsUnder(PREP_KEY)) {
       const asked = askedOf(row.spec);
-      const n = row.pr as PrNumber;
-      if (asked !== undefined && !held.has(n)) held.set(n, asked);
+      if (asked === undefined) continue;
+      for (const n of [row.pr as PrNumber, ...(asked.layers ?? [])])
+        if (!held.has(n)) held.set(n, asked);
     }
     return { held, marks: yield* p.prepMarks() };
   });
@@ -200,7 +206,9 @@ export const hold = (
     if (!unit.stacked && top.isCrossRepository) return Option.none();
     const head = top.headRefOid;
     const n = unit.number;
-    const held = ask.read.held.get(n);
+    const held = [n, ...unit.layers.map((l) => l.number)]
+      .map((m) => ask.read.held.get(m))
+      .find((a) => a !== undefined);
     if (held !== undefined) return Option.some(held.hold);
     const unavailable = agentUnavailable(ask, n, head);
     if (Option.isSome(unavailable))
@@ -234,14 +242,16 @@ export const hold = (
             names.flatMap((name) => Option.toArray(Option.fromNullishOr(checks.reruns.get(name)))),
           ),
         ].sort((a, b) => a - b);
-        if (runs.length > 0 && !(yield* Flakes.rerunRefused(ask.p, pr.number, sha)))
+        if (runs.length > 0 && !(yield* Flakes.rerunRefused(ask.p, pr.number, sha))) {
+          const again = yield* Flakes.ranAgainOn(ask.p, pr.number, sha);
           return Option.some(
             want(
               ask,
               { kind: "prep_checks", waiting: names },
-              { kind: "rerun", layer, failed: names, runs },
+              { kind: "rerun", layer, failed: names, runs, ...(again ? { again } : {}) },
             ),
           );
+        }
         // The agent gave up on these very heads: the lane's re-check is owed, not a fix.
         const heads = unit.layers.map((l) => l.headRefOid);
         if (
@@ -288,6 +298,17 @@ export interface Beside {
    * PRs: nothing new starts, and what ended is still taken.
    */
   readonly gated: boolean;
+  /**
+   * The units the tick's read left for a later tick (a label write GitHub refused, a merge still
+   * settling): still in the lane, not in `units`. Their rows wait as they are, neither worked nor
+   * taken for left.
+   */
+  readonly deferred: ReadonlySet<PrNumber>;
+  /**
+   * Every unit the tick read queued into a trunk with a queue, whatever the trunk, with that
+   * trunk: where a rerun's PR is now. A unit retargeted onto a branch with no queue is in none.
+   */
+  readonly placed: ReadonlyArray<readonly [PrepUnit, string]>;
   /** What each job names of the repo and its trunk, as the lane's jobs do, but the trunk's head. */
   readonly context: Omit<JobContext, "number" | "base" | "stacked" | "layers" | "trunkSha">;
   /** The trunk's head each job is asked onto, read once a job is to be asked. */
@@ -604,6 +625,18 @@ const queuedAsAsked = (b: Beside, asked: Asked, pr: number): PrepUnit | undefine
   return stillAsAsked(as, unit.layers, b.trunk, label, stackLayers) ? unit : undefined;
 };
 
+/**
+ * Whether the rerun's layer is no longer at the head the row is for, as its branch has it now, as
+ * the ask's own check reads it (`stillQueued`): a branch gone is moved. A failed read is not.
+ */
+const headMoved = (b: Beside, layer: PullRequest.PullRequest, r: Rerun["rerun"]) =>
+  Effect.gen(function* () {
+    if (layer.headRefOid !== r.head) return true;
+    const now = yield* tried((yield* GitHub).branchSha(b.repo, layer.headRefName));
+    if (Result.isSuccess(now)) return now.success !== r.head;
+    return now.failure._tag === "GitHubNotFound";
+  });
+
 /** Why a start failed, as the job's own error says it. */
 const why = (e: { readonly _tag: string }): string =>
   "reason" in e && typeof e.reason === "string" ? e.reason : e._tag;
@@ -642,16 +675,43 @@ const rerunStep = (
 > =>
   Effect.gen(function* () {
     const r = row.spec.rerun;
+    const asked = row.spec.asked;
+    // The PR it is for, at its head: the failing layer's, whatever unit it is in now. Exempt from
+    // `stillAsAsked`: a rerun publishes nothing, and GitHub runs the commit's jobs whatever the
+    // stack.
+    const pr = (asked.layers[r.layer] ?? row.pr) as PrNumber;
+    // Left for a later tick by the read, still in its lane: it waits as it is.
+    if (b.deferred.has(pr) || b.deferred.has(row.pr as PrNumber)) return false;
+    const where = b.placed.find(([u]) => u.layers.some((l) => l.number === pr));
+    // Queued into another trunk: worked in that trunk's pass.
+    if (where !== undefined && where[1] !== b.trunk) return false;
+    // Queued into this trunk, its lane yet to take it: an answer is still watched for, as the
+    // unit is now; nothing is asked meanwhile.
+    const inLane = b.units.find((u) => u.layers.some((l) => l.number === pr));
+    if (where !== undefined && inLane === undefined && !r.answered) return false;
+    const unit = inLane ?? where?.[0];
+    // Out of every queue: dropped in the pass of the trunk it was asked on, as any row.
+    const own =
+      asked.trunk === b.trunk || (b.trunk === b.trunks[0] && !b.trunks.includes(asked.trunk));
+    if (unit === undefined && !own) return false;
+    const layer = unit?.layers.find((l) => l.number === pr);
     const one = new Pending(`${b.key}/beside:${b.trunk}/${row.id}`, b.now);
-    const unit = queuedAsAsked(b, row.spec.asked, row.pr);
     let ended = false;
-    if (unit === undefined) {
-      // Its PR left: nothing to stop, and nothing is said.
+    // A row not yet answered asks nothing while billing's gate holds; one answered is watched on.
+    if (layer !== undefined && !layer.isCrossRepository && b.gated && !r.answered) return false;
+    if (unit === undefined || layer === undefined || layer.isCrossRepository) {
+      // Its PR left the queue (unlabelled, closed, merged, retargeted onto a branch with no queue,
+      // a fork now): nothing to stop, and nothing is said.
       one.dropJob(row.id);
+    } else if (yield* headMoved(b, layer, r)) {
+      // Pushed to since: the row was for its old head. Dropped, nothing said: the next tick judges
+      // the new one.
+      one.dropJob(row.id);
+      ended = true;
     } else {
       const prs = unit.layers.map((l) => l.number);
       const refuse = (why: string) => {
-        Flakes.refusedRerun(one, unit.layers[r.layer]?.number ?? unit.number, r.head);
+        Flakes.refusedRerun(one, pr, r.head);
         recordAll(one, prs, "rerun-failed", why);
         one.dropJob(row.id);
         ended = true;
@@ -682,6 +742,8 @@ const rerunStep = (
           one.dropJob(row.id);
           ended = true;
         } else if (b.now >= row.deadline) refuse(neverStarted());
+        else if (Result.isFailure(checks))
+          yield* Effect.logWarning("watching a rerun beside the lane", checks.failure);
       }
     }
     yield* one.commit(Option.none());
@@ -775,7 +837,7 @@ export const beside = (
           "rerunning",
           failed.join(", "),
         );
-        firstAsks.add(id);
+        if (asked.work.again !== true) firstAsks.add(id);
         continue;
       }
       // Left to the lane, as with no fixes left: the tick goes on with it at once.
@@ -854,14 +916,18 @@ export const beside = (
         });
         if (!stood) yield* takeReported(job);
       });
+    // A rerun's row follows its PR to whatever trunk it is queued into now, not the trunk asked.
+    for (const row of yield* Effect.flatMap(QueueStore, (q) => q.jobsUnder(PREP_KEY))) {
+      if (!isRerun(row.spec)) continue;
+      const { id, pr, startedAt, deadline } = row;
+      const at = { id, pr, spec: row.spec, startedAt, deadline };
+      ended = (yield* rerunStep(b, at, firstAsks.has(row.id))) || ended;
+    }
     const waiting: Array<Started> = [];
     for (const row of yield* rowsOf(b)) {
-      if (isRerun(row.spec)) {
-        const { id, pr, startedAt, deadline } = row;
-        const at = { id, pr, spec: row.spec, startedAt, deadline };
-        ended = (yield* rerunStep(b, at, firstAsks.has(row.id))) || ended;
-        continue;
-      }
+      if (isRerun(row.spec)) continue;
+      // Left for a later tick by the read, still in the lane: it waits as it is.
+      if (b.deferred.has(row.pr as PrNumber) && !isStopping(row.spec)) continue;
       // A job asked to stop: forgotten once the sandbox took the stop, or past its deadline, by
       // which the sandbox has ended it. Its PR waits meanwhile.
       if (isStopping(row.spec)) {

@@ -95,6 +95,16 @@ describe("a post owed", () => {
     }).pipe(Effect.provide(Stores)),
   );
 
+  it.effect("is settled for its own review alone, another's under the same claim kept", () =>
+    Effect.gen(function* () {
+      const store = yield* ReviewStore;
+      const a = yield* owed(8 as PrNumber, "b".repeat(40));
+      const b = yield* owed(9 as PrNumber, "c".repeat(40));
+      expect(yield* store.postDone(a, 2, T0 + 2)).toBe(true);
+      expect(yield* store.postsDue).toEqual([{ review: b, claim: 2 }]);
+    }).pipe(Effect.provide(Stores)),
+  );
+
   it.effect("of an earlier end, settled late, never settles a newer end's", () =>
     Effect.gen(function* () {
       const store = yield* ReviewStore;

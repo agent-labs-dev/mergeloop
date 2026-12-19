@@ -396,11 +396,17 @@ const tried = <A>(
     err._tag === "GitHubRateLimited" ? Effect.fail(err) : Effect.succeed(Result.fail(err)),
   );
 
-/** What GitHub answered a rerun's ask, with the failed jobs of each run it started. */
+/**
+ * What GitHub answered a rerun's ask, with the failed jobs of each run it started. `failed` is a
+ * request of GitHub that failed; `unread`, the read before any request failed, so nothing was
+ * asked; `none`, no run of it still to run again, so nothing was asked either.
+ */
 type RerunAnswer = { readonly jobs: ReadonlyArray<Checks.FailedJob> } & (
   | { readonly kind: "started" }
   | { readonly kind: "refused"; readonly reason: string }
   | { readonly kind: "failed"; readonly error: GitHubFailed | GitHubNotFound }
+  | { readonly kind: "unread"; readonly error: GitHubFailed | GitHubNotFound }
+  | { readonly kind: "none" }
 );
 
 /**
@@ -419,9 +425,10 @@ const askRerun = (
     let runs = r.runs;
     if (!first) {
       const listed = yield* tried(gh.checks(b.repo, r.head));
-      if (Result.isFailure(listed)) return { kind: "failed", error: listed.failure, jobs: [] };
+      if (Result.isFailure(listed)) return { kind: "unread", error: listed.failure, jobs: [] };
       const still = new Set(listed.success.reruns.values());
       runs = runs.filter((run) => still.has(run));
+      if (runs.length === 0) return { kind: "none", jobs: [] };
     }
     const jobs: Array<Checks.FailedJob> = [];
     for (const run of runs) {
@@ -751,8 +758,8 @@ const rerunStep = (
       if (!r.answered) {
         if (past) {
           // Asked, failed, and never taken, its unit in its lane: GitHub did not start the jobs.
-          // Never asked (GitHub's limit, the gate, a wait for its lane), or out of its lane: given
-          // up silently, for the next tick to judge again.
+          // Never asked (GitHub's limit, the gate, a wait for its lane, a failed read before the
+          // ask), or out of its lane: given up silently, for the next tick to judge again.
           if (r.askFailed === true && inLane) refuse(neverStarted());
           else drop();
         } else if (mayAsk) {
@@ -769,6 +776,12 @@ const rerunStep = (
               spec: { ...row.spec, rerun: { ...r, answered: true } } satisfies Rerun,
               startedAt: row.startedAt,
             });
+          } else if (answer.kind === "none") {
+            // GitHub lists none of its runs to run again: done, and the next tick judges the checks.
+            drop();
+          } else if (answer.kind === "unread") {
+            // Nothing asked: the row stays as it was, its deadline a refusal only if a request failed.
+            yield* Effect.logWarning("asking for a rerun beside the lane: not read", answer.error);
           } else {
             if (r.askFailed !== true)
               one.replaceJob(row.id, {

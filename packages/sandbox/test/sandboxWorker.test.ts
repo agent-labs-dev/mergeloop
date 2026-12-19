@@ -165,7 +165,7 @@ describe("the internet, as the gate sends to it", () => {
   /** `fetch` and the platform's fixed-length stream, faked for the test's turn. */
   const faked = <A>(
     body: (calls: Array<{ url: string; init: RequestInit }>, lengths: Array<number>) => A,
-    o: { throws?: boolean } = {},
+    o: { throws?: boolean; fails?: boolean } = {},
   ): A => {
     const calls: Array<{ url: string; init: RequestInit }> = [];
     const lengths: Array<number> = [];
@@ -174,6 +174,11 @@ describe("the internet, as the gate sends to it", () => {
     g.fetch = (url: string, init: RequestInit) => {
       calls.push({ url, init });
       if (o.throws) throw new Error("the platform refused at once");
+      if (o.fails) {
+        // As the platform's does: it holds the body it was given, then fails.
+        (init.body as ReadableStream).getReader();
+        return Promise.reject(new Error("upstream hung up"));
+      }
       return Promise.resolve(new Response("upstream"));
     };
     g.FixedLengthStream = class extends TransformStream {
@@ -247,6 +252,27 @@ describe("the internet, as the gate sends to it", () => {
     );
     await new Promise((r) => setTimeout(r, 5));
     expect(s.cancelled).toBe(true);
+  });
+
+  it("cancels the body it piped when the platform's fetch fails later, holding the piped end", async () => {
+    const s = { cancelled: false };
+    const sent = faked(
+      () => W.internet("https://registry.npmjs.org/a", { ...base, body: stream(s), length: 4 }),
+      { fails: true },
+    );
+    await expect(sent).rejects.toThrow("upstream hung up");
+    await new Promise((r) => setTimeout(r, 5));
+    expect(s.cancelled).toBe(true);
+  });
+
+  it("leaves the pipe alone when the platform answers", async () => {
+    const s = { cancelled: false };
+    const sent = faked(() =>
+      W.internet("https://registry.npmjs.org/a", { ...base, body: stream(s), length: 4 }),
+    );
+    expect(await (await sent).text()).toBe("upstream");
+    await new Promise((r) => setTimeout(r, 5));
+    expect(s.cancelled).toBe(false);
   });
 });
 

@@ -257,6 +257,7 @@ export const stage = (state: EntryState): Option.Option<Stage> => {
         case "review_failed":
         case "review_changes":
         case "unresolved_threads":
+        case "other_queue":
         case "layer":
           return Hold.ofReview(inner) ? Option.some("review") : Option.none();
       }

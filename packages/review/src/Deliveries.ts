@@ -30,23 +30,41 @@ export const DeliveredEnd = Schema.Union([
 ]);
 export type DeliveredEnd = typeof DeliveredEnd.Type;
 
-/** What a delivery keeps on its attempt's row: its end by its schema, its spend and its events. */
+/**
+ * What a delivery keeps on its attempt's row: its end by its schema, the trunk its run was asked
+ * against, its spend and its events.
+ */
 const Kept = Schema.Struct({
   ended: DeliveredEnd,
+  trunk: Schema.String,
   metered: Schema.Unknown,
   events: Schema.Array(Schema.Unknown),
 });
 
+/** A kept delivery, as the conclusion reads it. */
+export interface KeptEnd {
+  readonly ended: DeliveredEnd;
+  /** The branch the PR merged into when its run was asked. */
+  readonly trunk: string;
+}
+
 /**
  * The delivery kept, as JSON: its end encoded by its schema, so that a finding's absent fields
- * read back as they were written.
+ * read back as they were written; no spend written as none.
  */
-export const keptOf = (ended: DeliveredEnd, metered: unknown, events: ReadonlyArray<unknown>) =>
-  JSON.stringify(Schema.encodeSync(Kept)({ ended, metered, events }));
+export const keptOf = (
+  ended: DeliveredEnd,
+  trunk: string,
+  metered: unknown,
+  events: ReadonlyArray<unknown>,
+) => JSON.stringify(Schema.encodeSync(Kept)({ ended, trunk, metered: metered ?? null, events }));
 
-/** The end a kept delivery came to; none where the text is not one `keptOf` wrote. */
-export const keptEnd = (kept: string): Option.Option<DeliveredEnd> =>
-  Option.map(Schema.decodeUnknownOption(Schema.fromJsonString(Kept))(kept), (k) => k.ended);
+/** What a kept delivery came to; none where the text is not one `keptOf` wrote. */
+export const keptEnd = (kept: string): Option.Option<KeptEnd> =>
+  Option.map(Schema.decodeUnknownOption(Schema.fromJsonString(Kept))(kept), (k) => ({
+    ended: k.ended,
+    trunk: k.trunk,
+  }));
 
 /** What a delivery does to its review, where the review still waits on it. */
 export const endOf = (d: DeliveredEnd): DeliveryEnd => {

@@ -391,7 +391,7 @@ export const reviewDeliveriesOver = (
       named,
       ended,
       d.request.expectedHead,
-      keptOf(ended, d.metered, d.ran?.events ?? []),
+      keptOf(ended, d.request.trunk, d.metered, d.ran?.events ?? []),
     ),
   answered: noReviewWorker.store.answered,
 });

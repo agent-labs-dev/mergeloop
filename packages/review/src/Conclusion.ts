@@ -8,9 +8,12 @@
 // before the worker takes a review (`pass`), whatever the review's claim; and the worker's own
 // (`unreviewed`: refused, no key, a carried limit, attempts spent), under its claim, yielding to
 // an end due. A read of GitHub that fails concludes nothing: an end due stays due for the next
-// pass, and the worker's own gives its claim back a minute on; neither spends an attempt. Nothing
-// is posted here: the post owed is the post's own step.
+// pass, and the worker's own gives its claim back a minute on; neither spends an attempt. One end
+// that fails leaves the others to go on; GitHub's rate limit, or the calls' budget spent, stops
+// the pass, which says when the limit lifts. Nothing is posted here: the post owed is the post's
+// own step.
 import { Review, type ReviewStatus } from "@mergeloop/core";
+import { GitHubNotFound, GitHubRateLimited, isBudgetExceeded } from "@mergeloop/github";
 import type {
   ConcludeBy,
   ConcludeEnd,
@@ -18,10 +21,11 @@ import type {
   ReviewRecord,
   ReviewStore,
 } from "@mergeloop/store";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import { ended, judge, type Output } from "./Decide.ts";
-import { keptEnd } from "./Deliveries.ts";
+import { type DeliveredEnd, keptEnd } from "./Deliveries.ts";
 import {
   earlierOf,
   type PullNow,
@@ -41,14 +45,22 @@ export type Concluded =
       readonly review: number;
       readonly status: ReviewStatus.ReviewStatus;
     }
-  /** Its PR pushed to, or no longer told to merge: dropped, nothing said, no post owed. */
+  /**
+   * Its PR pushed to, merging into another trunk than its run was asked against, no longer told
+   * to merge, or no longer there: dropped, nothing said, no post owed.
+   */
   | { readonly kind: "stale"; readonly review: number }
   /** The store took nothing: its end was the conclusion's, or another's, already. */
   | { readonly kind: "lost"; readonly review: number }
-  /** A read failed: its end stays due for the next pass. */
+  /** A read or a write failed, saying why: its end stays due for the next pass. */
   | { readonly kind: "left due"; readonly review: number; readonly why: string }
-  /** A read failed: the worker's own end, its claim given back a minute on, no attempt spent. */
-  | { readonly kind: "waiting"; readonly review: number; readonly why: string };
+  /** A read failed, saying why: the worker's own end, its claim given back a minute on. */
+  | { readonly kind: "waiting"; readonly review: number; readonly why: string }
+  /**
+   * GitHub's rate limit, or the calls' budget spent: nothing written, and the pass goes no
+   * further. When the limit lifts, where GitHub said.
+   */
+  | { readonly kind: "limited"; readonly review: number; readonly until: Option.Option<number> };
 
 /** What the delivery kept came to was not one the conclusion can read. */
 export const UNREADABLE = "The run's result could not be read.";
@@ -65,7 +77,9 @@ export interface ConclusionDeps {
   ) => Effect.Effect<ReadonlyArray<string>, unknown>;
   /**
    * Concludes review `r` (`concludeSaying`): its end and, where it ended, `line` on the PR's
-   * activity, in one commit. Whether it concluded it.
+   * activity, in one commit. Whether it concluded it. The line's key must differ for each end of
+   * one review: it includes `r`'s claim, which each conclusion moves on. The PR's events keep one
+   * line by key, so a second end after an author's retry would otherwise say nothing.
    */
   readonly concluded: (
     r: ReviewRecord,
@@ -77,40 +91,51 @@ export interface ConclusionDeps {
 }
 
 /** What a kept delivery's end is judged as: its findings, or why the agent did not review. */
-export const outputOf = (kept: string): Output =>
-  Option.match(keptEnd(kept), {
-    onNone: () => ({ kind: "unreviewed", why: UNREADABLE, ranOut: Option.none() }),
-    onSome: (e): Output => {
-      switch (e.kind) {
-        case "reviewed":
-          return { kind: "reviewed", summary: e.output.summary, findings: e.output.findings };
-        case "ranOut":
-          return { kind: "unreviewed", why: e.why, ranOut: Option.some(e.ranOut) };
-        // A moved head is never due: its delivery dropped the review then.
-        case "outdated":
-          return { kind: "unreviewed", why: UNREADABLE, ranOut: Option.none() };
-        case "unavailable":
-        case "failed":
-          return { kind: "unreviewed", why: e.why, ranOut: Option.none() };
-      }
-    },
-  });
+export const outputOf = (e: DeliveredEnd): Output => {
+  switch (e.kind) {
+    case "reviewed":
+      return { kind: "reviewed", summary: e.output.summary, findings: e.output.findings };
+    case "ranOut":
+      return { kind: "unreviewed", why: e.why, ranOut: Option.some(e.ranOut) };
+    // A moved head is never due: its delivery dropped the review then.
+    case "outdated":
+      return { kind: "unreviewed", why: UNREADABLE, ranOut: Option.none() };
+    case "unavailable":
+    case "failed":
+      return { kind: "unreviewed", why: e.why, ranOut: Option.none() };
+  }
+};
+
+/** Where the read failed on GitHub's rate limit, or the calls' budget spent: when it lifts. */
+const limitOf = (e: unknown): Option.Option<Option.Option<number>> =>
+  e instanceof GitHubRateLimited
+    ? Option.some(Option.some(DateTime.toEpochMillis(e.until)))
+    : isBudgetExceeded(e)
+      ? Option.some(Option.none())
+      : Option.none();
 
 export const conclusion = (deps: ConclusionDeps) => {
-  /** Review `r` concluded for `by` with `output`, the PR read as it is now first. */
+  /**
+   * Review `r` concluded for `by` with `output`, the PR read as it is now first; `trunk`, the
+   * one its run was asked against, where it ran.
+   */
   const conclude = (
     r: ReviewRecord,
     by: ConcludeBy,
     output: Output,
     refused: boolean,
     now: number,
+    trunk?: string,
   ): Effect.Effect<Concluded, unknown> =>
     Effect.gen(function* () {
       const read = yield* Effect.result(
         Effect.gen(function* () {
           const pull = yield* deps.pull(r.number);
           // A fork's head is its pull ref's, which its GraphQL lags behind: it is not checked.
-          const moved = !pull.fork && pull.head !== r.headSha;
+          // A PR merging into another trunk than its run read the diff against is moved too.
+          const moved =
+            (!pull.fork && pull.head !== r.headSha) ||
+            (trunk !== undefined && pull.trunk !== trunk);
           const told = moved ? undefined : yield* deps.told(r.number, pull);
           if (told === undefined || !told.requested) return undefined;
           const all = yield* deps.store.reviewsOf(r.number, Number.MAX_SAFE_INTEGER);
@@ -122,14 +147,24 @@ export const conclusion = (deps: ConclusionDeps) => {
           return { judged, asked, earlier };
         }),
       );
-      if (read._tag === "Failure") {
+      // GitHub has no such PR, its repo and the App reached: it is gone, never coming back.
+      const gone =
+        read._tag === "Failure" &&
+        read.failure instanceof GitHubNotFound &&
+        read.failure.pr === r.number;
+      if (read._tag === "Failure" && !gone) {
         const why = said(read.failure);
+        const limit = limitOf(read.failure);
+        const given =
+          by.kind === "due" || (yield* deps.store.waitReview(r.id, by.claim, RETRY_AFTER_MS, now));
+        if (Option.isSome(limit))
+          return { kind: "limited", review: r.id, until: limit.value } as const;
         if (by.kind === "due") return { kind: "left due", review: r.id, why } as const;
-        return (yield* deps.store.waitReview(r.id, by.claim, RETRY_AFTER_MS, now))
+        return given
           ? ({ kind: "waiting", review: r.id, why } as const)
           : ({ kind: "lost", review: r.id } as const);
       }
-      if (read.success === undefined)
+      if (read._tag === "Failure" || read.success === undefined)
         return (yield* deps.concluded(r, by, { kind: "stale" }, undefined, now))
           ? ({ kind: "stale", review: r.id } as const)
           : ({ kind: "lost", review: r.id } as const);
@@ -146,14 +181,46 @@ export const conclusion = (deps: ConclusionDeps) => {
         : ({ kind: "lost", review: r.id } as const);
     });
 
-  /** Every end a delivery handed on, oldest first, each concluded. */
+  /** End due `e` of review `r`, concluded; one whose kept delivery cannot be read, warned of. */
+  const concludeEnd = (
+    r: ReviewRecord,
+    e: { readonly attempt: number; readonly delivery: string },
+    now: number,
+  ) =>
+    Effect.gen(function* () {
+      const kept = keptEnd(e.delivery);
+      if (Option.isNone(kept))
+        yield* Effect.logWarning(
+          "a review's delivery kept could not be read: the review ends failed, saying so",
+        ).pipe(Effect.annotateLogs({ review: r.id, attempt: e.attempt }));
+      const output: Output = Option.match(kept, {
+        onNone: () => ({ kind: "unreviewed", why: UNREADABLE, ranOut: Option.none() }),
+        onSome: (k) => outputOf(k.ended),
+      });
+      const trunk = Option.getOrUndefined(Option.map(kept, (k) => k.trunk));
+      return yield* conclude(r, { kind: "due" }, output, false, now, trunk);
+    });
+
+  /**
+   * Every end a delivery handed on, oldest first, each concluded. One that fails is left due and
+   * the next goes on; a rate limit, or the calls' budget spent, stops them.
+   */
   const concludeDue = (now: number): Effect.Effect<ReadonlyArray<Concluded>, unknown> =>
     Effect.gen(function* () {
       const out: Array<Concluded> = [];
       for (const e of yield* deps.store.endsDue) {
-        const r = yield* deps.store.review(e.review);
-        if (Option.isNone(r)) continue;
-        out.push(yield* conclude(r.value, { kind: "due" }, outputOf(e.delivery), false, now));
+        const one = yield* Effect.result(
+          Effect.flatMap(deps.store.review(e.review), (r) =>
+            Option.isNone(r) ? Effect.succeed(undefined) : concludeEnd(r.value, e, now),
+          ),
+        );
+        if (one._tag === "Failure") {
+          out.push({ kind: "left due", review: e.review, why: said(one.failure) });
+          continue;
+        }
+        if (one.success === undefined) continue;
+        out.push(one.success);
+        if (one.success.kind === "limited") break;
       }
       return out;
     });
@@ -174,12 +241,17 @@ export const conclusion = (deps: ConclusionDeps) => {
 /**
  * One pass of the worker: every end due concluded first, so that a later review of the same PR
  * reads what they came to; then the next review taken, prepared and started, and concluded under
- * its claim where any of those ends it unreviewed.
+ * its claim where any of those ends it unreviewed. A rate limit, or the calls' budget spent, on
+ * an end due stops the pass before it takes a review, so no attempt is spent against it: `limited`
+ * says when the limit lifts, where GitHub said.
  */
 export const pass =
   (w: ReturnType<typeof worker>, c: ReturnType<typeof conclusion>) => (now: number) =>
     Effect.gen(function* () {
       const due = yield* c.concludeDue(now);
+      const stopped = due.find((d) => d.kind === "limited");
+      if (stopped !== undefined)
+        return { due, limited: stopped.until, ran: undefined, own: undefined };
       const taken: Taken = yield* w.take(now);
       const prepared = taken.kind === "ready" ? yield* w.prepare(taken, now) : taken;
       const ran = prepared.kind === "asking" ? yield* w.start(prepared, now) : prepared;
@@ -187,5 +259,5 @@ export const pass =
         ran.kind === "unreviewed"
           ? yield* c.concludeOwn(ran.review, ran.unreviewed, now)
           : undefined;
-      return { due, ran, own };
+      return { due, limited: undefined, ran, own };
     });

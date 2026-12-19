@@ -1072,8 +1072,10 @@ describe("a runner's notice, read over the port", () => {
         expect(Option.getOrThrow(yield* store.review(moved.id)).status).toBe("stale");
         const [row] = yield* rows(moved.id);
         expect([row?.concluded_at !== null, row?.conclusion_due]).toEqual([true, 0]);
+        // The trunk the run was asked against kept beside its end, for the conclusion to check.
         expect(JSON.parse(row?.delivery ?? "null")).toEqual({
           ended: { kind: "outdated" },
+          trunk: "main",
           metered: null,
           events: [],
         });

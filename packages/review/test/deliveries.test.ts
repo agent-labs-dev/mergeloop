@@ -49,8 +49,12 @@ describe("a delivery kept on its attempt's row", () => {
       suggestion: "s",
     });
     const ended: DeliveredEnd = { kind: "reviewed", output: { summary: "s", findings: [finding] } };
-    const kept = keptOf(ended, { calls: 1 }, [{ kind: "x" }]);
-    expect(keptEnd(kept)).toEqual(Option.some(ended));
+    const kept = keptOf(ended, "main", { calls: 1 }, [{ kind: "x" }]);
+    expect(keptEnd(kept)).toEqual(Option.some({ ended, trunk: "main" }));
+    // No spend written as none, so that it reads back.
+    expect(keptEnd(keptOf(ended, "main", undefined, []))).toEqual(
+      Option.some({ ended, trunk: "main" }),
+    );
     expect(JSON.parse(kept)).toMatchObject({ metered: { calls: 1 }, events: [{ kind: "x" }] });
     expect(keptEnd('{"ended":{"kind":"nothing"}}')).toEqual(Option.none());
     expect(keptEnd("not json")).toEqual(Option.none());

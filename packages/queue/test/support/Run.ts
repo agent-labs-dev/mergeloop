@@ -160,9 +160,13 @@ export class Run {
    */
   static new(gh: Fake): Run {
     const run = new Run(gh);
-    run.prep = GettingReady.prepOn();
+    // As the Rust's tests of the tick: what is asked waits, and no job beside the lane runs.
+    run.prep = GettingReady.prepOn({ jobs: () => run.prepJobs });
     return run;
   }
+
+  /** Whether getting ready's jobs beside the lane run: `jobsBesideTheLane`. */
+  prepJobs = false;
 
   /** The rows of the jobs getting ready asked for, or runs, on `trunk`. */
   private prepRows(trunk: string) {
@@ -256,6 +260,15 @@ export class Run {
         ),
       ),
     );
+  }
+
+  /**
+   * Getting ready on, its jobs beside the lane run as a deployment runs them, or not, as the Rust's
+   * tests of the tick run it: what is asked then waits. Its memory kept.
+   */
+  jobsBesideTheLane(on: boolean): this {
+    this.prepJobs = on;
+    return this;
   }
 
   /** Rust's `Run::on_the_lane`: getting ready off, so the lane takes every PR. */

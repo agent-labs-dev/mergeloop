@@ -72,6 +72,8 @@ export class Scripted {
   recheckReportsSkipped = false;
   /** These PRs conflict with the trunk, which GitHub has yet to say. */
   conflictsOn: Array<number> = [];
+  /** The agent resolves each conflict a rebase asks it to: the PR's then rebases cleanly. */
+  resolvable = false;
   /** A PR rebased once sits on the trunk: a later rebase leaves it as it is. */
   rebasesOnce = false;
   /** How long each job runs. */
@@ -90,6 +92,8 @@ export class Scripted {
   waitsMs: number | undefined;
   /** Answers each job at its start, with what the script says, rather than later. */
   atOnce = false;
+  /** The runner loses each job it takes: no result of it ever comes. */
+  lost = false;
   /** How many rebases a run makes before it is taken for a loop. */
   maxRebases = 5;
 
@@ -151,6 +155,7 @@ export class Scripted {
       const scripted =
         self.custom === undefined ? { result: self.run(job) } : self.custom(job, self.gh);
       if (self.atOnce) return scripted.result;
+      if (self.lost) return undefined;
       const after = Duration.toMillis(scripted.after ?? self.delay);
       self.completions.push({
         id: job.id,
@@ -214,6 +219,8 @@ export class Scripted {
         agentUnavailable: null,
       };
     }
+    const resolves = conflicts === "resolve" && this.resolvable;
+    if (resolves) this.conflictsOn = this.conflictsOn.filter((n) => n !== job.number);
     if (this.conflictsOn.includes(job.number)) {
       return conflicts === "resolve"
         ? event({
@@ -233,6 +240,9 @@ export class Scripted {
       head = `${pr.headRefName}-r${n}`;
       this.publishedFrom.set(head, pr.headRefOid);
       s.push(pr.number, head);
+      // On the trunk, it conflicts no longer, as GitHub says once it reads the push.
+      const ofPr = s.prs.get(pr.number);
+      if (resolves && ofPr !== undefined) ofPr.conflicting = false;
       // Rust's `publish_to_fork` waits for the pull ref to show its push.
       if (fork) s.stalePullRefs.delete(pr.number);
     }

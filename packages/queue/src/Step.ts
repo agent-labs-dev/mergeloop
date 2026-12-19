@@ -56,7 +56,9 @@ type JobWrite =
       readonly id: string;
       readonly result: unknown;
       readonly unwaited: boolean;
-    };
+    }
+  /** Its row is forgotten: a job beside the lane whose result was taken, or an ask replaced. */
+  | { readonly kind: "drop"; readonly id: string };
 
 const encodeLane = Schema.encodeSync(Lane.Lane);
 
@@ -65,6 +67,8 @@ export const sameLane = (a: Lane.Lane, b: Lane.Lane): boolean =>
   JSON.stringify(encodeLane(a)) === JSON.stringify(encodeLane(b));
 
 export class Pending {
+  /** Whether its commit stood: false before it, and for one its guard on a job did not let stand. */
+  stood = false;
   private readonly lanes = new Map<string, Lane.Lane | null>();
   private readonly runs = new Map<string, unknown>();
   private log: Array<Logged> = [];
@@ -91,7 +95,7 @@ export class Pending {
   private readonly metas: Array<readonly [string, string]> = [];
   /** The meta key and value the wakeup is taken only at: none came since the step read it. */
   private consumeAt: Option.Option<readonly [string, number]> = Option.none();
-  private readonly due: Array<readonly [string, number]> = [];
+  private readonly due: Array<readonly [string, number | undefined]> = [];
   /** The review gate's rows, each of a PR's decision, made inside the step's transaction. */
   private writes: Array<{
     readonly pr: PrNumber;
@@ -299,6 +303,13 @@ export class Pending {
   whileDue(id: string, deadline: number): void {
     this.due.push([id, deadline]);
   }
+  /**
+   * Commits nothing if job `id` has reported by the time this commits: a result that came while
+   * the step was out asking stands, for the step to take as it is.
+   */
+  whileUnfinished(id: string): void {
+    this.due.push([id, undefined]);
+  }
 
   /** Takes the step's wakeup only if meta `key` is still `value` as it commits. */
   consumeOnlyAt(key: string, value: number): void {
@@ -387,6 +398,9 @@ export class Pending {
    */
   finishJob(id: string, result: unknown, unwaited = true): void {
     this.jobs.push({ kind: "finish", id, result, unwaited });
+  }
+  dropJob(id: string): void {
+    this.jobs.push({ kind: "drop", id });
   }
   /** PR `pr`'s job failed now: its first failure, unless one is recorded. */
   noteFailing(trunk: string, pr: PrNumber): void {
@@ -486,11 +500,18 @@ export class Pending {
       const stood = yield* store.transaction(
         Effect.gen(function* () {
           stopped = [];
-          // A time-out stands only while its job is as the step read it: one given more time
-          // since, or that has reported, is read again, and a result is taken before a deadline.
+          // A time-out, or an ending of the step's own, stands only while its job is as the step
+          // read it: one given more time since, or that has reported, is read again, and a result
+          // is taken before a deadline or a step's own.
           for (const [id, deadline] of self.due) {
             const job = yield* q.job(id);
-            if (Option.exists(job, (r) => Option.isSome(r.result) || r.deadline !== deadline))
+            if (
+              Option.exists(
+                job,
+                (r) =>
+                  Option.isSome(r.result) || (deadline !== undefined && r.deadline !== deadline),
+              )
+            )
               return false;
           }
           const unchanged = yield* Option.match(self.consumeAt, {
@@ -519,6 +540,9 @@ export class Pending {
                 // Asked to stop only if this commit ended it: one that reported first keeps its result.
                 if ((yield* q.finishJob(j.id, j.result, self.now)) && j.unwaited)
                   stopped.push(j.id);
+                break;
+              case "drop":
+                yield* q.deleteJob(j.id);
                 break;
             }
           }
@@ -591,6 +615,7 @@ export class Pending {
           return true;
         }),
       );
+      self.stood = stood;
       // Nothing of it was written: the lane's wakeup stays due, and its next step reads the job again.
       if (!stood) return Option.none();
       for (const l of self.log) {

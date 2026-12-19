@@ -1017,7 +1017,11 @@ export class Fake {
             layers.filter((n) => !s.merged.includes(n) && s.prs.get(n)?.state === "OPEN"),
           );
         }),
-      branchSha: (_, branch) => ok(() => s.trunkOf(branch)),
+      // A branch deleted, as GitHub answers it: not found.
+      branchSha: (_, branch) =>
+        branch === "main" || s.branches.has(branch)
+          ? ok(() => s.trunkOf(branch))
+          : Effect.fail(new GitHubNotFound({ what: `branch ${branch}` })),
       pullHead: (_, number) =>
         ok(() => {
           const stale = s.stalePullRefs.get(number);

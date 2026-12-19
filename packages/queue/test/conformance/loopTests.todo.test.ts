@@ -11,7 +11,6 @@ describe("loop_tests", () => {
   todo("aBatchMergesWithAMethodTheTrunksRulesetAllows", "batches");
   todo("aBatchWhoseMergeMethodWasTurnedOffMergesWithOneStillAllowed", "batches");
   todo("theReviewWaitsForGreenChecks", "reviews");
-  todo("aJobBesideTheLaneGoesByTheRefsNotTheLaggingPr", "prep");
   todo("aConflictTheAgentResolvedNeedsAReviewAndACleanRebaseKeepsItsApproval", "reviews");
   todo("aLayerRestackedOntoAFixBelowKeepsItsApproval", "reviews");
   todo("anAuthorsRebaseKeepsTheApprovalAndWhatTheyPushOnItIsReviewedAlone", "reviews");

@@ -103,6 +103,15 @@ export const MAKINGS: ReadonlyArray<Making> = [
     said: "Ejected: MergeLoop cannot yet review",
     ejects: true,
   },
+  ...[
+    "aPrAskedForBesideTheLaneAGateRefusesIsEjected",
+    "aPrAGateRefusesInTheTickItsJobWouldStartIsEjected",
+  ].map((scenario) => ({
+    scenario,
+    prs: [1],
+    said: "Ejected: MergeLoop cannot yet check this workspace's plan",
+    ejects: true,
+  })),
   {
     scenario: "aFailedRequiredCheckEjects",
     prs: [1],

@@ -175,6 +175,12 @@ const jobRecord = (row: JobRow): Effect.Effect<JobRecord, StoreError> =>
  */
 export const FORK_FAILURES = ":fork";
 
+/**
+ * The key every job beside the lanes is kept under, in place of a trunk: getting ready's. Its
+ * finished rows are results not yet taken, which the jobs' prune leaves.
+ */
+export const PREP_JOBS = ":prep";
+
 export class QueueStore extends Context.Service<
   QueueStore,
   {
@@ -231,7 +237,10 @@ export class QueueStore extends Context.Service<
      * it moved.
      */
     readonly extendJob: (id: string, deadline: number) => Effect.Effect<boolean, StoreError>;
-    /** Deletes the jobs that finished before `before`: how many. */
+    /**
+     * Deletes the jobs that finished before `before`: how many. Never one beside the lanes
+     * (`PREP_JOBS`): finished, its result is still to be taken, which forgets its row.
+     */
     readonly pruneJobs: (before: number) => Effect.Effect<number, StoreError>;
 
     /** Every PR's marks of getting ready, by PR and kind. */
@@ -490,7 +499,8 @@ export class QueueStore extends Context.Service<
             return rows.length === 1;
           }).pipe(wrap("extend job")),
         pruneJobs: (before) =>
-          sql<{ id: string }>`DELETE FROM jobs WHERE finished_at < ${before} RETURNING id`.pipe(
+          sql<{ id: string }>`DELETE FROM jobs
+            WHERE finished_at < ${before} AND trunk != ${PREP_JOBS} RETURNING id`.pipe(
             Effect.map((rows) => rows.length),
             wrap("prune jobs"),
           ),

@@ -4,7 +4,8 @@
 // name, through the run's world, the branches moved by its fake GitHub's atomic update.
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
-import { requesterIdOf } from "../src/request.ts";
+import { fixRequest, requesterIdOf } from "../src/request.ts";
+import { GAVE_UP } from "../src/result.ts";
 import { restackRef } from "../src/stack.ts";
 import { afterRefused, failedOf, movesOf, rebasedOf } from "../src/stackEnd.ts";
 import type { StackOutcome } from "../src/stackMachine.ts";
@@ -12,7 +13,16 @@ import type { StackOutcome } from "../src/stackMachine.ts";
 type Failed = Extract<StackOutcome, { readonly kind: "failed" }>;
 
 import { C1, C2, C3, H1, H2, H3, ID, out, rid, stack, world } from "./stackWorld.ts";
-import { delivered, failure, rebaseJob, rebaseOf, TRUNK_SHA } from "./support.ts";
+import {
+  delivered,
+  failure,
+  fixJob,
+  PLACE,
+  rebaseJob,
+  rebaseOf,
+  TRUNK_SHA,
+  unfinished,
+} from "./support.ts";
 
 const ref3 = restackRef(ID, 3);
 const branch = (w: ReturnType<typeof world>, n: number) => w.refs.get(`refs/heads/pr-${n}`);
@@ -158,6 +168,7 @@ describe("crates/mergepatrol/src/queue.rs rebase_and_publish: a stack's branches
             kind: "error",
             reason: "publishing failed: update refs: refused",
             agentUnavailable: null,
+            heads: [H1, H2, H3],
           },
         ],
       ]);
@@ -324,6 +335,25 @@ describe("crates/mergepatrol/src/queue.rs rebase_and_publish: a stack's ending, 
     });
   });
 
+  it("a fix's failure, or give-up, is of the heads the stack's run read", () => {
+    const d = delivered(
+      fixRequest(PLACE, fixJob(), false),
+      failure("Unfinished"),
+      unfinished("failed", `${GAVE_UP}: a flaky test`),
+    );
+    const o: Failed = {
+      kind: "failed",
+      index: 1,
+      heads: [H1, H2, H3],
+      delivery: { ...d, who: { ...d.who, requesterId: rid(2) } },
+      reason: "",
+      fixed: null,
+    };
+    expect(failedOf(job, o)).toMatchObject({
+      event: { kind: "FixGaveUp", heads: [H1, H2, H3] },
+    });
+  });
+
   it("a conflict left is the stack's; a moved head, HeadMoved; the platform's, run again", () => {
     expect(failedOf(job, failedAt(failure("Conflict", "it conflicts"), false))).toEqual({
       kind: "event",
@@ -336,12 +366,32 @@ describe("crates/mergepatrol/src/queue.rs rebase_and_publish: a stack's ending, 
     });
     expect(failedOf(job, failedAt(failure("Lost", "the container was lost")))).toMatchObject({
       kind: "error",
+      heads: [H1, H2, H3],
     });
     const unavailable = { outcome: { type: "unavailable", reason: "codex" }, events: [] } as const;
     expect(failedOf(job, failedAt(failure("Unfinished", "codex"), true, unavailable))).toEqual({
       kind: "error",
       reason: "codex",
       agentUnavailable: "codex",
+      heads: [H1, H2, H3],
+    });
+  });
+
+  // Never from a stack's run, which asks such a layer again as a merge: told as an error all the same.
+  it("a layer's replay to be asked again as a merge is an error, its layer named", () => {
+    const timed = failedAt(failure("DeadlineExceeded", "the job ran out of time"));
+    const o: Failed = {
+      ...timed,
+      delivery:
+        timed.delivery === null
+          ? null
+          : { ...timed.delivery, request: { ...timed.delivery.request, update: "either" } },
+    };
+    expect(failedOf(job, o)).toEqual({
+      kind: "error",
+      reason: "#2: the job ran out of time: merging `main` in instead",
+      agentUnavailable: null,
+      heads: [H1, H2, H3],
     });
   });
 
@@ -358,6 +408,7 @@ describe("crates/mergepatrol/src/queue.rs rebase_and_publish: a stack's ending, 
       kind: "error",
       reason: "#3: the job runner holds another request under the layer's name",
       agentUnavailable: null,
+      heads: [H1, H2, H3],
     });
   });
 });

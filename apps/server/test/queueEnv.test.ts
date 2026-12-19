@@ -606,6 +606,8 @@ describe("the seams that gate nothing", () => {
         false,
       ) as Effect.Effect<boolean>;
       expect(yield* takes).toBe(false);
+      const runs = prep.beside({} as never) as Effect.Effect<boolean>;
+      expect(yield* runs, "no job runs beside the lane").toBe(false);
       expect(yield* (yield* Flakes).notes(1 as never)).toEqual(Option.none());
       const summary = { title: "t" } as never;
       expect(yield* (yield* Builders).summary(1 as never, summary)).toBe(summary);

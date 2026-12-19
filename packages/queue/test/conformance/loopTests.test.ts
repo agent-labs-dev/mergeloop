@@ -3001,6 +3001,33 @@ describe("loop_tests: getting a PR ready off the lane", () => {
       }),
   );
 
+  // The Rust's reads `still_queued` itself; here it is read as the job's start reads it.
+  test(
+    "aJobBesideTheLaneGoesByTheRefsNotTheLaggingPr",
+    () =>
+      Run.new(
+        new Fake((s) => {
+          s.addStack(10 as never, [1, 2] as never, [1, 2] as never);
+          s.addPr(3 as never);
+          s.pr(1).conflicting = true;
+        }),
+      ),
+    (run) =>
+      Effect.gen(function* () {
+        yield* run.tick();
+        expect(yield* run.prepAsked()).toEqual([[10, REBASE]]);
+        // A push the PR API does not show yet: the branch moved since the tick asked.
+        run.gh.state.lagReads = 5;
+        run.gh.state.push(1 as never, "pr-1-fixed");
+        run.jobsBesideTheLane(true);
+        yield* run.tick();
+        expect(yield* run.kinds(1), "no job on the heads the PR still shows").not.toContain(
+          "rebasing",
+        );
+        expect(yield* run.prepAsked()).toEqual([]);
+      }),
+  );
+
   test(
     "aForkPrSkipsGettingReady",
     () =>

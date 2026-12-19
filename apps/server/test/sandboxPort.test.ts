@@ -232,12 +232,21 @@ describe("a queue job by what its request names", () => {
         jobsUnder: (trunk: string) =>
           Effect.succeed(
             trunk === "main"
-              ? [row("R/main/1/1/0", 10, Option.some({})), row("R/main/1/2/0", 11)]
+              ? [
+                  row("R/main/1/1/0", 10, Option.some({})),
+                  row("R/main/1/2/0", 11),
+                  row("R/main/1/3/0", 12, Option.some({})),
+                ]
               : [row("R/next/1/1/0", 20)],
           ),
       } as never;
       const found = yield* jobNamed(store)({ pr: 1, run: 1, job: 0, variant: {} as never });
       expect(Option.map(found, (j) => [j.id, j.open])).toEqual(Option.some(["R/next/1/1/0", true]));
+      // One that reported is no longer open.
+      const ended = yield* jobNamed(store)({ pr: 1, run: 3, job: 0, variant: {} as never });
+      expect(Option.map(ended, (j) => [j.id, j.open])).toEqual(
+        Option.some(["R/main/1/3/0", false]),
+      );
       const none = yield* jobNamed(store)({ pr: 2, run: 1, job: 0, variant: {} as never });
       expect(Option.isNone(none)).toBe(true);
     }),

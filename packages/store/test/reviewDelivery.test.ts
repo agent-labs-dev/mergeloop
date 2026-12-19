@@ -244,7 +244,7 @@ describe("a review's delivery, taken by its attempt's record", () => {
       // The start first: attempt 2 recorded, then attempt 1 delivered takes the end; attempt 2's
       // own delivery after it concludes it and changes nothing.
       const other = "o".repeat(40);
-      yield* store.startReview(PR, other, Option.none(), Option.none(), T0);
+      yield* store.startReview(8 as PrNumber, other, Option.none(), Option.none(), T0);
       const o = Option.getOrThrow(yield* store.claimReview(LEASE, T0));
       yield* store.attemptAwaited(at(o.id, 1), T0);
       const again = Option.getOrThrow(yield* store.claimReview(LEASE, T0 + LEASE));
@@ -387,7 +387,7 @@ describe("a delivery's bounds", () => {
         );
         // A review that ended: its error not written, so not measured.
         const other = "o".repeat(40);
-        yield* store.startReview(PR, other, Option.none(), Option.none(), T0);
+        yield* store.startReview(8 as PrNumber, other, Option.none(), Option.none(), T0);
         const o = Option.getOrThrow(yield* store.claimReview(LEASE, T0));
         yield* store.attemptAwaited(at(o.id, 1), T0);
         yield* store.finishReview(o.id, o.claim, FAILED, T0 + 1);

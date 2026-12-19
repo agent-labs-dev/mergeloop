@@ -356,8 +356,7 @@ export const make = (deps: Deps) => {
         // so a later start takes it back still.
         const recorded = sent === undefined ? earlier : undefined;
         const kept = back ? undefined : earlier;
-        if (now === undefined && kept !== recorded)
-          yield* Effect.ignore(deps.asked(job.id, kept));
+        if (now === undefined && kept !== recorded) yield* Effect.ignore(deps.asked(job.id, kept));
       }
       return yield* tried;
     });

@@ -262,7 +262,10 @@ export class QueueStore extends Context.Service<
      * Records that job `id`'s sandbox is about to be asked `asked` (a requester's id), or that
      * nothing was sent after all (none), while the job has not finished: whether it was recorded.
      */
-    readonly markAsked: (id: string, asked: string | undefined) => Effect.Effect<boolean, StoreError>;
+    readonly markAsked: (
+      id: string,
+      asked: string | undefined,
+    ) => Effect.Effect<boolean, StoreError>;
     /**
      * Deletes the jobs that finished before `before`: how many. Never one beside the lanes
      * (`PREP_JOBS`): finished, its result is still to be taken, which forgets its row.

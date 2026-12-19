@@ -653,9 +653,7 @@ const through = (run: Run) => {
       stepStores === undefined
         ? Effect.die("a start outside the queue's step")
         : Effect.asVoid(
-            Effect.orDie(
-              stepStores.repo.transaction(stepStores.queue.markAsked(id, requesterId)),
-            ),
+            Effect.orDie(stepStores.repo.transaction(stepStores.queue.markAsked(id, requesterId))),
           ),
     finished: (id, result) =>
       Effect.sync(() => {

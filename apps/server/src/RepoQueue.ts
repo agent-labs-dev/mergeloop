@@ -54,6 +54,7 @@ import {
   type Ran,
   ranAlarm,
 } from "./Hosted.ts";
+import { failureTagOf } from "./Notices.ts";
 import { publicUrlAtRuntime } from "./PublicUrl.ts";
 import {
   type AppNow,
@@ -346,6 +347,7 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
           runners: RunnerNamespace,
           vault: Context.Service.Shape<typeof Vault>,
           projection: Context.Service.Shape<typeof Projection>,
+          starts = true,
         ) =>
         (runs: RunCounts) =>
           portOf({
@@ -368,6 +370,7 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
             events: (pr, events, key) =>
               inActivation(withDoorQueue((queue) => queue.jobEvents(pr as PrNumber, events, key))),
             lock: jobLock,
+            starts,
           });
 
       /**
@@ -481,7 +484,9 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
        */
       const jobNotice = (text: string) =>
         Effect.gen(function* () {
-          const asked = runnersFor(sandboxOn, runners, Option.isSome(seams));
+          // The switch stops new starts only: while the runners are bound, a job the queue started
+          // is still taken, its result and spend kept, and no other job starts.
+          const asked = runnersFor(true, runners, Option.isSome(seams));
           if (Option.isNone(asked)) return "off" as const;
           const repoId = number(yield* store.meta(REPO_ID));
           if (Option.isNone(repoId)) return "dropped" as const;
@@ -503,6 +508,7 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
             asked.value,
             yield* Vault,
             yield* Projection,
+            sandboxOn,
           )(runCountsOf(Context.get(billed, Billing)));
           return yield* noticeOver(port)(text);
         }).pipe(Effect.scoped, Effect.provide(world));
@@ -609,7 +615,14 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
          * so one a crash cut short between the two is whole once GitHub sends it again.
          */
         /** A runner's notice of a job's end, as its text: what became of it (`jobNotice`). */
-        notice: (text: string) => jobNotice(text),
+        notice: (text: string) =>
+          jobNotice(text).pipe(
+            Effect.tapCause((cause) =>
+              Effect.logWarning("a runner's notice failed in its object").pipe(
+                Effect.annotateLogs({ failure: failureTagOf(cause) }),
+              ),
+            ),
+          ),
         deliver: (message: unknown) =>
           withDoorQueue((queue) =>
             provideStore(

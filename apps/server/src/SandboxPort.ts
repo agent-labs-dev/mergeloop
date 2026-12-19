@@ -56,6 +56,9 @@ export interface RunnerNamespace {
   ) => Pick<JobRunnerShape, "start" | "status" | "cancel" | "ack" | "result">;
 }
 
+/** Why a start is not sent where the switch is off: the jobs started go on, no other starts. */
+export const NO_STARTS = "the sandbox's switch is off: no job starts";
+
 /** Any failure of the binding or the call: the runner not reached, which the adapter retries. */
 const unreached = (e: unknown) =>
   new RunnerUnavailable({
@@ -80,20 +83,23 @@ const none = (_: unknown): _ is never => false;
  * (`StartUnanswered`): the runner may hold the job. A result keeps its delivery the runner cannot
  * read whole. Every other failure, a runner not found among them, is the runner not reached.
  */
-export const frontOver = (runners: RunnerNamespace) =>
+export const frontOver = (runners: RunnerNamespace, starts = true) =>
   Front.make<RunnerUnavailable | StartUnanswered>(REQUESTER_TAG, (key) =>
     Effect.map(Effect.try({ try: () => runners.getByName(key), catch: unreached }), (runner) => ({
       // Sent, a start that fails but by the runner's refusal may still have been taken: unknown.
+      // Where no job starts, none is sent: the runner is not asked.
       start: (input: unknown) =>
-        Effect.mapError(
-          Effect.suspend(() => runner.start(input as never)),
-          (e: unknown): JobRunner.InvalidRequest | StartUnanswered =>
-            isInvalid(e)
-              ? e
-              : new StartUnanswered({
-                  reason: e instanceof Error ? e.message : "the start's answer never came",
-                }),
-        ),
+        !starts
+          ? Effect.fail(new RunnerUnavailable({ reason: NO_STARTS }))
+          : Effect.mapError(
+              Effect.suspend(() => runner.start(input as never)),
+              (e: unknown): JobRunner.InvalidRequest | StartUnanswered =>
+                isInvalid(e)
+                  ? e
+                  : new StartUnanswered({
+                      reason: e instanceof Error ? e.message : "the start's answer never came",
+                    }),
+            ),
       status: Effect.mapError(
         Effect.suspend(() => runner.status()),
         keeping(none),
@@ -214,11 +220,17 @@ export interface PortDeps {
   readonly extended: (id: string, until: number) => Effect.Effect<void, unknown>;
   /** One step of a queue job's at a time: the object's own, kept across its alarms. */
   readonly lock: ReturnType<typeof memoryJobLock>;
+  /**
+   * Whether a job may start: not where the switch is off, though a job already started is still
+   * taken (its notice, its result). A start, a delivery's merge among them, is not sent.
+   */
+  readonly starts?: boolean;
 }
 
 /** The adapter over the runners, and the queue's `Sandbox` over it: one PR's jobs alone. */
 export const portOf = (deps: PortDeps) => {
-  const front = frontOver(deps.runners);
+  const starts = deps.starts ?? true;
+  const front = frontOver(deps.runners, starts);
   const adapter = makeAdapter({
     place: deps.place,
     repo: deps.repo,
@@ -239,7 +251,10 @@ export const portOf = (deps: PortDeps) => {
       events: deps.events,
       projection: deps.projection,
     }),
-    runs: deps.runs,
+    // Where no job starts, none is counted either: a count that fails asks nothing.
+    runs: starts
+      ? deps.runs
+      : { ...deps.runs, counted: () => Effect.fail(new RunnerUnavailable({ reason: NO_STARTS })) },
   });
   const sandbox: Sandbox["Service"] = {
     ...adapter.sandbox,

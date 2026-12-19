@@ -3,9 +3,10 @@
 // and acked, logged, where it does not decode.
 import { describe, expect, it } from "@effect/vitest";
 import { Sender } from "@mergeloop/sandbox";
+import * as Cause from "effect/Cause";
 import * as Effect from "effect/Effect";
 import * as Logger from "effect/Logger";
-import { onNotice } from "../src/Notices.ts";
+import { failureTagOf, onNotice, tagOf } from "../src/Notices.ts";
 import { type Noticed, QueueUnavailable, type RepoQueues } from "../src/RepoQueues.ts";
 
 const who = { requesterTag: "queue", installationId: 7, repoId: 70, requesterId: "q/1/1/0" };
@@ -67,8 +68,24 @@ describe("a runner's notice", () => {
       const logs = yield* logged(onNotice(q.queues)(n.notice));
       expect(n.done).toEqual(["retry"]);
       expect(logs.join("\n")).toContain("not taken");
+      // Its failure's tag, and nothing of what it said.
+      expect(logs.join("\n")).toContain("failure=QueueUnavailable");
+      expect(logs.join("\n")).not.toContain("down");
     }),
   );
+
+  it("names a failure by its tag alone, never its message", () => {
+    expect(tagOf(new QueueUnavailable({ key: "70", cause: "a user's text" }))).toBe(
+      "QueueUnavailable",
+    );
+    for (const e of [new Error("a user's text"), "a user's text", null, { _tag: "a user's text" }])
+      expect(tagOf(e)).toBe("untagged");
+    expect(failureTagOf(Cause.fail(new QueueUnavailable({ key: "70", cause: "x" })))).toBe(
+      "QueueUnavailable",
+    );
+    expect(failureTagOf(Cause.die("a user's text"))).toBe("defect");
+    expect(failureTagOf(Cause.interrupt())).toBe("interrupted");
+  });
 
   it.effect("that does not decode is acked and logged, its object never asked", () =>
     Effect.gen(function* () {

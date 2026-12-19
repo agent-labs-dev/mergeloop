@@ -1020,6 +1020,21 @@ describe("a start in flight, at its edges", () => {
         }),
     );
 
+  it.live("ending as a container runs with a label that names no run: destroyed by it", () =>
+    Effect.gen(function* () {
+      const w = world();
+      w.jobbox.holds.start = yield* holdOf();
+      const hold = w.jobbox.holds.start;
+      const start = yield* Effect.forkChild(w.port.start(startOf("jobbox")));
+      yield* Deferred.await(hold.asked);
+      expect(yield* w.port.destroy(1, 1)).toEqual(JR.Did());
+      w.boxes.jobbox.c = { image: "jobbox", label: "garbage" };
+      yield* Deferred.succeed(hold.go, undefined);
+      expect(yield* Fiber.join(start)).toEqual(JR.DidNot());
+      expect(w.boxes.jobbox.c).toBe(null);
+    }),
+  );
+
   it.live("ending as another run's container runs: never destroyed by it", () =>
     Effect.gen(function* () {
       const w = world();

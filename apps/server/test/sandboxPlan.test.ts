@@ -148,6 +148,7 @@ describe("the stack's Sandbox, planned", () => {
             "JobRunner:JobBox",
             "JobRunner:Publisher",
             "JobSlots",
+            "LoginRenewals",
             DEV_ROUTES,
             SECRET_KEY,
           ].sort(),
@@ -284,6 +285,27 @@ describe("the runners' notices, planned", () => {
       const { plan } = yield* planned(true);
       expect(plan.resources).not.toHaveProperty("Api/JobResultsConsumer");
       expect(plan.resources).not.toHaveProperty("JobResults");
+    }),
+  );
+});
+
+describe("the logins' one writer, planned", () => {
+  it.effect("is an object the Sandbox hosts, reached by its own binding alone", () =>
+    Effect.gen(function* () {
+      const { plan } = yield* planned(false);
+      const sandbox = plan.resources.Sandbox;
+      const exported = (sandbox?.props.exports ?? {}) as Record<string, { kind?: string }>;
+      // The closed set of what the Sandbox exports: its fetch and its three objects, each a
+      // Durable Object class, which the deploy gives its SQLite.
+      expect(Object.keys(exported).sort()).toEqual(
+        ["JobRunner", "JobSlots", "LoginRenewals", "default"].sort(),
+      );
+      expect(exported.LoginRenewals?.kind).toBe("durableObject");
+      const items = (sandbox?.bindings.find((b) => b.sid === "LoginRenewals")?.data?.bindings ??
+        []) as Array<Record<string, unknown>>;
+      expect(items).toEqual([
+        { type: "durable_object_namespace", name: "LoginRenewals", className: "LoginRenewals" },
+      ]);
     }),
   );
 });

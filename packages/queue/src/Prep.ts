@@ -331,7 +331,8 @@ export interface Beside {
   /**
    * Each PR of a unit the tick read queued into a trunk with a queue, a unit it left for later
    * among them, and a PR whose stack's listing does not list it yet, as a unit of its own, with its
-   * unit and that trunk: where a rerun's PR is now. A PR retargeted onto a branch with no queue,
+   * unit and that trunk: where a rerun's PR is now. A PR in more than one is given the unit whose
+   * entry its lane holds once synced (`queuedOf`). A PR retargeted onto a branch with no queue,
    * unlabelled, closed or merged is in none.
    */
   readonly queued: ReadonlyMap<PrNumber, Queued>;

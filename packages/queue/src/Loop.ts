@@ -202,7 +202,7 @@ import * as Schema from "effect/Schema";
 import * as Flakes from "./Flakes.ts";
 import { RERUN_POLL, RERUN_STARTS_WITHIN } from "./Flakes.ts";
 import { META, metaNumber } from "./Meta.ts";
-import { PREP_KEY } from "./Prep.ts";
+import { PREP_KEY, type Queued } from "./Prep.ts";
 import {
   decodeJob,
   decodeMerge,
@@ -649,6 +649,31 @@ const trunks = (read: RepoRead): Array<string> => {
   for (const [trunk] of read.lanes) others.add(trunk);
   others.delete(read.snap.defaultBranch);
   return [read.snap.defaultBranch, ...[...others].sort()];
+};
+
+/**
+ * Where a rerun's row finds each PR the read queues into a trunk with a queue (`Prep.Beside`):
+ * the unit whose entry its lane holds once synced. A unit taken in has its entry from the sync; a
+ * left one keeps the entry its lane had, if it had one. So a PR in more than one unit (a stack's
+ * listing older or newer than the PR's own read) is judged with the unit taken in, else with a left
+ * one its lane holds, else with a left one it does not. A PR the read is behind for is in no other
+ * unit (`units`).
+ */
+const queuedOf = (read: RepoRead): Map<PrNumber, Queued> => {
+  const held = (u: Unit) =>
+    read.lanes.some(([t, lane]) => t === u.base && lane.entries.some((e) => e.number === u.number));
+  const ranked = [
+    ...read.units.map((unit) => ({ unit, rank: 0, behind: false })),
+    ...read.leftUnits.map((unit) => ({ unit, rank: held(unit) ? 1 : 2, behind: false })),
+    ...read.behind.map((unit) => ({ unit, rank: 3, behind: true })),
+  ]
+    .filter(({ unit }) => laneOf(read, unit.base) === unit.base)
+    .sort((a, b) => a.rank - b.rank);
+  const queued = new Map<PrNumber, Queued>();
+  for (const { unit, behind } of ranked)
+    for (const l of unit.layers)
+      if (!queued.has(l.number)) queued.set(l.number, { unit, trunk: unit.base, behind });
+  return queued;
 };
 
 /**
@@ -2057,20 +2082,7 @@ export const tickStep = (
               // Billing's gate holding the workspace, or not to be checked: nothing new starts.
               gated: Option.isSome(read.gate) || Option.isSome(read.refused),
               deferred: new Set(read.left),
-              // A PR in both a unit taken in and a left one (a left stack's listing older than its
-              // unstacking) is read as the left one's: its lane keeps that entry as it was.
-              queued: new Map(
-                [
-                  ...[...read.units, ...read.leftUnits].map((u) => [u, false] as const),
-                  ...read.behind.map((u) => [u, true] as const),
-                ].flatMap(([unit, behind]) =>
-                  laneOf(read, unit.base) === unit.base
-                    ? unit.layers.map(
-                        (l) => [l.number, { unit, trunk: unit.base, behind }] as const,
-                      )
-                    : [],
-                ),
-              ),
+              queued: queuedOf(read),
               context: {
                 repo: repo.toString(),
                 private: read.snap.private,

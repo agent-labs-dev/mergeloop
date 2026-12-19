@@ -13,13 +13,17 @@ const pr = (n: number) => n as PrNumber;
 describe("a persistent per-PR read failure after rebase", () => {
   it.effect.fails("doesNotLaunchUnboundedSandboxRebasesEveryPoll", () => {
     const run = Run.new(new Fake((s) => s.addPr(pr(1))));
+    // The read of the PR's branch after each rebase fails; the one its job is recorded with does not.
+    let rebased = false;
     run.rebase.custom = (job) => {
       run.rebase.rebases = 0;
+      rebased = true;
       return { result: run.rebase.rebase(job, job.task === "rebase" ? job.conflicts : "resolve") };
     };
     run.onCall = (_, name, args) =>
       Effect.sync(() => {
-        if (name === "branchSha" && args[1] === "pr-1") {
+        if (rebased && name === "branchSha" && args[1] === "pr-1") {
+          rebased = false;
           run.gh.state.failNext.push("branchSha");
         }
       });

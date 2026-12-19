@@ -10,14 +10,22 @@ import { Sender } from "@mergeloop/sandbox";
 import * as Store from "@mergeloop/store";
 import { SecretRows } from "@mergeloop/vault";
 import { Projection, Workspaces } from "@mergeloop/workspace";
+import { RuntimeContext } from "alchemy/RuntimeContext";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
 import * as SqlClient from "effect/sql/SqlClient";
 import { vi } from "vitest";
+import {
+  delivered,
+  output,
+  rebaseJob,
+  rebaseOf,
+} from "../../../packages/requester/test/support.ts";
 import type { AppNow } from "../src/QueueEnv.ts";
 
 const fixture = vi.hoisted(() => ({
@@ -30,6 +38,8 @@ const fixture = vi.hoisted(() => ({
   runners: undefined as unknown,
   given: [] as Array<{ readonly port: boolean; readonly billing: unknown }>,
   asked: [] as Array<string>,
+  /** What each runner tells of its job's end: gone, a delivery, or a failure to answer. */
+  told: "gone" as "gone" | "delivered" | "fails",
   starts: [] as Array<boolean | undefined>,
 }));
 
@@ -108,7 +118,7 @@ vi.mock("../src/QueueEnv.ts", async (original) => {
         return {
           github: {} as GitHub["Service"],
           gitData: {} as never,
-          nodeIdOf: () => Effect.die("unread"),
+          nodeIdOf: () => Effect.succeed("R_node"),
         };
       }),
     // No external step runs: this test observes what the queue is given.
@@ -157,14 +167,21 @@ const objectWith = <A>(
         ? {
             getByName: () => ({
               result: (attempt: number) =>
-                Effect.sync(() => {
+                Effect.suspend(() => {
                   fixture.asked.push(`result ${attempt}`);
-                  return { _tag: "Gone" };
+                  if (fixture.told === "fails")
+                    return Effect.fail(new Error("the runner's own words, fake-secret"));
+                  return Effect.succeed(
+                    fixture.told === "delivered"
+                      ? { _tag: "Delivered", delivered: DELIVERED }
+                      : { _tag: "Gone" },
+                  );
                 }),
               status: () => Effect.succeed(undefined),
               start: () => Effect.die("no job starts here"),
               cancel: () => Effect.void,
-              ack: () => Effect.void,
+              ack: (attempt: number) =>
+                Effect.sync(() => void fixture.asked.push(`ack ${attempt}`)),
             }),
           }
         : undefined;
@@ -175,9 +192,11 @@ const objectWith = <A>(
           notice: (text: string) => Effect.Effect<string, unknown>;
         }>
       >;
-      const obj = yield* yield* initialize.pipe(
+      const outer = yield* initialize.pipe(
         Effect.provideService(Cloudflare.DurableObjectState, {} as never),
       );
+      // The activation's platform context, which a job's fact is handed over in.
+      const obj = yield* outer.pipe(Effect.provideService(RuntimeContext, {} as never));
       return yield* use(obj);
     }),
   ).pipe(
@@ -203,6 +222,16 @@ const NOTICE = Sender.encode({
   who: { requesterTag: "queue", installationId: 7, repoId: 42, requesterId: "q/1/1/0" },
   attempt: 1,
 });
+
+/** That job's end, delivered: a rebase, its queue job not one the object holds. */
+const DELIVERED = (() => {
+  const d = delivered(rebaseOf(rebaseJob()), output());
+  return {
+    ...d,
+    who: { ...d.who, installationId: 7, repoId: 42, requesterId: "q/1/1/0" },
+    request: { ...d.request, installationId: 7, repoId: 42, requesterId: "q/1/1/0" },
+  };
+})();
 
 describe("the switch, as a repository's alarm reads it", () => {
   it.effect("gives the queue the runners' port where it is on and the runners are bound", () =>
@@ -251,6 +280,38 @@ describe("the switch, as a repository's alarm reads it", () => {
         obj.notice(NOTICE),
       );
       expect([taken, fixture.asked]).toEqual(["dropped", []]);
+    }),
+  );
+
+  it.effect("takes a delivered end, acking it to the runner", () =>
+    Effect.gen(function* () {
+      fixture.told = "delivered";
+      const taken = yield* objectWith({ sandbox: "false", runners: true }, (obj) =>
+        obj.notice(NOTICE),
+      );
+      fixture.told = "gone";
+      // Its queue job is gone from the object: nothing taken into it, but the end is acked.
+      expect([taken, fixture.asked]).toEqual(["acked", ["result 1", "ack 1"]]);
+    }),
+  );
+
+  it.effect("logs a notice that failed in the object by its tag alone", () =>
+    Effect.gen(function* () {
+      fixture.told = "fails";
+      const logs: Array<string> = [];
+      const exit = yield* objectWith({ sandbox: "true", runners: true }, (obj) =>
+        Effect.exit(obj.notice(NOTICE)),
+      ).pipe(
+        Effect.provide(
+          Logger.layer([Logger.make((l) => void logs.push(Logger.formatLogFmt.log(l)))]),
+        ),
+      );
+      fixture.told = "gone";
+      expect(exit._tag).toBe("Failure");
+      const failed = logs.filter((l) => l.includes("failed in its object"));
+      expect(failed).toHaveLength(1);
+      expect(failed[0]).toContain("failure=RunnerUnavailable");
+      expect(failed[0]).not.toContain("fake-secret");
     }),
   );
 });

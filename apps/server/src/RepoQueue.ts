@@ -493,9 +493,11 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
       /**
        * A runner's notice that a job of this repository's ended (`JobResults`), read through the
        * requester's consumer over the runners' port, as the alarm's port is built: the result taken
-       * into the queue, then acked to the runner. "off" where the switch or the stack gives no
-       * runners; "dropped" where the object holds no repository of a workspace's, or the notice is
-       * not of a job it asked. A failure is the caller's to retry: nothing was taken.
+       * into the queue, then acked to the runner. Taken while the runners are bound, the switch on
+       * or off: the switch stops new starts only, so its port starts no job with it off. "off"
+       * where the stack binds no runners (dev); "dropped" where the object holds no repository of
+       * a workspace's, or the notice is not of a job it asked. A failure is logged by its tag and
+       * is the caller's to retry: nothing was taken.
        */
       const jobNotice = (text: string) =>
         Effect.gen(function* () {

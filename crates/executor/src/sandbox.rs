@@ -162,7 +162,9 @@ impl SandboxJob {
                     Ok(res) if res.status().is_success() => return Ok(()),
                     // The pod took another link: never, unless a claim got a used pod.
                     Ok(res) => bail!("the sandbox refused the job: {}", res.status()),
-                    Err(e) if e.is_connect() => {}
+                    // A pod that is not listening yet refuses the link, or lets the request
+                    // time out while its network comes up: ask again until `START_TIMEOUT`.
+                    Err(e) if e.is_connect() || e.is_timeout() => {}
                     Err(e) => return Err(e.into()),
                 }
             }
@@ -243,6 +245,8 @@ mod tests {
         phase: Mutex<&'static str>,
         deleted: Mutex<Vec<String>>,
         claim: Mutex<Value>,
+        /// The first this many `/start` requests get no answer.
+        start_stalls: Mutex<u32>,
     }
 
     async fn serve(api: Arc<Api>) -> (String, u16) {
@@ -290,6 +294,15 @@ mod tests {
             .route(
                 "/start",
                 post(|State(api): State<Arc<Api>>, link: String| async move {
+                    let stall = {
+                        let mut left = api.start_stalls.lock().unwrap();
+                        let stall = *left > 0;
+                        *left = left.saturating_sub(1);
+                        stall
+                    };
+                    if stall {
+                        std::future::pending::<()>().await;
+                    }
                     *api.link.lock().unwrap() = Some(link);
                 }),
             )
@@ -358,6 +371,26 @@ mod tests {
         assert!(api.deleted.lock().unwrap().is_empty());
         drop(job);
         assert_eq!(deleted(&api).await, ["job-x1"]);
+    }
+
+    #[tokio::test]
+    async fn a_start_that_times_out_is_asked_again() {
+        let api = Arc::new(Api {
+            reads_before_ip: Mutex::new(0),
+            phase: Mutex::new("Running"),
+            start_stalls: Mutex::new(1),
+            ..Default::default()
+        });
+        let mut launch = launcher(&api).await;
+        launch.kube.http = reqwest::Client::builder()
+            .timeout(Duration::from_millis(300))
+            .build()
+            .unwrap();
+        launch.launch("o-r-1", "http://orch/jobs/t").await.unwrap();
+        assert_eq!(
+            api.link.lock().unwrap().as_deref(),
+            Some("http://orch/jobs/t")
+        );
     }
 
     fn job(launch: &SandboxLaunch) -> SandboxJob {

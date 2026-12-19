@@ -696,10 +696,9 @@ const prepare = async (
       ? await held.refused(checked)
       : await held.leave(new Response(null, { status: checked.status }));
   }
-  const credential = await held.credential(access.provider).catch((e: unknown): "unusable" => {
-    if (e instanceof Gone) throw e;
-    return "unusable";
-  });
+  // One the port cannot give is the proxy's own answer. A CLI gone meanwhile is heard at the next
+  // step, as anywhere.
+  const credential = await held.credential(access.provider).catch((): "unusable" => "unusable");
   if (credential === null || credential === "unusable") {
     held.drop();
     await held.answered("refusal");

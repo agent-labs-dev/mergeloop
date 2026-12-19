@@ -15,6 +15,7 @@ const call = async (body: Uint8Array, given: () => Promise<typeof credential | n
   const clock = new TestClock();
   const { record, memory } = memoryRecord(access(), CAPS);
   const asked: Array<string> = [];
+  const roomAtAnswer: Array<number> = [];
   const bodies = new Bodies(undefined, undefined, clock.now);
   const proxy: ModelProxy = {
     job: "job-a",
@@ -23,6 +24,11 @@ const call = async (body: Uint8Array, given: () => Promise<typeof credential | n
       admit: (...a) => {
         asked.push("admit");
         return record.admit(...a);
+      },
+      // The body's room, as the call's end is written.
+      answered: (outcome) => {
+        roomAtAnswer.push(bodies.used);
+        return record.answered(outcome);
       },
     },
     credential: () => {
@@ -51,7 +57,7 @@ const call = async (body: Uint8Array, given: () => Promise<typeof credential | n
     }),
   );
   const said = await res.text();
-  return { res, said, asked, memory, bodies };
+  return { res, said, asked, memory, bodies, roomAtAnswer };
 };
 
 describe("the workspace's credential, read for a body the proxy would send", () => {
@@ -83,6 +89,8 @@ describe("the workspace's credential, read for a body the proxy would send", () 
     expect(r.said).not.toContain("vault");
     expect(r.asked).toEqual(["credential"]);
     expect(r.memory.refusals).toBe(1);
+    // The body's room let go before the refusal is written, not held through the write.
+    expect(r.roomAtAnswer).toEqual([0]);
     expect(r.bodies.used).toBe(0);
   });
 

@@ -291,6 +291,19 @@ const FAILED: ReviewDone = {
 /** Past a row's bound on its own. */
 const HUGE = "x".repeat(9 * 1024 * 1024);
 
+describe("a review's stale, by the worker that holds it", () => {
+  it.effect("answers whether it dropped the review: true under its claim, false past it", () =>
+    Effect.gen(function* () {
+      const store = yield* ReviewStore;
+      const r = yield* sent;
+      expect(yield* store.staleReview(r.id, r.claim + 1, T0 + 1)).toBe(false);
+      expect((yield* reviewRow(r.id))?.status).toBe("running");
+      expect(yield* store.staleReview(r.id, r.claim, T0 + 1)).toBe(true);
+      expect((yield* reviewRow(r.id))?.status).toBe("stale");
+    }).pipe(Effect.provide(Stores)),
+  );
+});
+
 describe("a review whose end a delivery handed to the conclusion", () => {
   it.effect("is ended, retried, let wait or dropped by no worker's door, and said by none", () =>
     Effect.gen(function* () {
@@ -397,6 +410,23 @@ describe("a delivery's bounds", () => {
     }).pipe(Effect.provide(Stores)),
   );
 
+  it.effect("measure a retry's error with the row it joins: fitting alone, not together", () =>
+    Effect.gen(function* () {
+      const store = yield* ReviewStore;
+      const r = yield* sent;
+      // A row near its bound already: the error fits on its own, not added to it.
+      const half = "s".repeat(5 * 1024 * 1024);
+      yield* exec("UPDATE reviews SET summary = ? WHERE id = ?", half, r.id);
+      const error = "e".repeat(4 * 1024 * 1024);
+      const exit = yield* Effect.exit(
+        store.attemptDelivered(at(r.id, 1), HEAD, "{}", { ...RETRY, error }, T0 + 1),
+      );
+      expect(exit._tag).toBe("Failure");
+      expect(yield* reviewRow(r.id)).toMatchObject({ status: "running", error: null });
+      expect((yield* attemptRows(r.id))[0]).toMatchObject({ concluded_at: null });
+    }).pipe(Effect.provide(Stores)),
+  );
+
   it.effect("refuse a time, a wait or a ceiling that is none", () =>
     Effect.gen(function* () {
       const store = yield* ReviewStore;
@@ -409,6 +439,10 @@ describe("a delivery's bounds", () => {
         const exit = yield* Effect.exit(store.attemptDelivered(at(r.id, 1), HEAD, "{}", end, T0));
         expect(exit._tag, JSON.stringify(end)).toBe("Failure");
       }
+      // A delivery at a time that is none.
+      expect(
+        (yield* Effect.exit(store.attemptDelivered(at(r.id, 1), HEAD, "{}", STALE, -1)))._tag,
+      ).toBe("Failure");
       expect((yield* Effect.exit(store.deliveryDue(-1)))._tag).toBe("Failure");
       expect((yield* attemptRows(r.id))[0]).toMatchObject({ concluded_at: null });
     }).pipe(Effect.provide(Stores)),

@@ -26,8 +26,8 @@ export const endOf = (d: DeliveredEnd): DeliveryEnd => {
   switch (d.kind) {
     case "outdated":
       return { kind: "stale" };
-    // Every failure of a run is retried by its text alone: a missing key is caught before a run
-    // starts, as the Rust's was, and no failure a run delivers is told apart by what it says.
+    // Every failure of a run is retried, whatever its text says: a missing key is caught before a
+    // run starts, as the Rust's was, and no failure a run delivers is told apart by its text.
     case "unavailable":
     case "failed":
       return { kind: "retry", error: d.why, after: RETRY_AFTER_MS, below: ATTEMPTS };

@@ -168,6 +168,7 @@ describe("crates/mergepatrol/src/queue.rs rebase_and_publish: a stack's branches
             kind: "error",
             reason: "publishing failed: update refs: refused",
             agentUnavailable: null,
+            heads: [H1, H2, H3],
           },
         ],
       ]);
@@ -365,12 +366,32 @@ describe("crates/mergepatrol/src/queue.rs rebase_and_publish: a stack's ending, 
     });
     expect(failedOf(job, failedAt(failure("Lost", "the container was lost")))).toMatchObject({
       kind: "error",
+      heads: [H1, H2, H3],
     });
     const unavailable = { outcome: { type: "unavailable", reason: "codex" }, events: [] } as const;
     expect(failedOf(job, failedAt(failure("Unfinished", "codex"), true, unavailable))).toEqual({
       kind: "error",
       reason: "codex",
       agentUnavailable: "codex",
+      heads: [H1, H2, H3],
+    });
+  });
+
+  // Never from a stack's run, which asks such a layer again as a merge: told as an error all the same.
+  it("a layer's replay to be asked again as a merge is an error, its layer named", () => {
+    const timed = failedAt(failure("DeadlineExceeded", "the job ran out of time"));
+    const o: Failed = {
+      ...timed,
+      delivery:
+        timed.delivery === null
+          ? null
+          : { ...timed.delivery, request: { ...timed.delivery.request, update: "either" } },
+    };
+    expect(failedOf(job, o)).toEqual({
+      kind: "error",
+      reason: "#2: the job ran out of time: merging `main` in instead",
+      agentUnavailable: null,
+      heads: [H1, H2, H3],
     });
   });
 
@@ -387,6 +408,7 @@ describe("crates/mergepatrol/src/queue.rs rebase_and_publish: a stack's ending, 
       kind: "error",
       reason: "#3: the job runner holds another request under the layer's name",
       agentUnavailable: null,
+      heads: [H1, H2, H3],
     });
   });
 });

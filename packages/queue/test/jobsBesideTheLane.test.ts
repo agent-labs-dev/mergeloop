@@ -93,6 +93,10 @@ describe("a job beside the lane", () => {
         yield* run.tick();
         expect(run.rebase.fixes).toEqual([]);
         expect(yield* run.messages(1 as never, "prep-left")).toEqual(["no fixes left"]);
+        // Left to the lane: the tick goes on with it at once.
+        const now = yield* Clock.currentTimeMillis;
+        const tick = (yield* (yield* QueueStore).wakeups).find((w) => w.key === Loop.TICK);
+        expect(tick?.at).toBe(now);
       }),
       run.layer,
     );

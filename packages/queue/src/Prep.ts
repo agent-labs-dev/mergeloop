@@ -345,10 +345,13 @@ const take = (p: Pending, job: Started, result: JobResult) =>
     const prs = job.layers.map((l) => l.number);
     // What it left, or gave up on, is of the heads its run read, where its result says them: a
     // stack's run reads its branches as it begins. Else the job's own, which one PR's start reads.
-    const heads =
-      result.kind === "event" && "heads" in result.event && result.event.heads !== undefined
-        ? result.event.heads
-        : job.layers.map((l) => l.headRefOid);
+    const said =
+      result.kind === "error"
+        ? result.heads
+        : "heads" in result.event
+          ? result.event.heads
+          : undefined;
+    const heads = said ?? job.layers.map((l) => l.headRefOid);
     const head = heads.at(-1) ?? "";
     if (result.kind === "error") {
       if (result.agentUnavailable !== null) {
@@ -448,7 +451,8 @@ export const beside = (
         asks.dropJob(row.id);
         continue;
       }
-      // One PR's GitHub error, but GitHub's limit, costs that PR its turn alone: asked again later.
+      // One PR's GitHub error, but GitHub's limit, costs that PR alone: as the Rust's, its ask is
+      // dropped and the PR left to the lane, which bounds its own errors.
       const one = new Pending(`${b.key}/beside:${b.trunk}/${row.id}`, b.now);
       const decided = yield* Effect.result(
         Effect.gen(function* () {
@@ -469,7 +473,12 @@ export const beside = (
         }),
       );
       if (Result.isFailure(decided)) {
-        if (decided.failure._tag === "GitHubRateLimited") return yield* decided.failure;
+        const e = decided.failure;
+        if (e._tag === "GitHubRateLimited") return yield* e;
+        asks.dropJob(row.id);
+        const said = e._tag === "GitHubNotFound" ? `${e.what}: not found` : e.reason;
+        leave(asks, unit, asked.heads.at(-1) ?? "", said);
+        ended = true;
         continue;
       }
       asks.dropJob(row.id);

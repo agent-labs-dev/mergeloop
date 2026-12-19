@@ -7,7 +7,7 @@ import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import { JOB_WAIT_MS } from "../src/adapter.ts";
 import { requesterIdOf } from "../src/request.ts";
-import { C1, C2, C3, H1, ID, out, rid, stack, world } from "./stackWorld.ts";
+import { C1, C2, C3, H1, H2, H3, ID, out, rid, stack, world } from "./stackWorld.ts";
 import { failure, settings, TRUNK_SHA } from "./support.ts";
 
 const MERGE = { beforeFix: false, merge: true };
@@ -52,7 +52,15 @@ describe("crates/mergepatrol/src/queue.rs rebase_layers: a layer's replay that r
         yield* w.take(w.runner.delivery(asMerge(1), TIMED_OUT, null, null));
         expect(w.starts()).toEqual([`start ${rid(1)}`, `start ${asMerge(1)}`]);
         expect(w.finished).toEqual([
-          [ID, { kind: "error", reason: "the job ran out of time", agentUnavailable: null }],
+          [
+            ID,
+            {
+              kind: "error",
+              reason: "the job ran out of time",
+              agentUnavailable: null,
+              heads: [H1, H2, H3],
+            },
+          ],
         ]);
         expect(w.restacks()).toEqual([]);
       }),
@@ -67,7 +75,15 @@ describe("crates/mergepatrol/src/queue.rs rebase_layers: a layer's replay that r
       yield* w.deliver(2, TIMED_OUT);
       expect(w.starts()).toEqual([`start ${rid(1)}`, `start ${rid(2)}`]);
       expect(w.finished).toEqual([
-        [ID, { kind: "error", reason: "the job ran out of time", agentUnavailable: null }],
+        [
+          ID,
+          {
+            kind: "error",
+            reason: "the job ran out of time",
+            agentUnavailable: null,
+            heads: [H1, H2, H3],
+          },
+        ],
       ]);
     }),
   );
@@ -156,6 +172,7 @@ describe("the time the queue gives a stack's run", () => {
             kind: "error",
             reason: "#2: the job runner refused the request: settings",
             agentUnavailable: null,
+            heads: [H1, H2, H3],
           },
         ],
       ]);

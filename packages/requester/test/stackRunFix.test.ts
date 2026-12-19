@@ -154,6 +154,7 @@ describe("crates/mergepatrol/src/queue.rs fix and restack: a fix on a stack's la
             kind: "error",
             reason: "publishing failed: update refs: refused",
             agentUnavailable: null,
+            heads: [H1, H2, H3],
           },
         ]);
         expect([w.updates, branches(w), w.restacks()]).toEqual([[], [H1, H2, H3], []]);
@@ -221,7 +222,7 @@ describe("crates/mergepatrol/src/queue.rs fix and restack: a fix on a stack's la
         expect(results.map((r) => r.kind)).toEqual(["error", "error"]);
         // The agent not to be had is said so, for the queue to give the spend back.
         expect(told(unavailable)).toEqual([
-          { kind: "error", reason: "codex", agentUnavailable: "codex" },
+          { kind: "error", reason: "codex", agentUnavailable: "codex", heads: [H1, H2, H3] },
         ]);
       }),
   );
@@ -302,7 +303,9 @@ describe("crates/mergepatrol/src/queue.rs fix and restack: a fix on a stack's la
       const w = world();
       w.noKey();
       yield* begin(w, fixOf(1));
-      expect([w.starts(), told(w).map((e) => e.kind)]).toEqual([[], ["FixFailed"]]);
+      expect(w.starts()).toEqual([]);
+      // On the heads it read as it began, as every result a stack's run makes.
+      expect(told(w)).toMatchObject([{ kind: "FixFailed", heads: [H1, H2, H3] }]);
     }),
   );
 

@@ -85,6 +85,8 @@ export type JobResult =
       readonly reason: string;
       /** Set when the model provider would not run the agent: Rust's `AgentUnavailable`. */
       readonly agentUnavailable: string | null;
+      /** A stack's run's: the layers' branch heads it read as it began, bottom to top. */
+      readonly heads?: ReadonlyArray<string>;
     };
 
 /** The job could not be started: transient, as an executor that is down. */

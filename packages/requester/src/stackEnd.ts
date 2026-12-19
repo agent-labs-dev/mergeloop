@@ -84,13 +84,18 @@ export const failedOf = (job: SandboxJob, o: Failed): JobResult => {
   const pr = job.layers[o.index]?.number as number;
   // The runner held another request under the layer's name: not the PR's, run again.
   if (o.delivery === null)
-    return { kind: "error", reason: layerFailure(pr, o.reason), agentUnavailable: null };
+    return {
+      kind: "error",
+      reason: layerFailure(pr, o.reason),
+      agentUnavailable: null,
+      heads: o.heads,
+    };
   const variant = fromRequesterId(o.delivery.who.requesterId)?.variant ?? FIRST;
   const next = nextOf(o.delivery, variant, job.trunk);
   switch (next.kind) {
     case "result": {
       const r = next.result;
-      if (r.kind !== "event") return r;
+      if (r.kind !== "event") return { ...r, heads: o.heads };
       // The stack's conflict is of the heads its run read as it began, not the job's.
       if (r.event.kind === "RebaseConflict")
         return event({ kind: "RebaseConflict", heads: o.heads });
@@ -112,14 +117,25 @@ export const failedOf = (job: SandboxJob, o: Failed): JobResult => {
           heads: o.heads,
         });
       }
+      // HeadMoved, which has none: the author's push is read afresh at the queue's next tick.
       return r;
     }
     // Never: the run asks such a layer again as a merge (`stackRun.ts`), and ends on that.
     case "again":
-      return { kind: "error", reason: layerFailure(pr, next.why), agentUnavailable: null };
+      return {
+        kind: "error",
+        reason: layerFailure(pr, next.why),
+        agentUnavailable: null,
+        heads: o.heads,
+      };
     // Never here: the ending sets a fix's title itself (`ending`).
     case "retitle":
-      return { kind: "error", reason: "a rebase proposed a title", agentUnavailable: null };
+      return {
+        kind: "error",
+        reason: "a rebase proposed a title",
+        agentUnavailable: null,
+        heads: o.heads,
+      };
   }
 };
 
@@ -168,6 +184,7 @@ export const ending =
           const pr = job.layers[read.index]?.number as number;
           const message = `#${pr} was pushed to while its stack was rebased`;
           yield* deps.history.record(pr, [{ kind: "head-moved", message }], `${id}:head-moved`);
+          // No heads: the author's push is read afresh at the queue's next tick.
           return yield* deps.finished(id, event({ kind: "HeadMoved" }));
         }
         case "unmoved": {
@@ -176,6 +193,7 @@ export const ending =
             kind: "error",
             reason: `publishing failed: ${why}`,
             agentUnavailable: null,
+            heads: outcome.heads,
           });
         }
       }
@@ -208,6 +226,7 @@ const retitled = (deps: EndDeps, id: string, job: SandboxJob, o: Failed, title: 
     const now = yield* deps.github
       .branchSha(deps.repo, layer.headRefName)
       .pipe(Effect.catchTag("GitHubNotFound", () => Effect.succeed(undefined)));
+    // No heads: the author's push is read afresh at the queue's next tick.
     if (now !== asked) return event({ kind: "HeadMoved" });
     yield* deps.git.setTitle(deps.repo, layer.number, title);
     yield* deps.history.record(

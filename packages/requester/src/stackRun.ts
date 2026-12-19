@@ -415,6 +415,7 @@ export const make = (deps: StackDeps) => {
     Effect.gen(function* () {
       if (job.task === "rebase") return { task: REBASE } as const;
       const index = job.layer;
+      // No heads: the author's push is read afresh at the queue's next tick.
       const moved = { result: { kind: "event", event: { kind: "HeadMoved" } } } as const;
       if (heads[index] !== job.head) return moved;
       if (job.task === "recheck") return { task: { kind: "recheck", index } } as const;
@@ -434,7 +435,7 @@ export const make = (deps: StackDeps) => {
       const [provider] = RepoConfig.agentModel(decodeSettings(job.settings).agent, "fix");
       if (!(yield* deps.hasKey(provider))) {
         const reason = noKey(provider, settingsUrlOf(place, job, false));
-        return { result: { kind: "event", event: { kind: "FixFailed", reason } } } as const;
+        return { result: { kind: "event", event: { kind: "FixFailed", reason, heads } } } as const;
       }
       return { task: { kind: "fix", index } } as const;
     });

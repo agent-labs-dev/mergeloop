@@ -87,6 +87,22 @@ export class GitHubFailed extends Schema.TaggedError<GitHubFailed>()("GitHubFail
 /** How any call of `GitHub` or `Reads` fails. */
 export type GitHubError = GitHubRateLimited | GitHubNotFound | GitHubFailed;
 
+/** Whether `e` is a call of GitHub's failing. */
+export const isGitHubError = (e: unknown): e is GitHubError =>
+  e instanceof GitHubFailed || e instanceof GitHubNotFound || e instanceof GitHubRateLimited;
+
+/** A call of GitHub's failure, said by its tag: the Rust's `format!("{e:#}")` of it. */
+export const describeGitHub = (e: GitHubError): string => {
+  switch (e._tag) {
+    case "GitHubFailed":
+      return e.reason;
+    case "GitHubNotFound":
+      return `not found: ${e.what}`;
+    case "GitHubRateLimited":
+      return "GitHub's API rate limit is used up";
+  }
+};
+
 /**
  * A call reached the request ceiling its caller set (`countRequests`'s `limit`): it sent nothing
  * more, and is not retried. A `GitHubFailed`, so the three tags callers switch on stay all there

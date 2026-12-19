@@ -56,6 +56,7 @@ describe("Migrations", () => {
         [6, "flakes"],
         [7, "job_asked"],
         [8, "stack_records"],
+        [9, "review_attempts"],
       ]);
       expect(yield* migrate).toEqual([]);
       const tables = (yield* exec(
@@ -84,6 +85,7 @@ describe("Migrations", () => {
         "migrations",
         "outbox",
         "prep_marks",
+        "review_attempts",
         "review_findings",
         "review_questions",
         "reviews",
@@ -132,6 +134,7 @@ describe("Migrations", () => {
         [6, "flakes"],
         [7, "job_asked"],
         [8, "stack_records"],
+        [9, "review_attempts"],
       ]);
       yield* useLabelHeads;
       const old = yield* Effect.gen(function* () {
@@ -144,16 +147,82 @@ describe("Migrations", () => {
 
   it.effect("addTheStackRecordsToAStoreWithRows", () =>
     Effect.gen(function* () {
-      const { "8_stack_records": _, ...before } = migrations;
+      const { "8_stack_records": _, "9_review_attempts": __, ...before } = migrations;
       yield* migrateWith(before);
       yield* exec(
         "INSERT INTO jobs (id, trunk, pr, spec, started_at, deadline, asked) VALUES ('j', 'main', 1, '{}', 0, 9, 'q/1/1/0')",
       );
-      expect(yield* migrate).toEqual([[8, "stack_records"]]);
+      expect(yield* migrate).toEqual([
+        [8, "stack_records"],
+        [9, "review_attempts"],
+      ]);
       expect(yield* migrate).toEqual([]);
       // The rows it found stand; the new table starts empty.
       expect(yield* exec("SELECT id, asked FROM jobs")).toEqual([{ id: "j", asked: "q/1/1/0" }]);
       expect(yield* exec("SELECT id FROM stack_records")).toEqual([]);
+    }).pipe(Effect.provide(Sqlite)),
+  );
+
+  it.effect("addTheReviewAttemptsToAStoreWithRows", () =>
+    Effect.gen(function* () {
+      const { "9_review_attempts": _, ...before } = migrations;
+      yield* migrateWith(before);
+      yield* exec(
+        "INSERT INTO reviews (number, head_sha, created_at, updated_at) VALUES (7, 'h', 0, 0)",
+      );
+      expect(yield* migrate).toEqual([[9, "review_attempts"]]);
+      expect(yield* migrate).toEqual([]);
+      expect(yield* exec("SELECT number, head_sha FROM reviews")).toEqual([
+        { number: 7, head_sha: "h" },
+      ]);
+      expect(yield* exec("SELECT review FROM review_attempts")).toEqual([]);
+    }).pipe(Effect.provide(Sqlite)),
+  );
+
+  it.effect("takeAReviewsAttemptsWithItAndRefuseAnAttemptOfNone", () =>
+    Effect.gen(function* () {
+      yield* migrate;
+      yield* exec(
+        "INSERT INTO reviews (id, number, head_sha, created_at, updated_at) VALUES (1, 7, 'h', 0, 0)",
+      );
+      yield* exec(
+        "INSERT INTO review_attempts (review, kind, question, attempt, awaited_at) VALUES (1, 'review', '', 1, 5)",
+      );
+      const insert = (
+        review: number,
+        kind: string,
+        question: string,
+        attempt: number,
+        at: number,
+        concluded: number | null,
+      ) =>
+        Effect.exit(
+          exec(
+            "INSERT INTO review_attempts (review, kind, question, attempt, awaited_at, concluded_at) VALUES (?, ?, ?, ?, ?, ?)",
+            review,
+            kind,
+            question,
+            attempt,
+            at,
+            concluded,
+          ),
+        );
+      // Of no review, of no kind, a review's with a question, an answer's without, attempt 0, a
+      // time before none, concluded before it was awaited: each refused.
+      for (const bad of [
+        insert(2, "review", "", 1, 5, null),
+        insert(1, "rerun", "", 2, 5, null),
+        insert(1, "review", "q1", 2, 5, null),
+        insert(1, "answer", "", 2, 5, null),
+        insert(1, "review", "", 0, 5, null),
+        insert(1, "review", "", 2, -1, null),
+        insert(1, "review", "", 2, 5, 4),
+      ])
+        expect(Exit.isFailure(yield* bad)).toBe(true);
+      expect(Exit.isSuccess(yield* insert(1, "answer", "q1", 1, 5, 6))).toBe(true);
+      // The review gone, its attempts go with it.
+      yield* exec("DELETE FROM reviews WHERE id = 1");
+      expect(yield* exec("SELECT review FROM review_attempts")).toEqual([]);
     }).pipe(Effect.provide(Sqlite)),
   );
 

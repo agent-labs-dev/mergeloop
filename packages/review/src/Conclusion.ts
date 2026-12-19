@@ -78,9 +78,9 @@ export interface ConclusionDeps {
   ) => Effect.Effect<ReadonlyArray<string>, unknown>;
   /**
    * Concludes review `r` (`concludeSaying`): its end and, where it ended, `line` on the PR's
-   * activity, in one commit. Whether it concluded it. The line's key must differ for each end of
-   * one review: it includes `r`'s claim, which each conclusion moves on. The PR's events keep one
-   * line by key, so a second end after an author's retry would otherwise say nothing.
+   * activity, in one commit. Whether it concluded it. The line's key names this end by its count
+   * (`r.ends + 1`), never the claim, as `EndSaid.key` says: the PR's events keep one line by key,
+   * so a second end after an author's retry would otherwise say nothing.
    */
   readonly concluded: (
     r: ReviewRecord,

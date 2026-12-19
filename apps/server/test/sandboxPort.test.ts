@@ -326,6 +326,10 @@ describe("a queue job by what its request names", () => {
       expect(found(yield* jobNamed(store)(named(1, 1, 1)))).toEqual(
         Option.some(["R/main/1/1/1", true]),
       );
+      // Its deadline, as its row has it: what a delivery's merge is bounded by.
+      expect(Option.map(yield* jobNamed(store)(named(2, 1, 0)), (j) => j.deadline)).toEqual(
+        Option.some(13 + 100),
+      );
       // One that reported is no longer open.
       expect(found(yield* jobNamed(store)(named(1, 3, 0)))).toEqual(
         Option.some(["R/main/1/3/0", false]),

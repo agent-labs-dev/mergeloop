@@ -327,6 +327,34 @@ export type DeliveryEnd =
  */
 export type DeliveryTaken = "not awaited" | "replayed" | "unchanged" | "stale" | "retried" | "due";
 
+/**
+ * Whose end the conclusion writes: the one a delivery handed it (`due`), whatever the review's
+ * claim; or the worker's own, under its claim, which yields to an end due (`claim`).
+ */
+export type ConcludeBy =
+  | { readonly kind: "due" }
+  | { readonly kind: "claim"; readonly claim: number };
+
+/**
+ * How a review is concluded: dropped, its PR pushed to or no longer told to merge (`stale`), or
+ * ended with `done`, settling what earlier reviews of its PR held it for (`settles`: each earlier
+ * review's findings and their outcomes), its post then owed.
+ */
+export type ConcludeEnd =
+  | { readonly kind: "stale" }
+  | {
+      readonly kind: "done";
+      readonly done: ReviewDone;
+      readonly settles: ReadonlyArray<
+        readonly [number, ReadonlyArray<readonly [string, Review.Outcome]>]
+      >;
+    };
+
+/** An end due, as the conclusion lists them: its review, its attempt, and what it brought. */
+export interface EndDue extends DeliveryDue {
+  readonly review: number;
+}
+
 /** A review's end a delivery handed to the conclusion: its attempt, and what it brought. */
 export interface DeliveryDue {
   readonly attempt: number;
@@ -487,6 +515,22 @@ export class ReviewStore extends Context.Service<
       end: DeliveryEnd,
       now: number,
     ) => Effect.Effect<DeliveryTaken, StoreError>;
+    /** The reviews concluded whose post to GitHub is still owed, by id. */
+    readonly postsDue: Effect.Effect<ReadonlyArray<number>, StoreError>;
+    /** The ends a delivery handed to the conclusion, oldest first: what the conclusion drains. */
+    readonly endsDue: Effect.Effect<ReadonlyArray<EndDue>, StoreError>;
+    /**
+     * Concludes review `id` in one transaction: only while it is pending or running and holds for
+     * `by` (its end due; or the worker's claim, no end due). Dropped (`stale`) or ended (`done`),
+     * its end due cleared with it; ended, the earlier reviews' findings it settles are settled and
+     * its post is owed (`post_due`). Whether it concluded it: nothing is written where it did not.
+     */
+    readonly concludeReview: (
+      id: number,
+      by: ConcludeBy,
+      end: ConcludeEnd,
+      now: number,
+    ) => Effect.Effect<boolean, StoreError>;
     /** The end of review `review` a delivery handed to the conclusion, if one is due. */
     readonly deliveryDue: (review: number) => Effect.Effect<Option.Option<DeliveryDue>, StoreError>;
     /** Whether `at` is awaited: recorded, and no delivery concluded it. */
@@ -696,6 +740,57 @@ export class ReviewStore extends Context.Service<
       /** `UPDATE … RETURNING id` ran on one row. */
       const one = (rows: ReadonlyArray<unknown>) => rows.length === 1;
 
+      /** These earlier findings of review `id` settled, each keeping the first outcome it had. */
+      const settle = (
+        id: number,
+        outcomes: ReadonlyArray<readonly [string, Review.Outcome]>,
+        now: number,
+      ) =>
+        editFindings(id, now, (findings, status) => {
+          const next = [...findings];
+          for (const [finding, outcome] of outcomes) {
+            const i = next.findIndex((f) => f.finding.id === finding);
+            const f = next[i];
+            if (f !== undefined) next[i] = Review.settle(f, outcome);
+          }
+          return Option.some([next, status] as const);
+        }).pipe(Effect.asVoid);
+
+      /**
+       * Review `id` ended with `done`, where `holds` (of `reviews`): its row and its findings, and
+       * its post owed where `owed` (a post still owed stays so). Whether it ended it. Run inside the
+       * caller's transaction.
+       */
+      const endRow = (
+        id: number,
+        holds: Statement.Fragment,
+        done: ReviewDone,
+        now: number,
+        owed: boolean,
+      ) =>
+        Effect.gen(function* () {
+          const asked = yield* stringify(done.asked, "asked");
+          const ranOut = Option.isSome(done.ranOut) ? yield* encodeRanOut(done.ranOut.value) : null;
+          const error = nullable(done.error);
+          yield* fits(
+            "reviews",
+            { error, summary: done.summary, asked, ran_out: ranOut },
+            review(id),
+          );
+          const ended = one(
+            yield* sql`UPDATE reviews SET status = ${done.status}, error = ${error},
+                summary = ${done.summary}, asked = ${asked},
+                refused = ${bit(done.refused)}, ran_out = ${ranOut},
+                claimed_at = NULL, retry_at = NULL, updated_at = ${now},
+                asked_at = CASE WHEN ${done.status} IN ('asks', 'failed') THEN ${now} END,
+                post_due = max(post_due, ${bit(owed)})
+              WHERE id = ${id} AND ${holds}
+              RETURNING id`,
+          );
+          if (ended) yield* writeFindings(id, done.findings);
+          return ended;
+        });
+
       /**
        * A claim's `UPDATE … RETURNING id` and the read of what it wrote, in one transaction: both
        * drivers hold their one connection for a transaction, so no other statement runs between.
@@ -709,6 +804,13 @@ export class ReviewStore extends Context.Service<
 
       /** An attempt's key as its row holds it: no question for a review's own. */
       const keyOf = (at: ReviewAttempt) => ({ question: at.kind === "answer" ? at.question : "" });
+      /**
+       * No review of the PR of a review (as `reviews`) has an end due: the conclusion drains a PR's
+       * ends before a later review of it runs, so that one reads what they came to.
+       */
+      const noEndDueOnItsPr = sql`NOT EXISTS (SELECT 1 FROM reviews o
+        JOIN review_attempts d ON d.review = o.id
+        WHERE o.number = reviews.number AND d.conclusion_due = 1)`;
       /** A review (as `reviews`) has no end a delivery handed to the conclusion still due. */
       const noEndDue = sql`NOT EXISTS (SELECT 1 FROM review_attempts d
         WHERE d.review = reviews.id AND d.conclusion_due = 1)`;
@@ -835,7 +937,7 @@ export class ReviewStore extends Context.Service<
                   SELECT id FROM reviews
                   WHERE ((status = 'pending' AND (retry_at IS NULL OR retry_at <= ${now}))
                      OR (status = 'running' AND claimed_at <= ${now - stale}))
-                    AND ${noEndDue}
+                    AND ${noEndDueOnItsPr}
                   ORDER BY id LIMIT 1
                 )
                 RETURNING id`,
@@ -846,32 +948,67 @@ export class ReviewStore extends Context.Service<
           Effect.gen(function* () {
             yield* naturals({ id, now });
             yield* integers({ claim });
-            const asked = yield* stringify(done.asked, "asked");
-            const ranOut = Option.isSome(done.ranOut)
-              ? yield* encodeRanOut(done.ranOut.value)
-              : null;
-            const error = nullable(done.error);
             return yield* sql.withTransaction(
-              Effect.gen(function* () {
-                yield* fits(
-                  "reviews",
-                  { error, summary: done.summary, asked, ran_out: ranOut },
-                  review(id),
-                );
-                const finished = one(
-                  yield* sql`UPDATE reviews SET status = ${done.status}, error = ${error},
-                      summary = ${done.summary}, asked = ${asked},
-                      refused = ${bit(done.refused)}, ran_out = ${ranOut},
-                      claimed_at = NULL, retry_at = NULL, updated_at = ${now},
-                      asked_at = CASE WHEN ${done.status} IN ('asks', 'failed') THEN ${now} END
-                    WHERE id = ${id} AND status = 'running' AND claim = ${claim} AND ${noEndDue}
-                    RETURNING id`,
-                );
-                if (finished) yield* writeFindings(id, done.findings);
-                return finished;
-              }),
+              endRow(
+                id,
+                sql`status = 'running' AND claim = ${claim} AND ${noEndDue}`,
+                done,
+                now,
+                false,
+              ),
             );
           }).pipe(wrap("finish a review")),
+
+        postsDue: sql<{ id: number }>`SELECT id FROM reviews WHERE post_due = 1 ORDER BY id`.pipe(
+          Effect.map((rows) => rows.map((row) => row.id)),
+          wrap("list the posts owed"),
+        ),
+
+        endsDue: sql<{ review: number; attempt: number; delivery: string; concluded_at: number }>`
+          SELECT review, attempt, delivery, concluded_at FROM review_attempts
+          WHERE conclusion_due = 1 ORDER BY concluded_at, review`.pipe(
+          Effect.map((rows) =>
+            rows.map(
+              (row): EndDue => ({
+                review: row.review,
+                attempt: row.attempt,
+                delivery: row.delivery,
+                concludedAt: row.concluded_at,
+              }),
+            ),
+          ),
+          wrap("list the ends due"),
+        ),
+
+        concludeReview: (id, by, end, now) =>
+          Effect.gen(function* () {
+            yield* naturals({ id, now });
+            if (by.kind === "claim") yield* integers({ claim: by.claim });
+            // Whose end it is: the end due, whatever the claim; or the claim's, no end due.
+            const holds =
+              by.kind === "due"
+                ? sql`status IN ('pending', 'running') AND NOT ${noEndDue}`
+                : sql`status = 'running' AND claim = ${by.claim} AND ${noEndDue}`;
+            return yield* sql.withTransaction(
+              Effect.gen(function* () {
+                const took =
+                  end.kind === "stale"
+                    ? one(
+                        yield* sql`UPDATE reviews
+                          SET status = 'stale', claimed_at = NULL, updated_at = ${now}
+                          WHERE id = ${id} AND ${holds} RETURNING id`,
+                      )
+                    : yield* endRow(id, holds, end.done, now, true);
+                if (!took) return false;
+                yield* sql`UPDATE review_attempts SET conclusion_due = 0
+                  WHERE review = ${id} AND conclusion_due = 1`;
+                if (end.kind === "done")
+                  for (const [earlier, outcomes] of end.settles)
+                    yield* settle(earlier, outcomes, now);
+                return true;
+              }),
+            );
+          }).pipe(wrap("conclude a review")),
 
         retryReview: (id, claim, error, after, now) =>
           Effect.gen(function* () {
@@ -1286,15 +1423,7 @@ export class ReviewStore extends Context.Service<
           }).pipe(wrap("withdraw a finding")),
 
         settleFindings: (id, outcomes, now) =>
-          editFindings(id, now, (findings, status) => {
-            const next = [...findings];
-            for (const [finding, outcome] of outcomes) {
-              const i = next.findIndex((f) => f.finding.id === finding);
-              const f = next[i];
-              if (f !== undefined) next[i] = Review.settle(f, outcome);
-            }
-            return Option.some([next, status] as const);
-          }).pipe(Effect.asVoid, wrap("settle findings")),
+          settle(id, outcomes, now).pipe(wrap("settle findings")),
 
         markThreaded: (id, ids, now) =>
           editFindings(id, now, (findings, status) =>

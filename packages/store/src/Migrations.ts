@@ -405,6 +405,15 @@ const ATTEMPT_DELIVERY_DDL = [
   "CREATE UNIQUE INDEX review_attempts_due ON review_attempts (review) WHERE conclusion_due = 1",
 ];
 
+/**
+ * Whether a concluded review's post to GitHub is still owed (`post_due`): set in the transaction
+ * that concludes it, cleared once the post is made.
+ */
+const REVIEW_POST_DDL = [
+  "ALTER TABLE reviews ADD COLUMN post_due INTEGER NOT NULL DEFAULT 0 CHECK (post_due IN (0, 1))",
+  "CREATE INDEX reviews_post_due ON reviews (id) WHERE post_due = 1",
+];
+
 /** By `<id>_<name>`, as `Migrator.fromRecord` reads them: no files, so a Durable Object can run them. */
 export const migrations = {
   "1_repo_store": statements(...REPO_STORE_DDL),
@@ -417,6 +426,7 @@ export const migrations = {
   "8_stack_records": statements(...STACK_RECORDS_DDL),
   "9_review_attempts": statements(...REVIEW_ATTEMPTS_DDL),
   "10_attempt_delivery": statements(...ATTEMPT_DELIVERY_DDL),
+  "11_review_post": statements(...REVIEW_POST_DDL),
 };
 
 /**

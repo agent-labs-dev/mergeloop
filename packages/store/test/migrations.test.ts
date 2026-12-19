@@ -58,6 +58,7 @@ describe("Migrations", () => {
         [8, "stack_records"],
         [9, "review_attempts"],
         [10, "attempt_delivery"],
+        [11, "review_post"],
       ]);
       expect(yield* migrate).toEqual([]);
       const tables = (yield* exec(
@@ -137,6 +138,7 @@ describe("Migrations", () => {
         [8, "stack_records"],
         [9, "review_attempts"],
         [10, "attempt_delivery"],
+        [11, "review_post"],
       ]);
       yield* useLabelHeads;
       const old = yield* Effect.gen(function* () {
@@ -153,6 +155,7 @@ describe("Migrations", () => {
         "8_stack_records": _,
         "9_review_attempts": __,
         "10_attempt_delivery": ___,
+        "11_review_post": ____,
         ...before
       } = migrations;
       yield* migrateWith(before);
@@ -163,6 +166,7 @@ describe("Migrations", () => {
         [8, "stack_records"],
         [9, "review_attempts"],
         [10, "attempt_delivery"],
+        [11, "review_post"],
       ]);
       expect(yield* migrate).toEqual([]);
       // The rows it found stand; the new table starts empty.
@@ -173,7 +177,12 @@ describe("Migrations", () => {
 
   it.effect("addTheReviewAttemptsToAStoreWithRows", () =>
     Effect.gen(function* () {
-      const { "9_review_attempts": _, "10_attempt_delivery": __, ...before } = migrations;
+      const {
+        "9_review_attempts": _,
+        "10_attempt_delivery": __,
+        "11_review_post": ___,
+        ...before
+      } = migrations;
       yield* migrateWith(before);
       yield* exec(
         "INSERT INTO reviews (number, head_sha, created_at, updated_at) VALUES (7, 'h', 0, 0)",
@@ -181,6 +190,7 @@ describe("Migrations", () => {
       expect(yield* migrate).toEqual([
         [9, "review_attempts"],
         [10, "attempt_delivery"],
+        [11, "review_post"],
       ]);
       expect(yield* migrate).toEqual([]);
       expect(yield* exec("SELECT number, head_sha FROM reviews")).toEqual([
@@ -240,7 +250,7 @@ describe("Migrations", () => {
   it.effect("keepADeliveryOnAnAttemptItConcludedAndDueOnlyForAReviewsKept", () =>
     Effect.gen(function* () {
       // At 9, with an attempt awaited: migration 10 keeps it, with nothing delivered, none due.
-      const { "10_attempt_delivery": _, ...before } = migrations;
+      const { "10_attempt_delivery": _, "11_review_post": __, ...before } = migrations;
       yield* migrateWith(before);
       yield* exec(
         "INSERT INTO reviews (id, number, head_sha, created_at, updated_at) VALUES (1, 7, 'h', 0, 0)",
@@ -248,7 +258,10 @@ describe("Migrations", () => {
       yield* exec(
         "INSERT INTO review_attempts (review, kind, question, attempt, awaited_at) VALUES (1, 'review', '', 1, 5)",
       );
-      expect(yield* migrate).toEqual([[10, "attempt_delivery"]]);
+      expect(yield* migrate).toEqual([
+        [10, "attempt_delivery"],
+        [11, "review_post"],
+      ]);
       expect(yield* migrate).toEqual([]);
       expect(yield* exec("SELECT attempt, delivery, conclusion_due FROM review_attempts")).toEqual([
         { attempt: 1, delivery: null, conclusion_due: 0 },
@@ -284,6 +297,24 @@ describe("Migrations", () => {
         expect(Exit.isFailure(yield* bad)).toBe(true);
       expect(Exit.isSuccess(yield* insert("review", "", 6, 6, "{}", 1))).toBe(true);
       expect(Exit.isSuccess(yield* insert("answer", "q1", 2, 6, "{}", 0))).toBe(true);
+    }).pipe(Effect.provide(Sqlite)),
+  );
+
+  it.effect("oweNoPostOnAReviewItFindsAndRefuseAPostDueThatIsNeither", () =>
+    Effect.gen(function* () {
+      const { "11_review_post": _, ...before } = migrations;
+      yield* migrateWith(before);
+      yield* exec(
+        "INSERT INTO reviews (id, number, head_sha, status, created_at, updated_at) VALUES (1, 7, 'h', 'approved', 0, 0)",
+      );
+      expect(yield* migrate).toEqual([[11, "review_post"]]);
+      expect(yield* migrate).toEqual([]);
+      expect(yield* exec("SELECT id, status, post_due FROM reviews")).toEqual([
+        { id: 1, status: "approved", post_due: 0 },
+      ]);
+      expect(Exit.isFailure(yield* Effect.exit(exec("UPDATE reviews SET post_due = 2")))).toBe(
+        true,
+      );
     }).pipe(Effect.provide(Sqlite)),
   );
 

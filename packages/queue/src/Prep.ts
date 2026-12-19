@@ -318,8 +318,12 @@ export interface Beside {
    * committed: one the sync ejected or let go is gone, its job with it.
    */
   readonly units: ReadonlyArray<PrepUnit>;
-  /** The entries of the lane as committed, by number: the units in it, the ones left for later too. */
-  readonly entries: ReadonlySet<PrNumber>;
+  /**
+   * The entries of the lane as committed, by number, each with its PRs as committed: the units in
+   * it, the ones left for later too. A stack's entry held for another lane has only the layers no
+   * other lane holds.
+   */
+  readonly entries: ReadonlyMap<PrNumber, ReadonlySet<PrNumber>>;
   /** Those it holds for getting ready: the units a rerun may ask for. */
   readonly gettingReady: ReadonlySet<PrNumber>;
   readonly settings: RepoConfig.RepoSettings;
@@ -734,15 +738,16 @@ const rerunStep = (
     // stack.
     const pr = (asked.layers[r.layer] ?? row.pr) as PrNumber;
     // Worked once a tick, with one unit: in the first pass whose lane, as its sync committed it,
-    // holds the entry of a unit the read has the PR in, judged with that unit, one taken in before
-    // one left; held by no lane, after every pass, out of its lane. Its lane not synced: untouched.
+    // has the PR in the entry of a unit the read has it in, judged with that unit, one taken in
+    // before one left; held by no lane, after every pass, out of its lane. Its lane not synced:
+    // untouched.
     if (b.tick.worked.has(row.id)) return false;
     const units = b.queued.get(pr) ?? [];
     let queued: Queued | undefined;
     if (b.rest === undefined) {
       if (!b.synced) return false;
       const held = units.filter(
-        (q) => q.trunk === b.trunk && !q.behind && b.entries.has(q.unit.number),
+        (q) => q.trunk === b.trunk && !q.behind && b.entries.get(q.unit.number)?.has(pr) === true,
       );
       // A unit taken in before a left one, as `queued` has them.
       queued = held[0];

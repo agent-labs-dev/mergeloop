@@ -2145,7 +2145,7 @@ export const tickStep = (
               trunk,
               synced,
               units: us,
-              entries: new Set(lane.entries.map((e) => e.number)),
+              entries: new Map(lane.entries.map((e) => [e.number, new Set(Lane.prs(e))])),
               gettingReady: new Set(
                 lane.entries
                   .filter((e) => e.state.kind === "held" && Hold.ofPrep(e.state.hold))
@@ -2207,7 +2207,7 @@ export const tickStep = (
           trunk,
           synced: true,
           units: [],
-          entries: new Set(),
+          entries: new Map(),
           gettingReady: new Set(),
           settings: read.settings,
           gated: Option.isSome(read.gate) || Option.isSome(read.refused),

@@ -189,7 +189,7 @@ describe("a rerun's PR in two left stacks no lane holds, a lane changing in an e
     s.stacks.set(pr(10), [pr(3), pr(1), pr(4)]);
   };
 
-  it.effect("main taking in a new PR numbered as one stack: worked once in the tick", () => {
+  it.effect("main taking in a new PR numbered as one stack: worked once, out of its lane", () => {
     const run = Run.new(
       new Fake((s) => {
         releaseToo(s);
@@ -214,9 +214,9 @@ describe("a rerun's PR in two left stacks no lane holds, a lane changing in an e
         expect(Option.getOrThrow(yield* run.laneInto("main"))).toEqual([10]);
         expect(s.failNext).toEqual([]);
         expect(yield* rerunRows).toEqual([]);
-        // Main's lane holds an entry numbered 10, PR 10's, which stack 10 is taken for: entries
-        // are matched by number alone. So the row is refused there, once.
-        expect(yield* refusedOn(run, 1)).toEqual({ said: [NEVER_STARTED], noted: 1 });
+        // Main's lane holds an entry numbered 10, PR 10's, which does not have PR 1: no lane holds
+        // PR 1, so its row is dropped silently, once, after every pass.
+        expect(yield* refusedOn(run, 1)).toEqual({ said: [], noted: 0 });
       }),
       run.layer,
     );

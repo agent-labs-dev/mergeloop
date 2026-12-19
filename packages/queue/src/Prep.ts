@@ -478,8 +478,11 @@ const why = (e: { readonly _tag: string }): string =>
  * lane's are, right before the sandbox asks the runner; a result, or a job past its deadline, is
  * taken and its row forgotten. Whether a job ended: the tick goes on at once.
  *
- * Each job's ending commits on its own, before any start is awaited, and a time-out only while
- * the job is still as read (`whileDue`): a result or an extension that came meanwhile stands.
+ * Each job's ending commits on its own, before any start is awaited. Deliveries commit between the
+ * step's read and its writes (a result, its `started`, a later deadline), so each write decides
+ * from the row as it is in its own commit: a time-out only while the job is as read (`whileDue`),
+ * an ending of the step's own only while the job has no result (`whileUnfinished`), a result that
+ * came meanwhile then taken at once. An ask has no run, and no delivery names it.
  */
 export const beside = (
   b: Beside,
@@ -577,21 +580,47 @@ export const beside = (
     if (runs !== first) asks.setMeta(META.runs, String(runs));
     yield* asks.commit(Option.none());
 
-    /** Takes `result` of `job` and forgets its row, in a commit of the job's own. */
-    const end = (job: Started, result: JobResult, finish?: { readonly due?: number }) =>
+    /** Takes `result` of `job` and forgets its row, in a commit of the job's own: whether it stood. */
+    const close = (job: Started, result: JobResult, guard?: (one: Pending) => void) =>
       Effect.gen(function* () {
         const one = new Pending(`${b.key}/beside:${b.trunk}/${job.id}`, b.now);
-        if (finish !== undefined) {
-          // Its run, if it began, is asked to stop.
-          if (finish.due !== undefined) one.whileDue(job.id, finish.due);
-          one.finishJob(job.id, result, true);
-        }
+        guard?.(one);
         yield* take(one, job, result);
         one.dropJob(job.id);
         yield* one.commit(Option.none());
-        // Ended, or found reported or given more time as it was to time out: the tick goes on at
-        // once, and reads it again.
+        // Ended, or given more time: the tick goes on at once, and reads it again.
         ended = true;
+        return one.stood;
+      });
+    /**
+     * The result job `id` reported while the step was out, if it did: taken at once, as any, since
+     * a result recorded never changes.
+     */
+    const takeReported = (job: Started) =>
+      Effect.gen(function* () {
+        const row = yield* (yield* QueueStore).job(job.id);
+        const came = Option.flatMap(row, (r) => r.result);
+        if (Option.isSome(came)) yield* close(job, came.value as JobResult);
+      });
+    /**
+     * Takes `result` of `job` and forgets its row. A result of the step's own (`finish`) ends the
+     * job only as its row is in that commit: one that reported meanwhile commits nothing, and the
+     * result it reported is taken instead; one given more time, as it was to time out, waits on.
+     */
+    const end = (
+      job: Started,
+      result: JobResult,
+      finish?: { readonly due?: number; readonly unwaited?: boolean },
+    ) =>
+      Effect.gen(function* () {
+        if (finish === undefined) return void (yield* close(job, result));
+        const stood = yield* close(job, result, (one) => {
+          if (finish.due !== undefined) one.whileDue(job.id, finish.due);
+          else one.whileUnfinished(job.id);
+          // Its run, if it began, is asked to stop, unless the sandbox answered it at its start.
+          one.finishJob(job.id, result, finish.unwaited ?? true);
+        });
+        if (!stood) yield* takeReported(job);
       });
     const waiting: Array<Started> = [];
     for (const row of yield* rowsOf(b)) {
@@ -614,6 +643,8 @@ export const beside = (
       // started. Its run, if the sandbox takes it yet, is asked to stop.
       if (queuedAsAsked(b, job.asked, job.number) === undefined) {
         const gone = new Pending(`${b.key}/beside:${b.trunk}/${job.id}`, b.now);
+        // One that reported since the read is not dropped: its result is taken as any.
+        gone.whileUnfinished(job.id);
         gone.finishJob(
           job.id,
           { kind: "error", reason: "its PR left the queue", agentUnavailable: null },
@@ -621,6 +652,7 @@ export const beside = (
         );
         gone.dropJob(job.id);
         yield* gone.commit(Option.none());
+        if (!gone.stood) yield* takeReported(job);
         continue;
       }
       if (!b.gated) waiting.push(job);
@@ -643,9 +675,10 @@ export const beside = (
         continue;
       }
       if (started.success !== undefined) {
-        yield* end(job, started.success);
+        yield* end(job, started.success, { unwaited: false });
         continue;
       }
+      // Marked as taken, whatever came meanwhile: a delivery marks its job so, and leaves its result.
       const one = new Pending(`${b.key}/beside:${b.trunk}/${job.id}/started`, b.now);
       one.jobStarted(job.id);
       yield* one.commit(Option.none());

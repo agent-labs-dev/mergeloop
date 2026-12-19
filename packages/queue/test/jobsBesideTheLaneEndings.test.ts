@@ -181,9 +181,7 @@ describe("a job beside the lane at its deadline", () => {
         yield* run.tick();
         yield* TestClock.adjust(yield* pastTheDeadline);
         yield* run.tick();
-        // Found as it was to time out: the tick reads it again at once.
-        expect(yield* wakesAt).toBe(yield* Effect.clockWith((c) => c.currentTimeMillis));
-        yield* run.tick();
+        // Found as it was to time out: the result it reported is taken in the same tick.
         expect(yield* run.messages(1 as never, "prep-left")).toEqual([]);
         expect(yield* run.messages(1 as never, "published")).toContain("pr-1-v0-f1");
         expect(run.rebase.cancelled).toEqual([]);

@@ -3,14 +3,18 @@ import * as SQL from "@alchemy.run/cloudflare/D1/SQL";
 import { ROUTER_CONFIG } from "@mergeloop/handlers";
 import * as Alchemy from "alchemy";
 import * as Http from "alchemy/Http";
+import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as HttpRouter from "effect/http/HttpRouter";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Stream from "effect/Stream";
 import { Database } from "./Database.ts";
 import { devRoutesAtRuntime } from "./DevRoutes.ts";
 import { ApiLive } from "./Http.ts";
+import { JobResults } from "./JobResults.ts";
 import { webhookServices } from "./Mount.ts";
+import { NOTICE_RETRIES, NOTICE_RETRY_DELAY, onNotice } from "./Notices.ts";
 import { Site } from "./Page.ts";
 import { publicUrlAtRuntime, publicUrlForStack } from "./PublicUrl.ts";
 import { rateLimits } from "./RateLimits.ts";
@@ -77,14 +81,13 @@ export default class Api extends Cloudflare.Worker<Api>()(
     return { main: import.meta.url, env, assets: yield* dashboardAssets() };
   }),
   Effect.gen(function* () {
+    const plan = (yield* Alchemy.ALCHEMY_PHASE) === "plan";
     const d1 = yield* Cloudflare.D1.QueryDatabase(Database);
     // The deployment's rate-limit bindings, and the limiter over them (`RateLimits.ts`).
     const url = yield* publicUrl;
     const limiter = yield* rateLimits(url);
     const sql = yield* SQL.D1(d1);
     const queues = yield* RepoQueue;
-    // The runners, once the Api binds them (`JobRunnerObject.from(Sandbox)`), are bound outside
-    // dev alone: a dev stack deploys no Sandbox (`sandboxUnlessDev`).
 
     const services = webhookServices.pipe(
       Layer.provideMerge(pullStatusOver(url)),
@@ -116,10 +119,21 @@ export default class Api extends Cloudflare.Worker<Api>()(
     );
     // Each on its own schedule, bound to the Worker at plan, each invocation one bounded run.
     yield* registerCrons(CRONS, context);
+    // The runners' notices of jobs' ends, outside dev, as the Sandbox is deployed: each forwarded
+    // to its repository's object (`Notices.ts`).
+    if (!(plan ? yield* stackIsDev : yield* devRoutesAtRuntime)) {
+      const notice = onNotice(Context.get(context, RepoQueues));
+      yield* Cloudflare.Queues.consumeQueueMessages<unknown>(
+        yield* JobResults,
+        { maxRetries: NOTICE_RETRIES, retryDelay: NOTICE_RETRY_DELAY },
+        (messages) => Stream.runForEach(messages, notice),
+      );
+    }
     return { fetch };
   }).pipe(
     Effect.provide(Cloudflare.D1.QueryDatabaseBinding),
     Effect.provide(Cloudflare.Workers.RateLimitBinding),
     Effect.provide(Cloudflare.Workers.CronEventSourceLive),
+    Effect.provide(Cloudflare.Queues.EventSourceLive),
   ),
 ) {}

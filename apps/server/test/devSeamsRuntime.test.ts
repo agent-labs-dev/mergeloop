@@ -31,6 +31,11 @@ vi.mock("@alchemy.run/cloudflare", async (original) => {
     },
   };
 });
+// The runners' object is the Sandbox's, which the mocked platform does not make: none bound.
+vi.mock("../src/Runners.ts", async (original) => ({
+  ...(await original<typeof import("../src/Runners.ts")>()),
+  runnersUnlessDev: Effect.succeed(Option.none()),
+}));
 vi.mock("@alchemy.run/cloudflare/D1/SQL", () => ({ D1: () => Effect.succeed({}) }));
 vi.mock("../src/QueueStore.ts", async (original) => {
   const real = await original<typeof import("../src/QueueStore.ts")>();
@@ -74,10 +79,13 @@ vi.mock("../src/QueueEnv.ts", async (original) => {
       creds: { id: 1, pem: (await import("effect/Redacted")).make("test") },
       webhookSecret: true,
     }),
-    appGitHub: () =>
+    appClients: () =>
       Effect.succeed({
-        ...failingGitHub(7, "unexpected real GitHub method"),
-        branchSha: () => Effect.succeed("app-sha"),
+        github: {
+          ...failingGitHub(7, "unexpected real GitHub method"),
+          branchSha: () => Effect.succeed("app-sha"),
+        },
+        gitData: {} as never,
       }),
     queueEnv: (_held: unknown, given: Given) => {
       captured.given = given;

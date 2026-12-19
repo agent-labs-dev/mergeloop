@@ -240,7 +240,12 @@ describe("a stack's run and the fair-use count of its runs", () => {
           const w = world();
           const job = isPrivate === undefined ? stack() : { ...stack(), private: isPrivate };
           // The queue's own record of the job, as it began.
-          w.jobs.set(ID, { spec: job, open: true, startedAt: 0 });
+          w.jobs.set(ID, {
+            spec: job,
+            open: true,
+            startedAt: 0,
+            deadline: Number.MAX_SAFE_INTEGER,
+          });
           yield* w.run.begin(job);
           yield* w.take(
             w.runner.delivery(

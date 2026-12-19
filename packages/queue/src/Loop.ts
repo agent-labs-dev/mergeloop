@@ -3536,7 +3536,11 @@ const rebasing = (c: Ctx, now: Unit): Effect.Effect<StepResult, LoopError, LoopE
       }
     }
     recordAll(c.p, prs, "rebasing", `onto ${c.trunk}`);
-    for (const n of prs) comment(c.p, n, `Rebasing onto \`${c.trunk}\`.`);
+    // Said once while the lane is on this rebase: a start that found the branch pushed to begins
+    // it again with nothing new to say.
+    if (c.run.rebaseSaid !== true)
+      for (const n of prs) comment(c.p, n, `Rebasing onto \`${c.trunk}\`.`);
+    c.run = { ...c.run, rebaseSaid: true };
     return yield* addJob(c, now, {
       task: "rebase",
       conflicts: c.run.agent ? "resolve" : "leave",
@@ -3867,6 +3871,12 @@ const addJob = (c: Ctx, now: Unit, task: Task): Effect.Effect<StepResult, LoopEr
     // Never less than the sandbox's own allowance for a job: one the queue gives up on first is
     // cancelled while it still runs.
     const timeout = Math.max(ms((yield* QueueConfig).jobTimeout), (yield* Sandbox).waitsMs ?? 0);
+    // The heads the job is to judge, as the branches have them now, as the Rust's `fetch_layers`
+    // reads them: the PR's own read lags a push by seconds, and a sandbox that read the branch
+    // would find the job's head already moved. A fork's is the head the queue pinned.
+    const heads = isFork(now)
+      ? now.layers.map((pr) => pr.headRefOid)
+      : yield* branchHeads(c.repo, now.layers);
     const id = `${c.run.id}/${c.run.jobs}`;
     const job: SandboxJob = {
       id,
@@ -3880,10 +3890,10 @@ const addJob = (c: Ctx, now: Unit, task: Task): Effect.Effect<StepResult, LoopEr
       number: now.number,
       base: now.base,
       stacked: now.stacked,
-      layers: now.layers.map((pr) => ({
+      layers: now.layers.map((pr, i) => ({
         number: pr.number,
         headRefName: pr.headRefName,
-        headRefOid: pr.headRefOid,
+        headRefOid: heads[i] ?? pr.headRefOid,
         isCrossRepository: pr.isCrossRepository,
       })),
       ...task,
@@ -3936,6 +3946,8 @@ const afterSandbox = (
       });
     }
     // Getting ready resolves it off the lane: GitHub may not show the conflict yet.
+    // The rebase is over, but for a start that found the branch pushed to: the next is new.
+    if (event.kind !== "HeadMoved") c.run = { ...c.run, rebaseSaid: false };
     // Of the head the rebase read: a stack's run reads its branches as it begins, after the job
     // was saved; a sandbox that does not say read the job's.
     if (event.kind === "RebaseConflict")

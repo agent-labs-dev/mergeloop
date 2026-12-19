@@ -111,10 +111,20 @@ describe("a run's record outlives the run", () => {
     () =>
       Effect.gen(function* () {
         const w = world();
-        w.jobs.set(ID, { spec: stack(), open: false, startedAt: 0 });
+        w.jobs.set(ID, {
+          spec: stack(),
+          open: false,
+          startedAt: 0,
+          deadline: Number.MAX_SAFE_INTEGER,
+        });
         yield* w.run.begin(stack());
         expect([w.records.get(ID), w.starts()]).toEqual([undefined, []]);
-        w.jobs.set(ID, { spec: stack(), open: true, startedAt: 0 });
+        w.jobs.set(ID, {
+          spec: stack(),
+          open: true,
+          startedAt: 0,
+          deadline: Number.MAX_SAFE_INTEGER,
+        });
         yield* w.run.begin(stack());
         for (const [pr, c] of [
           [1, C1],
@@ -243,7 +253,12 @@ describe("a layer is stopped, or the run still owes its stop", () => {
         const w = world();
         yield* w.run.begin(stack());
         yield* w.deliver(1, out(C1));
-        w.jobs.set(ID, { spec: stack(), open: false, startedAt: 0 });
+        w.jobs.set(ID, {
+          spec: stack(),
+          open: false,
+          startedAt: 0,
+          deadline: Number.MAX_SAFE_INTEGER,
+        });
         expect(yield* w.deliver(2, out(C2))).toBe("acked");
         expect([w.restacks(), w.records.get(ID)?.phase, w.spent.length]).toEqual([
           [],
@@ -349,7 +364,7 @@ describe("a layer is stopped, or the run still owes its stop", () => {
         const w = world();
         // An OpenAI agent: only its credential can be a ChatGPT login.
         const job = { ...stack(), settings: settings({ provider: "openai", model: "gpt-x" }) };
-        w.jobs.set(ID, { spec: job, open: true, startedAt: 0 });
+        w.jobs.set(ID, { spec: job, open: true, startedAt: 0, deadline: Number.MAX_SAFE_INTEGER });
         w.onPlan(true);
         yield* w.run.begin(job);
         w.onPlan(false);

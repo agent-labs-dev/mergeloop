@@ -26,13 +26,14 @@ import * as Option from "effect/Option";
 import { Database } from "./Database.ts";
 import { devRoutesAtRuntime } from "./DevRoutes.ts";
 import { IMAGES } from "./Images.ts";
+import { JobResults } from "./JobResults.ts";
 import { once } from "./Runs.ts";
 import { mintFromVault, modelCredentials, workspaceCredential } from "./SandboxServices.ts";
+import { Sandbox } from "./SandboxTag.ts";
 import { sandboxBindingsForStack, secretKeyAtRuntime, secretKeyForStack } from "./Secrets.ts";
 import { storesOn } from "./Services.ts";
 
-/** The queue each runner tells its results on, for the requesters' consumer. */
-export const JobResults = Cloudflare.Queues.Queue("JobResults");
+export { JobResults } from "./JobResults.ts";
 
 /** The slots' reconcile: every ten minutes, a round over every lease, within nine. */
 export const SLOTS_CRON = "*/10 * * * *";
@@ -81,15 +82,7 @@ const overVault = <A, E>(services: Layer.Layer<A, E, Vault | HttpClient.HttpClie
     );
   }).pipe(Effect.orDie);
 
-/**
- * The Worker: declared before its implementation, so each object it hosts reaches the other as
- * this Worker's (`.from(Sandbox)`), the same namespace as its own, and neither waits on the other.
- */
-export class Sandbox extends Cloudflare.Worker<
-  Sandbox,
-  Cloudflare.WorkerShape,
-  JobRunnerObject.JobRunnerObject | JobSlotsObject.JobSlotsObject
->()("Sandbox") {}
+export { Sandbox } from "./SandboxTag.ts";
 
 /** The runners' bindings, bound inside their object: the slots, the App's mint, GitHub, the queue. */
 const runnerBindings = Effect.gen(function* () {

@@ -1,0 +1,286 @@
+// The queue's `Sandbox` over the job runners, as a repository's object builds it where the
+// deployment's switch lets it (`MERGELOOP_SANDBOX`, `Runners.ts`): the requester's adapter
+// (`@mergeloop/requester`) over the Sandbox's runners, reached through the object binding alone.
+//
+// - The runners: each job's object by its key, behind the requester's front, which binds the
+//   queue's tag. A call the object answers with its own typed failure keeps it. A start sent whose
+//   answer never came is unknown (`StartUnanswered`), asked again under the same job; any other
+//   failure of the binding is the runner not reached (`RunnerUnavailable`), which the adapter
+//   takes as transient.
+// - What the adapter reads and writes besides: the PR's history in the object's own events, once
+//   per key; a run's spend into the workspace database's runs (`Projection`), where billing reads
+//   it; a queue job by what its request names, from the object's own store; its result and its
+//   extension through the queue's door, as a delivery's facts are handed over.
+// - One PR's jobs alone. A stack's run, and so a stacked job, waits for the store its records keep
+//   beside the job's row: until then it is answered not ported, as every job was before.
+import type { Provider, Spend } from "@mergeloop/core";
+import type { GitData, GitHub } from "@mergeloop/github";
+import type { JobEvent } from "@mergeloop/protocol";
+import {
+  type BillingUnavailable,
+  type JobResult,
+  NotPorted,
+  type Sandbox,
+  type SandboxError,
+  type SandboxJob,
+  type SandboxNotYet,
+} from "@mergeloop/queue";
+import {
+  consumer,
+  dispatch,
+  type History,
+  make as makeAdapter,
+  type memoryJobLock,
+  type Named,
+  partsOf,
+  type QueueJob,
+  REQUESTER_TAG,
+  type RunCounts,
+  RunnerUnavailable,
+  type StackRecords,
+  StartUnanswered,
+} from "@mergeloop/requester";
+import { Front, JobRunner } from "@mergeloop/sandbox";
+import type { JobRunnerShape } from "@mergeloop/sandbox/runner-object";
+import type { QueueStore } from "@mergeloop/store";
+import type { Projection } from "@mergeloop/workspace";
+import { shownOf } from "@mergeloop/workspace";
+import * as Clock from "effect/Clock";
+import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
+
+/** The runners' namespace, as the object binding gives it. */
+export interface RunnerNamespace {
+  readonly getByName: (
+    key: string,
+  ) => Pick<JobRunnerShape, "start" | "status" | "cancel" | "ack" | "result">;
+}
+
+/** Why a start is not sent where the switch is off: the jobs started go on, no other starts. */
+export const NO_STARTS = "the sandbox's switch is off: no job starts";
+
+/** Any failure of the binding or the call: the runner not reached, which the adapter retries. */
+const unreached = (e: unknown) =>
+  new RunnerUnavailable({
+    reason: e instanceof Error ? e.message : "the job's runner could not be reached",
+  });
+
+/** `e`, where it is the runner's own answer `own` keeps; else the runner not reached. */
+const keeping =
+  <K>(own: (e: unknown) => e is K) =>
+  (e: unknown): K | RunnerUnavailable =>
+    own(e) ? e : unreached(e);
+
+const isInvalid = (e: unknown): e is JobRunner.InvalidRequest =>
+  e instanceof JobRunner.InvalidRequest;
+const isUnreadable = (e: unknown): e is JobRunner.DeliveryUnreadable =>
+  e instanceof JobRunner.DeliveryUnreadable;
+const none = (_: unknown): _ is never => false;
+
+/**
+ * The requester's front over the runners' namespace, bound to the queue's tag. A start keeps the
+ * runner's refusal of the request, and any other failure of a start sent is its answer unknown
+ * (`StartUnanswered`): the runner may hold the job. A result keeps its delivery the runner cannot
+ * read whole. Every other failure, a runner not found among them, is the runner not reached.
+ */
+export const frontOver = (runners: RunnerNamespace, starts = true) =>
+  Front.make<RunnerUnavailable | StartUnanswered>(REQUESTER_TAG, (key) =>
+    Effect.map(Effect.try({ try: () => runners.getByName(key), catch: unreached }), (runner) => ({
+      // Sent, a start that fails but by the runner's refusal may still have been taken: unknown.
+      // Where no job starts, none is sent: the runner is not asked.
+      start: (input: unknown) =>
+        !starts
+          ? Effect.fail(new RunnerUnavailable({ reason: NO_STARTS }))
+          : Effect.mapError(
+              Effect.suspend(() => runner.start(input as never)),
+              (e: unknown): JobRunner.InvalidRequest | StartUnanswered =>
+                isInvalid(e)
+                  ? e
+                  : new StartUnanswered({
+                      reason: e instanceof Error ? e.message : "the start's answer never came",
+                    }),
+            ),
+      status: Effect.mapError(
+        Effect.suspend(() => runner.status()),
+        keeping(none),
+      ) as Effect.Effect<Front.Status | undefined, RunnerUnavailable>,
+      cancel: (digest: string) =>
+        Effect.mapError(
+          Effect.suspend(() => runner.cancel(digest)),
+          keeping(none),
+        ),
+      ack: (attempt: number) =>
+        Effect.mapError(
+          Effect.suspend(() => runner.ack(attempt)),
+          keeping(none),
+        ),
+      result: (attempt: number) =>
+        Effect.mapError(
+          Effect.suspend(() => runner.result(attempt)),
+          keeping(isUnreadable),
+        ),
+    })),
+  );
+
+/**
+ * The PR's history as the adapter writes it: a job's events through the queue's door, which keeps
+ * them once for their key (`Queue.jobEvents`), and a run's spend in the workspace's runs.
+ */
+export const historyOf = (o: {
+  readonly installationId: number;
+  readonly repoId: number;
+  readonly events: (
+    pr: number,
+    events: ReadonlyArray<JobEvent>,
+    key: string,
+  ) => Effect.Effect<void, unknown>;
+  readonly projection: Projection["Service"];
+}): History => ({
+  record: (pr, events, key) => o.events(pr, events, key),
+  spent: (spent) =>
+    Effect.gen(function* () {
+      const at = yield* Clock.currentTimeMillis;
+      const applied = yield* o.projection.apply([
+        {
+          _tag: "Run",
+          installationId: o.installationId,
+          repoId: o.repoId,
+          jobKey: spent.jobKey,
+          attempt: spent.attempt,
+          pr: spent.pr,
+          at,
+          task: spent.task as Spend.SpendTask,
+          effort: Option.some(spent.effort),
+          metered: spent.metered,
+          shown: shownOf(spent.events),
+        },
+      ]);
+      // Written, or there already: a refused row is not where billing reads it, so it is not spent.
+      const [refused] = applied.refused;
+      if (refused !== undefined) return yield* Effect.fail(new Error(refused.reason));
+    }),
+});
+
+/**
+ * The queue job a request names, from the object's own store: by its PR, run and job, among the
+ * job rows themselves, so a job is found while its row is kept, its lane's run gone or never its
+ * (a job beside the lane). A request's id names no trunk, so where two keys' jobs share them, the
+ * one recorded last is its.
+ */
+export const jobNamed =
+  (store: QueueStore["Service"]) =>
+  (named: Named): Effect.Effect<Option.Option<QueueJob>, unknown> =>
+    Effect.gen(function* () {
+      let found: QueueJob | undefined;
+      for (const row of yield* store.jobsOfPr(named.pr)) {
+        const parts = partsOf(row.id);
+        if (parts?.pr !== named.pr || parts.run !== named.run || parts.job !== named.job) continue;
+        if (found !== undefined && found.startedAt > row.startedAt) continue;
+        found = {
+          id: row.id,
+          spec: row.spec as SandboxJob,
+          open: Option.isNone(row.result),
+          startedAt: row.startedAt,
+        };
+      }
+      return Option.fromNullishOr(found);
+    });
+
+/** A stack's records, which this port keeps none of: no stacked job reaches the adapter. */
+const noStacks: StackRecords = {
+  read: () => Effect.succeed(undefined),
+  write: () => Effect.die(new Error("a stack's run is not ported here")),
+  owing: Effect.succeed([]),
+};
+
+export interface PortDeps {
+  readonly place: {
+    readonly installationId: number;
+    readonly repoId: number;
+    readonly publicUrl: string;
+  };
+  readonly repo: Parameters<typeof makeAdapter>[0]["repo"];
+  readonly runners: RunnerNamespace;
+  readonly github: GitHub["Service"];
+  readonly gitData: GitData["Service"];
+  /** The repository's GraphQL node id: what the queue's job ids begin with, and a push names. */
+  readonly repoNodeId: Effect.Effect<string, unknown>;
+  readonly queueStore: QueueStore["Service"];
+  readonly projection: Projection["Service"];
+  readonly hasKey: (provider: Provider.Provider) => Effect.Effect<boolean, unknown>;
+  readonly onPlan: (provider: Provider.Provider) => Effect.Effect<boolean, unknown>;
+  readonly runs: RunCounts;
+  /** The queue's `jobFinished`, `jobExtended` and `jobEvents`, through its door. */
+  readonly events: (
+    pr: number,
+    events: ReadonlyArray<JobEvent>,
+    key: string,
+  ) => Effect.Effect<void, unknown>;
+  readonly finished: (id: string, result: JobResult) => Effect.Effect<void, unknown>;
+  readonly extended: (id: string, until: number) => Effect.Effect<void, unknown>;
+  /** One step of a queue job's at a time: the object's own, kept across its alarms. */
+  readonly lock: ReturnType<typeof memoryJobLock>;
+  /**
+   * Whether a job may start: not where the switch is off, though a job already started is still
+   * taken (its notice, its result). A start, a delivery's merge among them, is not sent.
+   */
+  readonly starts?: boolean;
+}
+
+/** The adapter over the runners, and the queue's `Sandbox` over it: one PR's jobs alone. */
+export const portOf = (deps: PortDeps) => {
+  const starts = deps.starts ?? true;
+  const front = frontOver(deps.runners, starts);
+  const adapter = makeAdapter({
+    place: deps.place,
+    repo: deps.repo,
+    repoNodeId: deps.repoNodeId,
+    runner: front,
+    lock: deps.lock,
+    github: deps.github,
+    gitData: deps.gitData,
+    stacks: noStacks,
+    hasKey: deps.hasKey,
+    onPlan: deps.onPlan,
+    job: jobNamed(deps.queueStore),
+    finished: deps.finished,
+    extended: deps.extended,
+    history: historyOf({
+      installationId: deps.place.installationId,
+      repoId: deps.place.repoId,
+      events: deps.events,
+      projection: deps.projection,
+    }),
+    // Where no job starts, none is counted either: a count that fails asks nothing.
+    runs: starts
+      ? deps.runs
+      : { ...deps.runs, counted: () => Effect.fail(new RunnerUnavailable({ reason: NO_STARTS })) },
+  });
+  const sandbox: Sandbox["Service"] = {
+    ...adapter.sandbox,
+    start: (
+      job: SandboxJob,
+    ): Effect.Effect<
+      JobResult | undefined,
+      SandboxError | SandboxNotYet | NotPorted | BillingUnavailable
+    > =>
+      job.stacked
+        ? Effect.fail(new NotPorted({ feature: "sandbox", where: "a stack's run" }))
+        : adapter.sandbox.start(job),
+  };
+  return { sandbox, adapter, front };
+};
+
+/**
+ * A runner's notice, as its text, read through the requester's consumer over `port`: its result
+ * fetched from the runner, taken into the queue by the adapter (only for a queue job still open
+ * whose latest request it is), then acked to the runner. Each step is safe to do again.
+ */
+export const noticeOver = (port: ReturnType<typeof portOf>) =>
+  dispatch([
+    consumer({
+      runner: port.front,
+      delivered: port.adapter.delivered,
+      started: port.adapter.started,
+    }),
+  ]);

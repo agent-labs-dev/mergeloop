@@ -16,14 +16,19 @@ export const REFUSED = {
   Accepting: "the sandbox is still taking the job",
 } as const;
 
-export const notYet = () => new SandboxNotYet({ reason: REFUSED.Accepting });
+export const notYet = (reason: string = REFUSED.Accepting) => new SandboxNotYet({ reason });
+
+/** Why a start whose answer never came is not yet known, as a person reads it. */
+export const UNANSWERED = "the sandbox's answer to the start was lost";
 
 /** The runner refused the request itself, for good: asked again, it refuses it again. */
 export class RequestRefused extends SandboxError {}
 
 /**
  * Starts `request` through the front: taken, or attached to (`IdReused`: a replayed start another
- * reached first, the job this one's); still being taken, "not yet"; refused for now, transient.
+ * reached first, the job this one's); still being taken, "not yet"; refused for now, transient. A
+ * start whose answer never came is "not yet" too: the runner may hold it, so it is asked again
+ * under the same job, never ended and started as another.
  */
 export const ask = (
   runner: RunnerPort,
@@ -32,11 +37,13 @@ export const ask = (
   refusedForNow: Effect.Effect<void, never, never> = Effect.void,
 ) =>
   Effect.flatMap(
-    Effect.catchTag(runner.start(request), "InvalidRequest", (e) =>
-      Effect.fail(
-        new RequestRefused({ reason: `the job runner refused the request: ${e.reason}` }),
-      ),
-    ),
+    Effect.catchTags(runner.start(request), {
+      InvalidRequest: (e) =>
+        Effect.fail(
+          new RequestRefused({ reason: `the job runner refused the request: ${e.reason}` }),
+        ),
+      StartUnanswered: () => Effect.fail(notYet(UNANSWERED)),
+    }),
     (reply): Effect.Effect<undefined, SandboxError | SandboxNotYet> => {
       switch (reply._tag) {
         case "Accepted":

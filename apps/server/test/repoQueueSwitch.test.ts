@@ -1,0 +1,256 @@
+// The switch as a repository's object reads it (`RepoQueue.ts`): at each alarm, the runners' port
+// is given to the queue only where the switch is on and the runners are bound; a runner's notice
+// is taken while the runners are bound, the switch on or off, as the switch stops new starts only.
+import * as Cloudflare from "@alchemy.run/cloudflare";
+import * as SqliteClient from "@effect/sql-sqlite-node/SqliteClient";
+import { describe, expect, it } from "@effect/vitest";
+import { RepoName } from "@mergeloop/core";
+import type { GitHub } from "@mergeloop/github";
+import { Sender } from "@mergeloop/sandbox";
+import * as Store from "@mergeloop/store";
+import { SecretRows } from "@mergeloop/vault";
+import { Projection, Workspaces } from "@mergeloop/workspace";
+import * as ConfigProvider from "effect/ConfigProvider";
+import * as Context from "effect/Context";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as Redacted from "effect/Redacted";
+import * as SqlClient from "effect/sql/SqlClient";
+import { vi } from "vitest";
+import type { AppNow } from "../src/QueueEnv.ts";
+
+const fixture = vi.hoisted(() => ({
+  construct: undefined as unknown,
+  store: undefined as unknown,
+  sql: undefined as unknown,
+  app: undefined as unknown,
+  keys: [] as Array<string>,
+  alarm: null as number | null,
+  runners: undefined as unknown,
+  given: [] as Array<{ readonly port: boolean; readonly billing: unknown }>,
+  asked: [] as Array<string>,
+  starts: [] as Array<boolean | undefined>,
+}));
+
+// Capture the real object's two-stage construction; no worker platform is needed in this test.
+vi.mock("@alchemy.run/cloudflare", async (original) => {
+  const actual = await original<typeof import("@alchemy.run/cloudflare")>();
+  const Layer = await import("effect/Layer");
+  return {
+    ...actual,
+    DurableObject: () => (_name: string, construct: unknown) => {
+      fixture.construct = construct;
+      return class {};
+    },
+    D1: {
+      ...actual.D1,
+      QueryDatabase: () => Effect.succeed({}),
+      QueryDatabaseBinding: Layer.empty,
+    },
+  };
+});
+// The runners' object is the Sandbox's, which the mocked platform does not make: the test's own.
+vi.mock("../src/Runners.ts", async (original) => ({
+  ...(await original<typeof import("../src/Runners.ts")>()),
+  runnersUnlessDev: Effect.sync(() =>
+    fixture.runners === undefined ? Option.none() : Option.some(fixture.runners),
+  ),
+}));
+// The port as the object builds it, what it may start recorded.
+vi.mock("../src/SandboxPort.ts", async (original) => {
+  const actual = await original<typeof import("../src/SandboxPort.ts")>();
+  return {
+    ...actual,
+    portOf: (deps: Parameters<typeof actual.portOf>[0]) => {
+      fixture.starts.push(deps.starts);
+      return actual.portOf(deps);
+    },
+  };
+});
+vi.mock("@alchemy.run/cloudflare/D1/SQL", () => ({
+  D1: () => Effect.sync(() => fixture.sql),
+}));
+vi.mock("../src/QueueStore.ts", async (original) => ({
+  ...(await original<typeof import("../src/QueueStore.ts")>()),
+  buildStore: () => Effect.sync(() => fixture.store),
+}));
+vi.mock("../src/Services.ts", () => ({
+  storesOn: () =>
+    Layer.mergeAll(
+      Layer.succeed(SecretRows, {} as never),
+      // Read only where a port is built, and nothing asked of it here.
+      Layer.succeed(Projection, {} as never),
+      Layer.succeed(Workspaces, {
+        liveRepo: () =>
+          Effect.succeed(
+            Option.some({
+              repo: Option.getOrThrow(RepoName.parse("o/r")),
+              repoId: 42,
+              installationId: 7,
+              enabled: Option.some(true),
+              hasConfig: true,
+              suspended: false,
+            }),
+          ),
+      } as unknown as Workspaces["Service"]),
+    ),
+}));
+vi.mock("../src/QueueEnv.ts", async (original) => {
+  const actual = await original<typeof import("../src/QueueEnv.ts")>();
+  const Effect = await import("effect/Effect");
+  return {
+    ...actual,
+    readApp: Effect.sync(() => fixture.app as AppNow),
+    appClients: (app: AppNow) =>
+      Effect.sync(() => {
+        fixture.keys.push(Redacted.value(app.creds.pem));
+        return {
+          github: {} as GitHub["Service"],
+          gitData: {} as never,
+          nodeIdOf: () => Effect.die("unread"),
+        };
+      }),
+    // No external step runs: this test observes what the queue is given.
+    queueEnv: (_held: unknown, given: { readonly port?: unknown; readonly billing: unknown }) => {
+      fixture.given.push({ port: given.port !== undefined, billing: given.billing });
+      return actual.doorEnv;
+    },
+  };
+});
+
+import "../src/RepoQueue.ts";
+
+const objectWith = <A>(
+  o: { readonly sandbox?: string; readonly runners: boolean; readonly repo?: boolean },
+  use: (obj: {
+    readonly alarm: () => Effect.Effect<void>;
+    readonly notice: (text: string) => Effect.Effect<string, unknown>;
+  }) => Effect.Effect<A, unknown>,
+) =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const context = yield* Layer.build(
+        Layer.mergeAll(Store.layer, Store.QueueStore.layer).pipe(
+          Layer.provideMerge(SqliteClient.layer({ filename: ":memory:" })),
+        ),
+      );
+      const store = Context.get(context, Store.RepoStore);
+      if (o.repo !== false) yield* store.setMeta("door.repo_id", "42");
+      fixture.starts = [];
+      fixture.sql = Context.get(context, SqlClient.SqlClient);
+      fixture.store = {
+        context,
+        store,
+        alarms: {
+          get: Effect.sync(() => fixture.alarm),
+          set: (at: number) =>
+            Effect.sync(() => {
+              fixture.alarm = at;
+            }),
+        },
+      };
+      fixture.app = { creds: { id: 1, pem: Redacted.make("a private key") }, webhookSecret: true };
+      fixture.asked = [];
+      // Each runner has no job's end to tell (gone): what reached it is what was asked of it.
+      fixture.runners = o.runners
+        ? {
+            getByName: () => ({
+              result: (attempt: number) =>
+                Effect.sync(() => {
+                  fixture.asked.push(`result ${attempt}`);
+                  return { _tag: "Gone" };
+                }),
+              status: () => Effect.succeed(undefined),
+              start: () => Effect.die("no job starts here"),
+              cancel: () => Effect.void,
+              ack: () => Effect.void,
+            }),
+          }
+        : undefined;
+      fixture.given = [];
+      const initialize = fixture.construct as Effect.Effect<
+        Effect.Effect<{
+          alarm: () => Effect.Effect<void>;
+          notice: (text: string) => Effect.Effect<string, unknown>;
+        }>
+      >;
+      const obj = yield* yield* initialize.pipe(
+        Effect.provideService(Cloudflare.DurableObjectState, {} as never),
+      );
+      return yield* use(obj);
+    }),
+  ).pipe(
+    Effect.provide(
+      ConfigProvider.layer(
+        ConfigProvider.fromEnv({
+          env: {
+            MERGELOOP_QUEUE: "true",
+            MERGELOOP_PUBLIC_URL: "https://mergeloop.example.com",
+            MERGELOOP_SECRET_KEY: "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+            ...(o.sandbox === undefined ? {} : { MERGELOOP_SANDBOX: o.sandbox }),
+          },
+        }),
+      ),
+    ),
+  );
+
+const alarmWith = (o: { readonly sandbox?: string; readonly runners: boolean }) =>
+  objectWith(o, (obj) => Effect.as(obj.alarm(), fixture.given));
+
+/** A runner's notice of a job of this repository's (42, installation 7). */
+const NOTICE = Sender.encode({
+  who: { requesterTag: "queue", installationId: 7, repoId: 42, requesterId: "q/1/1/0" },
+  attempt: 1,
+});
+
+describe("the switch, as a repository's alarm reads it", () => {
+  it.effect("gives the queue the runners' port where it is on and the runners are bound", () =>
+    Effect.gen(function* () {
+      expect((yield* alarmWith({ sandbox: "true", runners: true })).map((g) => g.port)).toEqual([
+        true,
+      ]);
+    }),
+  );
+
+  it.effect("gives it none where the switch is off, unset, or the runners unbound", () =>
+    Effect.gen(function* () {
+      for (const o of [
+        { sandbox: "false", runners: true },
+        { runners: true },
+        { sandbox: "TRUE", runners: true },
+        { sandbox: "true", runners: false },
+      ])
+        expect((yield* alarmWith(o)).map((g) => g.port)).toEqual([false]);
+    }),
+  );
+
+  it.effect("takes a runner's notice while the runners are bound, the switch on or off", () =>
+    Effect.gen(function* () {
+      for (const sandbox of ["true", "false"]) {
+        const taken = yield* objectWith({ sandbox, runners: true }, (obj) => obj.notice(NOTICE));
+        expect([sandbox, taken, fixture.asked]).toEqual([sandbox, "gone", ["result 1"]]);
+        // Its port starts a job only where the switch is on.
+        expect(fixture.starts).toEqual([sandbox === "true"]);
+      }
+    }),
+  );
+
+  it.effect("answers a notice off where no runners are bound, asking nothing", () =>
+    Effect.gen(function* () {
+      const taken = yield* objectWith({ sandbox: "true", runners: false }, (obj) =>
+        obj.notice(NOTICE),
+      );
+      expect([taken, fixture.asked]).toEqual(["off", []]);
+    }),
+  );
+
+  it.effect("drops a notice where the object holds no repository, asking no runner", () =>
+    Effect.gen(function* () {
+      const taken = yield* objectWith({ sandbox: "true", runners: true, repo: false }, (obj) =>
+        obj.notice(NOTICE),
+      );
+      expect([taken, fixture.asked]).toEqual(["dropped", []]);
+    }),
+  );
+});

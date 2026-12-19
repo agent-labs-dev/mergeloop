@@ -95,7 +95,7 @@ describe("crates/mergepatrol/src/queue.rs rebase_layers: a layer's replay that r
         const w = world({ upToDate: [`${TRUNK_SHA}..${H1}`] });
         // An agent on a ChatGPT login: only OpenAI's can be.
         const job = { ...stack(), settings: settings({ provider: "openai", model: "gpt-x" }) };
-        w.jobs.set(ID, { spec: job, open: true, startedAt: 0 });
+        w.jobs.set(ID, { spec: job, open: true, startedAt: 0, deadline: Number.MAX_SAFE_INTEGER });
         w.onPlan(true);
         yield* w.run.begin(job);
         // The credential changes after the layer was asked: the retry asks as the layer was.

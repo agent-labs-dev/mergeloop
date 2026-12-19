@@ -470,6 +470,16 @@ export const make = (deps: Deps) => {
       const next = nextOf(d, named.variant, job.trunk);
       switch (next.kind) {
         case "again":
+          // Past the job's own deadline, which the lane has yet to take: a merge asked now would
+          // have less than a merge is allowed, or no time at all. It is the timeout it is.
+          if ((yield* Clock.currentTimeMillis) >= record.deadline) {
+            yield* deps.finished(id, {
+              kind: "error",
+              reason: "the job timed out",
+              agentUnavailable: null,
+            });
+            break;
+          }
           yield* deps.history.record(
             pr,
             [{ kind: "merging-base", message: next.why }],

@@ -43,6 +43,11 @@ vi.mock("@alchemy.run/cloudflare", async (original) => {
     },
   };
 });
+// The runners' object is the Sandbox's, which the mocked platform does not make: none bound.
+vi.mock("../src/Runners.ts", async (original) => ({
+  ...(await original<typeof import("../src/Runners.ts")>()),
+  runnersUnlessDev: Effect.succeed(Option.none()),
+}));
 vi.mock("@alchemy.run/cloudflare/D1/SQL", () => ({
   D1: () => Effect.sync(() => fixture.sql),
 }));
@@ -75,10 +80,10 @@ vi.mock("../src/QueueEnv.ts", async (original) => {
   return {
     ...actual,
     readApp: Effect.sync(() => fixture.app as AppNow),
-    appGitHub: (app: AppNow) =>
+    appClients: (app: AppNow) =>
       Effect.sync(() => {
         fixture.keys.push(Redacted.value(app.creds.pem));
-        return {} as GitHub["Service"];
+        return { github: {} as GitHub["Service"], gitData: {} as never };
       }),
     // No external step runs: this test observes the client selected before the steps.
     queueEnv: () => actual.doorEnv,

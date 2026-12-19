@@ -2,8 +2,8 @@
 // order the labeled webhook and the polls come in, and its labels follow a same-repo PR's rules.
 // Each sequence says what the Rust does with it.
 import { describe, expect, it } from "@effect/vitest";
-import { Lane } from "@mergeloop/core";
-import { Loop, Queue, type StepFailed, WAKE } from "@mergeloop/queue";
+import { Lane, type PrNumber } from "@mergeloop/core";
+import { Loop, Queue, type SandboxJob, type StepFailed, WAKE } from "@mergeloop/queue";
 import { QueueStore, RepoStore } from "@mergeloop/store";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -1087,6 +1087,47 @@ describe("a pin counts only while the labelling that made it stands", () => {
         yield* until(run, 5 * MIN);
         expect(run.merged()).toEqual([]);
         expect(yield* run.kinds(3)).toContain("unpinned");
+      }),
+    );
+  });
+});
+
+const pr1 = 1 as PrNumber;
+
+describe("a fork pushed to between its screen and its job's record", () => {
+  // The job keeps the head the queue pinned, never the branch's new one; the next screen, before
+  // the start, finds the push and lets the fork go, with no rebase started.
+  it.effect("records the pinned head, and starts nothing", () => {
+    const run = Run.onTheLane(
+      new Fake((s) => {
+        s.addForkPr(pr1);
+        s.required = ["ci"];
+        s.strict = true;
+        s.behind.push("pr-1-v0");
+      }),
+    );
+    run.config = { ...run.config, webhooks: true };
+    let pushed = false;
+    return against(
+      run,
+      Effect.gen(function* () {
+        const q = yield* QueueStore;
+        // The rebasing step's read of the trunk comes after the screen, before the job's record.
+        run.onCall = (_, name, args) =>
+          Effect.gen(function* () {
+            if (pushed || name !== "branchSha" || args[1] !== "main") return;
+            if (Option.isNone(yield* q.run("main"))) return;
+            pushed = true;
+            run.gh.state.push(pr1, "pr-1-evil");
+          });
+        yield* run.labeled(pr1, "pr-1-v0");
+        yield* run.drain();
+        expect(pushed).toBe(true);
+        const jobs = yield* q.jobsUnder("main");
+        expect(jobs.map((j) => (j.spec as SandboxJob).layers[0]?.headRefOid)).toEqual(["pr-1-v0"]);
+        expect(run.rebase.started).toEqual([]);
+        expect(run.merged()).toEqual([]);
+        expect(yield* run.kinds(pr1)).toContain("pushed");
       }),
     );
   });

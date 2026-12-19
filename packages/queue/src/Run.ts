@@ -104,6 +104,8 @@ export interface JobRun {
    * at most `RERUN_STARTS_WITHIN`, for their checks to show them running.
    */
   readonly rerunAsked?: { readonly at: number; readonly head: string; readonly answered: boolean };
+  /** Whether "Rebasing onto" was said of the rebase the lane is on: said once, not at each start. */
+  readonly rebaseSaid?: boolean;
   /** Whether the job counted the fixes its PRs used before, as the Rust's `run_job` does first. */
   readonly fixesCounted: boolean;
   /** When the lane last synced while the job ran: Rust's `SyncWhileRunning`. */

@@ -16,6 +16,7 @@ import {
   requesterIdOf,
   StartUnanswered,
 } from "@mergeloop/requester";
+import type { RunAsk } from "@mergeloop/review";
 import { Job, JobRunner, Sender } from "@mergeloop/sandbox";
 import { harness } from "@mergeloop/sandbox/testing";
 import * as Store from "@mergeloop/store";
@@ -211,6 +212,12 @@ const portWith = (
 };
 
 describe("a review's run, over the object's port", () => {
+  it("is asked from the worker's ask as it is, by type: the requester's own", () => {
+    const ask = {} as RunAsk;
+    const handed: ReviewRequests.ReviewAsk = ask;
+    expect(handed).toBe(ask);
+  });
+
   const review: ReviewRequests.ReviewAsk = {
     place: PLACE,
     repo: "o/r",

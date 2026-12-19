@@ -16,7 +16,17 @@ import {
   requesterIdOf,
   StartUnanswered,
 } from "@mergeloop/requester";
-import { RUNNER_STALE_MS, type RunAsk, reviewAttemptsOf } from "@mergeloop/review";
+import {
+  AttemptClaimOver,
+  NOT_YET_FOR_MS,
+  RETRY_AFTER_MS,
+  RUNNER_BOOT_MS,
+  RUNNER_RUN_MS,
+  RUNNER_SETTLE_MS,
+  RUNNER_STALE_MS,
+  type RunAsk,
+  reviewAttemptsOf,
+} from "@mergeloop/review";
 import { Job, JobRunner, Runner, Sender } from "@mergeloop/sandbox";
 import { harness } from "@mergeloop/sandbox/testing";
 import * as Store from "@mergeloop/store";
@@ -330,9 +340,42 @@ describe("a review's run, over the object's port", () => {
     }),
   );
 
-  it("waits a not-yet start out as long as a run and the runner's own stale window", () => {
-    expect(RUNNER_STALE_MS).toBe(Runner.STALE_MS);
+  it("waits a not-yet start out by the runner's own bound on a run", () => {
+    expect([RUNNER_STALE_MS, RUNNER_BOOT_MS, RUNNER_RUN_MS, RUNNER_SETTLE_MS]).toEqual([
+      Runner.STALE_MS,
+      Runner.BOOT_MS,
+      Runner.RUN_MS,
+      Runner.SETTLE_MS,
+    ]);
+    // The window is that bound and one retry's minute: 49 minutes and one.
+    expect(NOT_YET_FOR_MS).toBe(
+      Runner.STALE_MS + Runner.BOOT_MS + Runner.RUN_MS + Runner.SETTLE_MS + RETRY_AFTER_MS,
+    );
+    expect(RETRY_AFTER_MS).toBe(60_000);
   });
+
+  it.effect("says a record or a forget whose claim is over as lost, its own count taken back", () =>
+    Effect.gen(function* () {
+      const over = () => Effect.fail(new AttemptClaimOver({ reason: "the claim is over" }));
+      // The record fails as the claim ends: lost, the count it made taken back, nothing sent.
+      const record = portWith({ reviews: { ...recording, awaited: over } });
+      expect(yield* record.port.review.startFor(review, false)).toMatchObject({ kind: "lost" });
+      expect(record.standing()).toEqual([]);
+      // An earlier attempt's forget fails as the claim ends: lost, nothing counted for this one.
+      const earlier = { kind: "review", pr: 1, review: 12, attempt: 1 } as const;
+      const forget = portWith({
+        reviews: {
+          ...recording,
+          awaiting: () => Effect.succeed([earlier]),
+          forgotten: over,
+        },
+      });
+      expect(yield* forget.port.review.startFor({ ...review, attempt: 2 }, false)).toMatchObject({
+        kind: "lost",
+      });
+      expect(forget.counted.filter((c) => !c.startsWith("back"))).toEqual([]);
+    }),
+  );
 
   it.effect("acts on nothing under a claim that is over, nor records past its conclusion", () =>
     Effect.gen(function* () {

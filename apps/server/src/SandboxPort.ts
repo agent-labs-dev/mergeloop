@@ -50,7 +50,7 @@ import {
   StartUnanswered,
   settled,
 } from "@mergeloop/requester";
-import type { RunAsk, StartAnswer } from "@mergeloop/review";
+import { AttemptClaimOver, type RunAsk, type StartAnswer } from "@mergeloop/review";
 import { Front, JobRunner } from "@mergeloop/sandbox";
 import type { JobRunnerShape } from "@mergeloop/sandbox/runner-object";
 import type { QueueStore } from "@mergeloop/store";
@@ -331,7 +331,9 @@ export const portOf = (deps: PortDeps) => {
         Effect.as<StartAnswer>({ kind: "started" }),
         Effect.catch((e: unknown) =>
           Effect.suspend((): Effect.Effect<StartAnswer, unknown> => {
-            if (e instanceof ClaimOver) return Effect.succeed({ kind: "lost", why: e.reason });
+            // A start, a record or a forget under a claim that is over: by its tag, as each says it.
+            if (e instanceof ClaimOver || e instanceof AttemptClaimOver)
+              return Effect.succeed({ kind: "lost", why: e.reason });
             if (e instanceof RequestRefused)
               return Effect.succeed({ kind: "refused", why: e.reason });
             if (e instanceof SandboxNotYet)

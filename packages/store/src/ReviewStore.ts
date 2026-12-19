@@ -410,7 +410,6 @@ export class ReviewStore extends Context.Service<
       after: string,
       now: number,
     ) => Effect.Effect<void, StoreError>;
-    /** A human answered the review's asks, or reviewed a PR whose review failed. False if it no longer waits on one. */
     /**
      * Records `at` as awaited before its run is sent: only while it holds (`attemptHolds`): its
      * review runs under that attempt as its claim; an answer's, while its review asks or sends
@@ -445,6 +444,7 @@ export class ReviewStore extends Context.Service<
     readonly attemptsAwaiting: (
       review: number,
     ) => Effect.Effect<ReadonlyArray<AttemptRecord>, StoreError>;
+    /** A human answered the review's asks, or reviewed a PR whose review failed. False if it no longer waits on one. */
     readonly answerReview: (
       id: number,
       answers: ReviewAnswers,

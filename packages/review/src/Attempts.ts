@@ -4,7 +4,15 @@
 // run is never taken for a review's, nor one question's for another's.
 import type { ReviewAttempt, ReviewStore } from "@mergeloop/store";
 import * as Clock from "effect/Clock";
+import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
+
+/**
+ * A record or a forget of an attempt its run's claim no longer holds: that start's claim is over.
+ * Tagged as the review's requester tags a start under a claim that is over, so the port says both
+ * alike.
+ */
+export class AttemptClaimOver extends Data.TaggedError("ClaimOver")<{ readonly reason: string }> {}
 
 /** A run's attempt, as the review's requester names it. */
 export type AttemptNamed =
@@ -51,7 +59,11 @@ export const reviewAttemptsOf = (
           Effect.flatMap(store.attemptAwaited(attemptOf(named), now), (recorded) =>
             recorded
               ? Effect.void
-              : Effect.fail(new Error(`${whose(named)} no longer runs under this attempt`)),
+              : Effect.fail(
+                  new AttemptClaimOver({
+                    reason: `${whose(named)} no longer runs under this attempt`,
+                  }),
+                ),
           ),
         ),
   isAwaited: (named: AttemptNamed) => store.isAttemptAwaited(attemptOf(named)),
@@ -82,7 +94,9 @@ export const reviewAttemptsOf = (
       gone
         ? Effect.void
         : Effect.fail(
-            new Error(`${whose(by)} could not forget an earlier attempt: its claim is over`),
+            new AttemptClaimOver({
+              reason: `${whose(by)} could not forget an earlier attempt: its claim is over`,
+            }),
           ),
     ),
 });

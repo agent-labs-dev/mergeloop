@@ -10,7 +10,7 @@ import * as Store from "@mergeloop/store";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
-import { type AttemptNamed, reviewAttemptsOf } from "../src/Attempts.ts";
+import { AttemptClaimOver, type AttemptNamed, reviewAttemptsOf } from "../src/Attempts.ts";
 
 const stores = Store.layer.pipe(Layer.provideMerge(SqliteClient.layer({ filename: ":memory:" })));
 const T0 = 1_000_000;
@@ -55,10 +55,10 @@ describe("the review worker's record of the runs it sends", () => {
         // Earlier means lower: attempt 2's earlier is attempt 1; attempt 1 has none.
         expect(yield* attempts.awaiting(two)).toEqual([one]);
         expect(yield* attempts.awaiting(one)).toEqual([]);
-        // Under a claim that is over, forgetting fails, and it stays.
-        expect(
-          (yield* Effect.exit(attempts.forgotten(one, { ...two, attempt: first.claim })))._tag,
-        ).toBe("Failure");
+        // Under a claim that is over, forgetting fails as the claim's end, and it stays.
+        const over = yield* Effect.flip(attempts.forgotten(one, { ...two, attempt: first.claim }));
+        expect(over).toBeInstanceOf(AttemptClaimOver);
+        expect((over as AttemptClaimOver).reason).toContain("could not forget");
         expect(yield* attempts.isAwaited(one)).toBe(true);
         yield* attempts.forgotten(one, two);
         expect([yield* attempts.isAwaited(one), yield* attempts.awaiting(two)]).toEqual([
@@ -113,7 +113,8 @@ describe("the review worker's record of the runs it sends", () => {
         ]);
         // An answer's attempt under a claim that is over fails, saying it is the answer's.
         const e = yield* Effect.flip(attempts.awaited(of(q1.id, taken.claim + 1), "a/7/1/q1/2"));
-        expect(String(e)).toContain("the answer");
+        expect(e).toBeInstanceOf(AttemptClaimOver);
+        expect((e as AttemptClaimOver).reason).toContain("the answer");
       }).pipe(Effect.provide(stores)),
   );
 });

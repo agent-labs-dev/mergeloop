@@ -30,7 +30,6 @@ import {
   carried,
   type Earlier,
   ended,
-  REVIEW_TIME_SECS,
   refused,
   sentBackBefore,
 } from "./Decide.ts";
@@ -235,14 +234,26 @@ export type StartAnswer =
       readonly why: string;
     };
 
-/** The runner's stale window, in which a run it is still taking goes through or rolls back. */
-export const RUNNER_STALE_MS = 60_000;
 /**
- * How long a start may be not yet, past the time its attempt was recorded: as long as that run
- * could last (`REVIEW_TIME_SECS`), and the runner's stale window. Past it with the runner still
- * unable to say, the review ends failed, its count left standing.
+ * The job runner's own limits on a run, as `@mergeloop/sandbox`'s runner keeps them (the server's
+ * tests pin each to it): its stale window, in which a run it is still taking goes through or
+ * rolls back; its container's boot; the run itself; and the settling of its model calls.
  */
-export const NOT_YET_FOR_MS = REVIEW_TIME_SECS * 1000 + RUNNER_STALE_MS;
+export const RUNNER_STALE_MS = 60_000;
+export const RUNNER_BOOT_MS = 5 * 60_000;
+export const RUNNER_RUN_MS = 42 * 60_000;
+export const RUNNER_SETTLE_MS = 60_000;
+/** The longest a review's run can take before the runner delivers it or gives it up. */
+export const RUN_BOUND_MS = RUNNER_STALE_MS + RUNNER_BOOT_MS + RUNNER_RUN_MS + RUNNER_SETTLE_MS;
+/**
+ * How long a start may be not yet, past the time its newest attempt was recorded: the runner's
+ * own bound on that run, and one retry's minute. Past it with the runner still unable to say,
+ * the review ends failed, its count left standing.
+ */
+export const NOT_YET_FOR_MS = RUN_BOUND_MS + RETRY_AFTER_MS;
+/** What a review whose run could not be told from one in flight says, ended past its bound. */
+export const NOT_TOLD =
+  "The automatic review ended: the job runner could not say whether its run was still going, past the longest a run takes.";
 
 /** Taken as far as its run's ask: the run's request facts, or why there is no run. */
 export type Prepared =
@@ -275,13 +286,13 @@ export const said = (e: unknown): string => {
   return text.length > SAID_MAX ? `${text.slice(0, SAID_MAX)}…` : text;
 };
 
-/** A review that could not start, ended failed saying why. */
-const failedEnd = (why: string): ReviewDone => ({
+/** A review that could not start (or, `summary`, run), ended failed saying why. */
+const failedEnd = (why: string, summary = NOT_STARTED): ReviewDone => ({
   refused: false,
   ranOut: Option.none(),
   status: "failed",
   error: Option.some(why),
-  summary: NOT_STARTED,
+  summary,
   findings: [],
   asked: [],
 });
@@ -294,13 +305,15 @@ export const worker = (deps: WorkerDeps) => {
    */
   const afterError = (r: ReviewRecord, why: string, now: number) =>
     Effect.gen(function* () {
-      if (retries(r.attempts, why)) {
-        yield* store.retryReview(r.id, r.claim, why, RETRY_AFTER_MS, now);
-        return { kind: "retried", review: r } as const;
-      }
+      // A claim that ended while the reads were in flight writes nothing: said as lost.
+      if (retries(r.attempts, why))
+        return (yield* store.retryReview(r.id, r.claim, why, RETRY_AFTER_MS, now))
+          ? ({ kind: "retried", review: r } as const)
+          : ({ kind: "lost", review: r } as const);
       const done = failedEnd(why);
-      yield* deps.failed(r, done, ended(done, done.status), now);
-      return { kind: "failed", review: r } as const;
+      return (yield* deps.failed(r, done, ended(done, done.status), now))
+        ? ({ kind: "failed", review: r } as const)
+        : ({ kind: "lost", review: r } as const);
     });
 
   /** A step outside the PR, its failure taken as `afterError` takes it. */
@@ -498,13 +511,14 @@ export const worker = (deps: WorkerDeps) => {
         .at(-1);
       if (newest === undefined || now < newest.awaitedAt + NOT_YET_FOR_MS)
         return yield* waiting(r, now);
+      const done = failedEnd(why, NOT_TOLD);
+      if (!(yield* deps.failed(r, done, ended(done, done.status), now)))
+        return { kind: "lost", review: r } as const;
+      // Told once, as the store took the end.
       yield* Effect.logWarning(
         "a review's run could not be told from one in flight past its time: the review ends failed, its count left",
       ).pipe(Effect.annotateLogs({ review: r.id, attempt: newest.attempt.attempt, why }));
-      const done = failedEnd(why);
-      return (yield* deps.failed(r, done, ended(done, done.status), now))
-        ? ({ kind: "failed", review: r } as const)
-        : ({ kind: "lost", review: r } as const);
+      return { kind: "failed", review: r } as const;
     });
 
   return { take, prepare, start };

@@ -1262,4 +1262,24 @@ describe("ReviewStore's record of the attempts sent", () => {
       expect([again.claim, again.attempts]).toEqual([claim + 1, 0]);
     }).pipe(Effect.provide(Stores)),
   );
+
+  it.effect("recordsNoAnswersAttemptForAQuestionOfAnotherReviewThoughItsOwnIsClaimedAndAsks", () =>
+    Effect.gen(function* () {
+      const store = yield* ReviewStore;
+      // This review asks, and is claimed, but has no question; another review's question is open.
+      const r = yield* store.startReview(7, "h", Option.none(), Option.none(), T0);
+      const held = get(yield* store.claimReview(STALE, T0));
+      yield* store.finishReview(r.id, held.claim, asksDone(), T0);
+      yield* exec("UPDATE reviews SET claimed_at = ? WHERE id = ?", T0 + 1, r.id);
+      const other = yield* askingClaimed(8);
+      const at = {
+        review: r.id,
+        kind: "answer",
+        question: other.q.id,
+        attempt: held.claim,
+      } as const;
+      expect(yield* store.attemptHolds(at)).toBe(false);
+      expect(yield* store.attemptAwaited(at, T0 + 2)).toBe(false);
+    }).pipe(Effect.provide(Stores)),
+  );
 });

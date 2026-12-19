@@ -26,6 +26,7 @@ import {
   rebaseJob,
   rebaseOf,
 } from "../../../packages/requester/test/support.ts";
+import { RETRY_FIRST_MS } from "../src/Hosted.ts";
 import type { AppNow } from "../src/QueueEnv.ts";
 
 const fixture = vi.hoisted(() => ({
@@ -40,6 +41,8 @@ const fixture = vi.hoisted(() => ({
   asked: [] as Array<string>,
   /** What each runner tells of its job's end: gone, a delivery, or a failure to answer. */
   told: "gone" as "gone" | "delivered" | "fails",
+  /** Run while the alarm runs, its run then failing; none for a run as the door's. */
+  during: undefined as Effect.Effect<unknown> | undefined,
   starts: [] as Array<boolean | undefined>,
 }));
 
@@ -124,7 +127,12 @@ vi.mock("../src/QueueEnv.ts", async (original) => {
     // No external step runs: this test observes what the queue is given.
     queueEnv: (_held: unknown, given: { readonly port?: unknown; readonly billing: unknown }) => {
       fixture.given.push({ port: given.port !== undefined, billing: given.billing });
-      return actual.doorEnv;
+      // What the test asks to happen while the alarm runs, and whether its run then fails.
+      const during = fixture.during;
+      if (during === undefined) return actual.doorEnv;
+      return Layer.effectDiscard(
+        Effect.andThen(during, Effect.die(new Error("the alarm's run failed"))),
+      ).pipe(Layer.provideMerge(actual.doorEnv));
     },
   };
 });
@@ -136,6 +144,7 @@ const objectWith = <A>(
   use: (obj: {
     readonly alarm: () => Effect.Effect<void>;
     readonly notice: (text: string) => Effect.Effect<string, unknown>;
+    readonly start: (repoId: number, delayMs: number) => Effect.Effect<string, unknown>;
   }) => Effect.Effect<A, unknown>,
 ) =>
   Effect.scoped(
@@ -190,6 +199,7 @@ const objectWith = <A>(
         Effect.Effect<{
           alarm: () => Effect.Effect<void>;
           notice: (text: string) => Effect.Effect<string, unknown>;
+          start: (repoId: number, delayMs: number) => Effect.Effect<string, unknown>;
         }>
       >;
       const outer = yield* initialize.pipe(
@@ -312,6 +322,45 @@ describe("the switch, as a repository's alarm reads it", () => {
       expect(failed).toHaveLength(1);
       expect(failed[0]).toContain("failure=RunnerUnavailable");
       expect(failed[0]).not.toContain("fake-secret");
+    }),
+  );
+});
+
+describe("the alarm's own next alarm", () => {
+  const ALARMED = { sandbox: "false", runners: false } as const;
+
+  it.effect("keeps a wake-up set while it ran, though its own run failed and asks for later", () =>
+    Effect.gen(function* () {
+      fixture.alarm = null;
+      const at = yield* objectWith(ALARMED, (obj) =>
+        Effect.gen(function* () {
+          // While it runs, a wake-up is set for now (the door's start, as a fact's would).
+          fixture.during = Effect.orDie(obj.start(42, 0));
+          yield* obj.alarm();
+          fixture.during = undefined;
+          return fixture.alarm;
+        }),
+      );
+      // Not moved to the failed run's retry: the wake-up set while it ran, at now, stands.
+      expect(at).toBe(0);
+    }),
+  );
+
+  it.effect("drops its own alarm, though a wake-up was set before it began", () =>
+    Effect.gen(function* () {
+      fixture.alarm = null;
+      const at = yield* objectWith(ALARMED, (obj) =>
+        Effect.gen(function* () {
+          // Set before the alarm: the one that then fires.
+          yield* Effect.orDie(obj.start(42, 0));
+          fixture.during = Effect.void;
+          yield* obj.alarm();
+          fixture.during = undefined;
+          return fixture.alarm;
+        }),
+      );
+      // Its own, at now, is not kept: the failed run's first retry is the next alarm.
+      expect(at).toBe(RETRY_FIRST_MS);
     }),
   );
 });

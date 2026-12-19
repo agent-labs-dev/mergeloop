@@ -690,14 +690,17 @@ describe("a runner's notice, read over the port", () => {
 describe("a rebase's end whose next step is a merge of the trunk in", () => {
   // A rebase that may merge ran out of time: its next step is the same rebase, as a merge.
   const job = rebaseJob();
-  const timedOut = delivered(
-    rebaseOf(job, FIRST, true),
-    failure("DeadlineExceeded", "the rebase ran out of time"),
-  );
-  const text = Sender.encode({ who: timedOut.who, attempt: timedOut.attempt });
+  const timedOutAs = (variant: typeof FIRST) =>
+    delivered(
+      rebaseOf(job, variant, true),
+      failure("DeadlineExceeded", "the rebase ran out of time"),
+    );
+  const timedOut = timedOutAs(FIRST);
 
-  const over = (starts: boolean) =>
+  const over = (starts: boolean, variant: typeof FIRST = FIRST) =>
     Effect.gen(function* () {
+      const timedOut = timedOutAs(variant);
+      const text = Sender.encode({ who: timedOut.who, attempt: timedOut.attempt });
       const ownKey = yield* Job.keyOf(timedOut.who);
       const told: Array<string> = [];
       const finished: Array<unknown> = [];
@@ -773,6 +776,17 @@ describe("a rebase's end whose next step is a merge of the trunk in", () => {
       expect(t.told).not.toContain("start");
       expect(t.told).not.toContain("merging-base");
       expect(t.told).toContain("ack 1");
+    }),
+  );
+
+  it.effect("the switch off, before a fix: ends the job as a restack not finished", () =>
+    Effect.gen(function* () {
+      const t = yield* over(false, { beforeFix: true, merge: false });
+      expect(t.taken).toBe("acked");
+      expect(t.finished).toMatchObject([
+        { kind: "event", event: { kind: "RestackFailed", heads: [timedOut.request.expectedHead] } },
+      ]);
+      expect(JSON.stringify(t.finished)).toContain("before the fix");
     }),
   );
 

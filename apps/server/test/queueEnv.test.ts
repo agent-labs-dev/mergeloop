@@ -627,13 +627,17 @@ describe("the adapter's runs", () => {
         yield* runs.counted(run, isPrivate);
         yield* runs.takenBack(run, isPrivate, "not run");
         yield* runs.takenBack(run, isPrivate, "refused");
+        // Never held by the runner: nothing ran, so its count goes as a refused run's does.
+        yield* runs.takenBack(run, isPrivate, "not held");
       }
       expect(told).toEqual([
         `counted ${run} false`,
         `not run ${run} false`,
         `refused ${run} false`,
+        `refused ${run} false`,
         `counted ${run} true`,
         `not run ${run} true`,
+        `refused ${run} true`,
         `refused ${run} true`,
       ]);
     }),

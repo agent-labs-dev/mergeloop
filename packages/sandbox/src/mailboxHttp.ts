@@ -228,11 +228,21 @@ const publisher = <E, R>(
       const a = yield* call({ _tag: "part", index: part });
       if (a._tag === "Refused") return refuse(a);
       if (a._tag !== "Part") return text(500, "mergeloop mailbox: not a part");
-      const stored = yield* box.readStream(a.key);
-      if (stored === undefined || stored.length !== a.part.length) {
-        yield* Effect.promise(() => stored?.stream.cancel().catch(() => {}) ?? Promise.resolve());
-        return text(502, "mergeloop mailbox: the part is not stored");
-      }
+      // Not asked once the request is given up; once asked, the read and the letting go of what
+      // it hands back are one step no interruption splits, so a stream not handed on is always
+      // cancelled. The gate fetch's stop bound still bounds a read that never answers.
+      if (request.signal.aborted) return text(502, "mergeloop mailbox: the request was given up");
+      const stored = yield* Effect.uninterruptible(
+        Effect.gen(function* () {
+          const read = yield* box.readStream(a.key);
+          if (request.signal.aborted || read === undefined || read.length !== a.part.length) {
+            void read?.stream.cancel().catch(() => {});
+            return undefined;
+          }
+          return read;
+        }),
+      );
+      if (stored === undefined) return text(502, "mergeloop mailbox: the part is not stored");
       return new Response(sized(stored.stream, stored.length), {
         status: 200,
         headers: {

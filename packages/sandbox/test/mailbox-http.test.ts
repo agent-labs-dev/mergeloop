@@ -6,6 +6,7 @@ import { Publisher } from "@mergeloop/protocol";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import { TestClock } from "effect/testing";
+import * as GF from "../src/gateFetch.ts";
 import * as JR from "../src/JobRunner.ts";
 import * as Mailbox from "../src/mailbox.ts";
 import * as H from "../src/mailboxHttp.ts";
@@ -747,6 +748,139 @@ describe("the mailbox over HTTP", () => {
         new Request("http://artifacts.mergeloop.internal/jobs/self/bundle/0"),
       );
       expect([r.status, s.cancelled]).toEqual([502, true]);
+    }),
+  );
+
+  it.effect("lets go of a part's stream read after the request's signal aborted", () =>
+    Effect.gen(function* () {
+      const s = { cancelled: false };
+      const hangUp = new AbortController();
+      const late = {
+        publisher: () =>
+          Effect.succeed({
+            _tag: "Part",
+            key: { attempt: 1, run: 1, name: "result.bundle", seq: 0 },
+            part: { name: "result.bundle", seq: 0, length: 1, sha256: "a".repeat(64) },
+          }),
+        // The container hangs up as the part is read.
+        readStream: () =>
+          Effect.sync(() => {
+            hangUp.abort();
+            return {
+              length: 1,
+              stream: new ReadableStream<Uint8Array>({
+                cancel: () => {
+                  s.cancelled = true;
+                },
+              }),
+            };
+          }),
+      } as unknown as H.Box;
+      const p = props({
+        role: "publisher",
+        phase: "publishing",
+        host: "artifacts.mergeloop.internal",
+      });
+      const r = yield* H.serve(late)(
+        p,
+        new Request("http://artifacts.mergeloop.internal/jobs/self/bundle/0", {
+          signal: hangUp.signal,
+        }),
+      );
+      expect([r.body === null || r.status !== 200, s.cancelled]).toEqual([true, true]);
+    }),
+  );
+
+  for (const late of ["as the gate gives it up"] as const)
+    it.live(
+      `through the gate fetch, cancels a part's stream read back after the container hung up (${late})`,
+      () =>
+        Effect.gen(function* () {
+          const s = { cancelled: false, reads: 0 };
+          const asked = Promise.withResolvers<void>();
+          const answer = Promise.withResolvers<void>();
+          const part = {
+            _tag: "Part",
+            key: { attempt: 1, run: 1, name: "result.bundle", seq: 0 },
+            part: { name: "result.bundle", seq: 0, length: 1, sha256: "a".repeat(64) },
+          };
+          const runner = {
+            grant: () => Effect.succeed({ _tag: "Pass" }),
+            responseBytes: () => Effect.succeed(true),
+            denied: () => Effect.succeed(true),
+            publisher: () => Effect.succeed(part),
+            publisherMay: () => Effect.succeed(undefined),
+            // The object's read, as a call to it is: it answers when it answers.
+            readStream: () =>
+              Effect.promise(async () => {
+                s.reads += 1;
+                asked.resolve();
+                await answer.promise;
+                return {
+                  length: 1,
+                  stream: new ReadableStream<Uint8Array>({
+                    cancel: () => {
+                      s.cancelled = true;
+                    },
+                  }),
+                };
+              }),
+          } as unknown as GF.Runner<never>;
+          const gate = GF.make<never, never>({
+            runner: () => Effect.succeed(runner),
+            models: () => Effect.die("not asked"),
+            fetch: () => Promise.reject(new Error("no internet here")),
+            stopWaitMs: 50,
+          });
+          const hangUp = new AbortController();
+          const serving = yield* Effect.forkChild(
+            gate(
+              props({
+                role: "publisher",
+                phase: "publishing",
+                host: "artifacts.mergeloop.internal",
+              }),
+              new Request("http://artifacts.mergeloop.internal/jobs/self/bundle/0", {
+                signal: hangUp.signal,
+              }),
+            ),
+          );
+          yield* Effect.promise(() => asked.promise);
+          hangUp.abort();
+          // A timer's turn: the gate gives up the work; then the call answers.
+          yield* Effect.promise(() => new Promise((r) => setTimeout(r, 5)));
+          answer.resolve();
+          yield* Effect.promise(() => new Promise((r) => setTimeout(r, 20)));
+          yield* Fiber.await(serving);
+          expect([s.reads, s.cancelled]).toEqual([1, true]);
+        }),
+    );
+
+  it.effect("asks for no part's stream once the request is given up", () =>
+    Effect.gen(function* () {
+      const s = { reads: 0 };
+      const box = {
+        publisher: () =>
+          Effect.succeed({
+            _tag: "Part",
+            key: { attempt: 1, run: 1, name: "result.bundle", seq: 0 },
+            part: { name: "result.bundle", seq: 0, length: 1, sha256: "a".repeat(64) },
+          }),
+        readStream: () =>
+          Effect.sync(() => {
+            s.reads += 1;
+            return { length: 1, stream: new ReadableStream<Uint8Array>() };
+          }),
+      } as unknown as H.Box;
+      const gone = new AbortController();
+      gone.abort();
+      const r = yield* H.serve(box)(
+        props({ role: "publisher", phase: "publishing", host: "artifacts.mergeloop.internal" }),
+        new Request("http://artifacts.mergeloop.internal/jobs/self/bundle/0", {
+          signal: gone.signal,
+        }),
+      );
+      expect([r.status === 200, s.reads]).toEqual([false, 0]);
     }),
   );
 

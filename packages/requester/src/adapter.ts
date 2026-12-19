@@ -229,8 +229,8 @@ export const make = (deps: Deps) => {
    * Asks `request` of the runner as a run of `job`, counted first. A job with no `private` in its
    * spec, written before the spec said, counts as public.
    */
-  const asked = (job: SandboxJob, request: Front.Asked) =>
-    askCounted(runner, deps.runs, job.id, job.private ?? false, request);
+  const asked = (job: SandboxJob, request: Front.Asked, runs: RunCounts = deps.runs) =>
+    askCounted(runner, runs, job.id, job.private ?? false, request);
 
   /**
    * A rebase of the PR onto the trunk's head as the job starts. As the Rust's `restack`, which reads
@@ -238,7 +238,7 @@ export const make = (deps: Deps) => {
    * (`HeadMoved`), and one already on its trunk is kept as it is, asked of no runner and counted
    * nothing. A fix's rebase first was asked because its head, read then, is behind.
    */
-  const rebase = (job: SandboxJob, variant: Variant) =>
+  const rebase = (job: SandboxJob, variant: Variant, runs: RunCounts = deps.runs) =>
     Effect.gen(function* () {
       const onto = yield* deps.github.branchSha(repo, job.trunk);
       if (!variant.beforeFix) {
@@ -255,7 +255,7 @@ export const make = (deps: Deps) => {
       const plan = yield* planOf(job, "rebase");
       const mayMerge = yield* mayMergeOf(deps.github, repo, job);
       // Counted only once nothing is left to read before the runner is asked.
-      yield* asked(job, rebaseRequest(place, job, variant, mayMerge, onto, plan));
+      yield* asked(job, rebaseRequest(place, job, variant, mayMerge, onto, plan), runs);
       return undefined;
     });
 
@@ -308,11 +308,22 @@ export const make = (deps: Deps) => {
       // The runner holds none of the job's runs. One that then asks nothing, or whose ask the
       // runner did not take, leaves no run: a count an earlier ask of it took, its answer lost, is
       // taken back. One still being taken (not yet) keeps it.
-      const tried = yield* Effect.exit(unheld(job));
-      const taken = Exit.isSuccess(tried)
-        ? tried.value === undefined
-        : Option.exists(Cause.findErrorOption(tried.cause), (e) => e instanceof SandboxNotYet);
-      if (!taken)
+      let askedHere = false;
+      const runs: RunCounts = {
+        ...deps.runs,
+        counted: (run, isPrivate) =>
+          Effect.suspend(() => {
+            askedHere = true;
+            return deps.runs.counted(run, isPrivate);
+          }),
+      };
+      const tried = yield* Effect.exit(unheld(job, runs));
+      // This start's own ask settles its own count (`askCounted`): only a start that asked nothing
+      // and is not still being taken leaves an earlier ask's count to take back.
+      const stillTaken =
+        Exit.isFailure(tried) &&
+        Option.exists(Cause.findErrorOption(tried.cause), (e) => e instanceof SandboxNotYet);
+      if (!askedHere && !stillTaken)
         yield* Effect.forEach(
           VARIANTS,
           (v) =>
@@ -332,11 +343,11 @@ export const make = (deps: Deps) => {
    * One PR's rebase or fix of queue job `job`, the runner holding none of its runs: what it reads
    * first, then its ask, or the answer that it needs none.
    */
-  const unheld = (job: Exclude<SandboxJob, { readonly task: "recheck" }>) =>
+  const unheld = (job: Exclude<SandboxJob, { readonly task: "recheck" }>, runs: RunCounts) =>
     Effect.gen(function* () {
       const pr = layerOf(job);
       if (job.task === "rebase")
-        return yield* rebase(job, FIRST).pipe(Effect.mapError(kept("the rebase's start")));
+        return yield* rebase(job, FIRST, runs).pipe(Effect.mapError(kept("the rebase's start")));
       // As the Rust's `fix_and_publish`: the head first, then the trunk, then the key.
       if (
         (yield* deps.github
@@ -353,7 +364,7 @@ export const make = (deps: Deps) => {
         .pipe(Effect.catchTag("GitHubNotFound", () => Effect.succeed(true)))
         .pipe(Effect.mapError(transient("the fix's start")));
       if (behind)
-        return yield* rebase(job, { beforeFix: true, merge: false }).pipe(
+        return yield* rebase(job, { beforeFix: true, merge: false }, runs).pipe(
           Effect.mapError(kept("the fix's start")),
         );
       const settings = decodeSettings(job.settings);
@@ -365,7 +376,7 @@ export const make = (deps: Deps) => {
           reason: noKey(provider, settingsUrlOf(place, job, pr.isCrossRepository)),
         });
       const plan = yield* planOf(job, "fix").pipe(Effect.mapError(transient("the key")));
-      yield* asked(job, fixRequest(place, job, plan)).pipe(
+      yield* asked(job, fixRequest(place, job, plan), runs).pipe(
         Effect.mapError(kept("the fix's start")),
       );
       return undefined;

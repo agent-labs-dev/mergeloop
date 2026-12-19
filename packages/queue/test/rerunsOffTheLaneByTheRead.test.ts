@@ -5,14 +5,14 @@
 // is still running, no refusal, no fix.
 import { describe, expect, it } from "@effect/vitest";
 import type { PrNumber } from "@mergeloop/core";
-import { GettingReady, Queue } from "@mergeloop/queue";
+import { GettingReady, Loop, Pending, Queue } from "@mergeloop/queue";
 import { QueueStore, RepoStore } from "@mergeloop/store";
 import type * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import { TestClock } from "effect/testing";
-import { Fake, type State } from "./support/FakeGitHub.ts";
-import { Run, seed } from "./support/Run.ts";
+import { Fake, type State, TRIGGER } from "./support/FakeGitHub.ts";
+import { REPO, Run, seed } from "./support/Run.ts";
 
 const pr = (n: number) => n as PrNumber;
 
@@ -752,6 +752,195 @@ describe("a rerun beside the lane, its stack's listing behind it, an entry of it
         run.layer,
       );
     },
+  );
+});
+
+/**
+ * PR 1, its `ci` failed, in stack 20 over PR 3, held by its review; stack 10 of PR 2 alone, held by
+ * its review.
+ */
+const oneIn20Beside10 = (s: State) => {
+  s.required = ["ci"];
+  s.actions = true;
+  s.addStack(pr(20), [pr(3), pr(1)], [pr(3), pr(1)]);
+  s.checksOn.set(s.head(pr(3)), new Map([["ci", "Passed"]]));
+  s.checksOn.set(s.head(pr(1)), new Map([["ci", "Failed"]]));
+  s.pr(pr(3)).reviewDecision = Option.some("REVIEW_REQUIRED");
+  s.addStack(pr(10), [pr(2)], [pr(2)]);
+  s.checksOn.set(s.head(pr(2)), new Map([["ci", "Passed"]]));
+  s.pr(pr(2)).reviewDecision = Option.some("REVIEW_REQUIRED");
+};
+
+/** PR 1 moved onto PR 2 into stack 10: both listings show it, PR 1's own read still says 20. */
+const movedTo10ListingsAhead = (s: State) => {
+  s.pr(pr(1)).baseRefName = s.pr(pr(2)).headRefName;
+  s.pr(pr(2)).reviewDecision = Option.some("APPROVED");
+  s.stacks.set(pr(10), [pr(2), pr(1)]);
+  s.stacks.set(pr(20), [pr(3)]);
+};
+
+/**
+ * PR 1, its `ci` failed, over PR 2 in stack 10; stack 20 of PR 3 alone, held by its review. Then
+ * PR 4, unlabelled, stacked onto PR 1, its label write refused, so the read leaves stack 10; and
+ * PR 1's own read says stack 20, whose listing does not show it.
+ */
+const tenLeftAs1ReadsIn20 = (s: State) => {
+  s.addPr(pr(4));
+  s.pr(pr(4)).labels = [];
+  s.pr(pr(4)).baseRefName = s.pr(pr(1)).headRefName;
+  s.pr(pr(4)).stack = Option.some({ number: pr(10), baseRefName: "main" });
+  s.stacks.set(pr(10), [pr(2), pr(1), pr(4)]);
+  s.refusingLabelsOn.push(pr(4));
+  s.pr(pr(1)).stack = Option.some({ number: pr(20), baseRefName: "main" });
+};
+const oneOver2In10Beside20 = (s: State) => {
+  s.required = ["ci"];
+  s.actions = true;
+  s.addStack(pr(10), [pr(2), pr(1)], [pr(2), pr(1)]);
+  s.checksOn.set(s.head(pr(2)), new Map([["ci", "Passed"]]));
+  s.checksOn.set(s.head(pr(1)), new Map([["ci", "Failed"]]));
+  s.addStack(pr(20), [pr(3)], [pr(3)]);
+  s.checksOn.set(s.head(pr(3)), new Map([["ci", "Passed"]]));
+  s.pr(pr(3)).reviewDecision = Option.some("REVIEW_REQUIRED");
+};
+
+const NEVER_STARTED = "GitHub did not start the failed jobs again within 2 minutes";
+
+describe("a rerun beside the lane, its PR's own read behind the stacks' listings", () => {
+  it.effect("in its new stack, held for its checks, its ask failed: asks in its lane", () => {
+    const run = Run.new(
+      new Fake((s) => {
+        oneIn20Beside10(s);
+        s.failNext = ["rerunFailedJobs"];
+      }),
+    ).jobsBesideTheLane(true);
+    return Effect.provide(
+      Effect.gen(function* () {
+        yield* run.tick();
+        expect(asks(run)).toHaveLength(1);
+        expect((yield* rerunRows)[0]?.id.endsWith("/failed")).toBe(true);
+        movedTo10ListingsAhead(run.gh.state);
+        yield* stepBy(run, "10 seconds");
+        expect(yield* run.lane()).toContainEqual([10, 'Held(PrepChecks { waiting: ["ci"] })']);
+        expect(asks(run)).toHaveLength(2);
+        expect((yield* rerunRows)[0]?.id.endsWith("/answered")).toBe(true);
+      }),
+      run.layer,
+    );
+  });
+
+  it.effect("in its new stack at its deadline, answered: refused, and not asked again", () => {
+    const run = Run.new(
+      new Fake((s) => {
+        oneIn20Beside10(s);
+        s.rerunNeverStarts = true;
+      }),
+    ).jobsBesideTheLane(true);
+    return Effect.provide(
+      Effect.gen(function* () {
+        yield* run.tick();
+        expect((yield* rerunRows)[0]?.id.endsWith("/answered")).toBe(true);
+        movedTo10ListingsAhead(run.gh.state);
+        yield* stepBy(run, "2 minutes");
+        expect(Option.getOrThrow(yield* run.laneInto("main"))).toContain(10);
+        expect(yield* rerunRows).toEqual([]);
+        expect(yield* run.messages(1, "rerun-failed")).toEqual([NEVER_STARTED]);
+        expect((yield* run.flakes()).filter((f) => f.kind === "refused")).toHaveLength(1);
+        // Its own read catches up: the head refused is not asked again.
+        run.gh.state.pr(pr(1)).stack = Option.some({ number: pr(10), baseRefName: "main" });
+        yield* stepBy(run, "10 seconds");
+        expect(asks(run)).toHaveLength(1);
+      }),
+      run.layer,
+    );
+  });
+
+  it.effect("its stack left by the read, in its lane at its deadline, answered: refused", () => {
+    const run = Run.new(
+      new Fake((s) => {
+        oneOver2In10Beside20(s);
+        s.rerunNeverStarts = true;
+      }),
+    ).jobsBesideTheLane(true);
+    return Effect.provide(
+      Effect.gen(function* () {
+        yield* run.tick();
+        expect(asks(run)).toHaveLength(1);
+        tenLeftAs1ReadsIn20(run.gh.state);
+        yield* stepBy(run, "2 minutes");
+        expect(Option.getOrThrow(yield* run.laneInto("main"))).toContain(10);
+        expect(yield* rerunRows).toEqual([]);
+        expect(yield* run.messages(1, "rerun-failed")).toEqual([NEVER_STARTED]);
+        expect((yield* run.flakes()).filter((f) => f.kind === "refused")).toHaveLength(1);
+      }),
+      run.layer,
+    );
+  });
+});
+
+/** How many of the read's units taken in, left and behind have `n` as a layer. */
+const placesOf = (read: Loop.RepoRead, n: number) =>
+  [read.units, read.leftUnits, read.behind].map(
+    (us) => us.filter((u) => u.layers.some((l) => l.number === n)).length,
+  );
+
+describe("the read's units taken in, left and behind", () => {
+  it.effect("have each labelled PR in one of them, however the read lags", () =>
+    Effect.gen(function* () {
+      const cases: ReadonlyArray<
+        readonly [string, (s: State) => void, ((s: State) => void) | undefined, Array<number>]
+      > = [
+        [
+          "a stack's listing behind its PR",
+          (s) => {
+            failedOn1(s);
+            s.addStack(pr(10), [pr(2)], [pr(2)]);
+            s.pr(pr(2)).reviewDecision = Option.some("REVIEW_REQUIRED");
+          },
+          (s) => {
+            s.pr(pr(1)).baseRefName = s.pr(pr(2)).headRefName;
+            s.pr(pr(1)).stack = Option.some({ number: pr(10), baseRefName: "main" });
+            s.stacks.set(pr(10), [pr(2), pr(1)]);
+            s.staleStacks.set(pr(10), [[pr(2)], 5]);
+          },
+          [1, 2],
+        ],
+        ["a PR's own read behind the listings", oneIn20Beside10, movedTo10ListingsAhead, [1, 2, 3]],
+        [
+          "its stack left, its own read behind",
+          oneOver2In10Beside20,
+          tenLeftAs1ReadsIn20,
+          [1, 2, 3],
+        ],
+        [
+          "a stack numbered as the PR, the PR behind",
+          (s) => oneTwoAndStack20(s, "Pending"),
+          (s) => stack1As1Stacks(s, 5),
+          [1, 2, 3],
+        ],
+      ];
+      for (const [name, start, then, labelled] of cases) {
+        const run = Run.new(new Fake(start)).jobsBesideTheLane(true);
+        yield* Effect.provide(
+          Effect.gen(function* () {
+            yield* run.tick();
+            then?.(run.gh.state);
+            const read = Option.getOrThrow(
+              yield* Loop.readRepo(REPO, new Pending("read", 0), true),
+            );
+            for (const n of labelled) {
+              expect(run.gh.state.pr(pr(n)).labels, `${name}: PR ${n}`).toContain(TRIGGER);
+              const at = placesOf(read, n);
+              expect(
+                at.reduce((a, b) => a + b, 0),
+                `${name}: PR ${n} in ${at}`,
+              ).toBe(1);
+            }
+          }),
+          run.layer,
+        );
+      }
+    }),
   );
 });
 

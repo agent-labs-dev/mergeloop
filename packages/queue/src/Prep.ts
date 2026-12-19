@@ -316,8 +316,9 @@ export interface Beside {
   readonly deferred: ReadonlySet<PrNumber>;
   /**
    * Each PR of a unit the tick read queued into a trunk with a queue, a unit it left for later
-   * among them, with its unit and that trunk: where a rerun's PR is now. A PR retargeted onto a
-   * branch with no queue, unlabelled, closed or merged is in none.
+   * among them, and a PR whose stack's listing does not list it yet, as a unit of its own, with its
+   * unit and that trunk: where a rerun's PR is now. A PR retargeted onto a branch with no queue,
+   * unlabelled, closed or merged is in none.
    */
   readonly queued: ReadonlyMap<PrNumber, readonly [PrepUnit, string]>;
   /** What each job names of the repo and its trunk, as the lane's jobs do, but the trunk's head. */
@@ -857,7 +858,9 @@ export const beside = (
       // commit first; GitHub is asked after, below.
       if (decided.success === "rerun" && asked.work.kind === "rerun") {
         const { layer, failed, runs } = asked.work;
-        const id = `${PREP_KEY}/${unit.number}/rerun/${b.now}`;
+        // The failing layer's PR, as the row is of it: another layer's row of the same unit and
+        // millisecond is another row.
+        const id = `${PREP_KEY}/${asked.layers[layer] ?? unit.number}/rerun/${b.now}`;
         asks.addJob({
           id,
           trunk: PREP_KEY,

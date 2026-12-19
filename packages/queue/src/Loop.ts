@@ -473,12 +473,18 @@ const unitRef = (u: Unit): UnitRef => ({
 
 /**
  * Rust's `units`: each labeled PR, and each stack with a labeled layer, with all its open layers,
- * bottom to top. In the order of `labeled`, a stack where its first labeled layer is.
+ * bottom to top. In the order of `labeled`, a stack where its first labeled layer is. Apart
+ * (`behind`), each labeled PR that says it is in a stack whose listing does not list it yet: the
+ * read is behind for it, as a unit of its own on the stack's trunk.
  */
 const units = (
   repo: RepoName,
   labeled: ReadonlyArray<PullRequest.PullRequest>,
-): Effect.Effect<Array<Unit>, GitHubError, GitHub> =>
+): Effect.Effect<
+  { readonly all: Array<Unit>; readonly behind: Array<Unit> },
+  GitHubError,
+  GitHub
+> =>
   Effect.gen(function* () {
     const gh = yield* GitHub;
     const out: Array<Unit> = [];
@@ -496,7 +502,18 @@ const units = (
       if (layers.length === 0) continue;
       out.push({ number: stack.number, base: stack.baseRefName, layers, stacked: true });
     }
-    return out;
+    const behind = labeled.flatMap((pr): Array<Unit> => {
+      if (Option.isNone(pr.stack)) return [];
+      const stack = pr.stack.value;
+      const listed = out.some(
+        (u) =>
+          u.stacked && u.number === stack.number && u.layers.some((l) => l.number === pr.number),
+      );
+      return listed
+        ? []
+        : [{ number: pr.number, base: stack.baseRefName, layers: [pr], stacked: false }];
+    });
+    return { all: out, behind };
   });
 
 /**
@@ -601,6 +618,12 @@ export interface RepoRead {
   readonly left: ReadonlyArray<PrNumber>;
   /** Those stacks, as the read listed them: still queued, read again at a later tick. */
   readonly leftUnits: ReadonlyArray<Unit>;
+  /**
+   * The labeled PRs whose stack's listing does not list them yet (`units`): neither queued nor
+   * gone by this read: a rerun's row of one waits, asking nothing. The lanes read each as not
+   * queued.
+   */
+  readonly behind: ReadonlyArray<Unit>;
   lanes: ReadonlyArray<readonly [string, Lane.Lane]>;
   readonly gate: Option.Option<{ readonly reason: Hold.Hold; readonly comment: string }>;
   /** The billing gate this deployment cannot check: every unit leaves, saying so. */
@@ -616,9 +639,15 @@ export interface RepoRead {
 const laneOf = (read: RepoRead, base: string): string =>
   RepoConfig.queues(read.settings, base, read.snap.defaultBranch) ? base : read.snap.defaultBranch;
 
+/**
+ * The trunks a tick visits, the default branch first: each with a lane, and each a unit of the
+ * read is queued into, kept, left or behind. So a rerun's row, worked in the pass of the trunk the
+ * read gives its PR, is worked each tick, or the read holds its PR in no unit at all.
+ */
 const trunks = (read: RepoRead): Array<string> => {
   const others = new Set<string>();
-  for (const u of read.units) others.add(laneOf(read, u.base));
+  for (const u of [...read.units, ...read.leftUnits, ...read.behind])
+    others.add(laneOf(read, u.base));
   for (const [trunk] of read.lanes) others.add(trunk);
   others.delete(read.snap.defaultBranch);
   return [read.snap.defaultBranch, ...[...others].sort()];
@@ -818,7 +847,7 @@ export const readRepo = (
     }
     // A stack whose read still lists a layer seen merged waits for the read to catch up: one queued
     // keeps its entry as it was.
-    const all = yield* units(repo, labeled);
+    const { all, behind } = yield* units(repo, labeled);
     // So are getting ready's marks: kept while their PR, or stack, is queued, whatever their age;
     // one of a PR no longer queued goes a day after it was set.
     const queued = new Set<number>([...shown, ...all.map((u) => u.number)]);
@@ -866,6 +895,7 @@ export const readRepo = (
       units: us,
       left,
       leftUnits,
+      behind,
       lanes,
       gate,
       refused,
@@ -2030,7 +2060,7 @@ export const tickStep = (
               gated: Option.isSome(read.gate) || Option.isSome(read.refused),
               deferred: new Set(read.left),
               queued: new Map(
-                [...read.units, ...read.leftUnits].flatMap((u) =>
+                [...read.units, ...read.leftUnits, ...read.behind].flatMap((u) =>
                   laneOf(read, u.base) === u.base
                     ? u.layers.map((l) => [l.number, [u, u.base] as const] as const)
                     : [],

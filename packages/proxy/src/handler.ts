@@ -68,7 +68,14 @@ import type { Api, Credential, Grant, Provider, Upstreams } from "./grant.ts";
 import { type Access, type Admission, CAPS, type JobRecord, live, type ProxyEvent } from "./job.ts";
 import { type Reservation, reserve } from "./meter.ts";
 import { asked, type Call, type Ledger, type Outcome, relay } from "./relay.ts";
-import { check, decide, decideWithoutGrant, errorBody, type Incoming } from "./request.ts";
+import {
+  check,
+  decide,
+  decideWithoutGrant,
+  ENCODES_LONGER,
+  errorBody,
+  type Incoming,
+} from "./request.ts";
 import type { Shapes } from "./shape.ts";
 
 /** A request decided to go: only what is sent, and its reservation. */
@@ -687,7 +694,7 @@ const prepare = async (
   // Checked whole before the credential is read: a body no CLI sends asks nothing of the vault.
   const checked = held.decided((raw) => [
     raw,
-    check({ ...a.blank, body: raw }, access.model, a.shapes),
+    check({ ...a.blank, body: raw }, access.provider, access.model, a.shapes),
   ]);
   if (checked !== undefined) {
     held.drop();
@@ -730,8 +737,7 @@ const prepare = async (
     return [d.body, prepared];
   });
   // Refused: the one route answered here, the hello, was answered by `handle` before its body.
-  if (decided === "longer")
-    return answer(api, 400, "invalid_request_error", "a body that encodes longer than it was sent");
+  if (decided === "longer") return answer(api, 400, "invalid_request_error", ENCODES_LONGER);
   if (!("reservation" in decided)) return await held.refused(decided);
   return [decided, grant];
 };

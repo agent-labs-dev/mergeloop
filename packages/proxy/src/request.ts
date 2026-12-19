@@ -21,6 +21,7 @@ import { checkBody, checkHeaders, checkRoute } from "./check.ts";
 import { denied, withoutOfferedSearch } from "./deny.ts";
 import {
   type Api,
+  apiOf,
   credentialHeaders,
   type Grant,
   PREFIX,
@@ -221,20 +222,37 @@ const checkedBody = (
   return { _tag: "Checked", value };
 };
 
+/** Why a body is refused whose encoding is longer than the bytes the CLI sent. */
+export const ENCODES_LONGER = "a body that encodes longer than it was sent";
+
 /**
- * `request` checked for the job's `model`, before any credential is read: its route, headers and
- * body as `decide` checks them, but for where it would go, which the credential says. A refusal,
- * or none for a request `decide` may then forward.
+ * `request` checked for the job's `provider` and `model`, before any credential is read: its
+ * route, the route's API the granted model's, its headers and body as `decide` checks them, and
+ * what would be sent no longer than what was. Only where it goes is left, which the credential
+ * says. A refusal, or none for a request `decide` may then forward.
  */
 export const check = (
   request: Incoming,
+  provider: Grant["provider"],
   model: string,
   shapes: Shapes,
 ): Exclude<Decided, { readonly _tag: "Forward" }> | undefined => {
-  const f = front(request, shapes);
-  const d = "_tag" in f ? f : checkedBody(request, model, f.api, f.shape, f.refuse);
   // Nothing here forwards: that is `decide`'s, with the credential.
-  return d._tag === "Checked" || d._tag === "Forward" ? undefined : d;
+  const refused = (d: Decided) => (d._tag === "Forward" ? undefined : d);
+  const f = front(request, shapes);
+  if ("_tag" in f) return refused(f);
+  if (apiOf(provider, model) !== f.api)
+    return refused(f.refuse(400, "route", `the granted ${provider} model is not served here`));
+  const c = checkedBody(request, model, f.api, f.shape, f.refuse);
+  if (c._tag !== "Checked") return refused(c);
+  if (encode(c.value).length > (request.body?.length ?? 0))
+    return {
+      _tag: "Refused",
+      status: 400,
+      body: errorBody(f.api, "invalid_request_error", ENCODES_LONGER),
+      refusal: undefined,
+    };
+  return undefined;
 };
 
 /** `request`, decided for `grant`, against `shapes`, with `upstreams` where it would go. */

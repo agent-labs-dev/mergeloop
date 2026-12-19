@@ -7,15 +7,32 @@ import { UPSTREAMS } from "../src/grant.ts";
 import { handle, type ModelProxy } from "../src/handler.ts";
 import { CAPS, memoryRecord } from "../src/job.ts";
 import { TestClock } from "./clock.ts";
-import { access, BODY, bodyOf, credential, HEADERS, shapes } from "./handlerHarness.ts";
+import {
+  access,
+  BODY,
+  bodyOf,
+  credential,
+  HEADERS,
+  MODEL,
+  shapes,
+  TOKEN,
+} from "./handlerHarness.ts";
 import { text } from "./upstream.ts";
 
 /** One call of `body`, the credential port answering `given`; what the proxy asked, in order. */
-const call = async (body: Uint8Array, given: () => Promise<typeof credential | null>) => {
+const call = async (
+  body: Uint8Array,
+  given: () => Promise<typeof credential | null>,
+  to: { readonly url: string; readonly headers: Readonly<Record<string, string>> } = {
+    url: "http://proxy/anthropic/v1/messages?beta=true",
+    headers: HEADERS,
+  },
+) => {
   const clock = new TestClock();
   const { record, memory } = memoryRecord(access(), CAPS);
   const asked: Array<string> = [];
   const roomAtAnswer: Array<number> = [];
+  const roomAtEvent: Array<number> = [];
   const bodies = new Bodies(undefined, undefined, clock.now);
   const proxy: ModelProxy = {
     job: "job-a",
@@ -24,6 +41,11 @@ const call = async (body: Uint8Array, given: () => Promise<typeof credential | n
       admit: (...a) => {
         asked.push("admit");
         return record.admit(...a);
+      },
+      // The body's room, as a refusal's event is written.
+      event: (e) => {
+        roomAtEvent.push(bodies.used);
+        return record.event(e);
       },
       // The body's room, as the call's end is written.
       answered: (outcome) => {
@@ -50,14 +72,14 @@ const call = async (body: Uint8Array, given: () => Promise<typeof credential | n
   };
   const res = await handle(
     proxy,
-    new Request("http://proxy/anthropic/v1/messages?beta=true", {
+    new Request(to.url, {
       method: "POST",
-      headers: { ...HEADERS, "content-length": String(body.length) },
+      headers: { ...to.headers, "content-length": String(body.length) },
       body,
     }),
   );
   const said = await res.text();
-  return { res, said, asked, memory, bodies, roomAtAnswer };
+  return { res, said, asked, memory, bodies, roomAtAnswer, roomAtEvent };
 };
 
 describe("the workspace's credential, read for a body the proxy would send", () => {
@@ -68,6 +90,60 @@ describe("the workspace's credential, read for a body the proxy would send", () 
       expect(r.asked).toEqual([]);
       expect(r.bodies.used).toBe(0);
     }
+  });
+
+  it("is not read for a body that would not be sent as it is: no stream, or longer encoded", async () => {
+    const json = (o: object) => text(JSON.stringify(o));
+    const bodies = [
+      json({
+        model: MODEL,
+        max_tokens: 1024,
+        stream: false,
+        messages: [{ role: "user", content: "hi" }],
+      }),
+      json({ model: MODEL, max_tokens: 1024, messages: [{ role: "user", content: "hi" }] }),
+      // `1e3` is sent as `1000`: one byte longer than the CLI sent.
+      text(
+        `{"model":"${MODEL}","max_tokens":1e3,"stream":true,"messages":[{"role":"user","content":"hi"}]}`,
+      ),
+    ];
+    for (const body of bodies)
+      for (let i = 0; i < 10; i++) {
+        const r = await call(body, async () => credential);
+        expect(r.res.status).toBe(400);
+        expect(r.asked).toEqual([]);
+        expect(r.memory.requests).toBe(0);
+      }
+  });
+
+  it("is not read for a call on another API than the granted model's", async () => {
+    const body = text(
+      JSON.stringify({
+        model: MODEL,
+        stream: true,
+        store: false,
+        input: [{ type: "message", role: "user", content: [{ type: "input_text", text: "hi" }] }],
+      }),
+    );
+    for (let i = 0; i < 10; i++) {
+      const r = await call(body, async () => credential, {
+        url: "http://proxy/openai/v1/responses",
+        headers: {
+          authorization: `Bearer ${TOKEN}`,
+          "content-type": "application/json",
+          accept: "text/event-stream",
+        },
+      });
+      expect(r.res.status).toBe(400);
+      expect(r.said).toContain("not served here");
+      expect(r.asked).toEqual([]);
+    }
+  });
+
+  it("lets go of a refused body's room before the refusal's event is written", async () => {
+    const r = await call(bodyOf("another-model"), async () => credential);
+    expect(r.res.status).toBe(400);
+    expect(r.roomAtEvent).toEqual([0]);
   });
 
   it("is read once the body is checked, before the call is admitted", async () => {

@@ -425,10 +425,10 @@ const take = (p: Pending, job: Started, result: JobResult) =>
     // A fix's own: a rebase before a fix is a job that only rebases, and gives up on nothing.
     if ((e.kind === "FixGaveUp" || e.kind === "Retitled") && work.kind === "fix") {
       const trunk = job.asked.trunk;
+      // Kept on the PR's entry: a job's result is taken only while its unit is queued as asked, in
+      // the lane of the trunk it was asked on.
       const lane = yield* p.loadLane(trunk);
-      // Kept on the PR's entry, where the lane has one: no lane row is written for a trunk with none.
-      if (lane.entries.some((entry) => entry.number === job.number))
-        p.saveLane(trunk, Lane.setGaveUp(lane, job.number, heads, work.layer, work.failed));
+      p.saveLane(trunk, Lane.setGaveUp(lane, job.number, heads, work.layer, work.failed));
     }
     switch (e.kind) {
       case "Rebased":
@@ -654,8 +654,9 @@ export const beside = (
       if (!isStarted(row.spec)) continue;
       const job = row.spec;
       // Its PR left the queue, or the trunk it was asked on (unlabeled, closed, retargeted, a trunk
-      // the tick no longer visits): its run is asked to stop, as the Rust's job, which pushed
-      // nothing for a PR no longer queued, and nothing is said of it.
+      // the tick no longer visits), or its unit is no longer as asked (reshaped, stacked, or
+      // unstacked): its run is asked to stop, as the Rust's job, which pushed nothing for a PR no
+      // longer queued, and nothing is said of it; its result, if one came, is not taken.
       // The stop is kept until the sandbox took it: the job ends, refusing any later result, and a
       // row in its place holds the PR while the stop is asked, again at each tick if need be.
       if (queuedAsAsked(b, job.asked, job.number) === undefined) {

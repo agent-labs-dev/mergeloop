@@ -1967,23 +1967,27 @@ export const tickStep = (
         // tick asked starts, and what ended is taken, for the next tick to read at once.
         const jobs = yield* Effect.result(
           Effect.gen(function* () {
-            const us = unitsInto(read, trunk);
+            // The units the sync kept in the lane: one it ejected or let go has left, its job too.
+            const lane = yield* p.loadLane(trunk);
+            const us = unitsInto(read, trunk).filter((u) =>
+              lane.entries.some((e) => e.number === u.number),
+            );
             return yield* (yield* Prep).beside({
               repo,
               trunk,
               units: us,
               settings: read.settings,
+              gated: Option.isSome(read.gate),
               context: {
                 repo: repo.toString(),
                 private: read.snap.private,
                 trunk,
-                trunkSha: yield* laneTrunkSha(repo, read, trunk, us),
                 settings: encodeSettings(read.settings),
                 mergeMethod: read.snap.mergeMethod,
                 mergeMethods: read.snap.mergeMethods,
               },
+              trunkSha: laneTrunkSha(repo, read, trunk, us),
               repoId: read.snap.id,
-              isPrivate: read.snap.private,
               key: `${key}/${trunk}`,
               now,
               trunks: trunks(read),

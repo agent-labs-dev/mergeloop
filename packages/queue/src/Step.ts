@@ -67,6 +67,8 @@ export const sameLane = (a: Lane.Lane, b: Lane.Lane): boolean =>
   JSON.stringify(encodeLane(a)) === JSON.stringify(encodeLane(b));
 
 export class Pending {
+  /** Whether its commit stood: false before it, and for one a job's time-out did not let stand. */
+  stood = false;
   private readonly lanes = new Map<string, Lane.Lane | null>();
   private readonly runs = new Map<string, unknown>();
   private log: Array<Logged> = [];
@@ -599,6 +601,7 @@ export class Pending {
           return true;
         }),
       );
+      self.stood = stood;
       // Nothing of it was written: the lane's wakeup stays due, and its next step reads the job again.
       if (!stood) return Option.none();
       for (const l of self.log) {

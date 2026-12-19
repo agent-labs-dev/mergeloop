@@ -119,25 +119,29 @@ describe("a job beside the lane", () => {
 });
 
 // One give-up, kept where the lane keeps its own: a fix beside the lane the agent gave up on, or
-// whose title it changed, leaves those heads to the lane's re-check, never to a second fix.
+// whose title it changed, leaves those heads to the lane's re-check, never to a second fix. Unlike
+// the Rust, on purpose: its getting ready left the PR to the lane, which asked for a fix again.
 describe("a fix beside the lane the agent gives up on", () => {
   for (const how of ["gave up", "retitled"] as const)
-    it.effect(`earns no second fix in the lane on that head: ${how}`, () => {
-      const run = Run.new(new Fake(failing)).jobsBesideTheLane(true);
-      if (how === "gave up") run.rebase.fixGivesUp = "the agent gave up: a flaky test";
-      else run.rebase.fixRetitles = true;
-      // Its head sits on the trunk: the lane's rebase leaves it as it is.
-      run.rebase.rebasesOnce = true;
-      run.rebase.rebasedAlready();
-      return Effect.provide(
-        Effect.gen(function* () {
-          for (let i = 0; i < 6; i++) yield* run.tick();
-          expect(run.rebase.fixes, "the fix beside the lane, and no other").toHaveLength(1);
-          expect(yield* run.kinds(1)).toContain("rechecking");
-        }),
-        run.layer,
-      );
-    });
+    it.effect(
+      `earns no second fix in the lane on that head, differing from the Rust on purpose: ${how}`,
+      () => {
+        const run = Run.new(new Fake(failing)).jobsBesideTheLane(true);
+        if (how === "gave up") run.rebase.fixGivesUp = "the agent gave up: a flaky test";
+        else run.rebase.fixRetitles = true;
+        // Its head sits on the trunk: the lane's rebase leaves it as it is.
+        run.rebase.rebasesOnce = true;
+        run.rebase.rebasedAlready();
+        return Effect.provide(
+          Effect.gen(function* () {
+            for (let i = 0; i < 6; i++) yield* run.tick();
+            expect(run.rebase.fixes, "the fix beside the lane, and no other").toHaveLength(1);
+            expect(yield* run.kinds(1)).toContain("rechecking");
+          }),
+          run.layer,
+        );
+      },
+    );
 });
 
 // A row asked on a trunk the tick no longer visits, as a branch whose lane drained, is ended by the

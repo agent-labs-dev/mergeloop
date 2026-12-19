@@ -36,7 +36,19 @@ const THE_SCRIPTS_NOT_YET = "the adapter says not yet from the runner's states, 
 const THE_SCRIPTS_ANSWER_AT_ONCE =
   "the adapter answers a job at its start only when it asks the runner for nothing";
 
+/**
+ * The script's own result for a job, as a test makes it: through the adapter, a job's result is
+ * what the runner delivers, which the adapter's own tests hold.
+ */
+const THE_SCRIPTS_RESULT = "through the adapter, a job's result is the runner's, not the script's";
+
 const DIFFER = new Map([
+  ["a job not yet taken waits while the gate holds, and is not asked again", THE_SCRIPTS_NOT_YET],
+  [
+    "yields to a result reported meanwhile: the result is taken, not a time-out",
+    THE_RUNNERS_DEADLINE,
+  ],
+  ["is kept on the heads its result names", THE_SCRIPTS_RESULT],
   ["aRebaseFailureAfterAPushRecordsTheBranchDespiteALaggingPr", PUSHED_BEFORE_THE_READ],
   ["initialRebaseExitHeadRegression", PUSHED_BEFORE_THE_READ],
   ["aJobThatCouldNotStartBeforeItsDeadlineNeverStarts", THE_RUNNERS_DEADLINE],

@@ -412,7 +412,12 @@ export type Event =
   | { readonly kind: "ChecksMissing"; readonly names: ReadonlyArray<string> }
   /** The fix is published: `head` is the new PR head, on the same base. */
   | { readonly kind: "Fixed"; readonly head: string }
-  | { readonly kind: "FixFailed"; readonly reason: string }
+  /** `heads`: the layers' branch heads the fix read, bottom to top, where the sandbox says them. */
+  | {
+      readonly kind: "FixFailed";
+      readonly reason: string;
+      readonly heads?: ReadonlyArray<string>;
+    }
   /**
    * The fix is published on its layer, and the layers above could not go onto it: why, and the
    * layers' heads the restack fetched, which include the fix.
@@ -423,9 +428,13 @@ export type Event =
       readonly heads: ReadonlyArray<string>;
     }
   /** The agent found nothing in the code to fix, and said why. */
-  | { readonly kind: "FixGaveUp"; readonly reason: string }
+  | {
+      readonly kind: "FixGaveUp";
+      readonly reason: string;
+      readonly heads?: ReadonlyArray<string>;
+    }
   /** What failed was the PR's title, which the agent's new title now replaces. */
-  | { readonly kind: "Retitled" }
+  | { readonly kind: "Retitled"; readonly heads?: ReadonlyArray<string> }
   /** The PR head is no longer the SHA we published: the author pushed. */
   | { readonly kind: "HeadMoved" }
   /** The trunk is no longer the SHA we rebased onto. */

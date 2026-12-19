@@ -14,6 +14,7 @@
 import { type Hold, Job, Lane, type PrNumber, RepoConfig, type RepoName } from "@mergeloop/core";
 import { Checks, GitHub, type GitHubError, type PullRequest } from "@mergeloop/github";
 import {
+  PREP_JOBS,
   type PrepMark,
   type PrepMarkKind,
   QueueStore,
@@ -78,7 +79,7 @@ export interface PrepAsk {
 }
 
 /** The key every job off the lane is kept under: one PR has at most one, whatever its trunk. */
-export const PREP_KEY = ":prep";
+export const PREP_KEY = PREP_JOBS;
 
 /** How long a PR whose agent could not run waits before the agent tries again. */
 export const AGENT_RETRY = Duration.minutes(10);
@@ -223,14 +224,23 @@ export const hold = (
 export interface Beside {
   readonly repo: RepoName;
   readonly trunk: string;
-  /** The units queued into the trunk, as the tick read them. */
+  /**
+   * The units queued into the trunk, as the tick read them, that are in its lane once its sync
+   * committed: one the sync ejected or let go is gone, its job with it.
+   */
   readonly units: ReadonlyArray<PrepUnit>;
   readonly settings: RepoConfig.RepoSettings;
-  /** What each job names of the repo and its trunk, as the lane's jobs do. */
-  readonly context: Omit<JobContext, "number" | "base" | "stacked" | "layers">;
+  /**
+   * Whether billing's gate holds the workspace, as the lane holds its PRs: nothing new starts, and
+   * what ended is still taken.
+   */
+  readonly gated: boolean;
+  /** What each job names of the repo and its trunk, as the lane's jobs do, but the trunk's head. */
+  readonly context: Omit<JobContext, "number" | "base" | "stacked" | "layers" | "trunkSha">;
+  /** The trunk's head each job is asked onto, read once a job is to be asked. */
+  readonly trunkSha: Effect.Effect<string, GitHubError, GitHub>;
   /** The repo's node id: the first part of each job's id. */
   readonly repoId: string;
-  readonly isPrivate: boolean;
   /** The tick's key, and when it runs. */
   readonly key: string;
   readonly now: number;
@@ -257,7 +267,11 @@ const stillQueued = (b: Beside, unit: PrepUnit, heads: ReadonlyArray<string>) =>
     if (unit.layers.length !== heads.length) return false;
     const gh = yield* GitHub;
     for (const [i, l] of unit.layers.entries()) {
-      if ((yield* gh.branchSha(b.repo, l.headRefName)) !== heads[i]) return false;
+      // A branch that is gone is not at the head it was asked on.
+      const now = yield* gh
+        .branchSha(b.repo, l.headRefName)
+        .pipe(Effect.catchTag("GitHubNotFound", () => Effect.succeed(undefined)));
+      if (now !== heads[i]) return false;
     }
     return true;
   });
@@ -329,7 +343,13 @@ const taskOf = (p: Pending, b: Beside, unit: PrepUnit, work: Work) =>
 const take = (p: Pending, job: Started, result: JobResult) =>
   Effect.gen(function* () {
     const prs = job.layers.map((l) => l.number);
-    const head = job.layers.at(-1)?.headRefOid ?? "";
+    // What it left, or gave up on, is of the heads its run read, where its result says them: a
+    // stack's run reads its branches as it begins. Else the job's own, which one PR's start reads.
+    const heads =
+      result.kind === "event" && "heads" in result.event && result.event.heads !== undefined
+        ? result.event.heads
+        : job.layers.map((l) => l.headRefOid);
+    const head = heads.at(-1) ?? "";
     if (result.kind === "error") {
       if (result.agentUnavailable !== null) {
         recordAll(p, prs, "agent-unavailable", result.agentUnavailable);
@@ -340,11 +360,13 @@ const take = (p: Pending, job: Started, result: JobResult) =>
     }
     const e = result.event;
     const work = job.asked.work;
+    // A fix's own: a rebase before a fix is a job that only rebases, and gives up on nothing.
     if ((e.kind === "FixGaveUp" || e.kind === "Retitled") && work.kind === "fix") {
       const trunk = job.asked.trunk;
-      const heads = job.layers.map((l) => l.headRefOid);
       const lane = yield* p.loadLane(trunk);
-      p.saveLane(trunk, Lane.setGaveUp(lane, job.number, heads, work.layer, work.failed));
+      // Kept on the PR's entry, where the lane has one: no lane row is written for a trunk with none.
+      if (lane.entries.some((entry) => entry.number === job.number))
+        p.saveLane(trunk, Lane.setGaveUp(lane, job.number, heads, work.layer, work.failed));
     }
     switch (e.kind) {
       case "Rebased":
@@ -393,6 +415,9 @@ const why = (e: { readonly _tag: string }): string =>
  * its own, under a run number of the lane's; a job is then asked of the sandbox, counted as the
  * lane's are, right before the sandbox asks the runner; a result, or a job past its deadline, is
  * taken and its row forgotten. Whether a job ended: the tick goes on at once.
+ *
+ * Each job's ending commits on its own, before any start is awaited, and a time-out only while
+ * the job is still as read (`whileDue`): a result or an extension that came meanwhile stands.
  */
 export const beside = (
   b: Beside,
@@ -407,29 +432,62 @@ export const beside = (
       Duration.toMillis((yield* QueueConfig).jobTimeout),
       sandbox.waitsMs ?? 0,
     );
-    // The asks become jobs, committed before any is asked of the sandbox: a job's id is fixed first.
+    let ended = false;
+    // The asks become jobs, committed before any is asked of the sandbox: a job's id is fixed
+    // first. While billing's gate holds, they wait.
     const asks = new Pending(`${b.key}/beside:${b.trunk}`, b.now);
     let runs = yield* metaNumber(META.runs);
     const first = runs;
-    for (const row of yield* rowsOf(b)) {
+    let trunkSha: string | undefined;
+    for (const row of b.gated ? [] : yield* rowsOf(b)) {
       if (isStarted(row.spec)) continue;
       const asked = askedOf(row.spec);
-      asks.dropJob(row.id);
       const unit = asked === undefined ? undefined : queuedAsAsked(b, asked, row.pr);
-      // It left the queue, or its trunk, or moved, since the tick asked: no agent for that.
-      if (asked === undefined || unit === undefined) continue;
-      if (!(yield* stillQueued(b, unit, asked.heads))) continue;
-      const task = yield* taskOf(asks, b, unit, asked.work);
-      if (task === undefined) continue;
+      // It left the queue, or its trunk, since the tick asked: no agent for that.
+      if (asked === undefined || unit === undefined) {
+        asks.dropJob(row.id);
+        continue;
+      }
+      // One PR's GitHub error, but GitHub's limit, costs that PR its turn alone: asked again later.
+      const one = new Pending(`${b.key}/beside:${b.trunk}/${row.id}`, b.now);
+      const decided = yield* Effect.result(
+        Effect.gen(function* () {
+          // Moved since the tick asked: no agent for that.
+          if (!(yield* stillQueued(b, unit, asked.heads))) return "moved" as const;
+          // The heads it was asked on, just found where they were: the job judges those.
+          const at: PrepUnit = {
+            ...unit,
+            layers: unit.layers.map((l, i) => ({
+              ...l,
+              headRefOid: asked.heads[i] ?? l.headRefOid,
+            })),
+          };
+          const task = yield* taskOf(one, b, at, asked.work);
+          if (task === undefined) return "left" as const;
+          if (trunkSha === undefined) trunkSha = yield* b.trunkSha;
+          return { at, task, trunkSha };
+        }),
+      );
+      if (Result.isFailure(decided)) {
+        if (decided.failure._tag === "GitHubRateLimited") return yield* decided.failure;
+        continue;
+      }
+      asks.dropJob(row.id);
+      asks.absorb(one);
+      // Left to the lane, as with no fixes left: the tick goes on with it at once.
+      if (decided.success === "left") ended = true;
+      if (typeof decided.success === "string") continue;
+      const { at, task } = decided.success;
       runs += 1;
-      const id = `${b.repoId}/${b.trunk}/${unit.number}/${runs}/0`;
+      const id = `${b.repoId}/${b.trunk}/${at.number}/${runs}/0`;
       const job: Started = {
         ...b.context,
+        trunkSha: decided.success.trunkSha,
         id,
-        number: unit.number,
-        base: unit.base,
-        stacked: unit.stacked,
-        layers: unit.layers.map((l) => ({
+        number: at.number,
+        base: at.base,
+        stacked: at.stacked,
+        layers: at.layers.map((l) => ({
           number: l.number,
           headRefName: l.headRefName,
           headRefOid: l.headRefOid,
@@ -441,7 +499,7 @@ export const beside = (
       asks.addJob({
         id,
         trunk: PREP_KEY,
-        pr: unit.number,
+        pr: at.number,
         spec: job,
         startedAt: b.now,
         deadline: b.now + timeout,
@@ -450,14 +508,23 @@ export const beside = (
     if (runs !== first) asks.setMeta(META.runs, String(runs));
     yield* asks.commit(Option.none());
 
-    const jobs = new Pending(`${b.key}/beside:${b.trunk}/jobs`, b.now);
-    let ended = false;
-    const end = (job: Started, result: JobResult) =>
+    /** Takes `result` of `job` and forgets its row, in a commit of the job's own. */
+    const end = (job: Started, result: JobResult, finish?: { readonly due?: number }) =>
       Effect.gen(function* () {
-        yield* take(jobs, job, result);
-        jobs.dropJob(job.id);
+        const one = new Pending(`${b.key}/beside:${b.trunk}/${job.id}`, b.now);
+        if (finish !== undefined) {
+          // Its run, if it began, is asked to stop.
+          if (finish.due !== undefined) one.whileDue(job.id, finish.due);
+          one.finishJob(job.id, result, true);
+        }
+        yield* take(one, job, result);
+        one.dropJob(job.id);
+        yield* one.commit(Option.none());
+        // Ended, or found reported or given more time as it was to time out: the tick goes on at
+        // once, and reads it again.
         ended = true;
       });
+    const waiting: Array<Started> = [];
     for (const row of yield* rowsOf(b)) {
       if (!isStarted(row.spec)) continue;
       const job = row.spec;
@@ -470,25 +537,36 @@ export const beside = (
         const reason = row.started
           ? "the job timed out"
           : "the job could not start before its deadline";
-        const result: JobResult = { kind: "error", reason, agentUnavailable: null };
-        // Its run is asked to stop.
-        jobs.finishJob(job.id, result, true);
-        yield* end(job, result);
+        yield* end(job, { kind: "error", reason, agentUnavailable: null }, { due: row.deadline });
         continue;
       }
-      if (row.started) continue;
+      if (!row.started && !b.gated) waiting.push(job);
+    }
+    // Every job waiting starts now: at the runner's cap, the jobs of one tick may pass it, as the
+    // Rust's getting ready's did. Each start's writes commit on their own.
+    for (const job of waiting) {
       // The sandbox counts each run it asks of its runner, as the lane's.
       const started = yield* Effect.result(sandbox.start(job));
       if (Result.isFailure(started)) {
         // Not yet taken: asked again, by its id, at the next tick.
         if (started.failure._tag === "SandboxNotYet") continue;
-        yield* end(job, { kind: "error", reason: why(started.failure), agentUnavailable: null });
+        const result: JobResult = {
+          kind: "error",
+          reason: why(started.failure),
+          agentUnavailable: null,
+        };
+        // What it may have begun, as a stack's run's first layer, is asked to stop.
+        yield* end(job, result, {});
         continue;
       }
-      jobs.jobStarted(job.id);
-      if (started.success !== undefined) yield* end(job, started.success);
+      if (started.success !== undefined) {
+        yield* end(job, started.success);
+        continue;
+      }
+      const one = new Pending(`${b.key}/beside:${b.trunk}/${job.id}/started`, b.now);
+      one.jobStarted(job.id);
+      yield* one.commit(Option.none());
     }
-    yield* jobs.commit(Option.none());
     return ended;
   });
 

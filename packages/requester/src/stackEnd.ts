@@ -94,6 +94,9 @@ export const failedOf = (job: SandboxJob, o: Failed): JobResult => {
       // The stack's conflict is of the heads its run read as it began, not the job's.
       if (r.event.kind === "RebaseConflict")
         return event({ kind: "RebaseConflict", heads: o.heads });
+      // So is its fix's failure, or give-up: the heads the run read, not the job's.
+      if (r.event.kind === "FixFailed" || r.event.kind === "FixGaveUp")
+        return event({ ...r.event, heads: o.heads });
       if (r.event.kind === "RebaseFailed") {
         const why = layerFailure(pr, r.event.reason);
         // After a fix or a re-check, the restack's: nothing moved, the fix dropped with it.
@@ -198,6 +201,7 @@ const retitled = (deps: EndDeps, id: string, job: SandboxJob, o: Failed, title: 
       return event({
         kind: "FixFailed",
         reason: `the agent proposed a title GitHub would not take: ${title}`,
+        heads: o.heads,
       });
     // The author pushed while the fix ran, or the branch is gone: their head is to be tested,
     // their title kept.
@@ -211,5 +215,5 @@ const retitled = (deps: EndDeps, id: string, job: SandboxJob, o: Failed, title: 
       [{ kind: "retitled", message: title }],
       `${id}:retitled`,
     );
-    return event({ kind: "Retitled" });
+    return event({ kind: "Retitled", heads: o.heads });
   });

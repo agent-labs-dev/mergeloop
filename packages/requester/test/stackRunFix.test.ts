@@ -190,8 +190,8 @@ describe("crates/mergepatrol/src/queue.rs fix and restack: a fix on a stack's la
       const why = `${GAVE_UP}: nothing to change`;
       yield* gaveUp.deliver(1, failure("Unfinished", why));
       expect([told(failed), told(gaveUp)]).toEqual([
-        [{ kind: "FixFailed", reason: "the tests still fail" }],
-        [{ kind: "FixGaveUp", reason: why }],
+        [{ kind: "FixFailed", reason: "the tests still fail", heads: [H1, H2, H3] }],
+        [{ kind: "FixGaveUp", reason: why, heads: [H1, H2, H3] }],
       ]);
       expect([failed.starts(), failed.updates, failed.restacks()]).toEqual([
         [`start ${rid(1)}`],
@@ -232,7 +232,10 @@ describe("crates/mergepatrol/src/queue.rs fix and restack: a fix on a stack's la
       yield* begin(w, fixOf(1));
       const why = `${RETITLED}feat: what the PR does`;
       yield* w.deliver(2, failure("Unfinished", why));
-      expect([told(w), w.titles]).toEqual([[{ kind: "Retitled" }], ["feat: what the PR does"]]);
+      expect([told(w), w.titles]).toEqual([
+        [{ kind: "Retitled", heads: [H1, H2, H3] }],
+        ["feat: what the PR does"],
+      ]);
       expect(w.told).toContain("#2 retitled: feat: what the PR does");
     }),
   );
@@ -257,7 +260,13 @@ describe("crates/mergepatrol/src/queue.rs fix and restack: a fix on a stack's la
         expect([told(pushed), told(gone), told(bad)]).toEqual([
           [{ kind: "HeadMoved" }],
           [{ kind: "HeadMoved" }],
-          [{ kind: "FixFailed", reason: "the agent proposed a title GitHub would not take:    " }],
+          [
+            {
+              kind: "FixFailed",
+              reason: "the agent proposed a title GitHub would not take:    ",
+              heads: [H1, H2, H3],
+            },
+          ],
         ]);
         expect([pushed.titles, gone.titles, bad.titles]).toEqual([[], [], []]);
       }),

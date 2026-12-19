@@ -3,7 +3,7 @@ import { describe, expect, it } from "@effect/vitest";
 import { Lane } from "@mergeloop/core";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
-import { FORK_FAILURES, type PrepMarkKind, QueueStore } from "../src/QueueStore.ts";
+import { FORK_FAILURES, PREP_JOBS, type PrepMarkKind, QueueStore } from "../src/QueueStore.ts";
 import { RepoStore } from "../src/RepoStore.ts";
 import { exec, Stores, T0 } from "./support.ts";
 
@@ -74,11 +74,15 @@ describe("QueueStore", () => {
       expect(Option.map(read, (j) => [j.started, j.startedAt, j.result, j.finishedAt])).toEqual(
         Option.some([true, T0, Option.some({ event: "Rebased" }), Option.some(T0 + 3)]),
       );
-      // Pruned once long finished; one still running stays.
+      // Pruned once long finished; one still running stays, and one beside the lanes, finished,
+      // whose result is still to be taken.
       yield* q.addJob({ ...job, id: "j2" });
+      yield* q.addJob({ ...job, id: "beside", trunk: PREP_JOBS });
+      yield* q.finishJob("beside", { event: "Fixed" }, T0 + 1);
       expect(yield* q.pruneJobs(T0 + 3)).toBe(0);
       expect(yield* q.pruneJobs(T0 + 4)).toBe(1);
       expect(Option.isSome(yield* q.job("j2"))).toBe(true);
+      expect(Option.isSome(yield* q.job("beside"))).toBe(true);
     }).pipe(Effect.provide(Stores)),
   );
 

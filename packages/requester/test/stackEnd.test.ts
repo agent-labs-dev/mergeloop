@@ -4,7 +4,8 @@
 // name, through the run's world, the branches moved by its fake GitHub's atomic update.
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
-import { requesterIdOf } from "../src/request.ts";
+import { fixRequest, requesterIdOf } from "../src/request.ts";
+import { GAVE_UP } from "../src/result.ts";
 import { restackRef } from "../src/stack.ts";
 import { afterRefused, failedOf, movesOf, rebasedOf } from "../src/stackEnd.ts";
 import type { StackOutcome } from "../src/stackMachine.ts";
@@ -12,7 +13,16 @@ import type { StackOutcome } from "../src/stackMachine.ts";
 type Failed = Extract<StackOutcome, { readonly kind: "failed" }>;
 
 import { C1, C2, C3, H1, H2, H3, ID, out, rid, stack, world } from "./stackWorld.ts";
-import { delivered, failure, rebaseJob, rebaseOf, TRUNK_SHA } from "./support.ts";
+import {
+  delivered,
+  failure,
+  fixJob,
+  PLACE,
+  rebaseJob,
+  rebaseOf,
+  TRUNK_SHA,
+  unfinished,
+} from "./support.ts";
 
 const ref3 = restackRef(ID, 3);
 const branch = (w: ReturnType<typeof world>, n: number) => w.refs.get(`refs/heads/pr-${n}`);
@@ -321,6 +331,25 @@ describe("crates/mergepatrol/src/queue.rs rebase_and_publish: a stack's ending, 
     const notOn = "#2 does not sit on the layer below as it is now: restack it";
     expect(failedOf(job, failedAt(failure("Rejected", notOn)))).toMatchObject({
       event: { reason: notOn },
+    });
+  });
+
+  it("a fix's failure, or give-up, is of the heads the stack's run read", () => {
+    const d = delivered(
+      fixRequest(PLACE, fixJob(), false),
+      failure("Unfinished"),
+      unfinished("failed", `${GAVE_UP}: a flaky test`),
+    );
+    const o: Failed = {
+      kind: "failed",
+      index: 1,
+      heads: [H1, H2, H3],
+      delivery: { ...d, who: { ...d.who, requesterId: rid(2) } },
+      reason: "",
+      fixed: null,
+    };
+    expect(failedOf(job, o)).toMatchObject({
+      event: { kind: "FixGaveUp", heads: [H1, H2, H3] },
     });
   });
 

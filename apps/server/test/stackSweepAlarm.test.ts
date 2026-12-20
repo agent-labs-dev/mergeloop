@@ -45,7 +45,7 @@ import { HEAD, rebaseJob, TRUNK_SHA } from "../../../packages/requester/test/sup
 import { RETRY_FIRST_MS } from "../src/Hosted.ts";
 import type { AppNow } from "../src/QueueEnv.ts";
 import { ReviewWake } from "../src/ReviewAlarm.ts";
-import { SWEEP_WALL_MS } from "../src/StackSweep.ts";
+import { SWEEP_FAILING, SWEEP_WALL_MS } from "../src/StackSweep.ts";
 
 const fixture = vi.hoisted(() => ({
   construct: undefined as unknown,
@@ -786,6 +786,58 @@ describe("the alarm's sweep of a stack's run", () => {
         );
       }),
     );
+
+  it.effect(
+    "backs off a sweep that keeps failing, says so as an error at the third, and forgets it once one runs",
+    () =>
+      Effect.gen(function* () {
+        reset();
+        const logs: Array<string> = [];
+        const logged = Logger.layer([
+          Logger.make((l) => void logs.push(Logger.formatLogFmt.log(l))),
+        ]);
+        yield* objectWith({}, seed(false, DUE), (obj) =>
+          Effect.gen(function* () {
+            fixture.unsettledDies = true;
+            const waits: Array<number> = [];
+            let at = 1_000;
+            for (let i = 0; i < 3; i++) {
+              yield* alarmAt(obj, at);
+              waits.push((fixture.alarm ?? 0) - at);
+              at = fixture.alarm ?? 0;
+            }
+            expect(waits).toEqual([RETRY_FIRST_MS, 2 * RETRY_FIRST_MS, 4 * RETRY_FIRST_MS]);
+            expect(JSON.parse((yield* meta)[SWEEP_FAILING] ?? "")).toEqual({
+              since: 1_000,
+              count: 3,
+            });
+            const said = logs.filter((l) => l.includes("stack sweep"));
+            expect(said.map((l) => l.includes("level=ERROR"))).toEqual([false, false, true]);
+            expect(said[2]).toContain("keeps failing");
+            expect(said[2]).toContain("repoId=42");
+            // The read answers again: the sweep runs, and its count goes.
+            fixture.unsettledDies = false;
+            yield* alarmAt(obj, at);
+            expect((yield* meta)[SWEEP_FAILING] ?? "").toBe("");
+          }).pipe(Effect.provide(logged)),
+        );
+      }),
+  );
+
+  it.effect("keeps its count of failures as it was while the limit holds it", () =>
+    Effect.gen(function* () {
+      reset();
+      yield* objectWith({}, seed(false, DUE), (obj) =>
+        Effect.gen(function* () {
+          const store = (fixture.store as { store: Store.RepoStore["Service"] }).store;
+          yield* store.setMeta(SWEEP_FAILING, JSON.stringify({ since: 1, count: 2 }));
+          yield* store.setMeta("rate_limit_until", "600000");
+          yield* obj.alarm();
+          expect(JSON.parse((yield* meta)[SWEEP_FAILING] ?? "")).toEqual({ since: 1, count: 2 });
+        }),
+      );
+    }),
+  );
 
   it.effect("sweeps nothing where the runners are not bound", () =>
     Effect.gen(function* () {

@@ -3535,16 +3535,17 @@ const retire = (
 
 const HEAD_MOVED: JobResult = { kind: "event", event: { kind: "HeadMoved" } };
 
+/** Whether `result` moved the PR's branch: a rebase or fix that published. */
+const published = (result: JobResult): boolean =>
+  result.kind === "event" && (result.event.kind === "Rebased" || result.event.kind === "Fixed");
+
 /**
  * The PR was pushed past the heads its job ran on, as the Rust's `Outdated` ends a job: what the
  * job did is for heads gone, and the unit starts over, rebasing the new ones in its place. As the
- * Rust's, nothing is recorded of it: the rebase that follows is.
+ * Rust's, nothing is recorded of it, nor read: the rebase that follows reads the PR.
  */
 const pushedAsItRan = (c: Ctx): Effect.Effect<StepResult, LoopError, LoopEnv> =>
-  Effect.gen(function* () {
-    c.run = { ...c.run, heads: yield* branchHeads(c.repo, c.run.unit.layers) };
-    return yield* step(c, Option.none(), { kind: "HeadMoved" });
-  });
+  step(c, Option.none(), { kind: "HeadMoved" });
 
 export const laneStep = (
   repo: RepoName,
@@ -3603,7 +3604,7 @@ export const laneStep = (
           const result = record.result.value as JobResult;
           // Asked to stop as its PR was pushed past it, the run the stop ended starts over on the
           // new heads. One that ended otherwise, its own publish among them, says what it did.
-          if (w.stopping !== undefined && result.kind === "error") return yield* pushedAsItRan(c);
+          if (w.stopping !== undefined && !published(result)) return yield* pushedAsItRan(c);
           const at = Option.getOrElse(record.finishedAt, () => p.now);
           // The head the rebase judged: the job's own, which a push since may have left behind.
           const judged = (record.spec as SandboxJob).layers.at(-1)?.headRefOid ?? "";
@@ -3612,6 +3613,9 @@ export const laneStep = (
         if (p.now >= record.deadline) {
           // By its deadline the sandbox has ended a job asked to stop: the unit starts over.
           if (w.stopping !== undefined) {
+            // Only while the job is as read: one that reported, or was given more time, meanwhile
+            // stands, for the next step to take.
+            p.whileDue(w.id, record.deadline);
             yield* p.endJob(w.id, HEAD_MOVED);
             return yield* pushedAsItRan(c);
           }
@@ -3635,6 +3639,8 @@ export const laneStep = (
             // A stack's run, stopped, tells the queue nothing, and moved no branch: it starts over
             // at once. One PR's job tells its end, its result or its deadline then ending it.
             if (taken && spec.stacked) {
+              // Only while it has no result: one its run told meanwhile stands, for the next step.
+              p.whileUnfinished(w.id);
               p.finishJob(w.id, HEAD_MOVED, false);
               return yield* pushedAsItRan(c);
             }
@@ -3654,7 +3660,8 @@ export const laneStep = (
             const sandbox = yield* Sandbox;
             if (
               live.join("\n") !== spec.layers.map((l) => l.headRefOid).join("\n") &&
-              (sandbox.stoppable === undefined || (yield* sandbox.stoppable(w.id)))
+              sandbox.stoppable !== undefined &&
+              (yield* sandbox.stoppable(w.id))
             )
               return save(c, { waiting: { ...w, stopping: "asking" } }, p.now);
           }

@@ -69,6 +69,27 @@ const DIFFER = new Map([
     THE_SCRIPTS_PUBLISH_AT_END,
   ],
   ["told twice stops it once", THE_SCRIPTS_PUBLISH_AT_END],
+  ["a stack's result told as its stop is taken stands, and is taken", THE_SCRIPTS_PUBLISH_AT_END],
+  [
+    "at its deadline while stopping, a result that came as it read stands, and is taken",
+    THE_SCRIPTS_PUBLISH_AT_END,
+  ],
+  [
+    "a failure on the old head while its stop is asked starts the unit over, not ejected",
+    THE_SCRIPTS_PUBLISH_AT_END,
+  ],
+  [
+    "a result that published while its stop is asked is kept, the unit not started over",
+    THE_SCRIPTS_PUBLISH_AT_END,
+  ],
+  [
+    "the stop's own end, come while the stop is still asked, starts the unit over",
+    THE_SCRIPTS_PUBLISH_AT_END,
+  ],
+  [
+    "its PR closed, its branch deleted, as its stop is taken: it leaves as closed, at once",
+    THE_SCRIPTS_PUBLISH_AT_END,
+  ],
   [
     "whose stopped job's end never comes starts over at its deadline, not failed",
     THE_SCRIPTS_PUBLISH_AT_END,

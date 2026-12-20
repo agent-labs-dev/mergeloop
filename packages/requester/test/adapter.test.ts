@@ -1811,6 +1811,23 @@ describe("whether a job may be stopped for a push", () => {
     w.runner.delivery(RID, failure("Unfinished"));
     expect(await stoppable(), "past its run: its end told").toBe(false);
   });
+
+  it("is not so where the runner cannot be reached, nor for an id of no queue job", async () => {
+    const w = world();
+    await w.open(rebaseJob());
+    const stoppable = stoppableOf(w);
+    expect(await stoppable(), "running").toBe(true);
+    // Unread, it is taken as past: the job runs on, and is asked of again at the next tick.
+    w.runner.down = true;
+    expect(await stoppable(), "the runner down").toBe(false);
+    w.runner.down = false;
+    expect(
+      await run(
+        Effect.suspend(() => w.adapter.sandbox.stoppable?.("no-job") ?? Effect.succeed(true)),
+      ),
+      "an id of no queue job's shape",
+    ).toBe(false);
+  });
 });
 
 describe("a rebase that ran out of time past its job's deadline", () => {

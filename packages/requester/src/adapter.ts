@@ -540,20 +540,23 @@ export const make = (deps: Deps) => {
         );
 
   /**
-   * Whether job `id`'s run is still before its publish: a request of it the runner would still
-   * take a cancel of, or a stack's run whose branches are yet to move (`stackRun.ts`). One the
-   * runner cannot say of is taken as before it: the stop asked is the runner's to judge.
+   * Whether job `id`'s run is still before its publish: a stack's by its run's record alone; one
+   * PR's where a request of it is in a runner state that takes a cancel. One that cannot be said
+   * of is taken as past it: the job is left running, and asked of again at the next tick, as the
+   * Rust leaves a job running whose head it cannot read.
    */
   const stoppable = (id: string): Effect.Effect<boolean> =>
     partsOf(id) === undefined
       ? Effect.succeed(false)
       : Effect.gen(function* () {
+          const stacked = yield* stack.stoppable(id);
+          if (stacked !== undefined) return stacked;
           for (const v of VARIANTS) {
             const s = yield* runner.status(jobNamed(id, v));
             if (s !== undefined && (Runner.ACCEPTS[s.state] ?? []).includes("Cancel")) return true;
           }
-          return yield* stack.stoppable(id);
-        }).pipe(Effect.orElseSucceed(() => true));
+          return false;
+        }).pipe(Effect.orElseSucceed(() => false));
 
   /** Whether `who` names a job of this requester, installation and repository. */
   const oursOf = (who: Who): Named | undefined => {

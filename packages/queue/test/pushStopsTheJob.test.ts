@@ -3,8 +3,12 @@
 // stop the sandbox refuses then takes, an object restarting between the push and the stop, and what a
 // stopped run counts.
 import { describe, expect, it } from "@effect/vitest";
+import { Queue } from "@mergeloop/queue";
+import { QueueStore } from "@mergeloop/store";
+import * as Clock from "effect/Clock";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import { Fake, type State } from "./support/FakeGitHub.ts";
 import { ofPr1, slow, startsOf, stopsOf, until } from "./support/pushed.ts";
 import { Run } from "./support/Run.ts";
@@ -258,6 +262,12 @@ describe("a push while the lane's job runs", () => {
         // Not before its deadline, and the unit never failed for it.
         expect(starts.get(second ?? "") ?? 0).toBeGreaterThan(30 * MIN);
         expect(yield* run.kinds(1)).not.toContain("ejected");
+        // Ended by the lane at its deadline, as the head moved, and asked again to stop.
+        const ended = yield* (yield* QueueStore).job(first ?? "");
+        expect(Option.flatMap(ended, (j) => j.result)).toEqual(
+          Option.some({ kind: "event", event: { kind: "HeadMoved" } }),
+        );
+        expect(run.rebase.cancelled.filter((id) => id === first)).toHaveLength(2);
         expect(run.merged()).toContain(1);
       }),
       run.layer,
@@ -309,6 +319,249 @@ describe("a push while the lane's job runs", () => {
           expect(run.rebase.cancelled).toEqual([]);
           expect(run.rebase.started).toHaveLength(1);
           expect(run.merged()).toEqual([1]);
+        }),
+        run.layer,
+      );
+    },
+  );
+});
+
+describe("what arrives while the lane's job is being stopped", () => {
+  const FIRST_JOB = "R/main/1/1/0";
+  const rebased = (head: string) =>
+    ({ kind: "event", event: { kind: "Rebased", head, base: "trunk-0" } }) as const;
+
+  it.effect("a stack's result told as its stop is taken stands, and is taken", () => {
+    const run = slow((s: State) => {
+      s.required = ["ci"];
+      s.strict = true;
+      s.addStack(10 as never, [1 as never, 2 as never], [1 as never, 2 as never]);
+      s.behind.push("pr-1-v0", "pr-2-v0", "pr-2-v1");
+    });
+    run.at(5 * MIN, (s) => {
+      s.push(2, "pr-2-v1");
+      return run.webhook();
+    });
+    return Effect.provide(
+      Effect.gen(function* () {
+        const q = yield* Queue;
+        const stop = run.rebase.stop.bind(run.rebase);
+        let told = false;
+        // As the stop is taken, the run ends and tells its result: the step's restart must yield.
+        run.rebase.stop = (id) =>
+          Effect.tap(stop(id), () =>
+            told
+              ? Effect.void
+              : Effect.gen(function* () {
+                  told = true;
+                  run.gh.state.push(1, "pr-1-r9");
+                  run.gh.state.push(2, "pr-2-r9");
+                  yield* Effect.orDie(q.jobFinished(id, rebased("pr-2-r9")));
+                }),
+          );
+        yield* until(run, 80);
+        const [first] = run.rebase.started;
+        expect(told).toBe(true);
+        expect(
+          Option.flatMap(yield* (yield* QueueStore).job(first ?? ""), (j) => j.result),
+        ).toEqual(Option.some(rebased("pr-2-r9")));
+        expect(yield* run.kinds(2)).toContain("published");
+        expect(run.rebase.started).toHaveLength(1);
+        expect(run.merged()).toEqual([1, 2]);
+      }),
+      run.layer,
+    );
+  });
+
+  it.effect(
+    "at its deadline while stopping, a result that came as it read stands, and is taken",
+    () => {
+      const run = slow();
+      run.rebase.lost = true;
+      run.rebase.stopEnds = false;
+      run.at(5 * MIN, (s) => {
+        s.push(1, "pr-1-v1");
+        return run.webhook();
+      });
+      let raced = false;
+      let queue: Queue["Service"] | undefined;
+      // The step reads the job at its deadline; its result lands before the step commits.
+      run.queueStore = (store) => ({
+        job: (id) =>
+          Effect.tap(store.job(id), (found) =>
+            Effect.gen(function* () {
+              const now = yield* Clock.currentTimeMillis;
+              const record = Option.getOrUndefined(found);
+              if (raced || queue === undefined || id !== FIRST_JOB || record === undefined) return;
+              if (Option.isSome(record.result) || now < record.deadline) return;
+              raced = true;
+              run.gh.state.push(1, "pr-1-r9");
+              yield* Effect.orDie(queue.jobFinished(id, rebased("pr-1-r9")));
+            }),
+          ),
+      });
+      return Effect.provide(
+        Effect.gen(function* () {
+          queue = yield* Queue;
+          yield* until(run, 120);
+          expect(raced).toBe(true);
+          expect(
+            Option.flatMap(yield* (yield* QueueStore).job(FIRST_JOB), (j) => j.result),
+          ).toEqual(Option.some(rebased("pr-1-r9")));
+          expect(ofPr1(run)).toEqual([FIRST_JOB]);
+          expect(run.merged()).toContain(1);
+        }),
+        run.layer,
+      );
+    },
+  );
+
+  it.effect(
+    "a failure on the old head while its stop is asked starts the unit over, not ejected",
+    () => {
+      const run = slow();
+      run.rebase.stopsRefused = 1;
+      let failed = false;
+      let queue: Queue["Service"] | undefined;
+      const stop = run.rebase.stop.bind(run.rebase);
+      // The stop not taken yet, the job on the old head ends: its rebase failed there.
+      run.rebase.stop = (id) =>
+        Effect.tap(stop(id), () =>
+          failed || queue === undefined
+            ? Effect.void
+            : Effect.gen(function* () {
+                failed = true;
+                yield* Effect.orDie(
+                  (queue as Queue["Service"]).jobFinished(id, {
+                    kind: "event",
+                    event: {
+                      kind: "RebaseFailed",
+                      reason: "a conflict on the old head",
+                      heads: [],
+                    },
+                  }),
+                );
+              }),
+        );
+      run.at(5 * MIN, (s) => {
+        s.push(1, "pr-1-v1");
+        return run.webhook();
+      });
+      return Effect.provide(
+        Effect.gen(function* () {
+          queue = yield* Queue;
+          yield* until(run, 70);
+          expect(failed).toBe(true);
+          expect(yield* run.kinds(1)).not.toContain("ejected");
+          expect(ofPr1(run)).toEqual([FIRST_JOB, "R/main/1/1/1"]);
+          expect(run.merged()).toContain(1);
+        }),
+        run.layer,
+      );
+    },
+  );
+
+  it.effect(
+    "a result that published while its stop is asked is kept, the unit not started over",
+    () => {
+      const run = slow();
+      run.rebase.stopsRefused = 1;
+      let told = false;
+      let queue: Queue["Service"] | undefined;
+      const stop = run.rebase.stop.bind(run.rebase);
+      // The stop refused, as the runner publishes: its rebase moved the branch past the push.
+      run.rebase.stop = (id) =>
+        Effect.tap(stop(id), () =>
+          told || queue === undefined
+            ? Effect.void
+            : Effect.gen(function* () {
+                told = true;
+                run.gh.state.push(1, "pr-1-r9");
+                yield* Effect.orDie(
+                  (queue as Queue["Service"]).jobFinished(id, rebased("pr-1-r9")),
+                );
+              }),
+        );
+      run.at(5 * MIN, (s) => {
+        s.push(1, "pr-1-v1");
+        return run.webhook();
+      });
+      return Effect.provide(
+        Effect.gen(function* () {
+          queue = yield* Queue;
+          yield* until(run, 70);
+          expect(told).toBe(true);
+          expect(yield* run.kinds(1)).toContain("published");
+          expect(ofPr1(run)).toEqual([FIRST_JOB]);
+          expect(run.merged()).toContain(1);
+        }),
+        run.layer,
+      );
+    },
+  );
+
+  it.effect("the stop's own end, come while the stop is still asked, starts the unit over", () => {
+    const run = slow();
+    run.rebase.stopsRefused = 1;
+    let ended = false;
+    let queue: Queue["Service"] | undefined;
+    const stop = run.rebase.stop.bind(run.rebase);
+    // Refused as asked, then the runner ends the job all the same: its end is the stop's error.
+    run.rebase.stop = (id) =>
+      Effect.tap(stop(id), () =>
+        ended || queue === undefined
+          ? Effect.void
+          : Effect.gen(function* () {
+              ended = true;
+              run.rebase.completions = run.rebase.completions.filter((c) => c.id !== id);
+              yield* Effect.orDie(
+                (queue as Queue["Service"]).jobFinished(id, {
+                  kind: "error",
+                  reason: "the job was stopped",
+                  agentUnavailable: null,
+                }),
+              );
+            }),
+      );
+    run.at(5 * MIN, (s) => {
+      s.push(1, "pr-1-v1");
+      return run.webhook();
+    });
+    return Effect.provide(
+      Effect.gen(function* () {
+        queue = yield* Queue;
+        yield* until(run, 70);
+        expect(ended).toBe(true);
+        expect(ofPr1(run)).toEqual([FIRST_JOB, "R/main/1/1/1"]);
+        expect(run.merged()).toContain(1);
+      }),
+      run.layer,
+    );
+  });
+
+  it.effect(
+    "its PR closed, its branch deleted, as its stop is taken: it leaves as closed, at once",
+    () => {
+      const run = slow();
+      const stop = run.rebase.stop.bind(run.rebase);
+      // Closed outside the queue as its job is stopped, its branch deleted with it.
+      run.rebase.stop = (id) =>
+        Effect.tap(stop(id), () =>
+          Effect.sync(() => {
+            run.gh.state.pr(1).state = "CLOSED";
+            run.gh.state.branches.delete("pr-1");
+          }),
+        );
+      run.at(5 * MIN, (s) => {
+        s.push(1, "pr-1-v1");
+        return run.webhook();
+      });
+      return Effect.provide(
+        Effect.gen(function* () {
+          yield* until(run, 5.5);
+          expect(yield* run.kinds(1)).toContain("dequeued");
+          expect(Option.isNone(yield* (yield* QueueStore).failingSince("main", 1))).toBe(true);
+          expect(ofPr1(run)).toEqual([FIRST_JOB]);
         }),
         run.layer,
       );

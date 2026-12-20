@@ -14,7 +14,9 @@ import { Projection, Workspaces } from "@mergeloop/workspace";
 import { RuntimeContext } from "alchemy/RuntimeContext";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Context from "effect/Context";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
@@ -30,8 +32,9 @@ import {
   rebaseJob,
   rebaseOf,
 } from "../../../packages/requester/test/support.ts";
-import { RETRY_FIRST_MS } from "../src/Hosted.ts";
+import { ALARM_FLOOR_MS, RETRY_FIRST_MS } from "../src/Hosted.ts";
 import type { AppNow } from "../src/QueueEnv.ts";
+import { REVIEW_FAILING, REVIEW_WALL_MS, ReviewWake } from "../src/ReviewAlarm.ts";
 
 const fixture = vi.hoisted(() => ({
   construct: undefined as unknown,
@@ -658,6 +661,171 @@ describe("the alarm's own next alarm", () => {
         }),
       );
       expect(written).toEqual({ made: [true, false, true], now: Option.some({ version: 2 }) });
+    }),
+  );
+});
+
+describe("the review's wake in a repository's alarm", () => {
+  const ALARMED = { sandbox: "false", runners: false } as const;
+  type Obj = {
+    readonly alarm: () => Effect.Effect<void>;
+    readonly deliver: (m: unknown) => Effect.Effect<unknown, unknown>;
+  };
+  /** Every `meta` row, by key. */
+  const meta = Effect.suspend(() =>
+    Effect.map(
+      (fixture.sql as SqlClient.SqlClient).unsafe<{ key: string; value: string }>(
+        "SELECT key, value FROM meta ORDER BY key",
+      ),
+      (rows) => Object.fromEntries(rows.map((r) => [r.key, r.value])),
+    ),
+  );
+  /** The queue woken, and held by GitHub's rate limit until a minute on: its next time, 60 000. */
+  const queueNext = (obj: Obj) =>
+    Effect.gen(function* () {
+      yield* (fixture.store as { store: Store.RepoStore["Service"] }).store.setMeta(
+        "rate_limit_until",
+        "60000",
+      );
+      yield* Effect.orDie(obj.deliver(Schema.encodeSync(DoorMessage)(QUIET)));
+    });
+  const given = (wake: (repoId: number) => Effect.Effect<Option.Option<number>, unknown>) =>
+    Effect.provideService(ReviewWake, { wake: Option.some(wake) });
+  /** One alarm at 1 000, `around` the object's alarm: the alarm set, the sets made, `meta` after. */
+  const alarmed = (around: (alarm: Effect.Effect<void>) => Effect.Effect<void>) =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(1_000);
+      fixture.alarm = null;
+      return yield* objectWith(ALARMED, (obj: Obj) =>
+        Effect.gen(function* () {
+          yield* queueNext(obj);
+          const before = yield* meta;
+          fixture.sets = [];
+          yield* around(obj.alarm());
+          return { at: fixture.alarm, sets: fixture.sets, before, after: yield* meta };
+        }),
+      );
+    });
+  /** The `meta` rows an alarm changed. */
+  const changed = (r: { before: Record<string, string>; after: Record<string, string> }) =>
+    Object.keys({ ...r.before, ...r.after }).filter((k) => r.before[k] !== r.after[k]);
+
+  it.effect("off by default: the alarm the queue's alone, and no row written for the review", () =>
+    Effect.gen(function* () {
+      const r = yield* alarmed((alarm) => alarm);
+      // The delivery set the queue's minute before the alarm; the alarm leaves it as it is.
+      expect([r.at, r.sets]).toEqual([60_000, []]);
+      // Held by the rate limit, the queue writes no row; with the seam off, nor does the review.
+      expect(changed(r)).toEqual([]);
+      expect(r.after[REVIEW_FAILING]).toBeUndefined();
+    }),
+  );
+
+  it.effect(
+    "its time joins the queue's: the earlier stands, none leaves the queue's, at once floored",
+    () =>
+      Effect.gen(function* () {
+        const asked: Array<number> = [];
+        const at = (next: Option.Option<number>) =>
+          alarmed((alarm) =>
+            given((repoId) =>
+              Effect.sync(() => {
+                asked.push(repoId);
+                return next;
+              }),
+            )(alarm),
+          );
+        expect((yield* at(Option.some(30_000))).at).toBe(30_000);
+        expect((yield* at(Option.some(90_000))).at).toBe(60_000);
+        expect((yield* at(Option.none())).at).toBe(60_000);
+        // At once: floored as the queue's is.
+        expect((yield* at(Option.some(0))).at).toBe(1_000 + ALARM_FLOOR_MS);
+        expect(asked).toEqual([42, 42, 42, 42]);
+      }),
+  );
+
+  for (const [label, wake] of [
+    ["fails", () => Effect.fail(new Error("the store is busy"))],
+    ["dies", () => Effect.die(new Error("a defect"))],
+    ["is interrupted", () => Effect.interrupt],
+  ] as const)
+    it.effect(
+      `${label}: counted and retried on its own, the queue's outcome and time as they were`,
+      () =>
+        Effect.gen(function* () {
+          const logs: Array<string> = [];
+          const logged = Logger.layer([
+            Logger.make((l) => void logs.push(Logger.formatLogFmt.log(l))),
+          ]);
+          const r = yield* alarmed((alarm) => given(wake)(alarm).pipe(Effect.provide(logged)));
+          // The queue's minute is sooner than the review's first retry, a minute after 1 000.
+          expect(r.at).toBe(60_000);
+          expect(changed(r)).toEqual([REVIEW_FAILING]);
+          expect(JSON.parse(r.after[REVIEW_FAILING] ?? "")).toEqual({ since: 1_000, count: 1 });
+          expect(r.after["queue.failing"]).toBeUndefined();
+          expect(logs.filter((l) => l.includes("a repo's review wake failed"))).toHaveLength(1);
+          expect(logs.find((l) => l.includes("a repo's review wake failed"))).toContain(
+            "repoId=42",
+          );
+        }),
+    );
+
+  it.effect("past its time: counted as failed, the queue's time as it was", () =>
+    Effect.gen(function* () {
+      const r = yield* alarmed((alarm) =>
+        Effect.gen(function* () {
+          const started = yield* Deferred.make<void>();
+          const fiber = yield* Effect.forkChild(
+            given(() => Effect.andThen(Deferred.succeed(started, undefined), Effect.never))(alarm),
+          );
+          yield* Deferred.await(started);
+          yield* TestClock.adjust(REVIEW_WALL_MS + 1);
+          yield* Fiber.join(fiber);
+        }),
+      );
+      // The review's retry would be a minute on from now; the queue's own time, sooner, stands.
+      expect(r.at).toBeLessThan(1_000 + REVIEW_WALL_MS + 1 + RETRY_FIRST_MS);
+      expect(JSON.parse(r.after[REVIEW_FAILING] ?? "").count).toBe(1);
+    }),
+  );
+
+  it.effect("its count goes on while it fails and goes with the first wake that answers", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(1_000);
+      fixture.alarm = null;
+      const rows = yield* objectWith(ALARMED, (obj: Obj) =>
+        Effect.gen(function* () {
+          const failing = given(() => Effect.fail(new Error("busy")));
+          yield* failing(obj.alarm());
+          yield* failing(obj.alarm());
+          const twice = (yield* meta)[REVIEW_FAILING];
+          yield* given(() => Effect.succeed(Option.none()))(obj.alarm());
+          return { twice, after: (yield* meta)[REVIEW_FAILING] };
+        }),
+      );
+      expect(JSON.parse(rows.twice ?? "")).toEqual({ since: 1_000, count: 2 });
+      expect(rows.after).toBe("");
+    }),
+  );
+
+  it.effect("runs not where the queue's own run failed: that alarm is the queue's alone", () =>
+    Effect.gen(function* () {
+      let woke = 0;
+      const r = yield* alarmed((alarm) =>
+        Effect.gen(function* () {
+          fixture.during = Effect.void;
+          yield* given(() =>
+            Effect.sync(() => {
+              woke++;
+              return Option.some(30_000);
+            }),
+          )(alarm);
+          fixture.during = undefined;
+        }),
+      );
+      expect(woke).toBe(0);
+      // The queue's later wake-up, set before, stands; the review's 30 000 never joins it.
+      expect(r.at).toBe(60_000);
     }),
   );
 });

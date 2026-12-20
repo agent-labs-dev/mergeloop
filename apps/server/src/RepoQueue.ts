@@ -49,6 +49,7 @@ import {
   factWithAlarm,
   handOver,
   heldAfter,
+  keepEarlier,
   lanesSaying,
   queueSwitchAtRuntime,
   type Ran,
@@ -83,6 +84,12 @@ import {
   TICKS,
   WOKE_AT,
 } from "./QueueStore.ts";
+import {
+  decodeReviewFailing,
+  REVIEW_FAILING,
+  reviewAlarmAfter,
+  runReviewWake,
+} from "./ReviewAlarm.ts";
 import { runnersFor, runnersUnlessDev, sandboxSwitchAtRuntime } from "./Runners.ts";
 import { noticeOver, portOf, type RunnerNamespace, reviewDeliveriesOver } from "./SandboxPort.ts";
 import { secretKeyAtRuntime } from "./Secrets.ts";
@@ -565,6 +572,11 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
                   : "unrecorded",
                 detail: detail(exit.cause),
               };
+          // Then the review's wake, its outcome its own: the queue's stands whatever it does.
+          const woke = yield* runReviewWake(
+            ran,
+            Effect.map(store.meta(REPO_ID), (id) => number(id)),
+          );
           const now = yield* Clock.currentTimeMillis;
           const failing = yield* store.transaction(
             Effect.gen(function* () {
@@ -573,13 +585,35 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
               if (Option.isSome(next.failing)) {
                 yield* store.setMeta(FAILING, JSON.stringify(next.failing.value));
               } else if (Option.isSome(was)) yield* store.setMeta(FAILING, "");
+              // The review's alarm, where one ran: its failures kept apart from the queue's.
+              let reviewAt: number | null = null;
+              if (woke.kind !== "off") {
+                const wasReview = Option.flatMap(
+                  yield* store.meta(REVIEW_FAILING),
+                  decodeReviewFailing,
+                );
+                const review = reviewAlarmAfter(now, woke, wasReview);
+                if (Option.isSome(review.failing)) {
+                  yield* store.setMeta(REVIEW_FAILING, JSON.stringify(review.failing.value));
+                } else if (Option.isSome(wasReview)) yield* store.setMeta(REVIEW_FAILING, "");
+                reviewAt = review.at;
+              }
               // A pending alarm set while this one ran stands, however soon; any other is its own.
               const pending = yield* alarms.get;
-              const at = heldAfter(next.at, pending, setWhileRunning, now);
+              const at = heldAfter(keepEarlier(next.at, reviewAt), pending, setWhileRunning, now);
               if (at !== null && at !== pending) yield* alarms.set(at);
               return next.failing;
             }),
           );
+          if (woke.kind === "failed")
+            yield* Effect.logWarning("a repo's review wake failed").pipe(
+              Effect.annotateLogs({
+                repoId: Option.getOrNull(
+                  number(yield* Effect.orElseSucceed(store.meta(REPO_ID), () => Option.none())),
+                ),
+                detail: woke.detail,
+              }),
+            );
           if (ran.kind === "failed" && Option.isSome(failing)) {
             const log = failing.value.count >= FAILING_AFTER ? Effect.logError : Effect.logWarning;
             yield* log(

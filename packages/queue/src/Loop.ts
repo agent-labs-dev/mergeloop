@@ -558,7 +558,11 @@ const labelLayers = (
   write: boolean,
   trunkOf: (base: string) => string,
 ): Effect.Effect<
-  { readonly kept: ReadonlyArray<Unit>; readonly left: ReadonlyArray<PrNumber> },
+  {
+    readonly kept: ReadonlyArray<Unit>;
+    readonly left: ReadonlyArray<PrNumber>;
+    readonly removing: ReadonlyArray<PrNumber>;
+  },
   GitHubRateLimited,
   GitHub
 > =>
@@ -566,6 +570,8 @@ const labelLayers = (
     const gh = yield* GitHub;
     const kept: Array<Unit> = [];
     const left: Array<PrNumber> = [];
+    // Those left with their label's removal under way: on their way out of the queue.
+    const removing: Array<PrNumber> = [];
     for (const unit of us) {
       if (!unit.stacked || unit.layers.some((pr) => pr.isCrossRepository)) {
         kept.push(unit);
@@ -609,10 +615,14 @@ const labelLayers = (
         if (written.failure._tag === "GitHubRateLimited") return yield* written.failure;
         yield* Effect.logWarning("could not label a stack's layers", unit.number, written.failure);
         left.push(unit.number);
+        if (removed) removing.push(unit.number);
         continue;
       }
       // Taken out once no layer of it keeps the label; one another lane holds keeps it for now.
-      if (removed && unit.layers.some((pr) => on(pr) && !ours(pr))) left.push(unit.number);
+      if (removed && unit.layers.some((pr) => on(pr) && !ours(pr))) {
+        left.push(unit.number);
+        removing.push(unit.number);
+      }
       if (removed) continue;
       const layers = unit.layers.map((pr) =>
         !ours(pr)
@@ -627,7 +637,7 @@ const labelLayers = (
       );
       kept.push({ ...unit, layers });
     }
-    return { kept, left };
+    return { kept, left, removing };
   });
 
 /** The people whose PRs the unit has: no App, nor a deleted account. Rust's `Unit::authors`. */
@@ -649,6 +659,11 @@ export interface RepoRead {
   readonly units: ReadonlyArray<Unit>;
   /** The stacks whose labels this read left to a tick: each lane keeps their entries as they are. */
   readonly left: ReadonlyArray<PrNumber>;
+  /**
+   * Of those, the stacks left with their label's removal under way (a refused removal, a layer
+   * another lane holds): on their way out of the queue, not staying.
+   */
+  readonly removing: ReadonlyArray<PrNumber>;
   /** Those stacks, as the read listed them: still queued, read again at a later tick. */
   readonly leftUnits: ReadonlyArray<Unit>;
   /**
@@ -997,6 +1012,7 @@ export const readRepo = (
       snap,
       units: us,
       left,
+      removing: labelled.removing,
       leftUnits,
       behind,
       lanes,
@@ -2153,19 +2169,21 @@ export const tickStep = (
           Effect.gen(function* () {
             // The units the sync kept in the lane: one it ejected or let go has left, its job too.
             const lane = yield* p.loadLane(trunk);
-            const us = unitsInto(read, trunk).filter((u) =>
-              lane.entries.some((e) => e.number === u.number),
+            // Less those it set aside: on their way out, no job of theirs starts or goes on.
+            const us = unitsInto(read, trunk).filter(
+              (u) => lane.entries.some((e) => e.number === u.number) && !aside.includes(u.number),
             );
             return yield* beside({
               repo,
               trunk,
               synced,
               units: us,
-              // Less the entries the sync set aside: let go of past its share, or its labels
-              // refused. On their way out of the lane this tick, they hold no rerun's PR.
+              // Less the entries on their way out of the lane this tick: set aside by the sync (let
+              // go of past its share, or its labels refused), or left by the read with their
+              // label's removal under way. They hold no rerun's PR.
               entries: new Map(
                 lane.entries
-                  .filter((e) => !aside.includes(e.number))
+                  .filter((e) => !aside.includes(e.number) && !read.removing.includes(e.number))
                   .map((e) => [e.number, new Set(Lane.prs(e))]),
               ),
               gettingReady: new Set(

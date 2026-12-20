@@ -274,6 +274,30 @@ describe("a push while the lane's job runs", () => {
     );
   });
 
+  it.effect(
+    "on a sandbox that says nothing of what may be stopped stops nothing: it runs to its end",
+    () => {
+      const run = slow();
+      run.rebase.saysStoppable = false;
+      run.at(5 * MIN, (s) => {
+        s.push(1, "pr-1-v1");
+        return run.webhook();
+      });
+      const starts = startsOf(run);
+      return Effect.provide(
+        Effect.gen(function* () {
+          yield* until(run, 80);
+          expect(run.rebase.cancelled).toEqual([]);
+          // Its publish refused at its end, the head moved: the unit starts over then.
+          const [, second] = ofPr1(run);
+          expect(starts.get(second ?? "") ?? 0).toBeGreaterThan(30 * MIN);
+          expect(run.merged()).toContain(1);
+        }),
+        run.layer,
+      );
+    },
+  );
+
   it.effect("keeps the stopped run's count, as the Rust's: nothing taken back", () => {
     const run = slow();
     const counted: Array<string> = [];

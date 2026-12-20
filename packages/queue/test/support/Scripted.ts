@@ -111,6 +111,8 @@ export class Scripted {
   stopEnds = false;
   /** The stacks' jobs started. */
   private readonly stacked = new Set<string>();
+  /** Whether it says what may be stopped (`stoppable`): a sandbox that does not is never asked a stop. */
+  saysStoppable = true;
   /** The jobs whose script moved a branch: past their publish, as a runner would be. */
   readonly published = new Set<string>();
   /**

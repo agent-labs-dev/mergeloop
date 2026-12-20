@@ -69,6 +69,10 @@ const DIFFER = new Map([
     THE_SCRIPTS_PUBLISH_AT_END,
   ],
   ["told twice stops it once", THE_SCRIPTS_PUBLISH_AT_END],
+  [
+    "on a sandbox that says nothing of what may be stopped stops nothing: it runs to its end",
+    THE_SCRIPTS_PUBLISH_AT_END,
+  ],
   ["a stack's result told as its stop is taken stands, and is taken", THE_SCRIPTS_PUBLISH_AT_END],
   [
     "at its deadline while stopping, a result that came as it read stands, and is taken",

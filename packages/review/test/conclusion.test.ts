@@ -5,7 +5,12 @@
 import * as SqliteClient from "@effect/sql-sqlite-node/SqliteClient";
 import { describe, expect, it } from "@effect/vitest";
 import { type PrNumber, Review, ReviewSettings } from "@mergeloop/core";
-import { GitHubBudgetExceeded, GitHubNotFound, GitHubRateLimited } from "@mergeloop/github";
+import {
+  GitHubBudgetExceeded,
+  GitHubNotFound,
+  GitHubRateLimited,
+  RequestCount,
+} from "@mergeloop/github";
 import { defaultSettings } from "@mergeloop/queue";
 import * as Store from "@mergeloop/store";
 import * as DateTime from "effect/DateTime";
@@ -52,7 +57,19 @@ const idle = {
 /** A pass's posts where none is owed. */
 const NO_POSTS = () => Effect.succeed<ReadonlyArray<PostOutcome>>([]);
 
-const stores = Store.layer.pipe(Layer.provideMerge(SqliteClient.layer({ filename: ":memory:" })));
+const stores = Store.layer.pipe(
+  Layer.provideMerge(SqliteClient.layer({ filename: ":memory:" })),
+  // The wake's request counter, fresh for each test.
+  Layer.merge(Layer.sync(RequestCount, () => ({ count: 0 }))),
+);
+
+/** The work before a unit in the wake: `n` requests already sent. */
+const spentBy = (n: number) =>
+  RequestCount.use((c) =>
+    Effect.sync(() => {
+      c.count = n;
+    }),
+  );
 const T0 = 1_000_000;
 const LEASE = 600_000;
 const PR = 7 as PrNumber;
@@ -94,6 +111,13 @@ const exec = (q: string, ...p: ReadonlyArray<string | number>) =>
  * GitHub as the conclusion reads it, each read logged with what it was asked, failing with
  * `fails`'s error while it names it; the activity line keyed by the review and its claim.
  */
+/** One request sent, as GitHub's client counts it on the wake's counter. */
+const counted = RequestCount.use((c) =>
+  Effect.sync(() => {
+    c.count++;
+  }),
+);
+
 const world = (o: { head?: string; fork?: boolean; requested?: boolean; trunk?: string } = {}) =>
   Effect.gen(function* () {
     const store = yield* Store.ReviewStore;
@@ -103,7 +127,7 @@ const world = (o: { head?: string; fork?: boolean; requested?: boolean; trunk?: 
     const read = <A>(name: string, a: A) =>
       Effect.suspend(() => {
         reads.push(name);
-        return fails.has(name) ? Effect.fail(fails.get(name)) : Effect.succeed(a);
+        return fails.has(name) ? Effect.fail(fails.get(name)) : Effect.as(counted, a);
       });
     const pull = (pr: PrNumber) =>
       read(`pull ${pr}`, {
@@ -339,13 +363,16 @@ describe("an end due whose reads keep failing", () => {
         const w = yield* world();
         const r = yield* due(reviewed());
         const bound = T0 + 1 + END_DUE_MS;
-        w.fails.set("pull", new GitHubBudgetExceeded(400));
+        // Met after the PR is read: a request of its own sent in the wake.
+        w.fails.set("told", new GitHubBudgetExceeded(400));
         for (const now of [T0 + 2, bound - 1]) {
           expect(yield* w.c.concludeDue(now), `${now}`).toEqual([
             { kind: "limited", review: r.id, until: Option.none() },
           ]);
           expect(yield* seen(r.id), `${now}`).toMatchObject({ due: true, post: 0, activity: [] });
         }
+        // A wake of its own: begun on a fresh budget.
+        yield* spentBy(0);
         expect(yield* w.c.concludeDue(bound)).toEqual([
           { kind: "concluded", review: r.id, status: "failed", limited: Option.none() },
         ]);
@@ -362,6 +389,64 @@ describe("an end due whose reads keep failing", () => {
       }).pipe(Effect.provide(stores)),
   );
 
+  it.effect(
+    "begun after the wake's earlier work, its budget met past its day: not ended until twice its day",
+    () =>
+      Effect.gen(function* () {
+        const bound = T0 + 1 + END_DUE_MS;
+        // Its first request already past the budget (a token's mint took the last), or one of
+        // its own sent first: begun at 399 either way.
+        for (const fails of ["pull", "told"] as const)
+          yield* Effect.gen(function* () {
+            const w = yield* world();
+            const r = yield* due(reviewed());
+            w.fails.set(fails, new GitHubBudgetExceeded(400));
+            for (const now of [bound, bound + END_DUE_MS - 1]) {
+              yield* spentBy(399);
+              expect(yield* w.c.concludeDue(now), `${fails} ${now}`).toEqual([
+                { kind: "limited", review: r.id, until: Option.none() },
+              ]);
+            }
+            expect(yield* seen(r.id), fails).toMatchObject({ due: true, post: 0, activity: [] });
+            // Twice its day: ended, the budget's line, whatever was spent before it.
+            yield* spentBy(399);
+            expect(yield* w.c.concludeDue(bound + END_DUE_MS), fails).toEqual([
+              { kind: "concluded", review: r.id, status: "failed", limited: Option.none() },
+            ]);
+            expect((yield* seen(r.id)).error, fails).toBe(limitHeld(true, "budget"));
+          }).pipe(Effect.provide(stores));
+      }),
+  );
+
+  it.effect(
+    "two ends due in one wake, the first concluded, the second past its day meeting the budget: the second spared",
+    () =>
+      Effect.gen(function* () {
+        const w = yield* world();
+        const first = yield* due(reviewed());
+        const second = yield* due(reviewed(), 8 as PrNumber);
+        w.fails.set("pull 8", new GitHubBudgetExceeded(400));
+        yield* spentBy(0);
+        const out = yield* w.c.concludeDue(T0 + 1 + END_DUE_MS);
+        expect(out.map((o) => [o.kind, o.review])).toEqual([
+          ["concluded", first.id],
+          ["limited", second.id],
+        ]);
+        expect(yield* seen(second.id)).toMatchObject({ due: true, post: 0, activity: [] });
+      }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect("begun on a fresh budget, met past its day: ended, its wake its own", () =>
+    Effect.gen(function* () {
+      const w = yield* world();
+      const r = yield* due(reviewed());
+      w.fails.set("pull", new GitHubBudgetExceeded(400));
+      expect(yield* w.c.concludeDue(T0 + 1 + END_DUE_MS)).toEqual([
+        { kind: "concluded", review: r.id, status: "failed", limited: Option.none() },
+      ]);
+    }).pipe(Effect.provide(stores)),
+  );
+
   it.effect("GitHub's limit, then the budget at the bound: the line names the last try's", () =>
     Effect.gen(function* () {
       const w = yield* world();
@@ -369,7 +454,8 @@ describe("an end due whose reads keep failing", () => {
       const bound = T0 + 1 + END_DUE_MS;
       w.fails.set("pull", new GitHubRateLimited({ until: DateTime.makeUnsafe(bound) }));
       expect((yield* w.c.concludeDue(bound - 1))[0]?.kind).toBe("limited");
-      w.fails.set("pull", new GitHubBudgetExceeded(400));
+      w.fails.delete("pull");
+      w.fails.set("told", new GitHubBudgetExceeded(400));
       yield* w.c.concludeDue(bound);
       expect((yield* seen(r.id)).error).toBe(limitHeld(true, "budget"));
     }).pipe(Effect.provide(stores)),
@@ -1136,12 +1222,42 @@ describe("the worker's own end, concluded under its claim", () => {
   );
 
   it.effect(
+    "its take begun after the wake's earlier work, the budget met a day after it began waiting: paused until twice the day",
+    () =>
+      Effect.gen(function* () {
+        for (const fails of ["pull", "told"] as const)
+          yield* Effect.gen(function* () {
+            const store = yield* Store.ReviewStore;
+            const w = yield* world();
+            w.fails.set(fails, new GitHubBudgetExceeded(400));
+            const a = yield* claimed();
+            const b = Option.getOrThrow(yield* store.claimReview(LEASE, T0 + HELD_FOR_MS));
+            expect(b.id, fails).toBe(a.id);
+            // The take began at 399, as the pass marked it.
+            expect(yield* w.c.concludeOwn(b, refusedEnd, T0 + HELD_FOR_MS, 399), fails).toEqual({
+              kind: "limited",
+              review: a.id,
+              until: Option.none(),
+            });
+            expect(yield* seen(a.id), fails).toMatchObject({ status: "pending", post: 0 });
+            // Twice the day: ended, the budget's line.
+            const c = Option.getOrThrow(yield* store.claimReview(LEASE, T0 + 2 * HELD_FOR_MS));
+            expect(
+              (yield* w.c.concludeOwn(c, refusedEnd, T0 + 2 * HELD_FOR_MS, 399)).kind,
+              fails,
+            ).toBe("concluded");
+            expect((yield* seen(a.id)).error, fails).toBe(limitHeld(false, "budget"));
+          }).pipe(Effect.provide(stores));
+      }),
+  );
+
+  it.effect(
     "the request budget spent a day after its review began waiting to start: ended failed, saying MergeLoop's own budget held it",
     () =>
       Effect.gen(function* () {
         const store = yield* Store.ReviewStore;
         const w = yield* world();
-        w.fails.set("pull", new GitHubBudgetExceeded(400));
+        w.fails.set("told", new GitHubBudgetExceeded(400));
         const a = yield* claimed();
         // Before the day: paused, its claim given back for the next wake's.
         expect(
@@ -1493,6 +1609,58 @@ describe("a pass of the worker", () => {
         });
       }).pipe(Effect.provide(stores)),
     );
+
+  it.effect(
+    "a take, its prep, its start or its own end meeting the budget a day after its review began waiting: ended where it began the wake, paused where earlier work did",
+    () =>
+      Effect.gen(function* () {
+        const budget = Effect.fail(new GitHubBudgetExceeded(400));
+        // Each after the PR's reads, requests of its own.
+        for (const site of ["take", "prep", "start", "own end"] as const)
+          for (const [before, kind] of [
+            [0, "ended"],
+            [5, "limited"],
+          ] as const)
+            yield* Effect.gen(function* () {
+              const at = `${site} ${before}`;
+              const store = yield* Store.ReviewStore;
+              const take = yield* world();
+              if (site === "take") take.fails.set("told 77", new GitHubBudgetExceeded(400));
+              const w = yield* world();
+              // The own end reads the PR again: there, the budget.
+              if (site === "own end") w.fails.set("pull", new GitHubBudgetExceeded(400));
+              yield* store.startReview(77 as PrNumber, HEAD, Option.none(), Option.none(), T0);
+              yield* spentBy(before);
+              const end = Store.finishReviewSaying(store, yield* Store.RepoStore);
+              const out = yield* pass(
+                worker({
+                  place: { installationId: 1, repoId: 2, publicUrl: "https://example.com" },
+                  repo: "o/r",
+                  store,
+                  pull: take.pull,
+                  told: take.told,
+                  filesChanged: () => Effect.succeed(1),
+                  headOf: () => (site === "prep" ? budget : Effect.succeed("base")),
+                  threads: () => Effect.succeed([]),
+                  credential: () => Effect.succeed(Option.some({ onPlan: false })),
+                  start: () =>
+                    site === "start"
+                      ? budget
+                      : site === "own end"
+                        ? Effect.succeed({ kind: "refused", why: "too large" } as const)
+                        : Effect.succeed({ kind: "started" } as const),
+                  failed: (r, done, said, now) => end(r.id, r.claim, done, now, said),
+                }),
+                w.c,
+                NO_POSTS,
+              )(T0 + HELD_FOR_MS);
+              const got = site === "own end" ? out.own?.kind : out.ran?.kind;
+              expect(got, at).toBe(
+                kind === "limited" ? "limited" : site === "own end" ? "concluded" : "failed",
+              );
+            }).pipe(Effect.provide(stores));
+      }),
+  );
 
   it.effect("says no limit where the worker's own end only waits on a read that failed", () =>
     Effect.gen(function* () {

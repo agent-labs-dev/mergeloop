@@ -7,7 +7,7 @@ import type { HttpClient } from "effect/http";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import { Tokens } from "../src/auth/Tokens.ts";
-import { GitHubNotFound } from "../src/errors.ts";
+import { GitHubFailed, GitHubNotFound } from "../src/errors.ts";
 import { CODEOWNERS, Reviewing, THREAD_COMMENTS, THREADS } from "../src/Reviewing.ts";
 import { appLayer } from "./support/app.ts";
 import { INSTALLATION_TOKEN, repo, type Scripted, scripted } from "./support/fake.ts";
@@ -379,6 +379,92 @@ describe("what the post of a review reads", () => {
       const out = yield* Effect.flip(effect);
       expect(out).toBeInstanceOf(GitHubNotFound);
       expect(out instanceof GitHubNotFound && out.pr).toBe(7);
+    }),
+  );
+
+  it.effect(
+    "every page of threads, by its cursor; differs from the Rust on purpose, which read 100",
+    () =>
+      Effect.gen(function* () {
+        const page = (nodes: ReadonlyArray<unknown>, next: string | null) =>
+          ok({
+            data: {
+              repository: {
+                pullRequest: {
+                  reviewThreads: {
+                    pageInfo: { hasNextPage: next !== null, endCursor: next },
+                    nodes,
+                  },
+                },
+              },
+            },
+          });
+        const many = Array.from({ length: 100 }, (_, n) =>
+          commented(`T${n}`, [by(n + 1, "a person's", "User", "ada")], []),
+        );
+        const { effect, calls, lines } = withReviewing(
+          [
+            page(many, "c1"),
+            page([commented("T100", [by(101, "the last", "User", "ada")], [])], null),
+          ],
+          (r) => r.threadComments(repo(), 7),
+        );
+        const threads = yield* effect;
+        expect(threads).toHaveLength(101);
+        expect(threads[100]).toEqual({
+          id: "T100",
+          resolved: false,
+          commentId: 101,
+          comments: [{ body: "the last", ours: false }],
+        });
+        expect(lines()).toEqual(["POST /graphql", "POST /graphql"]);
+        expect(calls.map((c) => JSON.parse(c.body).variables.after)).toEqual([null, "c1"]);
+        // 100 a page, each comment's author's type asked for, the first comment's too.
+        expect(THREAD_COMMENTS).toContain("reviewThreads(first: 100, after: $after)");
+        expect(THREAD_COMMENTS.match(/author \{ __typename login \}/g)).toHaveLength(2);
+      }),
+  );
+
+  it.effect("the threads of a PR GitHub has not, as GitHub answers: not found, naming the PR", () =>
+    Effect.gen(function* () {
+      const { effect } = withReviewing(
+        [
+          ok({
+            data: { repository: { pullRequest: null } },
+            errors: [
+              {
+                type: "NOT_FOUND",
+                path: ["repository", "pullRequest"],
+                message: "Could not resolve to a PullRequest with the number of 7.",
+              },
+            ],
+          }),
+        ],
+        (r) => r.threadComments(repo(), 7),
+      );
+      const out = yield* Effect.flip(effect);
+      expect(out).toBeInstanceOf(GitHubNotFound);
+      expect(out instanceof GitHubNotFound && out.pr).toBe(7);
+    }),
+  );
+
+  it.effect("more than 50 pages of reviews fails, naming it", () =>
+    Effect.gen(function* () {
+      const full = ok(
+        Array.from({ length: 100 }, (_, n) => ({
+          id: n,
+          state: "COMMENTED",
+          body: "a person's",
+          user: { type: "User", login: "ada" },
+        })),
+      );
+      const { effect, lines } = withReviewing(
+        Array.from({ length: 50 }, () => full),
+        (r) => r.ourReviews(repo(), 7),
+      );
+      const out = yield* Effect.flip(effect);
+      expect(out instanceof GitHubFailed && out.reason).toContain("more than 50 pages");
+      expect(lines()).toHaveLength(50);
     }),
   );
 

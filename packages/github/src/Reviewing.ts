@@ -22,6 +22,7 @@ import * as CodeOwners from "./codeOwners.ts";
 import { catchFailure, type GitHubError, GitHubFailed, GitHubNotFound } from "./errors.ts";
 import { defaultBranchFile, isOurBot } from "./files.ts";
 import { Api, statusError } from "./http/Api.ts";
+import { Cursors } from "./http/paging.ts";
 import { part, refPath } from "./http/paths.ts";
 import { arr, at, bool, type Json, obj, str, u64, WireError } from "./wire/json.ts";
 import { ok, writeError } from "./writes/failure.ts";
@@ -141,12 +142,12 @@ export interface CommentedThread {
 }
 
 /**
- * A PR's review threads, each with its first comment and its last 99, every one's author: all of
- * a thread of up to 100 comments.
+ * A page of a PR's review threads, each with its first comment and its last 99, every one's
+ * author: all of a thread of up to 100 comments.
  */
-export const THREAD_COMMENTS = `query($owner: String!, $name: String!, $number: Int!) {
+export const THREAD_COMMENTS = `query($owner: String!, $name: String!, $number: Int!, $after: String) {
   repository(owner: $owner, name: $name) { pullRequest(number: $number) {
-    reviewThreads(first: 100) { nodes { id isResolved
+    reviewThreads(first: 100, after: $after) { pageInfo { hasNextPage endCursor } nodes { id isResolved
       first: comments(first: 1) { nodes { databaseId body author { __typename login } } }
       rest: comments(last: 99) { nodes { databaseId body author { __typename login } } } } } } }
 }`;
@@ -163,13 +164,30 @@ const commentsOf = (t: unknown, key: "first" | "rest") => {
   });
 };
 
+/** The most pages of a PR's review threads read: 5000 threads. */
+const THREAD_PAGES = 50;
+
+/** One page of threads, read strictly: each with its comments, its opener first. */
+const threadsOf = (nodes: ReadonlyArray<unknown>) =>
+  nodes.flatMap((t) => {
+    const id = str(at(t, "id"));
+    const resolved = bool(at(t, "isResolved"));
+    if (id === undefined || resolved === undefined) throw new WireError("invalid thread");
+    const [first] = commentsOf(t, "first");
+    if (first === undefined) return [];
+    const rest = commentsOf(t, "rest").filter((c) => c.id !== first.id);
+    return [{ id, resolved, commentId: first.id, comments: [first, ...rest] }];
+  });
+
 /**
- * The PR's review threads, of its first 100, each with its comments (the first, and the last 99)
+ * Every review thread of the PR, 100 a page, each with its comments (the first, and the last 99)
  * and whether this App's bot wrote each, as `isOurBot` reads an author: whoever started the
  * thread. A thread whose first comment is gone is none. The bot's login costs one request, once,
  * where a bot wrote a comment.
  *
- * Requests: 1, and the bot's login.
+ * Differs from the Rust on purpose: it read the first 100 threads only.
+ *
+ * Requests: 1 a page, and the bot's login.
  */
 export const threadComments = (
   api: Api_,
@@ -178,34 +196,37 @@ export const threadComments = (
   number: PrNumber,
 ): Effect.Effect<ReadonlyArray<CommentedThread>, GitHubError> =>
   Effect.gen(function* () {
-    const data = yield* api.graphqlMissingOk("review threads", THREAD_COMMENTS, {
-      owner: repo.owner,
-      name: repo.name,
-      number,
-    });
-    const r = at(data, "repository");
-    if (obj(r) === undefined) return yield* new GitHubNotFound({ what: `repo ${repo.toString()}` });
-    if (obj(at(r, "pullRequest")) === undefined)
-      return yield* new GitHubNotFound({
-        what: `no PR #${number} in ${repo.toString()}`,
-        pr: number,
+    const threads: Array<ReturnType<typeof threadsOf>[number]> = [];
+    const cursors = new Cursors(`review threads of PR #${number}`, THREAD_PAGES);
+    for (let after: Json | undefined = null; after !== undefined; ) {
+      const data = yield* api.graphqlMissingOk("review threads", THREAD_COMMENTS, {
+        owner: repo.owner,
+        name: repo.name,
+        number,
+        after,
       });
-    const threads = yield* Effect.try({
-      try: () => {
-        const nodes = arr(at(r, "pullRequest", "reviewThreads", "nodes"));
-        if (nodes === undefined) throw new WireError("missing field `reviewThreads`");
-        return nodes.flatMap((t) => {
-          const id = str(at(t, "id"));
-          const resolved = bool(at(t, "isResolved"));
-          if (id === undefined || resolved === undefined) throw new WireError("invalid thread");
-          const [first] = commentsOf(t, "first");
-          if (first === undefined) return [];
-          const rest = commentsOf(t, "rest").filter((c) => c.id !== first.id);
-          return [{ id, resolved, commentId: first.id, comments: [first, ...rest] }];
+      const r = at(data, "repository");
+      if (obj(r) === undefined)
+        return yield* new GitHubNotFound({ what: `repo ${repo.toString()}` });
+      if (obj(at(r, "pullRequest")) === undefined)
+        return yield* new GitHubNotFound({
+          what: `no PR #${number} in ${repo.toString()}`,
+          pr: number,
         });
-      },
-      catch: (e) => failed("review threads", e instanceof WireError ? e.message : String(e)),
-    });
+      const page = at(r, "pullRequest", "reviewThreads");
+      const nodes = yield* Effect.try({
+        try: () => {
+          const nodes = arr(at(page, "nodes"));
+          if (nodes === undefined) throw new WireError("missing field `reviewThreads`");
+          threads.push(...threadsOf(nodes));
+          return nodes;
+        },
+        catch: (e) => failed("review threads", e instanceof WireError ? e.message : String(e)),
+      });
+      const next = cursors.next(at(page, "pageInfo"), nodes.length);
+      if (next instanceof GitHubFailed) return yield* next;
+      after = next;
+    }
     return yield* Effect.forEach(threads, (t) =>
       Effect.map(
         Effect.forEach(t.comments, (c) =>
@@ -366,20 +387,41 @@ export type Verdict = "APPROVE" | "REQUEST_CHANGES" | "COMMENT";
 const charCount = (s: string) => [...s].length;
 
 /**
+ * The marks `body` ends in: its closing HTML comments, with the whitespace before them, which a
+ * reader finds the body by. Empty where it ends in none.
+ */
+export const marksOf = (body: string): string => {
+  let start = body.length;
+  for (;;) {
+    const head = body.slice(0, start).trimEnd();
+    const open = head.lastIndexOf("<!--");
+    if (!head.endsWith("-->") || open < 0 || head.indexOf("-->", open) !== head.length - 3) break;
+    start = open;
+  }
+  return body.slice(body.slice(0, start).trimEnd().length);
+};
+
+/**
  * The review's body with each comment's thread in it, as one that GitHub would not take on its
- * line goes: whole while it fits, else saying where it is; then fitted.
+ * line goes: whole while it fits, else saying where it is; then fitted. The body's marks stay at
+ * its end, after the comments, so the review is found by them.
  */
 export const withComments = (body: string, comments: ReadonlyArray<ThreadComment>): string => {
-  let all = Str.trim(body);
+  const trimmed = Str.trim(body);
+  const found = marksOf(trimmed);
+  // Marks longer than GitHub takes are no marks: the body is fitted whole.
+  const tail = charCount(found) <= COMMENT_CHARS ? found : "";
+  let all = trimmed.slice(0, trimmed.length - tail.length);
+  const room = COMMENT_CHARS - charCount(tail);
   for (const c of comments) {
     const place = Option.match(c.line, { onNone: () => c.path, onSome: (l) => `${c.path}:${l}` });
     const whole = `\n\n**\`${place}\`**\n${c.body}`;
     const short = `\n\n**\`${place}\`**\nToo long to show here with the rest: the PR's review in MergeLoop shows it whole, with its test to download.`;
-    const room = Math.max(0, COMMENT_CHARS - charCount(all));
-    if (charCount(whole) <= room) all += whole;
-    else if (charCount(short) <= room) all += short;
+    const left = Math.max(0, room - charCount(all));
+    if (charCount(whole) <= left) all += whole;
+    else if (charCount(short) <= left) all += short;
   }
-  return fitComment(all);
+  return fitBefore(all, tail);
 };
 
 /**

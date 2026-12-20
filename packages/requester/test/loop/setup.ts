@@ -70,6 +70,10 @@ const DIFFER = new Map([
   ],
   ["told twice stops it once", THE_SCRIPTS_PUBLISH_AT_END],
   [
+    "a fix that published while its stop is asked is kept, the unit not started over",
+    THE_SCRIPTS_PUBLISH_AT_END,
+  ],
+  [
     "on a sandbox that says nothing of what may be stopped stops nothing: it runs to its end",
     THE_SCRIPTS_PUBLISH_AT_END,
   ],

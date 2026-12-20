@@ -524,6 +524,66 @@ describe("what arrives while the lane's job is being stopped", () => {
     },
   );
 
+  it.effect(
+    "a fix that published while its stop is asked is kept, the unit not started over",
+    () => {
+      // Its check failed on its head, in the lane: its rebase finds it on the trunk, then a fix runs.
+      const run = Run.onTheLane(
+        new Fake((s) => {
+          s.addPr(1);
+          s.required = ["ci"];
+          s.checksOn.set("pr-1-v0", new Map([["ci", "Failed"]]));
+          s.checksOn.set("pr-1-v1", new Map([["ci", "Failed"]]));
+        }),
+      );
+      run.rebase.custom = (job) =>
+        job.task === "rebase"
+          ? { result: rebased("pr-1-v0"), after: Duration.zero }
+          : {
+              result: { kind: "error", reason: "not delivered", agentUnavailable: null },
+              after: Duration.minutes(30),
+            };
+      run.rebase.stopsRefused = 1;
+      let told = false;
+      let queue: Queue["Service"] | undefined;
+      const stop = run.rebase.stop.bind(run.rebase);
+      // The stop refused, as the runner publishes the fix past the push.
+      run.rebase.stop = (id) =>
+        Effect.tap(stop(id), () =>
+          told || queue === undefined
+            ? Effect.void
+            : Effect.gen(function* () {
+                told = true;
+                run.rebase.completions = run.rebase.completions.filter((c) => c.id !== id);
+                run.rebase.custom = undefined;
+                run.gh.state.push(1, "pr-1-f9");
+                run.gh.state.checksOn.set("pr-1-f9", new Map([["ci", "Passed"]]));
+                yield* Effect.orDie(
+                  (queue as Queue["Service"]).jobFinished(id, {
+                    kind: "event",
+                    event: { kind: "Fixed", head: "pr-1-f9" },
+                  }),
+                );
+              }),
+        );
+      run.at(5 * MIN, (s) => {
+        s.push(1, "pr-1-v1");
+        return run.webhook();
+      });
+      return Effect.provide(
+        Effect.gen(function* () {
+          queue = yield* Queue;
+          yield* until(run, 70);
+          expect(told).toBe(true);
+          // The rebase, then the fix, kept: no job after it.
+          expect(ofPr1(run)).toEqual([FIRST_JOB, "R/main/1/1/1"]);
+          expect(run.merged()).toContain(1);
+        }),
+        run.layer,
+      );
+    },
+  );
+
   it.effect("the stop's own end, come while the stop is still asked, starts the unit over", () => {
     const run = slow();
     run.rebase.stopsRefused = 1;

@@ -1398,6 +1398,12 @@ describe("a given-up post owed again by its author", () => {
         ]);
         // The review as it concluded: its findings, status and claim untouched, nothing to run.
         const after = Option.getOrThrow(yield* store.review(id));
+        expect([before.postEnded, before.postDue, after.postEnded, after.postDue]).toEqual([
+          "given_up",
+          undefined,
+          undefined,
+          true,
+        ]);
         expect([after.findings, after.status, after.claim, after.ends]).toEqual([
           before.findings,
           before.status,

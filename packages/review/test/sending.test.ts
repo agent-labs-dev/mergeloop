@@ -1973,6 +1973,25 @@ describe("a replay that finds its review posted marks what that review opened", 
       }).pipe(Effect.provide(stores)),
   );
 
+  it.effect(
+    "posted before its body listed what it opened: marked as the plan would open them, as before",
+    () =>
+      Effect.gen(function* () {
+        const r = yield* ended([fresh]);
+        const gh = github({});
+        gh.state.reviews.push(`said\n\n${REVIEW_MARKS[0]}\n${postMark(r.id, 1)}`);
+        expect((yield* (yield* sender(gh)).sendPost({ review: r.id, end: 1 }, T0 + 1)).kind).toBe(
+          "posted",
+        );
+        expect(gh.calls).toEqual([
+          ...READS,
+          "threads 7",
+          `markThreaded ${r.id} f2`,
+          `settle ${r.id} 1`,
+        ]);
+      }).pipe(Effect.provide(stores)),
+  );
+
   it.effect("its list naming a place outside its findings: cannot be told, nothing written", () =>
     Effect.gen(function* () {
       const r = yield* ended([fresh]);

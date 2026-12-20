@@ -697,6 +697,7 @@ describe("the review, end to end, things going wrong: each a stated outcome, an 
           w.gh.state.rateLimitNext = Option.some(["snapshot", lifts] as const);
           const limited = yield* fire(w);
           expect(limited.at).toBe(10_000);
+          expect(w.gh.state.refused).toBe(1);
           expect([limited.reviewCalls, limited.reviewHttp]).toEqual([0, []]);
           expect(w.runners.asked).toEqual([]);
           expect(fixture.alarm).toBeGreaterThanOrEqual(lifts);

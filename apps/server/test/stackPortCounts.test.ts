@@ -9,6 +9,7 @@ import {
   requesterIdOf,
   runKeyOf,
   type StackRecord,
+  SWITCHED_OFF,
 } from "@mergeloop/requester";
 import * as Store from "@mergeloop/store";
 import * as Effect from "effect/Effect";
@@ -168,6 +169,9 @@ describe("a stack's counted start when no runner holds its layer", () => {
           [],
           [],
         ]);
+        // Ended saying why, for the queue to tell its PR.
+        const ended = Option.getOrUndefined(yield* store.stackRecord(job.id)) as StackRecord;
+        expect(ended.outcome).toMatchObject({ kind: "failed", reason: SWITCHED_OFF });
       }).pipe(Effect.provide(stores)),
   );
 

@@ -380,7 +380,7 @@ export const refusedAt = (
   index: number,
   reason: string,
 ): StackRecord | undefined =>
-  r.phase === "running" && r.inFlight === null
+  r.phase === "running"
     ? next(r, {
         phase: "ending",
         // A ref never made is not asked to go.

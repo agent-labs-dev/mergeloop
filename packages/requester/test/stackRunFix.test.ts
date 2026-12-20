@@ -656,11 +656,21 @@ describe("a fix or a re-check of a stack's layer, the sandbox switched off", () 
         w.switched(false);
         yield* w.deliver(1, out(C1));
         // Nothing made, so nothing asked to go either.
-      expect(w.log.filter((l) => l.startsWith("create") || l.startsWith("delete"))).toEqual([]);
+        expect(w.log.filter((l) => l.startsWith("create") || l.startsWith("delete"))).toEqual([]);
         expect(w.runner.calls.filter((c) => c.startsWith(`start ${rid(2)}`))).toEqual([]);
         expect(JSON.stringify(w.finished[0])).toContain(SWITCHED_OFF);
         expect([w.restacks(), yield* w.owing]).toEqual([[], []]);
       }),
+  );
+
+  it.effect("makes no re-check commit on the top layer either, nothing above it to ask", () =>
+    Effect.gen(function* () {
+      const w = world();
+      w.switched(false);
+      yield* begin(w, recheckOf(2));
+      expect([w.made.size, w.restacks()]).toEqual([0, []]);
+      expect(JSON.stringify(w.finished[0])).toContain(SWITCHED_OFF);
+    }),
   );
 
   it.effect("asks no fix of its layer, and ends the run saying why", () =>

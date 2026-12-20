@@ -881,17 +881,31 @@ describe("arming the alarm for review work that appears outside it", () => {
       }),
   );
 
-  it.effect("outside the alarm, an overdue alarm pending is not moved later", () =>
-    objectWith(ON, (obj, stores) =>
+  it.effect(
+    "outside the alarm, before one has run or after, an overdue alarm pending is not moved later",
+    () =>
       Effect.gen(function* () {
-        yield* TestClock.setTime(NOW);
-        yield* failedReview(Context.get(stores, Store.ReviewStore));
-        fixture.alarm = NOW - 5_000;
-        fixture.sets = [];
-        expect(yield* obj.retryForAuthor(42, 7, HEAD, 5)).toBe(true);
-        expect([fixture.alarm, fixture.sets]).toEqual([NOW - 5_000, []]);
+        for (const ranFirst of [false, true])
+          yield* objectWith(ON, (obj, stores) =>
+            Effect.gen(function* () {
+              yield* TestClock.setTime(NOW);
+              if (ranFirst) {
+                fixture.answer = Effect.succeed({
+                  next: Option.none(),
+                  limitedUntil: Option.none(),
+                });
+                fixture.alarm = NOW;
+                yield* obj.alarm();
+                fixture.answer = undefined;
+              }
+              yield* failedReview(Context.get(stores, Store.ReviewStore));
+              fixture.alarm = NOW - 5_000;
+              fixture.sets = [];
+              expect(yield* obj.retryForAuthor(42, 7, HEAD, 5)).toBe(true);
+              expect([fixture.alarm, fixture.sets], `${ranFirst}`).toEqual([NOW - 5_000, []]);
+            }),
+          );
       }),
-    ),
   );
 
   /**

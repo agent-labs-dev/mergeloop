@@ -792,39 +792,37 @@ describe("what a ready review's run is asked from", () => {
       }),
   );
 
-  it.effect(
-    "a review waiting to start a day, paused by a limit again, ends failed saying so",
-    () =>
-      Effect.gen(function* () {
-        const w = world();
-        w.fails.add("pull");
-        const { store, r } = yield* started();
-        // Each pause until the limit lifts at once: taken again at the next pass.
-        const pause = (now: number) => {
-          w.failing.set("pull", new GitHubRateLimited({ until: DateTime.makeUnsafe(now) }));
-          return prepared(w, store, now);
-        };
-        expect((yield* pause(T0 + HELD_FOR_MS - 1)).kind).toBe("limited");
-        expect(Option.getOrThrow(yield* store.review(r.id)).status).toBe("pending");
-        expect(yield* pause(T0 + HELD_FOR_MS)).toMatchObject({
-          kind: "failed",
-          review: { id: r.id },
-        });
-        const back = Option.getOrThrow(yield* store.review(r.id));
-        expect([back.status, back.attempts, back.error, back.summary]).toEqual([
-          "failed",
-          0,
-          Option.some(HELD),
-          HELD,
-        ]);
-        // Said on the PR's activity, as the worker's other ends before a run are: no post owed.
-        const [row] = yield* exec("SELECT post_due FROM reviews WHERE id = ?", r.id);
-        expect(row).toEqual({ post_due: 0 });
-        expect(yield* saidOn).toEqual([`${PR} review-failed ${HELD}`]);
-        expect(HELD).toBe(
-          "GitHub's rate limits held the automatic review for 24 hours before it could start. A human should review this PR.",
-        );
-      }).pipe(Effect.provide(stores)),
+  it.effect("a review waiting to start a day, paused by a limit again, ends failed saying so", () =>
+    Effect.gen(function* () {
+      const w = world();
+      w.fails.add("pull");
+      const { store, r } = yield* started();
+      // Each pause until the limit lifts at once: taken again at the next pass.
+      const pause = (now: number) => {
+        w.failing.set("pull", new GitHubRateLimited({ until: DateTime.makeUnsafe(now) }));
+        return prepared(w, store, now);
+      };
+      expect((yield* pause(T0 + HELD_FOR_MS - 1)).kind).toBe("limited");
+      expect(Option.getOrThrow(yield* store.review(r.id)).status).toBe("pending");
+      expect(yield* pause(T0 + HELD_FOR_MS)).toMatchObject({
+        kind: "failed",
+        review: { id: r.id },
+      });
+      const back = Option.getOrThrow(yield* store.review(r.id));
+      expect([back.status, back.attempts, back.error, back.summary]).toEqual([
+        "failed",
+        0,
+        Option.some(HELD),
+        HELD,
+      ]);
+      // Said on the PR's activity, as the worker's other ends before a run are: no post owed.
+      const [row] = yield* exec("SELECT post_due FROM reviews WHERE id = ?", r.id);
+      expect(row).toEqual({ post_due: 0 });
+      expect(yield* saidOn).toEqual([`${PR} review-failed ${HELD}`]);
+      expect(HELD).toBe(
+        "GitHub's rate limits held the automatic review for 24 hours before it could start. A human should review this PR.",
+      );
+    }).pipe(Effect.provide(stores)),
   );
 
   it.effect(

@@ -34,6 +34,7 @@ export {
 export { Api } from "./http/Api.ts";
 export { type Counter, countRequests, RequestCount } from "./http/RequestCount.ts";
 export { LIMIT_UNTOLD_SECS } from "./http/rateLimit.ts";
+export { MAX_RATE_LIMIT_SECS } from "./http/transport.ts";
 export {
   CONFIG_PER_QUERY,
   type Configured,

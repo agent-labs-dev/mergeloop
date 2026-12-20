@@ -3,7 +3,10 @@
 // hands in (the run's start, and what `Reads.ts` takes). `wake` runs it. Each pass builds its deps
 // afresh, so nothing one pass read is read by another. Each send answers its failure as GitHub's
 // client failed it: a refusal stays a refusal (the post skips a step GitHub refuses for good), a
-// limit stays a limit, a PR GitHub has not stays not found naming it. Nothing calls it yet.
+// limit stays a limit. Not found names the PR only on the reads of the PR's own node (the PR, its
+// threads): there the post gives up, the PR gone. A write's not found (a reply, a thread, a
+// dismissal) names no PR: the post skips that step, the thread or comment gone. Nothing calls it
+// yet.
 
 import type { GitHub, Reviewing } from "@mergeloop/github";
 import type { RepoStore, ReviewStore } from "@mergeloop/store";

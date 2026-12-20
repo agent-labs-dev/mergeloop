@@ -17,9 +17,9 @@ import type * as Store from "@mergeloop/store";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Client from "../../github/src/Client.ts";
 import { appLayer } from "../../github/test/support/app.ts";
 import {
-  clientLayer,
   INSTALLATION_TOKEN,
   repo,
   type Scripted,
@@ -43,13 +43,12 @@ const forbidden: Scripted = [403, "", JSON.stringify({ message: "Must have admin
 /** The posts' sends over the client's services answering `responses`, and its requests. */
 const over = (responses: ReadonlyArray<Scripted>) => {
   const { http, calls } = scripted(responses);
+  // One App, and one installation's tokens, for both of the client's services, as in production.
+  const app = appLayer(http);
+  const tokens = Tokens.layerFixed(1, INSTALLATION_TOKEN);
   const layer = Layer.mergeAll(
-    clientLayer(http),
-    Reviewing.layer.pipe(
-      Layer.provide(Tokens.layerFixed(1, INSTALLATION_TOKEN)),
-      Layer.provide(appLayer(http)),
-      Layer.provide(http),
-    ),
+    Client.layer.pipe(Layer.provide(tokens), Layer.provide(app), Layer.provide(http)),
+    Reviewing.layer.pipe(Layer.provide(tokens), Layer.provide(app), Layer.provide(http)),
   );
   const made = Effect.gen(function* () {
     const i = {
@@ -125,6 +124,27 @@ describe("a reply, a thread resolved, reviewers asked, a review dismissed", () =
       expect((gone as GitHubNotFound).pr).toBeUndefined();
       expect(yield* over([limited]).fail((s) => s.reply(PR, 1, "hi"))).toBeInstanceOf(
         GitHubRateLimited,
+      );
+    }),
+  );
+
+  it.effect("a thread GitHub has not: not found, naming no PR, so the post skips it for good", () =>
+    Effect.gen(function* () {
+      const e = yield* over([
+        ok({
+          data: null,
+          errors: [{ type: "NOT_FOUND", path: ["resolveReviewThread"], message: "no thread" }],
+        }),
+      ]).fail((s) => s.resolve("T1", true));
+      expect(e).toBeInstanceOf(GitHubNotFound);
+      expect((e as GitHubNotFound).pr).toBeUndefined();
+    }),
+  );
+
+  it.effect("a dismissal on a PR whose reviews GitHub cannot find: not found", () =>
+    Effect.gen(function* () {
+      expect(yield* over([missing]).fail((s) => s.dismiss(PR, "gone"))).toBeInstanceOf(
+        GitHubNotFound,
       );
     }),
   );

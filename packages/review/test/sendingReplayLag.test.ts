@@ -66,7 +66,7 @@ it.effect(
       let lagging = true;
       const deps: PostSends = {
         repo: Option.getOrThrow(RepoName.parse("o/r")),
-        mention: "@mergeloop",
+        mention: Effect.succeed("@mergeloop"),
         store,
         pull: () =>
           Effect.succeed({

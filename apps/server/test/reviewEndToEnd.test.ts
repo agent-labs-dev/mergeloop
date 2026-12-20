@@ -820,6 +820,10 @@ describe("the review end to end, the switch flipped mid-flight", () => {
           expect(yield* tell(w, 0, ONE_TO_FIX)).toBe("acked");
           yield* fire(w);
           expect(yield* owed(w)).toMatchObject({ posts: 1 });
+          // Its try a minute on: the review's own commit brings the alarm to its pass's gap, before
+          // the queue's next minute.
+          const waiting = yield* fire(w);
+          expect([waiting.at, waiting.next]).toEqual([70_000, 80_000]);
           w.obj = yield* objectOf({ review: "false" });
           w.failing.clear();
           const off = yield* until(w, () => false, 3);

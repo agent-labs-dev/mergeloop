@@ -39,7 +39,9 @@ import {
   limitWait,
   type PullNow,
   RETRY_AFTER_MS,
+  requestsSoFar,
   said,
+  spared,
   type Taken,
   type Told,
   type Unreviewed,
@@ -194,6 +196,7 @@ export const conclusion = (deps: ConclusionDeps) => {
     refused: boolean,
     now: number,
     bound: number | undefined,
+    from: number,
     trunk?: string,
   ): Effect.Effect<Concluded, unknown> =>
     Effect.gen(function* () {
@@ -228,7 +231,9 @@ export const conclusion = (deps: ConclusionDeps) => {
         const limit = limitOf(read.failure);
         const past = bound !== undefined && now >= bound;
         const ranOut = ranOutOf(output);
-        if (Option.isSome(limit) && past) {
+        // Past twice its day, met by any limit, it ends: `spared` holds the budget no longer.
+        const twice = bound !== undefined && now >= bound + END_DUE_MS;
+        if (Option.isSome(limit) && past && !spared(limit.value, from, twice)) {
           const gave = yield* Effect.result(
             giveUp(
               r,
@@ -248,7 +253,7 @@ export const conclusion = (deps: ConclusionDeps) => {
           return { kind: "limited", review: r.id, until: limit.value.until } as const;
         }
         // The worker's own end: its own reason stands, and that GitHub could not be read.
-        if (by.kind === "claim" && past)
+        if (Option.isNone(limit) && by.kind === "claim" && past)
           return yield* giveUp(
             r,
             by,
@@ -336,6 +341,8 @@ export const conclusion = (deps: ConclusionDeps) => {
   /** End due `e` of review `r`, concluded; one whose kept delivery cannot be read, warned of. */
   const concludeEnd = (r: ReviewRecord, e: EndDue, now: number) =>
     Effect.gen(function* () {
+      // Where the wake's requests stood as this end began (`spared`).
+      const from = yield* requestsSoFar;
       const kept = keptEnd(e.delivery);
       const output: Output = Option.match(kept, {
         onNone: () => ({ kind: "unreviewed", why: UNREADABLE, ranOut: Option.none() }),
@@ -350,6 +357,7 @@ export const conclusion = (deps: ConclusionDeps) => {
         false,
         now,
         e.concludedAt + END_DUE_MS,
+        from,
         trunk,
       );
       if (out.kind === "left due") return yield* leftDue(r, e, out, ranOutOf(output), now);
@@ -396,7 +404,7 @@ export const conclusion = (deps: ConclusionDeps) => {
    * a failed read gives its claim back a minute on, each time: nothing stored says how long the
    * last wait was.
    */
-  const concludeOwn = (r: ReviewRecord, u: Unreviewed, now: number) =>
+  const concludeOwn = (r: ReviewRecord, u: Unreviewed, now: number, from = 0) =>
     Effect.gen(function* () {
       const since = yield* deps.store.waitingSince(r.id);
       return yield* conclude(
@@ -406,6 +414,7 @@ export const conclusion = (deps: ConclusionDeps) => {
         u.refused,
         now,
         Option.getOrUndefined(Option.map(since, (t) => t + HELD_FOR_MS)),
+        from,
       );
     });
 
@@ -449,12 +458,14 @@ export const pass =
       const held = sent.map(heldBy).find((h) => h !== undefined);
       if (held !== undefined)
         return { due, posts: sent, limited: held, ran: undefined, own: undefined };
-      const taken: Taken = yield* w.take(now);
-      const prepared = taken.kind === "ready" ? yield* w.prepare(taken, now) : taken;
-      const ran = prepared.kind === "asking" ? yield* w.start(prepared, now) : prepared;
+      // The take, its prep, its start and its own end, one unit: begun where the wake stands now.
+      const from = yield* requestsSoFar;
+      const taken: Taken = yield* w.take(now, from);
+      const prepared = taken.kind === "ready" ? yield* w.prepare(taken, now, from) : taken;
+      const ran = prepared.kind === "asking" ? yield* w.start(prepared, now, from) : prepared;
       const own =
         ran.kind === "unreviewed"
-          ? yield* c.concludeOwn(ran.review, ran.unreviewed, now)
+          ? yield* c.concludeOwn(ran.review, ran.unreviewed, now, from)
           : undefined;
       // The take's reads on a limit, or the worker's own end on one, say so too, for the wake to
       // wait it out.

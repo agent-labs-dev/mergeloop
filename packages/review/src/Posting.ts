@@ -91,13 +91,10 @@ export type PostRead =
  * GitHub no longer shows them as asked for a review; asked again, they are pinged again. One who
  * reviewed an earlier head only is asked as anyone else.
  */
-export const reviewedHead = (others: ReadonlyArray<OtherReview>, head: string) => [
-  ...new Set(
-    others
-      .filter((o) => o.commitId === head && o.state !== "PENDING" && o.state !== "DISMISSED")
-      .map((o) => o.login),
-  ),
-];
+export const reviewedHead = (others: ReadonlyArray<OtherReview>, head: string) =>
+  others
+    .filter((o) => o.commitId === head && o.state !== "PENDING" && o.state !== "DISMISSED")
+    .map((o) => o.login);
 
 /** The statuses of a review that ended: what a post is owed for. */
 export const ENDED: ReadonlySet<ReviewStatus.ReviewStatus> = new Set([

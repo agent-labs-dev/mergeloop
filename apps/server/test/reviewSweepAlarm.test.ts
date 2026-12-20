@@ -30,6 +30,7 @@ import { begun } from "../../../packages/requester/src/stackMachine.ts";
 import { HEAD, rebaseJob, TRUNK_SHA } from "../../../packages/requester/test/support.ts";
 import { ALARM_FLOOR_MS, RETRY_FIRST_MS } from "../src/Hosted.ts";
 import type { AppNow } from "../src/QueueEnv.ts";
+import { SWEEP_FAILING } from "../src/StackSweep.ts";
 
 const fixture = vi.hoisted(() => ({
   construct: undefined as unknown,
@@ -398,6 +399,28 @@ describe("a time armed while the alarm runs, and the stack sweep's commit after 
           sweepWants((now) => now + 60_000, TestClock.adjust(5_000));
           yield* fired(obj);
           expect(fixture.alarm).toBe(NOW + ALARM_FLOOR_MS);
+        }),
+      ),
+  );
+
+  it.effect(
+    "an author's retry while a sweep that keeps failing runs: kept over its backed-off retry",
+    () =>
+      objectWith((obj, stores) =>
+        Effect.gen(function* () {
+          const repo = Context.get(stores, Store.RepoStore);
+          // Failed five in a row before: this one, failing too, waits half an hour.
+          yield* repo.setMeta(SWEEP_FAILING, JSON.stringify({ since: NOW - 1, count: 5 }));
+          yield* failedReview(Context.get(stores, Store.ReviewStore));
+          fixture.sweepDue = () =>
+            Effect.andThen(
+              obj.retryForAuthor(42, 7, HEAD, 5),
+              Effect.fail(new Error("the runner's store is busy")),
+            );
+          yield* fired(obj);
+          expect(fixture.alarm).toBe(NOW + ALARM_FLOOR_MS);
+          const row = yield* repo.meta(SWEEP_FAILING);
+          expect(JSON.parse(Option.getOrThrow(row))).toEqual({ since: NOW - 1, count: 6 });
         }),
       ),
   );

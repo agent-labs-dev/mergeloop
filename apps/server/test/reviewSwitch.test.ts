@@ -621,6 +621,113 @@ describe("arming the alarm for review work that appears outside it", () => {
     }),
   );
 
+  /** `QUIET`, bringing a person's word on PR 7: a thread replied in. */
+  const REPLIED = {
+    ...QUIET,
+    delivery: "replied",
+    replied: Option.some({ pr: 7, by: "ann", kind: "thread" }),
+  } as unknown as DoorMessage;
+
+  /** A review of PR 7 here: what a reply to it is kept for. */
+  const reviewed = Effect.suspend(() =>
+    Effect.orDie(
+      (fixture.sql as SqlClient.SqlClient).unsafe(
+        "INSERT INTO reviews (number, head_sha, status, created_at, updated_at) VALUES (7, 'h', 'approved', 0, 0)",
+      ),
+    ),
+  );
+
+  /**
+   * What one delivery of `message` left, PR 7 reviewed unless `review` is false: the alarm, and
+   * everything kept.
+   */
+  const delivered = (env: Parameters<typeof objectWith>[0], message: DoorMessage, review = true) =>
+    objectWith(env, (obj, stores) =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(NOW);
+        if (review) yield* reviewed;
+        fixture.alarm = null;
+        yield* Effect.orDie(obj.deliver(Schema.encodeSync(DoorMessage)(message)));
+        const heard = Context.get(stores as unknown as Context.Context<Store.Heard>, Store.Heard);
+        return {
+          alarm: fixture.alarm,
+          replies: (yield* heard.replies(7 as PrNumber)).map((r) => r.fact),
+          heard: (yield* heard.all).map((f) => f.fact),
+        };
+      }),
+    );
+
+  it.effect("a person's word on a PR is kept where reviews run, in the alarm its wake arms", () =>
+    Effect.gen(function* () {
+      const on = yield* delivered(ON, REPLIED);
+      expect(on.replies).toEqual([{ pr: 7, by: "ann", kind: "thread" }]);
+      // Not for a PR with no review here: nothing of it is kept.
+      const unreviewed = yield* delivered(ON, REPLIED, false);
+      expect(unreviewed).toEqual(yield* delivered(ON, QUIET, false));
+      expect(unreviewed.heard).toEqual([]);
+      // Armed at once, as every delivery wakes the queue: the review's wake runs in that alarm.
+      expect(on.alarm ?? Number.MAX_SAFE_INTEGER).toBeLessThanOrEqual(NOW + ALARM_FLOOR_MS);
+      expect(on.alarm).toBe((yield* delivered(ON, QUIET)).alarm);
+    }),
+  );
+
+  it.effect("with reviews off, a person's word keeps nothing and arms nothing more", () =>
+    Effect.gen(function* () {
+      // Exactly as the same delivery with no word in it.
+      const off = yield* delivered(OFF, REPLIED);
+      const quiet = yield* delivered(OFF, QUIET);
+      expect(off).toEqual(quiet);
+      expect(off.replies).toEqual([]);
+      // Nor where reviews run but the queue does not.
+      const stopped = yield* delivered({ ...ON, queue: "false" }, REPLIED);
+      expect(stopped.replies).toEqual([]);
+      expect(stopped.alarm).toBe((yield* delivered({ ...ON, queue: "false" }, QUIET)).alarm);
+    }),
+  );
+
+  it.effect("with reviews off, a delivery reads the queue's switch only for its wake", () =>
+    objectWith(OFF, (obj) =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(NOW);
+        const switches: Array<unknown> = [];
+        yield* Effect.orDie(obj.deliver(Schema.encodeSync(DoorMessage)(REPLIED))).pipe(
+          Effect.provideService(Statement.CurrentTransformer, (st) =>
+            Effect.sync(() => {
+              const [text, params] = st.compile();
+              if (text.includes("FROM meta") && params.includes("dev.queue")) switches.push(text);
+              return st;
+            }),
+          ),
+        );
+        expect(switches.length).toBe(1);
+      }),
+    ),
+  );
+
+  it.effect(
+    "a person's word heard again, by its delivery, is not kept again, and arms as any redelivery",
+    () =>
+      objectWith(ON, (obj, stores) =>
+        Effect.gen(function* () {
+          yield* TestClock.setTime(NOW);
+          yield* reviewed;
+          fixture.alarm = null;
+          yield* Effect.orDie(obj.deliver(Schema.encodeSync(DoorMessage)(REPLIED)));
+          const armed = fixture.alarm;
+          expect(armed).not.toBeNull();
+          const heard = Context.get(stores as unknown as Context.Context<Store.Heard>, Store.Heard);
+          const first = yield* heard.replies(7 as PrNumber);
+          expect(first.length).toBe(1);
+          yield* heard.clear(first);
+          fixture.alarm = null;
+          yield* Effect.orDie(obj.deliver(Schema.encodeSync(DoorMessage)(REPLIED)));
+          expect(yield* heard.replies(7 as PrNumber)).toEqual([]);
+          // A redelivery wakes the queue again, as one of no word does, and no later.
+          expect(fixture.alarm).toBe(armed);
+        }),
+      ),
+  );
+
   it.effect(
     "an alarm pending sooner stands; a refused retry arms nothing; nor does a queue off",
     () =>

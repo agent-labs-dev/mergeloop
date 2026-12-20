@@ -1562,6 +1562,17 @@ describe("a review of the PR: whether it stands is read before whether its revie
   );
 
   it.effect(
+    "something said before a review that does not stand: no writer check, the one who said told",
+    () =>
+      Effect.gen(function* () {
+        const { out, w } = yield* checked([kept("dee", "said"), approval("cy")]);
+        expect(out).toEqual([{ kind: "nudged", pr: PR }]);
+        expect(w.comments[0]).toMatch(/^@dee,/);
+        expect(w.seen.filter((s) => s.startsWith("canWrite"))).toEqual([]);
+      }),
+  );
+
+  it.effect(
     "a standing review whose reviewer may not write: no answer, told only a writer may",
     () =>
       Effect.gen(function* () {

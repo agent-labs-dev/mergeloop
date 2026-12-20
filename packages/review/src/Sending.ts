@@ -338,6 +338,8 @@ export const sending = (deps: PostSends) => {
             ? (listed as ReadonlyArray<string>)
             : opening(input);
       const skipped: Array<string> = [];
+      // A finding whose earlier thread GitHub would not open again has no thread of this review.
+      const unopened = new Set<string>();
       let onGitHub = placed !== undefined;
       for (const s of steps) {
         const out = yield* Effect.result(send(r, s, got));
@@ -366,6 +368,7 @@ export const sending = (deps: PostSends) => {
             Effect.annotateLogs({ review: r.id, step: named(s), why: said(e) }),
           );
           skipped.push(named(s));
+          if (s.kind === "reopen") unopened.add(s.finding);
           continue;
         }
         return yield* failed(r, due.end, e, now, onGitHub);
@@ -374,7 +377,11 @@ export const sending = (deps: PostSends) => {
       // its review opened, which a lagging read may not show yet.
       const after = yield* Effect.result(deps.threads(r.number));
       if (after._tag === "Failure") return yield* failed(r, due.end, after.failure, now, onGitHub);
-      const threaded = new Set([...threadedAmong(held(r.findings), after.success), ...opened]);
+      const threaded = new Set(
+        [...threadedAmong(held(r.findings), after.success), ...opened].filter(
+          (id) => !unopened.has(id),
+        ),
+      );
       if (threaded.size > 0) yield* deps.store.markThreaded(r.id, [...threaded], now);
       yield* settle(r, due.end, now);
       return { kind: "posted", review: r.id, skipped } as const;

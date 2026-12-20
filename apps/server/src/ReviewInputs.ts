@@ -81,7 +81,12 @@ export const reviewInputs = (i: ReviewInputsOf) =>
       place: { installationId, repoId, publicUrl: i.publicUrl },
       store: i.store,
       repoStore: i.repoStore,
-      heard: { replied: i.heard.replied, replies: i.heard.replies, clear: i.heard.clear },
+      heard: {
+        replied: i.heard.replied,
+        replies: i.heard.replies,
+        clear: i.heard.clear,
+        expire: i.heard.expireReplies,
+      },
       start: i.start,
       isPrivate: privacyOf(workspaces, i.held),
       defaults: settings.inherited(installationId, instance),

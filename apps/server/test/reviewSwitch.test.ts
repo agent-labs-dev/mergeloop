@@ -468,7 +468,8 @@ describe("what an alarm with no review work does more with the switch on", () =>
           n > (off.get(q) ?? 0) ? [[q, n - (off.get(q) ?? 0)] as const] : [],
         );
         expect(Object.fromEntries(more)).toEqual({
-          // The replies' step: the PRs replied on, none.
+          // The replies' step: the replies kept too long dropped, and the PRs replied on, none.
+          "DELETE FROM heard_facts WHERE": 1,
           "SELECT pr FROM heard_facts": 1,
           "SELECT value FROM meta": 3,
           "SELECT d.review, d.attempt, d.delivery,": 1,

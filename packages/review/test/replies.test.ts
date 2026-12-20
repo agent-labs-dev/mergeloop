@@ -86,6 +86,7 @@ const world = (o: {
 }) => {
   const seen: Array<string> = [];
   const comments: Array<string> = [];
+  const expired: Array<number> = [];
   let nudged = o.nudged ?? false;
   const answers: Array<ReviewAnswers> = [];
   const cleared: Array<ReadonlyArray<KeptReply>> = [];
@@ -110,6 +111,11 @@ const world = (o: {
       Effect.sync(() => {
         cleared.push(taken);
         return taken.length;
+      }),
+    expire: (now) =>
+      Effect.sync(() => {
+        expired.push(now);
+        return 0;
       }),
     store: {
       latestReview: () => Effect.succeed(Option.fromNullishOr(o.review)),
@@ -168,6 +174,7 @@ const world = (o: {
     answers,
     cleared,
     comments,
+    expired,
     nudged: () => nudged,
     run: replies(d)(NOW),
   };

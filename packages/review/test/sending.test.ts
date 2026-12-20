@@ -869,35 +869,44 @@ describe("a post settled by what its read said", () => {
 });
 
 describe("a post whose GitHub fails", () => {
-  it.effect("a thread gone on reopen and on resolve, on a replay of an owed post: skipped", () =>
-    Effect.gen(function* () {
-      const r = yield* ended([back, fresh]);
-      const gh = github({
-        threads: whole(),
-        errors: {
-          "resolve T1 false": new GitHubNotFound({ what: "thread T1" }),
-          "resolve T9 true": new GitHubNotFound({ what: "thread T9" }),
-        },
-      });
-      const s = yield* sender(gh);
-      gh.cut.at = 1;
-      expect((yield* s.sendPost({ review: r.id, end: 1 }, T0 + 1)).kind).toBe("left owed");
-      expect(gh.calls).toEqual([...READS, "resolve T1 false", "reply 1"]);
-      gh.cut.at = undefined;
-      gh.calls.length = 0;
-      expect(yield* s.sendPost({ review: r.id, end: 1 }, T0 + 2)).toEqual({
-        kind: "posted",
-        review: r.id,
-        skipped: ["reopen T1", "resolve T9"],
-      });
-      expect(gh.calls).toEqual([
-        ...READS,
-        ...SENT,
-        "threads 7",
-        `markThreaded ${r.id} f1,f2`,
-        `settle ${r.id} 1`,
-      ]);
-    }).pipe(Effect.provide(stores)),
+  it.effect(
+    "a thread gone on reopen and on resolve, on a replay of an owed post: skipped, the finding not reopened left without a thread",
+    () =>
+      Effect.gen(function* () {
+        const r = yield* ended([back, fresh]);
+        const gh = github({
+          threads: whole(),
+          errors: {
+            "resolve T1 false": new GitHubNotFound({ what: "thread T1" }),
+            "resolve T9 true": new GitHubNotFound({ what: "thread T9" }),
+          },
+        });
+        const s = yield* sender(gh);
+        gh.cut.at = 1;
+        expect((yield* s.sendPost({ review: r.id, end: 1 }, T0 + 1)).kind).toBe("left owed");
+        expect(gh.calls).toEqual([...READS, "resolve T1 false", "reply 1"]);
+        gh.cut.at = undefined;
+        gh.calls.length = 0;
+        expect(yield* s.sendPost({ review: r.id, end: 1 }, T0 + 2)).toEqual({
+          kind: "posted",
+          review: r.id,
+          skipped: ["reopen T1", "resolve T9"],
+        });
+        expect(gh.calls).toEqual([
+          ...READS,
+          ...SENT,
+          "threads 7",
+          // Its earlier thread was not opened again: it is no thread of this review's.
+          `markThreaded ${r.id} f2`,
+          `settle ${r.id} 1`,
+        ]);
+        const after = Option.getOrThrow(yield* (yield* Store.ReviewStore).review(r.id));
+        expect(after.findings.map((f) => [f.finding.id, f.threaded])).toEqual([
+          ["f1", false],
+          ["f2", true],
+        ]);
+        expect(yield* (yield* Store.ReviewStore).postsDue).toEqual([]);
+      }).pipe(Effect.provide(stores)),
   );
 
   it.effect("a reply's not-found naming another PR: a failure, the post owed", () =>

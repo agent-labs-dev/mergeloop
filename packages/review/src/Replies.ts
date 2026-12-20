@@ -27,7 +27,14 @@
 // dropped. A limit stops the step there, its replies kept for the wake after it; any other
 // failure keeps that PR's for a later pass.
 import { type PrNumber, Review, Str } from "@mergeloop/core";
-import { GitHubNotFound, isLogin, type ReviewThread } from "@mergeloop/github";
+import {
+  type Counter,
+  GitHubNotFound,
+  isBudgetExceeded,
+  isLogin,
+  RequestCount,
+  type ReviewThread,
+} from "@mergeloop/github";
 import type {
   KeptReply,
   Replied,
@@ -42,6 +49,16 @@ import { limitOf, type PullNow, RETRY_AFTER_MS, said, type Told } from "./Worker
 /** The most PRs whose replies one pass takes. */
 export const REPLY_PRS_PER_PASS = 10;
 
+/**
+ * The most GitHub requests the step sends in one wake, of the wake's own: about the heaviest PR's
+ * replies (50 people of each kind asked whether they may write, its reads, its threads, a
+ * comment), so one PR has room, and the take after it always has its turn.
+ */
+export const REPLY_REQUESTS_PER_WAKE = 200;
+
+/** The requests of a wake the step never spends: the take's and its run's. */
+export const TAKE_RESERVE_REQUESTS = 100;
+
 /** The longest note a thread's answer keeps, in characters: as the door keeps a review's. */
 export const ANSWER_NOTE_CHARS = 4_000;
 
@@ -51,6 +68,8 @@ export interface RepliesDeps {
   readonly replied: (limit: number) => Effect.Effect<ReadonlyArray<PrNumber>, unknown>;
   readonly replies: (pr: PrNumber) => Effect.Effect<ReadonlyArray<KeptReply>, unknown>;
   readonly clear: (taken: ReadonlyArray<KeptReply>) => Effect.Effect<number, unknown>;
+  /** Drops the replies kept too long (`Heard.expireReplies`). */
+  readonly expire: (now: number) => Effect.Effect<number, unknown>;
   readonly store: Pick<
     ReviewStore["Service"],
     "latestReview" | "answerReview" | "nudgeReview" | "releaseNudge"
@@ -78,6 +97,8 @@ export type ReplyOutcome =
   | { readonly kind: "unanswered"; readonly pr: PrNumber }
   /** Taken: the PR told, once for its review, how to answer it. */
   | { readonly kind: "nudged"; readonly pr: PrNumber }
+  /** Kept: the step's share of the wake's requests spent before it, for the next wake. */
+  | { readonly kind: "spent"; readonly pr: PrNumber }
   | { readonly kind: "limited"; readonly pr: PrNumber; readonly until: Option.Option<number> }
   /** Kept, for a pass at `next`. */
   | { readonly kind: "failed"; readonly pr: PrNumber; readonly next: number };
@@ -348,10 +369,31 @@ export const replies = (d: RepliesDeps) => {
   const onePr = (pr: PrNumber, kept: ReadonlyArray<KeptReply>, now: number) =>
     Effect.tap(decide(pr, kept, now), () => d.clear(kept));
 
+  /** The step's requests so far in the wake; whether it dropped the replies kept too long. */
+  let spent = 0;
+  let expired = false;
+
   return (now: number): Effect.Effect<ReadonlyArray<ReplyOutcome>, unknown> =>
     Effect.gen(function* () {
+      if (!expired) {
+        expired = true;
+        yield* d.expire(now);
+      }
+      const wake = yield* RequestCount;
       const out: Array<ReplyOutcome> = [];
       for (const pr of yield* d.replied(REPLY_PRS_PER_PASS)) {
+        // Its share of the wake's requests, never what the take keeps.
+        const room = Math.min(
+          REPLY_REQUESTS_PER_WAKE - spent,
+          wake.limit === undefined
+            ? Number.POSITIVE_INFINITY
+            : wake.limit - TAKE_RESERVE_REQUESTS - wake.count,
+        );
+        if (room <= 0) {
+          out.push({ kind: "spent", pr });
+          break;
+        }
+        const share: Counter = { count: wake.count, limit: wake.count + room };
         const r = yield* Effect.result(
           Effect.flatMap(d.replies(pr), (kept) =>
             onePr(pr, kept, now).pipe(
@@ -367,10 +409,17 @@ export const replies = (d: RepliesDeps) => {
               ),
             ),
           ),
-        );
+        ).pipe(Effect.provideService(RequestCount, share));
+        spent += share.count - wake.count;
+        wake.count = share.count;
         if (r._tag === "Success") {
           out.push(r.success);
           continue;
+        }
+        // Its share spent mid-PR: kept, for the next wake's share, and the pass goes on.
+        if (isBudgetExceeded(r.failure)) {
+          out.push({ kind: "spent", pr });
+          break;
         }
         const limit = limitOf(r.failure);
         if (Option.isSome(limit)) {

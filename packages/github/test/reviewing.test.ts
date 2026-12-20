@@ -129,7 +129,7 @@ describe("a PR's review threads", () => {
           "first: comments(first: 1) { nodes { databaseId body author { __typename login } } }",
         );
         expect(JSON.parse(calls[0]?.body ?? "{}")).toMatchObject({
-          query: expect.stringContaining("reviewThreads(first: 100)"),
+          query: expect.stringContaining("reviewThreads(first: 100, after: $after)"),
           variables: { owner: "o", name: "r", number: 7 },
         });
         expect(THREADS).toContain("last: comments(last: 1)");

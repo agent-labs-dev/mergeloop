@@ -71,7 +71,7 @@ const makeRun = (
         place: { installationId: 1, repoId: 2, publicUrl: "https://example.com" },
         store,
         repoStore,
-        heard,
+        heard: { ...heard, expire: heard.expireReplies },
         start: (ask) =>
           Effect.gen(function* () {
             o.started?.push(`start ${ask.repo} ${ask.pr} ${ask.attempt}`);

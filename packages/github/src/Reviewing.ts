@@ -43,10 +43,13 @@ export interface ReviewThread {
   readonly reply: Option.Option<{ readonly login: string; readonly body: string }>;
 }
 
-/** A PR's review threads, each with its first comment and its last: the Rust's `THREADS`. */
-export const THREADS = `query($owner: String!, $name: String!, $number: Int!) {
+/**
+ * A page of a PR's review threads, each with its first comment and its last: the Rust's `THREADS`,
+ * paged.
+ */
+export const THREADS = `query($owner: String!, $name: String!, $number: Int!, $after: String) {
   repository(owner: $owner, name: $name) { pullRequest(number: $number) {
-    reviewThreads(first: 100) { nodes { id isResolved resolvedBy { login }
+    reviewThreads(first: 100, after: $after) { pageInfo { hasNextPage endCursor } nodes { id isResolved resolvedBy { login }
       first: comments(first: 1) { nodes { databaseId body author { __typename login } } }
       last: comments(last: 1) { nodes { databaseId body author { login } } } } } } }
 }`;
@@ -75,12 +78,13 @@ const commentOf = (t: unknown, key: "first" | "last") => {
 
 /**
  * The PR's review threads that this App's bot started with a comment holding one of `marks`, of
- * its first 100: MergeLoop's own, as its reviews post them. A mark is text anyone can write, so a
- * thread counts only where the App wrote its first comment (`isOurBot`), as the posts read them;
- * the Rust took the mark alone. A thread whose first comment is gone is none; a last reply is
- * none when it is the first comment itself.
+ * every page, 100 a page, `THREAD_PAGES` at most: MergeLoop's own, as its reviews post them. A
+ * mark is text anyone can write, so a thread counts only where the App wrote its first comment
+ * (`isOurBot`), as the posts read them; the Rust took the mark alone, of the first 100 threads
+ * only. A thread whose first comment is gone is none; a last reply is none when it is the first
+ * comment itself.
  *
- * Requests: 1.
+ * Requests: 1 a page, and the bot's login where a marked thread was read.
  */
 export const threadsMarked = (
   api: Api_,
@@ -90,45 +94,58 @@ export const threadsMarked = (
   marks: ReadonlyArray<string>,
 ): Effect.Effect<ReadonlyArray<ReviewThread>, GitHubError> =>
   Effect.gen(function* () {
-    const data = yield* api.graphqlMissingOk("review threads", THREADS, {
-      owner: repo.owner,
-      name: repo.name,
-      number,
-    });
-    const r = at(data, "repository");
-    if (obj(r) === undefined) return yield* new GitHubNotFound({ what: `repo ${repo.toString()}` });
-    if (obj(at(r, "pullRequest")) === undefined)
-      return yield* new GitHubNotFound({
-        what: `no PR #${number} in ${repo.toString()}`,
-        pr: number,
+    const marked: Array<{ thread: ReviewThread; type: Json; login: Json }> = [];
+    const cursors = new Cursors(`review threads of PR #${number}`, THREAD_PAGES);
+    for (let after: Json | undefined = null; after !== undefined; ) {
+      const data = yield* api.graphqlMissingOk("review threads", THREADS, {
+        owner: repo.owner,
+        name: repo.name,
+        number,
+        after,
       });
-    const marked = yield* Effect.try({
-      try: () => {
-        const nodes = arr(at(r, "pullRequest", "reviewThreads", "nodes"));
-        if (nodes === undefined) throw new WireError("missing field `reviewThreads`");
-        return nodes.flatMap((t) => {
-          const id = str(at(t, "id"));
-          const resolved = bool(at(t, "isResolved"));
-          if (id === undefined || resolved === undefined) throw new WireError("invalid thread");
-          const first = commentOf(t, "first");
-          if (first === undefined || !marks.some((m) => first.body.includes(m))) return [];
-          const last = commentOf(t, "last");
-          const thread: ReviewThread = {
-            id,
-            resolved,
-            resolvedBy: Option.fromUndefinedOr(str(at(t, "resolvedBy", "login"))),
-            commentId: first.id,
-            body: first.body,
-            reply:
-              last === undefined || last.id === first.id
-                ? Option.none()
-                : Option.some({ login: last.login ?? "", body: last.body }),
-          };
-          return [{ thread, type: first.type, login: first.login ?? null }];
+      const r = at(data, "repository");
+      if (obj(r) === undefined)
+        return yield* new GitHubNotFound({ what: `repo ${repo.toString()}` });
+      if (obj(at(r, "pullRequest")) === undefined)
+        return yield* new GitHubNotFound({
+          what: `no PR #${number} in ${repo.toString()}`,
+          pr: number,
         });
-      },
-      catch: (e) => failed("review threads", e instanceof WireError ? e.message : String(e)),
-    });
+      const page = at(r, "pullRequest", "reviewThreads");
+      const nodes = yield* Effect.try({
+        try: () => {
+          const nodes = arr(at(page, "nodes"));
+          if (nodes === undefined) throw new WireError("missing field `reviewThreads`");
+          marked.push(
+            ...nodes.flatMap((t) => {
+              const id = str(at(t, "id"));
+              const resolved = bool(at(t, "isResolved"));
+              if (id === undefined || resolved === undefined) throw new WireError("invalid thread");
+              const first = commentOf(t, "first");
+              if (first === undefined || !marks.some((m) => first.body.includes(m))) return [];
+              const last = commentOf(t, "last");
+              const thread: ReviewThread = {
+                id,
+                resolved,
+                resolvedBy: Option.fromUndefinedOr(str(at(t, "resolvedBy", "login"))),
+                commentId: first.id,
+                body: first.body,
+                reply:
+                  last === undefined || last.id === first.id
+                    ? Option.none()
+                    : Option.some({ login: last.login ?? "", body: last.body }),
+              };
+              return [{ thread, type: first.type, login: first.login ?? null }];
+            }),
+          );
+          return nodes;
+        },
+        catch: (e) => failed("review threads", e instanceof WireError ? e.message : String(e)),
+      });
+      const next = cursors.next(at(page, "pageInfo"), nodes.length);
+      if (next instanceof GitHubFailed) return yield* next;
+      after = next;
+    }
     const ours = yield* Effect.filter(marked, (m) => isOurBot(app, m.type, m.login, true));
     return ours.map((m) => m.thread);
   });

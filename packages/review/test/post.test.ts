@@ -9,6 +9,7 @@ import * as Schema from "effect/Schema";
 import { REVIEW_MARKS } from "../src/Pass.ts";
 import {
   openedMark,
+  opening,
   type PostComment,
   type PostInput,
   type PostThread,
@@ -93,6 +94,7 @@ const input = (
       findings: findings ?? [],
       asked: [],
       answeredBy: Option.none(),
+      status: "changes",
       ...review,
     },
     end: 2,
@@ -416,6 +418,42 @@ describe("the post of a review that asks, or that approves", () => {
       },
       dismiss,
     ]);
+  });
+
+  it("approved by a person's answer: posts as an approval, its findings settled, whatever they still say", () => {
+    // Its findings still say what was asked or sent back; the answer settled them. An earlier
+    // thread of the same finding is cleared, and the request for changes dismissed.
+    const back = judged("f2", "The loop never ends", { sent_back: true });
+    const i = input({
+      findings: [ask, back],
+      threads: [thread("t31", "The loop never ends")],
+      review: { asked: ["mona"], answeredBy: Option.some("mona"), status: "approved" },
+    });
+    expect(planPost(i)).toEqual([
+      { kind: "clear", commentId: 31, body: cleared },
+      { kind: "resolve", thread: "t31" },
+      dismiss,
+    ]);
+    // What it opens, read as the plan reads it: nothing.
+    expect(opening(i)).toEqual([]);
+    expect(opening({ ...i, review: { ...i.review, status: "changes" } })).toEqual(["f1"]);
+    // One the agent could not review, approved by a person: it says nothing of its failure.
+    const failed = input({
+      threads: [thread("t31", "The loop never ends")],
+      review: {
+        error: Option.some("the run failed"),
+        answeredBy: Option.some("mona"),
+        status: "approved",
+      },
+    });
+    expect(planPost(failed)).toEqual([
+      { kind: "clear", commentId: 31, body: cleared },
+      { kind: "resolve", thread: "t31" },
+      dismiss,
+    ]);
+    // Answered, but sending changes back: what it found still holds, and opens.
+    const changes = planPost({ ...i, review: { ...i.review, status: "changes" } });
+    expect(changes.map((x) => x.kind)).toContain("review");
   });
 
   it("posts no review where nothing holds, clears what held, and dismisses its request for changes", () => {

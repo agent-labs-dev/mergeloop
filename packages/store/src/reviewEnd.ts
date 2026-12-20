@@ -5,7 +5,7 @@
 import type { PrNumber } from "@mergeloop/core";
 import * as Effect from "effect/Effect";
 import type { RepoStore } from "./RepoStore.ts";
-import type { ConcludeBy, ConcludeEnd, ReviewDone, ReviewStore } from "./ReviewStore.ts";
+import type { ConcludeBy, ConcludeEnd, PostEnded, ReviewDone, ReviewStore } from "./ReviewStore.ts";
 
 /** What the PR's activity says of a review's end: its kind, its message, and its key. */
 export interface EndSaid {
@@ -72,10 +72,10 @@ export const postDoneSaying =
     reviews: Pick<ReviewStore["Service"], "postDone">,
     repo: Pick<RepoStore["Service"], "transaction" | "record">,
   ) =>
-  (id: number, end: number, now: number, said: EndSaid | undefined) =>
+  (id: number, end: number, now: number, said: EndSaid | undefined, ended?: PostEnded) =>
     repo.transaction(
       Effect.gen(function* () {
-        if (!(yield* reviews.postDone(id, end, now))) return false;
+        if (!(yield* reviews.postDone(id, end, now, ended))) return false;
         if (said !== undefined) yield* repo.record(said.pr, said.kind, said.message, now, said.key);
         return true;
       }),

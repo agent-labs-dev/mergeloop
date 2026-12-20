@@ -127,14 +127,14 @@ describe("what a read of the repo saw", () => {
       return Effect.provide(
         Effect.gen(function* () {
           const tick = yield* Effect.forkChild(run.tick());
+          // Each check gives the tick, and a timeout's race, turns enough to settle.
           yield* Effect.yieldNow;
           expect(run.repoReadCalls).toBe(1);
           yield* TestClock.adjust(Duration.subtract(RECORD_READ_WITHIN, Duration.millis(1)));
-          yield* Effect.yieldNow;
+          for (let i = 0; i < 50; i++) yield* Effect.yieldNow;
           // Still the first read's record: the tick has not gone on.
           expect([run.repoReadCalls, tick.pollUnsafe()]).toEqual([1, undefined]);
           yield* TestClock.adjust(Duration.millis(1));
-          // The timeout's race settles over a few turns.
           for (let i = 0; i < 50; i++) yield* Effect.yieldNow;
           expect(run.repoReadCalls > 1 || tick.pollUnsafe() !== undefined).toBe(true);
           yield* Fiber.interrupt(tick);

@@ -124,7 +124,36 @@ export interface StackRecord {
    * record from before it was kept.
    */
   readonly asks?: ReadonlyArray<string>;
+  /** The alarm's sweeps of it: how many, when the last began, its job then. None: unseen. */
+  readonly swept?: Swept;
+  /** Given up by the sweep, after `SWEEPS_MAX` sweeps with its job closed: settled, whatever it owes. */
+  readonly givenUp?: true;
 }
+
+export interface Swept {
+  /** Sweeps in a row of its job as it is now, open or closed: 0, seen and not yet swept. */
+  readonly count: number;
+  readonly at: number;
+  /** Its job closed at the last sweep: `count` is of sweeps with it closed. */
+  readonly closed?: true;
+}
+
+/** First seen by a sweep at `at`: none made yet. */
+export const seenAt = (r: StackRecord, at: number): StackRecord =>
+  next(r, { swept: { count: 0, at } });
+
+/**
+ * A sweep begun at `at`, its job `closed` or open: one more of the same; the first with its job
+ * closed counts from 1, as the bound counts only those.
+ */
+export const sweptAt = (r: StackRecord, at: number, closed: boolean): StackRecord => {
+  const same = r.swept !== undefined && (r.swept.closed === true) === closed;
+  const count = same ? (r.swept?.count ?? 0) + 1 : 1;
+  return next(r, { swept: closed ? { count, at, closed: true } : { count, at } });
+};
+
+/** Given up by the sweep: nothing more is asked of it. */
+export const givenUp = (r: StackRecord): StackRecord => next(r, { givenUp: true });
 
 /** The ask of `requesterId` recorded, once it is counted: once only. */
 export const askRecorded = (r: StackRecord, requesterId: string): StackRecord | undefined =>
@@ -445,8 +474,9 @@ export const runOver = (r: StackRecord): boolean =>
   r.refs.owed.length === 0 &&
   r.refs.gone.length === 0;
 
-/** Whether the run owes nothing more: over, and no count owed back. */
-export const settled = (r: StackRecord): boolean => runOver(r) && (r.asks ?? []).length === 0;
+/** Whether the run owes nothing more: over, and no count owed back; or given up. */
+export const settled = (r: StackRecord): boolean =>
+  r.givenUp === true || (runOver(r) && (r.asks ?? []).length === 0);
 
 /** The variant a stack's rebase of a layer is first asked as; a merge's retry is `again`'s. */
 export const LAYER_VARIANT: Variant = FIRST;

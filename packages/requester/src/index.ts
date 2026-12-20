@@ -14,5 +14,9 @@ export {
   memoryStackRecords,
   restackRefsOf,
   type StackRecords,
+  SWEEP_FIRST_MS,
+  SWEEP_WAIT_MAX_MS,
   SWEEPS_MAX,
+  type Swept,
+  sweepDueAt,
 } from "./stackRun.ts";

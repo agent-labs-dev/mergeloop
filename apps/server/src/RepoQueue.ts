@@ -109,6 +109,7 @@ import {
   reviewAlarmAfter,
   runReviewWake,
 } from "./ReviewAlarm.ts";
+import { privacyOf } from "./ReviewInputs.ts";
 import {
   reviewSwitchAtRuntime,
   runnersFor,
@@ -447,6 +448,7 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
           runners: RunnerNamespace,
           vault: Context.Service.Shape<typeof Vault>,
           projection: Context.Service.Shape<typeof Projection>,
+          workspaces: Context.Service.Shape<typeof Workspaces>,
           starts = true,
         ) =>
         (runs: RunCounts) =>
@@ -480,6 +482,7 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
                   inOne: (self) => inActivation(store.transaction(self)),
                 }),
               ),
+              isPrivate: privacyOf(workspaces, held),
             },
             stackWritten: (id, version, next) =>
               inActivation(withDoorQueue((queue) => queue.stackRecordWritten(id, version, next))),
@@ -531,8 +534,14 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
                   yield* billing(held, { billing: setup, publicUrl }),
                 );
                 const runs = runCountsOf(Context.get(billed, Billing));
-                return portFor(held, clients, asked, yield* Vault, yield* Projection)(runs).review
-                  .startFor;
+                return portFor(
+                  held,
+                  clients,
+                  asked,
+                  yield* Vault,
+                  yield* Projection,
+                  yield* Workspaces,
+                )(runs).review.startFor;
               }),
             store: Context.get(context, Store.ReviewStore),
             repoStore: Context.get(context, Store.RepoStore),
@@ -602,6 +611,7 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
             asked.value,
             yield* Vault,
             yield* Projection,
+            yield* Workspaces,
             sandboxOn,
           );
           port = (runs) => of(runs).sandbox;
@@ -667,7 +677,15 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
           const billed = yield* Layer.build(
             yield* billing(held, { billing: yield* billingSetup, publicUrl }),
           );
-          const of = portFor(held, clients, asked, yield* Vault, yield* Projection, sandboxOn);
+          const of = portFor(
+            held,
+            clients,
+            asked,
+            yield* Vault,
+            yield* Projection,
+            yield* Workspaces,
+            sandboxOn,
+          );
           return Option.some(of(runCountsOf(Context.get(billed, Billing))));
         });
 

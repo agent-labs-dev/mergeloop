@@ -4,7 +4,20 @@ import { isLogin } from "../src/http/paths.ts";
 
 describe("a person's login", () => {
   it("is letters and digits, single hyphens or underscores between, 39 at most", () => {
-    for (const login of ["a", "ann", "a-b", "A1-b2", "ann_corp", "a_b", "a-b_c", "x".repeat(39)])
+    for (const login of [
+      "a",
+      "ann",
+      "a-b",
+      "A1-b2",
+      "ann_corp",
+      "a_b",
+      "a-b_c",
+      "x".repeat(39),
+      // A digit first, or after a joiner.
+      "1ann",
+      "a-1",
+      "a_1",
+    ])
       expect(isLogin(login), login).toBe(true);
   });
 
@@ -21,6 +34,9 @@ describe("a person's login", () => {
       "a--b",
       "a__b",
       "a-_b",
+      // Two joiners in a row, of either kind.
+      "a_-b",
+      "a--1",
       "x".repeat(40),
       "bot[bot]",
       "../x",

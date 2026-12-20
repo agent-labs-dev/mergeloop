@@ -266,6 +266,11 @@ export interface PortDeps {
     readonly holds: ReviewStartDeps["holds"];
     readonly concluded: ReviewStartDeps["concluded"];
     readonly store: ReviewStore;
+    /**
+     * Whether the repository is private: read for a run the provider would not run, alone. None
+     * given: not known, so such a run's delivery is left unacked, its count standing.
+     */
+    readonly isPrivate?: Effect.Effect<boolean, unknown>;
   };
   /** One step of a queue job's at a time: the object's own, kept across its alarms. */
   readonly lock: ReturnType<typeof memoryJobLock>;
@@ -284,6 +289,12 @@ export const portOf = (deps: PortDeps) => {
   const runs: RunCounts = starts
     ? deps.runs
     : { ...deps.runs, counted: () => Effect.fail(new RunnerUnavailable({ reason: NO_STARTS })) };
+  const history = historyOf({
+    installationId: deps.place.installationId,
+    repoId: deps.place.repoId,
+    events: deps.events,
+    projection: deps.projection,
+  });
   const adapter = makeAdapter({
     place: deps.place,
     repo: deps.repo,
@@ -300,12 +311,7 @@ export const portOf = (deps: PortDeps) => {
     asked: deps.asked,
     extended: deps.extended,
     starts,
-    history: historyOf({
-      installationId: deps.place.installationId,
-      repoId: deps.place.repoId,
-      events: deps.events,
-      projection: deps.projection,
-    }),
+    history,
     runs,
   });
   const sandbox: Sandbox["Service"] = adapter.sandbox;
@@ -347,7 +353,17 @@ export const portOf = (deps: PortDeps) => {
           }),
         ),
       ),
-    consumer: reviewConsumer({ place: deps.place, runner: reviewFront, store: deps.reviews.store }),
+    consumer: reviewConsumer({
+      place: deps.place,
+      runner: reviewFront,
+      store: deps.reviews.store,
+      runs,
+      history,
+      repoNodeId: deps.repoNodeId,
+      isPrivate:
+        deps.reviews.isPrivate ??
+        Effect.fail(new Error("the repository's visibility is not given")),
+    }),
   };
   return { sandbox, adapter, front, review };
 };

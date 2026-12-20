@@ -75,6 +75,8 @@ const fixture = vi.hoisted(() => ({
   unsettledDies: false,
   /** Reads of the workspace's live repository that answer before the next ones fail. */
   liveReads: Number.POSITIVE_INFINITY,
+  /** Whether the reads past `liveReads` find no repository, rather than fail. */
+  liveGone: false,
 }));
 
 vi.mock("@alchemy.run/cloudflare", async (original) => {
@@ -127,7 +129,9 @@ vi.mock("../src/Services.ts", () => ({
         liveRepo: () =>
           Effect.suspend(() =>
             fixture.liveReads-- <= 0
-              ? Effect.fail(new Error("the workspace's store is down"))
+              ? fixture.liveGone
+                ? Effect.succeed(Option.none())
+                : Effect.fail(new Error("the workspace's store is down"))
               : Effect.succeed(
                   Option.some({
                     repo: Option.getOrThrow(RepoName.parse("o/r")),
@@ -381,6 +385,7 @@ const reset = () => {
     sweepDue: undefined,
     unsettledDies: false,
     liveReads: Number.POSITIVE_INFINITY,
+    liveGone: false,
   });
 };
 
@@ -720,9 +725,30 @@ describe("the alarm's sweep of a stack's run", () => {
           yield* obj.alarm();
           expect([fixture.calls, (yield* record)?.swept]).toEqual([[], DUE.swept]);
           expect(fixture.alarm ?? 0).toBeGreaterThanOrEqual(600_000);
+          // The limit lifts at its very time: the sweep runs then.
+          yield* alarmAt(obj, 600_000);
+          expect(fixture.calls).toContain("status");
         }),
       );
     }),
+  );
+
+  it.effect(
+    "is held by the limit though the read of the runs owing fails: no retry before it",
+    () =>
+      Effect.gen(function* () {
+        reset();
+        yield* objectWith({}, seed(false, DUE), (obj) =>
+          Effect.gen(function* () {
+            const store = (fixture.store as { store: Store.RepoStore["Service"] }).store;
+            yield* store.setMeta("rate_limit_until", "600000");
+            fixture.unsettledDies = true;
+            yield* obj.alarm();
+            expect(fixture.calls).toEqual([]);
+            expect(fixture.alarm ?? 0).toBeGreaterThanOrEqual(600_000);
+          }),
+        );
+      }),
   );
 
   for (const [what, failing] of [
@@ -736,6 +762,13 @@ describe("the alarm's sweep of a stack's run", () => {
       "the read of the runs owing",
       () => {
         fixture.unsettledDies = true;
+      },
+    ],
+    [
+      "the port's reads find no repository",
+      () => {
+        fixture.liveReads = 1;
+        fixture.liveGone = true;
       },
     ],
   ] as const)

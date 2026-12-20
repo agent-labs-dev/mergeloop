@@ -263,6 +263,30 @@ describe("a stack's run, swept by the alarm", () => {
       }),
   );
 
+  it.effect("is due no more once settled, or given up", () =>
+    Effect.gen(function* () {
+      const w = world();
+      w.runner.startsLost = 1;
+      yield* Effect.exit(w.run.begin(stack()));
+      close(w);
+      w.counts.backDown = true;
+      yield* w.run.cancel(ID);
+      expect(yield* w.run.dueAt(ID, 0)).toBe(SWEEP_FIRST_MS);
+      w.counts.backDown = false;
+      yield* w.run.sweepDue(ID, SWEEP_FIRST_MS);
+      expect([yield* w.owing, yield* w.run.dueAt(ID, Number.MAX_SAFE_INTEGER)]).toEqual([
+        [],
+        undefined,
+      ]);
+      const gone = world();
+      yield* gone.run.begin(stack());
+      const r = gone.records.get(ID);
+      if (r === undefined) throw new Error("no record");
+      gone.records.set(ID, { ...r, givenUp: true });
+      expect(yield* gone.run.dueAt(ID, 0)).toBeUndefined();
+    }),
+  );
+
   it.effect("never gives up a run whose job is open: the queue's deadline closes it", () =>
     Effect.gen(function* () {
       const w = world();

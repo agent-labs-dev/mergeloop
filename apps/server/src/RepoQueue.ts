@@ -696,10 +696,10 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
           const repoId = yield* repoIdLogged;
           const planned = yield* Effect.exit(
             Effect.gen(function* () {
-              const owed = yield* owing;
               const now = yield* Clock.currentTimeMillis;
               const until = yield* limitKept;
               if (until > now) return Option.some(heldUntil(until, now));
+              const owed = yield* owing;
               // The port's reads within the sweep's own time: none of a workspace's, it fails.
               const sweeper = Effect.flatMap(portNow(asked.value), (port) =>
                 Option.isSome(port)

@@ -18,7 +18,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import { conclusion, outputOf, pass, UNREADABLE } from "../src/Conclusion.ts";
 import { type DeliveredEnd, keptOf } from "../src/Deliveries.ts";
 import type { PostOutcome } from "../src/Sending.ts";
-import { type StartAnswer, type WorkerDeps, worker } from "../src/Worker.ts";
+import { LIMIT_UNTOLD_MS, type StartAnswer, type WorkerDeps, worker } from "../src/Worker.ts";
 
 /** A pass's posts where none is owed. */
 const NO_POSTS = () => Effect.succeed<ReadonlyArray<PostOutcome>>([]);
@@ -926,6 +926,26 @@ describe("the worker's own end, concluded under its claim", () => {
       expect(w.reads).toEqual(["pull"]);
       expect(yield* seen(r.id)).toMatchObject({ status: "pending", attempts: 0, post: 0 });
     }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect("gives its claim back until the limit lifts, as the worker's pause does", () =>
+    Effect.gen(function* () {
+      for (const [e, lifts] of [
+        [new GitHubRateLimited({ until: DateTime.makeUnsafe(T0 + 300_000) }), T0 + 300_000],
+        [new GitHubBudgetExceeded(100), T0 + 1 + LIMIT_UNTOLD_MS],
+      ] as const)
+        yield* Effect.gen(function* () {
+          const store = yield* Store.ReviewStore;
+          const w = yield* world();
+          w.fails.set("pull", e);
+          const r = yield* claimed();
+          expect((yield* w.c.concludeOwn(r, refusedEnd, T0 + 1)).kind).toBe("limited");
+          expect(yield* store.claimReview(LEASE, lifts - 1)).toEqual(Option.none());
+          expect(Option.map(yield* store.claimReview(LEASE, lifts), (c) => c.id)).toEqual(
+            Option.some(r.id),
+          );
+        }).pipe(Effect.provide(stores));
+    }),
   );
 
   it.effect("leaves a line for each end of one review, its key moving on with its claim", () =>

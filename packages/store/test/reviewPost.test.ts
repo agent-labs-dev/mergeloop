@@ -616,6 +616,39 @@ describe("when the repo's reviews fall due", () => {
     }).pipe(Effect.provide(Stores)),
   );
 
+  it.effect("an end due is due now though its review waits a minute, pending", () =>
+    Effect.gen(function* () {
+      const store = yield* ReviewStore;
+      const r = yield* store.startReview(PR, HEAD, Option.none(), Option.none(), T0);
+      const c = Option.getOrThrow(yield* store.claimReview(LEASE, T0));
+      const at = { review: r.id, kind: "review", attempt: c.claim } as const;
+      yield* store.attemptAwaited(at, T0);
+      expect(yield* store.waitReview(r.id, c.claim, 60_000, T0)).toBe(true);
+      expect(yield* store.dueAt(LEASE)).toEqual(Option.some(T0 + 60_000));
+      expect(yield* store.attemptDelivered(at, HEAD, "{}", { kind: "conclude" }, T0 + 1)).toBe(
+        "due",
+      );
+      expect((yield* store.review(r.id)).pipe(Option.map((v) => v.status))).toEqual(
+        Option.some("pending"),
+      );
+      expect(yield* store.dueAt(LEASE)).toEqual(Option.some(0));
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("reads the open reviews through their partial index", () =>
+    Effect.gen(function* () {
+      const plan = (yield* exec(
+        `EXPLAIN QUERY PLAN SELECT CASE status WHEN 'pending' THEN coalesce(retry_at, 0)
+           ELSE claimed_at + 1 END AS at
+         FROM reviews
+         WHERE status IN ('pending', 'running')
+           AND (status = 'pending' OR claimed_at IS NOT NULL)`,
+      )) as ReadonlyArray<{ detail: string }>;
+      const detail = plan.map((p) => p.detail).join("\n");
+      expect(detail).toContain("USING INDEX reviews_todo");
+    }).pipe(Effect.provide(Stores)),
+  );
+
   it.effect("refuses a lease of none", () =>
     Effect.gen(function* () {
       expect(yield* Effect.flip((yield* ReviewStore).dueAt(-1))).toBeInstanceOf(StoreError);

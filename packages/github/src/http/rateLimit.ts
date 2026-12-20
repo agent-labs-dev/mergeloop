@@ -32,7 +32,7 @@ const retryAfterSecs = (headers: HeaderValues, nowSecs: number): number | undefi
     return Number.isSafeInteger(n) ? n : Number.MAX_SAFE_INTEGER;
   }
   const at = Date.parse(v);
-  return Number.isFinite(at) ? Math.max(Math.ceil(at / 1000) - nowSecs, 1) : 60;
+  return Number.isFinite(at) ? Math.max(Math.ceil(at / 1000) - nowSecs, 1) : LIMIT_UNTOLD_SECS;
 };
 
 /**

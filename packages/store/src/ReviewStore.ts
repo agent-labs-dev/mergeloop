@@ -990,16 +990,16 @@ export class ReviewStore extends Context.Service<
             );
           }).pipe(wrap("retry an author's review")),
 
-        // One transaction: the claim returns the very row it wrote. A run claimed `stale` ms ago
-        // or more is taken again, so 0 takes every one, even at the same instant.
+        // The open reviews in one branch over `status IN (...)`, so it reads `reviews_todo`.
         dueAt: (stale) =>
           Effect.gen(function* () {
             yield* naturals({ stale });
             const [row] = yield* sql<{ at: number | null }>`SELECT min(at) AS at FROM (
-                SELECT coalesce(retry_at, 0) AS at FROM reviews WHERE status = 'pending'
-                UNION ALL
-                SELECT claimed_at + ${stale} FROM reviews
-                  WHERE status = 'running' AND claimed_at IS NOT NULL
+                SELECT CASE status WHEN 'pending' THEN coalesce(retry_at, 0)
+                  ELSE claimed_at + ${stale} END AS at
+                FROM reviews
+                WHERE status IN ('pending', 'running')
+                  AND (status = 'pending' OR claimed_at IS NOT NULL)
                 UNION ALL
                 SELECT 0 FROM review_attempts d JOIN reviews r ON r.id = d.review
                   WHERE d.conclusion_due = 1 AND r.status IN ('pending', 'running')
@@ -1007,6 +1007,8 @@ export class ReviewStore extends Context.Service<
             return Option.fromNullishOr(row?.at);
           }).pipe(wrap("read when the reviews fall due")),
 
+        // One transaction: the claim returns the very row it wrote. A run claimed `stale` ms ago
+        // or more is taken again, so 0 takes every one, even at the same instant.
         claimReview: (stale, now) =>
           Effect.gen(function* () {
             yield* naturals({ stale, now });

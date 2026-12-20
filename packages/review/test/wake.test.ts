@@ -9,7 +9,8 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
-import { endKey } from "../src/Keys.ts";
+import { TestClock } from "effect/testing";
+import { endKey, postKey } from "../src/Keys.ts";
 import type { PostOutcome } from "../src/Sending.ts";
 import { nextPass, PASS_GAP_MS, PASSES_PER_WAKE, type PassAnswer, wake } from "../src/Wake.ts";
 import { concluded, failed, postPass, postPull, settle } from "../src/Wiring.ts";
@@ -65,6 +66,10 @@ describe("when the next pass is due", () => {
         NOW,
       ),
     ).toEqual({ kind: "now" });
+    // Its own end found stale: its claim gone, another may be ready.
+    expect(nextPass(answer({ own: { kind: "stale", review: 1 } }), Option.none(), NOW)).toEqual({
+      kind: "now",
+    });
     for (const kind of ["started", "stale", "failed"] as const)
       expect(nextPass(answer({ ran: { kind, review: R } }), Option.none(), NOW), kind).toEqual({
         kind: "now",
@@ -129,10 +134,14 @@ describe("when the next pass is due", () => {
 });
 
 describe("a wake", () => {
-  /** Passes answering `answers` in turn, the store's due time `due`; each pass's time logged. */
+  /**
+   * Passes answering `answers` in turn, each taking `took` ms of the test's clock, the store's
+   * due time `due`; each pass's time logged.
+   */
   const run = (
     answers: ReadonlyArray<PassAnswer>,
     due: Effect.Effect<Option.Option<number>, Store.StoreError>,
+    took = 0,
   ) => {
     const ran: Array<number> = [];
     const stale: Array<number> = [];
@@ -141,8 +150,9 @@ describe("a wake", () => {
       stale,
       go: wake(
         (now) =>
-          Effect.sync(() => {
+          Effect.gen(function* () {
             ran.push(now);
+            if (took > 0) yield* TestClock.adjust(took);
             return answers[Math.min(ran.length - 1, answers.length - 1)] ?? answer();
           }),
         {
@@ -163,8 +173,8 @@ describe("a wake", () => {
       const out = yield* w.go;
       expect(out.passes).toHaveLength(2);
       expect(out.next).toEqual(Option.some(60_000));
-      // The store asked with the worker's lease.
-      expect(w.stale).toEqual([LEASE_MS, LEASE_MS]);
+      // The store asked with the worker's lease, and only after the pass that did not say when.
+      expect(w.stale).toEqual([LEASE_MS]);
     }),
   );
 
@@ -208,7 +218,48 @@ describe("a wake", () => {
         expect(out.next).toEqual(Option.some(RETRY_AFTER_MS));
         expect(logs).toHaveLength(1);
         expect(logs[0]).toContain("when the reviews fall due could not be read");
+        expect(logs[0]).toContain('why="the store is busy"');
       }),
+  );
+
+  it.effect("answers its times from the clock after the pass, however long the pass took", () =>
+    Effect.gen(function* () {
+      // Each pass at once takes 15 s: each runs at its own time, and the gap counts from the last.
+      const atOnce = run([progress], Effect.succeed(Option.none()), 15_000);
+      expect((yield* atOnce.go).next).toEqual(Option.some(5 * 15_000 + PASS_GAP_MS));
+      expect(atOnce.ran).toEqual([0, 15_000, 30_000, 45_000, 60_000]);
+      const from = 5 * 15_000;
+      // Due at once by the store, after a 15 s pass: the gap from its end.
+      const due = run([answer()], Effect.succeed(Option.some(0)), 15_000);
+      expect((yield* due.go).next).toEqual(Option.some(from + 15_000 + PASS_GAP_MS));
+      // A 65 s pass and the store failing: a minute from its end.
+      const failing = run(
+        [answer()],
+        Effect.fail(new Store.StoreError({ message: "the store is busy" })),
+        65_000,
+      );
+      const after = from + 15_000 + 65_000;
+      expect((yield* failing.go).next).toEqual(Option.some(after + RETRY_AFTER_MS));
+      // A 65 s pass that met a limit GitHub gave no time for: its wait from the pass's end.
+      const untold = run(
+        [answer({ limited: Option.none() })],
+        Effect.succeed(Option.none()),
+        65_000,
+      );
+      expect((yield* untold.go).next).toEqual(Option.some(after + 65_000 + LIMIT_UNTOLD_MS));
+    }),
+  );
+
+  it.effect("asks the store nothing where the pass says when: a limit's time stands", () =>
+    Effect.gen(function* () {
+      const busy = Effect.fail(new Store.StoreError({ message: "the store is busy" }));
+      const limited = run([answer({ limited: Option.some(900_000) })], busy);
+      expect((yield* limited.go).next).toEqual(Option.some(900_000));
+      expect(limited.stale).toEqual([]);
+      const atOnce = run([progress], busy);
+      expect((yield* atOnce.go).next).toEqual(Option.some(PASS_GAP_MS));
+      expect(atOnce.stale).toEqual([]);
+    }),
   );
 });
 
@@ -248,8 +299,15 @@ describe("the wiring's adapters", () => {
         expect(yield* p.owedSince({ review: r.id, end: 1 })).toEqual(Option.some(T0 + 1));
         expect(yield* p.tried({ review: r.id, end: 1 }, T0 + 2)).toBe(true);
         expect(yield* p.postsDue).toEqual([{ review: r.id, end: 1, triedAt: T0 + 2 }]);
-        expect(yield* settle(store, repo)(r.id, 1, T0 + 3, undefined)).toBe(true);
+        const posted = {
+          pr: PR,
+          kind: "review-posted",
+          message: "posted",
+          key: postKey(r.id, 1),
+        };
+        expect(yield* settle(store, repo)(r.id, 1, T0 + 3, posted)).toBe(true);
         expect(yield* p.postsDue).toEqual([]);
+        expect(yield* repo.recordedAt(postKey(r.id, 1))).toEqual(Option.some(T0 + 3));
         // Its worker's failed end, under its claim.
         const s = yield* store.startReview(
           8 as PrNumber,
@@ -270,6 +328,7 @@ describe("the wiring's adapters", () => {
         expect(yield* repo.recordedAt(endKey(s.id, 1))).toEqual(Option.some(T0 + 4));
         expect((yield* repo.events(Option.none(), 10)).map((e) => e.kind)).toEqual([
           "review-failed",
+          "review-posted",
           "review-approved",
         ]);
       }).pipe(Effect.provide(stores)),

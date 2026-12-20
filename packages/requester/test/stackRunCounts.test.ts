@@ -193,4 +193,17 @@ describe("a stack's run over, its layers' counts", () => {
         expect([w.takenBack, yield* w.owing]).toEqual([[[key(1), "not held"]], []]);
       }),
   );
+
+  it.effect("try an owed take-back once a step", () =>
+    Effect.gen(function* () {
+      const w = world();
+      w.runner.startsLost = 1;
+      yield* Effect.exit(w.run.begin(stack()));
+      w.counts.backDown = true;
+      w.counts.backTried = 0;
+      // Its layer's stop confirmed in the same step: the failed take-back not tried again in it.
+      yield* w.run.cancel(ID);
+      expect([w.counts.backTried, yield* w.owing]).toEqual([1, [ID]]);
+    }),
+  );
 });

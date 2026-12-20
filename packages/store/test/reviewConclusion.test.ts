@@ -133,15 +133,17 @@ describe("the ends a delivery handed to the conclusion", () => {
       // The lower review id was delivered later.
       const a = yield* due(HEAD, 51 as PrNumber, T0 + 9);
       const b = yield* due("b".repeat(40), 52 as PrNumber, T0 + 3);
-      expect((yield* store.endsDue).map((e) => [e.review, e.attempt, e.concludedAt])).toEqual([
+      expect(
+        (yield* store.endsDue(T0 + 1_000_000)).map((e) => [e.review, e.attempt, e.concludedAt]),
+      ).toEqual([
         [b.id, 1, T0 + 3],
         [a.id, 1, T0 + 9],
       ]);
       expect(yield* store.concludeReview(b.id, DUE, STALE, T0 + 10)).toBe(true);
-      expect((yield* store.endsDue).map((e) => e.review)).toEqual([a.id]);
+      expect((yield* store.endsDue(T0 + 1_000_000)).map((e) => e.review)).toEqual([a.id]);
       // A row that says an end is due on a review that ended is listed by nothing, holds nothing.
       yield* exec("UPDATE reviews SET status = 'approved' WHERE id = ?", a.id);
-      expect(yield* store.endsDue).toEqual([]);
+      expect(yield* store.endsDue(T0 + 1_000_000)).toEqual([]);
       yield* store.startReview(51 as PrNumber, "n".repeat(40), Option.none(), Option.none(), T0);
       expect(Option.isSome(yield* store.claimReview(LEASE, T0 + 11))).toBe(true);
     }).pipe(Effect.provide(Stores)),
@@ -152,7 +154,7 @@ describe("the ends a delivery handed to the conclusion", () => {
       const store = yield* ReviewStore;
       const a = yield* due(HEAD, 53 as PrNumber, T0 + 4);
       const b = yield* due("b".repeat(40), 54 as PrNumber, T0 + 4);
-      expect((yield* store.endsDue).map((e) => e.review)).toEqual([a.id, b.id]);
+      expect((yield* store.endsDue(T0 + 1_000_000)).map((e) => e.review)).toEqual([a.id, b.id]);
     }).pipe(Effect.provide(Stores)),
   );
 

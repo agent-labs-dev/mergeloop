@@ -61,6 +61,7 @@ describe("Migrations", () => {
         [11, "review_post"],
         [12, "review_ends"],
         [13, "review_post_tried"],
+        [14, "review_backoff"],
       ]);
       expect(yield* migrate).toEqual([]);
       const tables = (yield* exec(
@@ -143,6 +144,7 @@ describe("Migrations", () => {
         [11, "review_post"],
         [12, "review_ends"],
         [13, "review_post_tried"],
+        [14, "review_backoff"],
       ]);
       yield* useLabelHeads;
       const old = yield* Effect.gen(function* () {
@@ -162,6 +164,7 @@ describe("Migrations", () => {
         "11_review_post": ____,
         "12_review_ends": _____,
         "13_review_post_tried": ______,
+        "14_review_backoff": _______,
         ...before
       } = migrations;
       yield* migrateWith(before);
@@ -175,6 +178,7 @@ describe("Migrations", () => {
         [11, "review_post"],
         [12, "review_ends"],
         [13, "review_post_tried"],
+        [14, "review_backoff"],
       ]);
       expect(yield* migrate).toEqual([]);
       // The rows it found stand; the new table starts empty.
@@ -191,6 +195,7 @@ describe("Migrations", () => {
         "11_review_post": ___,
         "12_review_ends": ____,
         "13_review_post_tried": _____,
+        "14_review_backoff": ______,
         ...before
       } = migrations;
       yield* migrateWith(before);
@@ -203,6 +208,7 @@ describe("Migrations", () => {
         [11, "review_post"],
         [12, "review_ends"],
         [13, "review_post_tried"],
+        [14, "review_backoff"],
       ]);
       expect(yield* migrate).toEqual([]);
       expect(yield* exec("SELECT number, head_sha FROM reviews")).toEqual([
@@ -267,6 +273,7 @@ describe("Migrations", () => {
         "11_review_post": __,
         "12_review_ends": ___,
         "13_review_post_tried": ____,
+        "14_review_backoff": _____,
         ...before
       } = migrations;
       yield* migrateWith(before);
@@ -281,6 +288,7 @@ describe("Migrations", () => {
         [11, "review_post"],
         [12, "review_ends"],
         [13, "review_post_tried"],
+        [14, "review_backoff"],
       ]);
       expect(yield* migrate).toEqual([]);
       expect(yield* exec("SELECT attempt, delivery, conclusion_due FROM review_attempts")).toEqual([
@@ -326,6 +334,7 @@ describe("Migrations", () => {
         "11_review_post": _,
         "12_review_ends": __,
         "13_review_post_tried": ___,
+        "14_review_backoff": ____,
         ...before
       } = migrations;
       yield* migrateWith(before);
@@ -336,6 +345,7 @@ describe("Migrations", () => {
         [11, "review_post"],
         [12, "review_ends"],
         [13, "review_post_tried"],
+        [14, "review_backoff"],
       ]);
       expect(yield* migrate).toEqual([]);
       expect(yield* exec("SELECT id, status, post_due FROM reviews")).toEqual([
@@ -362,7 +372,12 @@ describe("Migrations", () => {
 
   it.effect("countNoEndOnAReviewItFindsAndRefuseACountBelowNone", () =>
     Effect.gen(function* () {
-      const { "12_review_ends": _, "13_review_post_tried": __, ...before } = migrations;
+      const {
+        "12_review_ends": _,
+        "13_review_post_tried": __,
+        "14_review_backoff": ___,
+        ...before
+      } = migrations;
       yield* migrateWith(before);
       yield* exec(
         "INSERT INTO reviews (id, number, head_sha, status, created_at, updated_at) VALUES (1, 7, 'h', 'approved', 0, 0)",
@@ -370,6 +385,7 @@ describe("Migrations", () => {
       expect(yield* migrate).toEqual([
         [12, "review_ends"],
         [13, "review_post_tried"],
+        [14, "review_backoff"],
       ]);
       expect(yield* migrate).toEqual([]);
       expect(yield* exec("SELECT id, ends FROM reviews")).toEqual([{ id: 1, ends: 0 }]);
@@ -377,14 +393,49 @@ describe("Migrations", () => {
     }).pipe(Effect.provide(Sqlite)),
   );
 
+  it.effect("keepNoEndTryNorWaitOnRowsItFindsAndRefuseTimesBelowNone", () =>
+    Effect.gen(function* () {
+      const { "14_review_backoff": _, ...before } = migrations;
+      yield* migrateWith(before);
+      yield* exec(
+        "INSERT INTO reviews (id, number, head_sha, status, created_at, updated_at) VALUES (1, 7, 'h', 'running', 0, 0)",
+      );
+      yield* exec(
+        "INSERT INTO review_attempts (review, kind, question, attempt, awaited_at) VALUES (1, 'review', '', 1, 0)",
+      );
+      expect(yield* migrate).toEqual([[14, "review_backoff"]]);
+      expect(yield* migrate).toEqual([]);
+      expect(yield* exec("SELECT waiting_since FROM reviews")).toEqual([{ waiting_since: null }]);
+      expect(
+        yield* exec("SELECT conclusion_wait, conclusion_next_at FROM review_attempts"),
+      ).toEqual([{ conclusion_wait: null, conclusion_next_at: null }]);
+      for (const bad of [
+        "UPDATE reviews SET waiting_since = -1",
+        "UPDATE review_attempts SET conclusion_wait = 0",
+        "UPDATE review_attempts SET conclusion_next_at = -1",
+      ])
+        expect(Exit.isFailure(yield* Effect.exit(exec(bad))), bad).toBe(true);
+      expect(
+        Exit.isSuccess(
+          yield* Effect.exit(
+            exec("UPDATE review_attempts SET conclusion_wait = 60000, conclusion_next_at = 5"),
+          ),
+        ),
+      ).toBe(true);
+    }).pipe(Effect.provide(Sqlite)),
+  );
+
   it.effect("keepNoPostTryOnAReviewItFindsAndRefuseATimeBelowNone", () =>
     Effect.gen(function* () {
-      const { "13_review_post_tried": _, ...before } = migrations;
+      const { "13_review_post_tried": _, "14_review_backoff": __, ...before } = migrations;
       yield* migrateWith(before);
       yield* exec(
         "INSERT INTO reviews (id, number, head_sha, status, created_at, updated_at, post_due) VALUES (1, 7, 'h', 'approved', 0, 0, 1)",
       );
-      expect(yield* migrate).toEqual([[13, "review_post_tried"]]);
+      expect(yield* migrate).toEqual([
+        [13, "review_post_tried"],
+        [14, "review_backoff"],
+      ]);
       expect(yield* migrate).toEqual([]);
       expect(yield* exec("SELECT id, post_due, post_tried_at FROM reviews")).toEqual([
         { id: 1, post_due: 1, post_tried_at: null },

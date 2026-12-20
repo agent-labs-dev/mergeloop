@@ -844,7 +844,8 @@ export const scenarios: ReadonlyArray<Scenario> = [
   {
     // Getting ready on: a PR's required check failed on an Actions run; its failed jobs are asked
     // to run again beside the lane, and GitHub takes the ask but never starts them. At the row's
-    // deadline the rerun is refused, once; the fix that follows fails, and the PR is ejected.
+    // deadline the rerun is refused, once; the fix that follows starts, and the label is taken off
+    // the PR while it runs: it leaves the queue, its fix stopped.
     name: "aRerunGitHubNeverStartsIsRefusedOnceAtItsDeadline",
     // A cut moves when the outbox delivers the getting-ready comment against the rerun's ask.
     apart: true,

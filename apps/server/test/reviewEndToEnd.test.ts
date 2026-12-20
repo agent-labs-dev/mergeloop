@@ -685,6 +685,26 @@ describe("the review, end to end, things going wrong: each a stated outcome, an 
   );
 
   it.effect(
+    "GitHub's rate limit met by the queue's own step: the review's wake in that alarm asks GitHub nothing",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const w = yield* worldWith({ review: "true" });
+          yield* Effect.orDie(w.obj.deliver(labelled(PR, "d1")));
+          yield* fire(w);
+          // The queue's snapshot in the next alarm meets the limit.
+          const lifts = 600_001;
+          w.gh.state.rateLimitNext = Option.some(["snapshot", lifts] as const);
+          const limited = yield* fire(w);
+          expect(limited.at).toBe(10_000);
+          expect([limited.reviewCalls, limited.reviewHttp]).toEqual([0, []]);
+          expect(w.runners.asked).toEqual([]);
+          expect(fixture.alarm).toBeGreaterThanOrEqual(lifts);
+        }),
+      ),
+  );
+
+  it.effect(
     "the review's request budget spent in one wake: its post not made then, made at the next",
     () =>
       Effect.scoped(

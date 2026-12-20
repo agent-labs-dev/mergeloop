@@ -80,6 +80,8 @@ export type Sent =
   | { readonly kind: "posted"; readonly review: number; readonly skipped: ReadonlyArray<string> }
   /** No longer the PR's newest: settled, nothing sent. */
   | { readonly kind: "superseded"; readonly review: number }
+  /** Its PR no longer in the queue: settled, nothing sent. */
+  | { readonly kind: "dropped"; readonly review: number }
   /**
    * The PR gone, its review refused, or owed past its bound: settled, saying so. `limited`: given
    * up on a limit that still holds, for the pass to stop on.
@@ -289,6 +291,16 @@ export const sending = (deps: PostSends) => {
       const got = read.success;
       if (got.kind === "missing") return { kind: "not owed", review: due.review } as const;
       if (got.kind === "moved") return { kind: "not owed", review: got.review.id } as const;
+      if (got.kind === "left") {
+        const r = got.review;
+        const took = yield* settle(r, due.end, now, [
+          "review-post-dropped",
+          unfinished(r, false, "its PR is no longer in the queue"),
+        ]);
+        return took
+          ? ({ kind: "dropped", review: r.id } as const)
+          : ({ kind: "not owed", review: r.id } as const);
+      }
       if (got.kind === "superseded") {
         const r = got.review;
         // Decided before any read of what was posted: nothing is known posted.
@@ -400,8 +412,16 @@ export const sending = (deps: PostSends) => {
   return { sendPost, abandon };
 };
 
-/** How long a post may stay owed: past it, its next try is its last. */
+/**
+ * How long a post may stay owed: past it, its next try is its last, and one never tried is given
+ * up without a request. Unlike the Rust, on purpose: the Rust posts in the task that concludes,
+ * and a post that fails is only logged; here a post GitHub failed is kept owed and tried again for
+ * up to this long.
+ */
 export const POST_OWED_MS = 24 * 60 * 60 * 1000;
+
+/** Why a post owed past `POST_OWED_MS` and never tried was given up. */
+export const OWED_PAST_BOUND = `it was owed past ${POST_OWED_MS / 3_600_000} hours, never tried`;
 
 /** Why a post held by MergeLoop's own request budget for one wake past `POST_OWED_MS` was given up. */
 export const BUDGET_HELD_POST = `MergeLoop's own request budget for one wake held it for ${POST_OWED_MS / 3_600_000} hours`;
@@ -491,6 +511,19 @@ export const sendDue =
           yield* Effect.logWarning(
             "a post owed has no line of its end: it is tried as owed since now",
           ).pipe(Effect.annotateLogs({ review: due.review, end: due.end }));
+        // Past its bound and never tried: given up without a request. At the bound, its last try
+        // is made; one tried before goes on as its try left it.
+        if (due.triedAt === undefined && now - owedFrom > POST_OWED_MS) {
+          const gave = yield* Effect.result(s.abandon(due, now, false, OWED_PAST_BOUND));
+          if (gave._tag === "Success") out.push(gave.success);
+          else {
+            yield* Effect.logWarning("a review's post could not be given up: it stays owed").pipe(
+              Effect.annotateLogs({ review: due.review, end: due.end, why: said(gave.failure) }),
+            );
+            out.push({ kind: "failed", review: due.review, why: said(gave.failure), next: now });
+          }
+          continue;
+        }
         const sentFrom = yield* requestsSoFar;
         const one = yield* Effect.result(s.sendPost(due, now));
         let why: string;
@@ -523,6 +556,9 @@ export const sendDue =
             yield* Effect.logWarning("a review's post could not be given up: it stays owed").pipe(
               Effect.annotateLogs({ review: due.review, end: due.end, why: said(gave.failure) }),
             );
+          // Spared past its bound: kept as tried, so its next tries go on until twice its day.
+          if (gave === undefined && now - owedFrom >= POST_OWED_MS)
+            yield* Effect.ignore(p.tried(due, now));
           out.push(gave?._tag === "Success" ? { ...gave.success, limited: limit.until } : limit);
           break;
         } else {

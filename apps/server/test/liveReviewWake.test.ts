@@ -183,13 +183,13 @@ describe("the review's live wake", () => {
         yield* liveReviewWake(of)(42);
         yield* deliveredFailed(store, r.id);
         world.seen.length = 0;
-        const short = liveReviewWake({ ...of, requests: 11 });
+        const short = liveReviewWake({ ...of, requests: 12 });
         const spent = yield* short(42);
         expect(spent).toEqual({
           next: Option.some(1_000 + LIMIT_UNTOLD_MS),
           limitedUntil: Option.none(),
         });
-        expect(world.seen).toHaveLength(11);
+        expect(world.seen).toHaveLength(12);
         expect(world.seen.at(-1)).toBe(POST_REVIEW);
         expect(yield* store.postsDue).toEqual([{ review: r.id, end: 1 }]);
         // The next wake, its budget whole: the review found posted by its mark, the post settled.

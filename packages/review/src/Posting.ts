@@ -35,7 +35,7 @@ import {
   readOpened,
   started,
 } from "./Post.ts";
-import type { PullNow } from "./Worker.ts";
+import type { PullNow, Told } from "./Worker.ts";
 
 /** The PR as the post reads it: the worker's read, and its author's login, none for one gone. */
 export type PostPull = PullNow & {
@@ -53,6 +53,11 @@ export interface PostReads {
   readonly mention: Effect.Effect<string, unknown>;
   readonly store: Pick<ReviewStore["Service"], "review" | "reviewAtHead">;
   readonly pull: (pr: PrNumber) => Effect.Effect<PostPull, unknown>;
+  /**
+   * Whether the PR, as `pull` read it, is still told to merge: open, labeled, in a lane. The
+   * conclusion's check before it concludes (`reads`' `told`).
+   */
+  readonly told: (pr: PrNumber, now: PullNow) => Effect.Effect<Told, unknown>;
   /** The PR's head from its pull ref, `refs/pull/<n>/head`: a fork's real head. */
   readonly pullHead: (pr: PrNumber) => Effect.Effect<string, unknown>;
   /** The PR's review threads, each comment with whether MergeLoop's bot wrote it. */
@@ -68,6 +73,8 @@ export type PostRead =
   | { readonly kind: "missing" }
   /** Its review is no longer at the end the post was listed for, or not ended: nothing sent. */
   | { readonly kind: "moved"; readonly review: ReviewRecord }
+  /** Its PR no longer told to merge: closed, its label gone, or in no lane. Nothing is sent. */
+  | { readonly kind: "left"; readonly review: ReviewRecord }
   /** No longer the PR's newest: it writes nothing. */
   | { readonly kind: "superseded"; readonly review: ReviewRecord }
   /**
@@ -181,6 +188,9 @@ export const readPost =
       const r = found.value;
       if (r.ends !== due.end || !ENDED.has(r.status)) return { kind: "moved", review: r } as const;
       const pull = yield* deps.pull(r.number);
+      // Nothing is posted to a PR no longer asking to be merged, as nothing is concluded for one.
+      if (!(yield* deps.told(r.number, pull)).requested)
+        return { kind: "left", review: r } as const;
       // A fork's pull ref GitHub no longer has: the head it gave for the PR.
       const head = pull.fork
         ? yield* Effect.catch(deps.pullHead(r.number), (e) =>

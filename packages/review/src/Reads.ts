@@ -111,9 +111,13 @@ export const reads = (r: ReadsOf) => {
       return now;
     });
 
-  /** The PR as the posts read it: and its author, none for one gone. */
+  /** The PR as the posts read it: and its author, none for one gone; the read kept as `pull`'s. */
   const postPull = (n: PrNumber): Effect.Effect<PostPull, unknown> =>
-    Effect.map(read(n), ({ pr, now }) => postPullOf(now, pr));
+    Effect.map(read(n), ({ pr, now }) => {
+      const answered = postPullOf(now, pr);
+      readOf.set(answered, { n, pr });
+      return answered;
+    });
 
   /**
    * Whether the PR is told to merge and, where it is, the repo's settings and the review's bars:
@@ -182,6 +186,7 @@ export const reads = (r: ReadsOf) => {
     posts: {
       repo: r.repo,
       pull: postPull,
+      told,
       pullHead: (n: PrNumber) => r.github.pullHead(r.repo, n),
       threads: (n: PrNumber) => r.reviewing.threadComments(r.repo, n),
       ourReviews: (n: PrNumber) => r.reviewing.ourReviews(r.repo, n),

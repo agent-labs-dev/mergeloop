@@ -221,15 +221,15 @@ describe("the PR read by pull, for told and asked handed its value", () => {
     }),
   );
 
-  it.effect("the posts' read remembers nothing; one PR's value is not another's", () =>
+  it.effect("the posts' read kept for told as pull's is; one PR's value is not another's", () =>
     Effect.gen(function* () {
       const w = world([pr(1), pr(2)]);
       const posted = yield* w.r.postPull(1 as PrNumber);
       yield* w.r.told(1 as PrNumber, posted);
-      expect(pulls(w.calls, 1)).toBe(2);
+      expect(pulls(w.calls, 1)).toBe(1);
       const two = yield* w.r.pull(2 as PrNumber);
       yield* w.r.told(1 as PrNumber, two);
-      expect(pulls(w.calls, 1)).toBe(3);
+      expect(pulls(w.calls, 1)).toBe(2);
       yield* w.r.told(2 as PrNumber, two);
       expect(pulls(w.calls, 2)).toBe(1);
     }),
@@ -465,6 +465,27 @@ describe("whom a review asks", () => {
 });
 
 describe("what the posts read", () => {
+  it.effect("the posts' told is the conclusion's, over the posts' own read of the PR", () =>
+    Effect.gen(function* () {
+      for (const [label, w, requested] of [
+        ["open, labeled, in a lane", world([pr(1)]), true],
+        ["closed", world([pr(1, { state: "CLOSED" })]), false],
+        ["unlabeled", world([pr(1, { labels: [] })]), false],
+        ["in no lane", world([pr(1)], { inLane: false }), false],
+      ] as const) {
+        const p = w.r.posts;
+        expect(p.told, label).toBe(w.r.told);
+        expect((yield* p.told(1 as PrNumber, yield* p.pull(1 as PrNumber))).requested, label).toBe(
+          requested,
+        );
+        expect(
+          w.calls.filter((c) => c === "pull 1"),
+          label,
+        ).toHaveLength(1);
+      }
+    }),
+  );
+
   it.effect("the PR's pull ref, its threads, MergeLoop's reviews, its first file", () =>
     Effect.gen(function* () {
       const w = world([]);

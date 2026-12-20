@@ -60,6 +60,8 @@ it.effect("an author's retry during the author read before the first write sends
             author: Option.some("ada"),
           };
         }),
+      // Still told to merge.
+      told: () => Effect.succeed({ requested: true } as never),
       pullHead: () => Effect.succeed(HEAD),
       threads: () => Effect.succeed([]),
       // An earlier pass sent the failed review, then failed before asking or settling.

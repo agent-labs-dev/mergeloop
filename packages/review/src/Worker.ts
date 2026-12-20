@@ -20,7 +20,7 @@ import {
   isBudgetExceeded,
   isGitHubError,
 } from "@mergeloop/github";
-import type { ReviewDone, ReviewRecord, ReviewStore } from "@mergeloop/store";
+import type { EndSaid, ReviewDone, ReviewRecord, ReviewStore } from "@mergeloop/store";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
@@ -33,6 +33,7 @@ import {
   refused,
   sentBackBefore,
 } from "./Decide.ts";
+import { endSaid } from "./Keys.ts";
 
 /** How many runs may fail on errors outside the PR before a human reviews it instead. */
 export const ATTEMPTS = 3;
@@ -120,13 +121,14 @@ export interface WorkerDeps {
   /** The files changed between two commits. */
   readonly filesChanged: (base: string, head: string) => Effect.Effect<number, unknown>;
   /**
-   * Ends review `r` failed with `done` and records `line`, how it ended, on the PR's activity
-   * where its lane holds it, in one commit (`finishReviewSaying`): whether it ended it.
+   * Ends review `r` failed with `done` and records `said`, how it ended, on the PR's activity
+   * where its lane holds it, in one commit (`finishReviewSaying`): whether it ended it. Its key
+   * names the end (`endSaid`).
    */
   readonly failed: (
     r: ReviewRecord,
     done: ReviewDone,
-    line: readonly [string, string],
+    said: EndSaid,
     now: number,
   ) => Effect.Effect<boolean, unknown>;
 }
@@ -348,7 +350,7 @@ export const worker = (deps: WorkerDeps) => {
           ? ({ kind: "retried", review: r } as const)
           : ({ kind: "lost", review: r } as const);
       const done = failedEnd(why);
-      return (yield* deps.failed(r, done, ended(done, done.status), now))
+      return (yield* deps.failed(r, done, endSaid(r, ended(done, done.status)), now))
         ? ({ kind: "failed", review: r } as const)
         : ({ kind: "lost", review: r } as const);
     });
@@ -544,7 +546,7 @@ export const worker = (deps: WorkerDeps) => {
       const newest = yield* newestAwaited(r);
       if (newest === undefined || mayRun(newest, now)) return yield* waiting(r, now);
       const done = failedEnd(why, NOT_TOLD);
-      if (!(yield* deps.failed(r, done, ended(done, done.status), now)))
+      if (!(yield* deps.failed(r, done, endSaid(r, ended(done, done.status)), now)))
         return { kind: "lost", review: r } as const;
       // Told once, as the store took the end.
       yield* Effect.logWarning(

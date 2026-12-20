@@ -21,6 +21,7 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import { limitOf } from "./Conclusion.ts";
 import { held } from "./Decide.ts";
+import { postKey } from "./Keys.ts";
 import { opening, type PostStep, planPost, threadedAmong } from "./Post.ts";
 import { ENDED, type PostReads, readPost } from "./Posting.ts";
 import { said } from "./Worker.ts";
@@ -75,15 +76,8 @@ export type Sent =
   /** GitHub's rate limit, or the calls' budget spent: owed still; when it lifts, where GitHub said. */
   | { readonly kind: "limited"; readonly review: number; readonly until: Option.Option<number> };
 
-/**
- * The key of the line an end of review `review` says on the PR's activity, written in the end's
- * own commit (`concludeSaying`, `finishReviewSaying`) and by nothing else: where a post owed for
- * that end reads how long it has been owed (`PostPass.owedSince`).
- */
-export const endKey = (review: number, end: number) => `review:${review}:end:${end}`;
-
-/** The key of a post's line on the PR's activity: its own prefix, the review, the end. */
-export const postKey = (review: number, end: number) => `review-post:${review}:end:${end}`;
+/** What giving a post up came to: given up, or not owed by the time the store was asked. */
+type GivenUp = Extract<Sent, { readonly kind: "given up" | "not owed" }>;
 
 /** A step that can never succeed, by GitHub's answer: a thread or comment gone, or refused. */
 const never = (s: PostStep, e: unknown) =>
@@ -113,12 +107,14 @@ export const sending = (deps: PostSends) => {
 
   /** Given up for `why`: settled, saying so. */
   const giveUp = (r: ReviewRecord, end: number, now: number, why: string) =>
-    Effect.as(
+    Effect.map(
       settle(r, end, now, [
         "review-post-given-up",
         `the review of \`${short(r)}\` was not posted: ${why}`,
       ]),
-      { kind: "given up", review: r.id, why } as const,
+      // As the store took it: one it no longer owed is not given up.
+      (took): GivenUp =>
+        took ? { kind: "given up", review: r.id, why } : { kind: "not owed", review: r.id },
     );
 
   /** What GitHub's failure `e` comes to for the post of `r`'s end `end`. */
@@ -194,11 +190,13 @@ export const sending = (deps: PostSends) => {
       if (got.kind === "moved") return { kind: "not owed", review: got.review.id } as const;
       if (got.kind === "superseded") {
         const r = got.review;
-        yield* settle(r, due.end, now, [
+        const took = yield* settle(r, due.end, now, [
           "review-post-superseded",
           `the review of \`${short(r)}\` was not posted: a newer head's review took its place`,
         ]);
-        return { kind: "superseded", review: r.id } as const;
+        return took
+          ? ({ kind: "superseded", review: r.id } as const)
+          : ({ kind: "not owed", review: r.id } as const);
       }
       // An author's retry may have landed during the reads, or a person's answer: what is sent is
       // the review as it is now.
@@ -259,101 +257,141 @@ export const sending = (deps: PostSends) => {
       return { kind: "posted", review: r.id, skipped } as const;
     });
 
-  /** Post `due` given up, owed past `POST_OWED_MS`: settled, saying so. Whether it was owed. */
-  const abandon = (due: PostDue, now: number) =>
+  /**
+   * Post `due` given up, owed past `POST_OWED_MS` and its last try leaving it owed: settled,
+   * saying so, where its review still has that end and the store takes it; else not owed.
+   */
+  const abandon = (due: Pick<PostDue, "review" | "end">, now: number) =>
     Effect.flatMap(deps.store.review(due.review), (r) =>
-      Option.isNone(r)
-        ? Effect.succeed<Sent>({ kind: "not owed", review: due.review })
+      Option.isNone(r) || r.value.ends !== due.end
+        ? Effect.succeed<GivenUp>({ kind: "not owed", review: due.review })
         : giveUp(r.value, due.end, now, `not sent for ${POST_OWED_MS / 3_600_000} hours`),
     );
 
   return { sendPost, abandon };
 };
 
-/** How long a post may stay owed before it is given up. */
+/** How long a post may stay owed: past it, its next try is its last. */
 export const POST_OWED_MS = 24 * 60 * 60 * 1000;
-/** The first wait between tries of a post owed: each later one twice the one before. */
+/** The least wait between two tries of a post owed. */
 export const POST_RETRY_MS = 60 * 1000;
 
 /**
- * Whether a post owed since `since` is tried at `now`: always in its first `POST_RETRY_MS`; then
- * in the `POST_RETRY_MS` after each of `since` plus `POST_RETRY_MS` times 2, 4, 8 …; given up
- * once owed `POST_OWED_MS`. Else when its next try is due.
+ * When a post owed since `since`, last tried and left owed at `tried`, is next due: after as long
+ * as it had been owed at that try, and never less than `POST_RETRY_MS` (owed a minute at its try:
+ * a minute on; owed forty: forty on). Never later than its bound, `since` plus `POST_OWED_MS`,
+ * but never sooner than `POST_RETRY_MS` after its try. One never tried is due at once.
  */
-export const postTry = (
-  since: number,
-  now: number,
-):
-  | { readonly kind: "try" }
-  | { readonly kind: "wait"; readonly until: number }
-  | { readonly kind: "give up" } => {
-  const owed = now - since;
-  if (owed >= POST_OWED_MS) return { kind: "give up" };
-  // Its first minute, or an end's time ahead of this clock's.
-  if (owed < POST_RETRY_MS) return { kind: "try" };
-  const slot = POST_RETRY_MS * 2 ** Math.floor(Math.log2(owed / POST_RETRY_MS));
-  if (owed < slot + POST_RETRY_MS) return { kind: "try" };
-  return { kind: "wait", until: since + 2 * slot };
-};
+export const nextTry = (since: number, tried: number): number =>
+  Math.min(
+    tried + Math.max(POST_RETRY_MS, tried - since),
+    Math.max(since + POST_OWED_MS, tried + POST_RETRY_MS),
+  );
 
-/** What a post owed came to in a pass. */
+/** What a post owed came to in a pass: settled, or when it is next due. */
 export type PostOutcome =
-  | Sent
-  /** Backed off: not tried this pass; its next try. */
+  | Exclude<Sent, { readonly kind: "left owed" }>
+  /** Tried and left owed: its next try. */
+  | {
+      readonly kind: "left owed";
+      readonly review: number;
+      readonly why: string;
+      readonly next: number;
+    }
+  /** Not yet due: not tried this pass; its next try. */
   | { readonly kind: "waiting"; readonly review: number; readonly until: number }
-  /** The store failed while it was sent: owed still. */
-  | { readonly kind: "failed"; readonly review: number; readonly why: string };
+  /** The store failed while it was sent: owed still; its next try. */
+  | {
+      readonly kind: "failed";
+      readonly review: number;
+      readonly why: string;
+      readonly next: number;
+    };
 
 export interface PostPass {
   readonly postsDue: Effect.Effect<ReadonlyArray<PostDue>, unknown>;
   /** Since when post `due` is owed: when its end's line was recorded, by `endKey`. */
   readonly owedSince: (due: PostDue) => Effect.Effect<Option.Option<number>, unknown>;
+  /** Post `due` tried at `now` and left owed (`postTried`): what its next try is reckoned from. */
+  readonly tried: (due: PostDue, now: number) => Effect.Effect<boolean, unknown>;
 }
 
 /**
- * Every post owed, the one owed longest first, each sent, backed off or given up as `postTry`
- * says; one whose time owed is unknown is sent each pass. One that fails leaves the others to go
- * on; a rate limit, or the calls' budget spent, stops them.
+ * Every post owed: those with a known time owed first, the one owed longest first, then those
+ * with none, by review; each tried where `nextTry` says it is due, else answered waiting. One
+ * with no time owed is tried as owed since now, and said. A try that leaves a post owed is
+ * recorded, and said; one past the post's bound was its last, and it is given up. One that fails
+ * leaves the others to go on; a rate limit, or the calls' budget spent, stops them.
  */
 export const sendDue =
   (p: PostPass, s: ReturnType<typeof sending>) =>
   (now: number): Effect.Effect<ReadonlyArray<PostOutcome>, unknown> =>
     Effect.gen(function* () {
-      const owed = yield* Effect.forEach(yield* p.postsDue, (due) =>
+      const listed = yield* Effect.forEach(yield* p.postsDue, (due) =>
         Effect.map(p.owedSince(due), (since) => ({ due, since })),
       );
-      const ordered = [...owed].sort(
-        (a, b) =>
-          Option.getOrElse(a.since, () => now) - Option.getOrElse(b.since, () => now) ||
-          a.due.review - b.due.review,
-      );
+      const known = listed
+        .flatMap((l) => (Option.isSome(l.since) ? [{ due: l.due, since: l.since.value }] : []))
+        .sort((a, b) => a.since - b.since || a.due.review - b.due.review);
+      const unknown = listed
+        .filter((l) => Option.isNone(l.since))
+        .sort((a, b) => a.due.review - b.due.review)
+        .map((l) => ({ due: l.due, since: undefined }));
       const out: Array<PostOutcome> = [];
-      for (const { due, since } of ordered) {
-        const when = Option.match(since, {
-          onNone: () => ({ kind: "try" }) as const,
-          onSome: (t) => postTry(t, now),
-        });
-        if (when.kind === "wait") {
-          out.push({ kind: "waiting", review: due.review, until: when.until });
+      for (const { due, since } of [...known, ...unknown]) {
+        if (since === undefined)
+          yield* Effect.logWarning(
+            "a post owed has no line of its end: it is tried as owed since now",
+          ).pipe(Effect.annotateLogs({ review: due.review, end: due.end }));
+        const from = since ?? now;
+        const until = due.triedAt === undefined ? now : nextTry(from, due.triedAt);
+        if (now < until) {
+          out.push({ kind: "waiting", review: due.review, until });
           continue;
         }
-        const one = yield* Effect.result(
-          when.kind === "give up" ? s.abandon(due, now) : s.sendPost(due, now),
-        );
+        const one = yield* Effect.result(s.sendPost(due, now));
+        let why: string;
+        let stored = false;
         if (one._tag === "Failure") {
-          const why = said(one.failure);
-          yield* Effect.logWarning("a review's post could not be sent: it stays owed").pipe(
-            Effect.annotateLogs({ review: due.review, end: due.end, why }),
-          );
-          out.push({ kind: "failed", review: due.review, why });
+          stored = true;
+          why = said(one.failure);
+        } else if (one.success.kind === "left owed") why = one.success.why;
+        else {
+          out.push(one.success);
+          if (one.success.kind === "limited") break;
           continue;
         }
-        out.push(one.success);
-        if (one.success.kind === "left owed")
-          yield* Effect.logWarning("a review's post is left owed").pipe(
-            Effect.annotateLogs({ review: due.review, end: due.end, why: one.success.why }),
+        yield* Effect.logWarning(
+          stored
+            ? "a review's post could not be sent: it stays owed"
+            : "a review's post is left owed",
+        ).pipe(Effect.annotateLogs({ review: due.review, end: due.end, why }));
+        const next = nextTry(from, now);
+        // Owed its bound, this try was its last.
+        if (now - from >= POST_OWED_MS) {
+          const gave = yield* Effect.result(s.abandon(due, now));
+          if (gave._tag === "Success") {
+            out.push(gave.success);
+            continue;
+          }
+          yield* Effect.logWarning("a review's post could not be given up: it stays owed").pipe(
+            Effect.annotateLogs({ review: due.review, end: due.end, why: said(gave.failure) }),
           );
-        if (one.success.kind === "limited") break;
+          out.push({ kind: "failed", review: due.review, why, next });
+          continue;
+        }
+        const kept = yield* Effect.result(p.tried(due, now));
+        if (kept._tag === "Failure") {
+          yield* Effect.logWarning("a review's post's try could not be kept").pipe(
+            Effect.annotateLogs({ review: due.review, end: due.end, why: said(kept.failure) }),
+          );
+          stored = true;
+        }
+        out.push(
+          stored
+            ? { kind: "failed", review: due.review, why, next }
+            : { kind: "left owed", review: due.review, why, next },
+        );
       }
       return out;
     });

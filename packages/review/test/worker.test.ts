@@ -127,8 +127,7 @@ const world = (
             read("start", o.started ?? ({ kind: "started" } as StartAnswer)),
           ),
         filesChanged: (base, head) => read(`files ${base}..${head}`, o.files ?? 3),
-        failed: (r, done, [kind, message], now) =>
-          end(r.id, r.claim, done, now, { pr: r.number, kind, message, key: `review:${r.id}` }),
+        failed: (r, done, said, now) => end(r.id, r.claim, done, now, said),
       });
     });
   return { fails, failing, reads, starts, deps };

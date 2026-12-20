@@ -105,21 +105,8 @@ const world = (o: { head?: string; fork?: boolean; requested?: boolean; trunk?: 
             : `asked ${pr} ${findings.map((f) => f.finding.id).join(",")}`,
           ["mona"],
         ),
-      concluded: (r, by, end, line, now) =>
-        Store.concludeSaying(store, repo)(
-          r.id,
-          by,
-          end,
-          now,
-          line === undefined
-            ? undefined
-            : {
-                pr: r.number,
-                kind: line[0],
-                message: line[1],
-                key: `review:${r.id}:end:${r.ends + 1}`,
-              },
-        ),
+      concluded: (r, by, end, said, now) =>
+        Store.concludeSaying(store, repo)(r.id, by, end, now, said),
     });
     return { store, c, reads, fails, pull, told };
   });
@@ -570,21 +557,10 @@ describe("an end due, concluded", () => {
         pull: w.pull,
         told: w.told,
         asked: () => Effect.succeed([]),
-        concluded: (r, by, end, line, now) =>
+        concluded: (r, by, end, said, now) =>
           r.id === a.id
             ? Effect.fail(new Store.StoreError({ message: "the store is full" }))
-            : Store.concludeSaying(store, repo)(
-                r.id,
-                by,
-                end,
-                now,
-                line && {
-                  pr: r.number,
-                  kind: line[0],
-                  message: line[1],
-                  key: `review:${r.id}:end:${r.ends + 1}`,
-                },
-              ),
+            : Store.concludeSaying(store, repo)(r.id, by, end, now, said),
       });
       const logs: Array<string> = [];
       const logged = Logger.layer([Logger.make((l) => void logs.push(Logger.formatLogFmt.log(l)))]);
@@ -682,19 +658,8 @@ describe("an end due, concluded", () => {
             }),
           told: first.told,
           asked: () => Effect.succeed(["mona"]),
-          concluded: (r, by, end, line, now) =>
-            Store.concludeSaying(store, repo)(
-              r.id,
-              by,
-              end,
-              now,
-              line && {
-                pr: r.number,
-                kind: line[0],
-                message: line[1],
-                key: `review:${r.id}:end:${r.ends + 1}`,
-              },
-            ),
+          concluded: (r, by, end, said, now) =>
+            Store.concludeSaying(store, repo)(r.id, by, end, now, said),
         });
         // The first pass writes attempt 1's end: lost, nothing written or said.
         expect(yield* c.concludeDue(T0 + LEASE + 5)).toEqual([{ kind: "lost", review: s0.id }]);
@@ -1026,9 +991,9 @@ describe("a pass of the worker", () => {
         { kind: "superseded", review: 91 },
         { kind: "given up", review: 92, why: "the PR is gone" },
         { kind: "not owed", review: 93 },
-        { kind: "left owed", review: 94, why: "502" },
+        { kind: "left owed", review: 94, why: "502", next: T0 + 60_000 },
         { kind: "waiting", review: 95, until: T0 + 9 },
-        { kind: "failed", review: 96, why: "the store is busy" },
+        { kind: "failed", review: 96, why: "the store is busy", next: T0 + 60_000 },
       ];
       const started: Array<string> = [];
       const out = yield* pass(

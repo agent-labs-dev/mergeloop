@@ -17,6 +17,7 @@ import { GitHubNotFound, GitHubRateLimited, isBudgetExceeded } from "@mergeloop/
 import type {
   ConcludeBy,
   ConcludeEnd,
+  EndSaid,
   ReviewDone,
   ReviewRecord,
   ReviewStore,
@@ -26,6 +27,7 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import { ended, judge, type Output } from "./Decide.ts";
 import { type DeliveredEnd, keptEnd } from "./Deliveries.ts";
+import { endSaid } from "./Keys.ts";
 import type { PostOutcome } from "./Sending.ts";
 import {
   earlierOf,
@@ -78,16 +80,16 @@ export interface ConclusionDeps {
     findings: ReadonlyArray<Review.Judged>,
   ) => Effect.Effect<ReadonlyArray<string>, unknown>;
   /**
-   * Concludes review `r` (`concludeSaying`): its end and, where it ended, `line` on the PR's
+   * Concludes review `r` (`concludeSaying`): its end and, where it ended, `said` on the PR's
    * activity, in one commit. Whether it concluded it. The line's key names this end by its count
-   * (`r.ends + 1`), never the claim, as `EndSaid.key` says: the PR's events keep one line by key,
+   * (`r.ends + 1`, built by `endSaid`), never the claim: the PR's events keep one line by key,
    * so a second end after an author's retry would otherwise say nothing.
    */
   readonly concluded: (
     r: ReviewRecord,
     by: ConcludeBy,
     end: ConcludeEnd,
-    line: readonly [string, string] | undefined,
+    said: EndSaid | undefined,
     now: number,
   ) => Effect.Effect<boolean, unknown>;
 }
@@ -178,7 +180,7 @@ export const conclusion = (deps: ConclusionDeps) => {
         .map((e) => [e.id, Review.settledBy(e.findings, e.answers, found)] as const)
         .filter(([, outcomes]) => outcomes.length > 0);
       const end: ConcludeEnd = { kind: "done", done, settles };
-      return (yield* deps.concluded(r, by, end, ended(done, done.status), now))
+      return (yield* deps.concluded(r, by, end, endSaid(r, ended(done, done.status)), now))
         ? ({ kind: "concluded", review: r.id, status: done.status } as const)
         : ({ kind: "lost", review: r.id } as const);
     });

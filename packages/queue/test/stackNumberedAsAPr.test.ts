@@ -287,6 +287,9 @@ describe("a number the queue holds as a PR's, from this tick or an earlier one, 
           yield* TestClock.adjust(Duration.minutes(1));
           yield* run.tick();
           expect(yield* run.laneInto("main")).toEqual(Option.some([]));
+          expect(
+            yield* Effect.flatMap(QueueStore, (q) => q.jobsUnder(GettingReady.PREP_KEY)),
+          ).toHaveLength(1);
           s.stackNumbersOfPrs = true;
           s.addStack(20, [15], [15]);
           s.checksOn.set(s.head(15), new Map([["ci", "Passed"]]));

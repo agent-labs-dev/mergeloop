@@ -26,6 +26,7 @@ import {
   TAKE_RESERVE_REQUESTS,
   threadAnswers,
 } from "../src/Replies.ts";
+import { nextPass, PASS_GAP_MS, type PassAnswer } from "../src/Wake.ts";
 import { RETRY_AFTER_MS, type Told } from "../src/Worker.ts";
 import { finding } from "./support/world.ts";
 
@@ -928,6 +929,15 @@ describe("the step's share of the wake's requests", () => {
   /** 50 people, none of whom may write, in each PR's threads. */
   const strangers = Array.from({ length: 50 }, (_, i) => kept(`s${i}`));
   const nine = Array.from({ length: 9 }, (_, i) => (i + 1) as PrNumber);
+  const answer = (out: PassAnswer["replies"]): PassAnswer => ({
+    due: [],
+    posts: [],
+    replies: out,
+    limited: undefined,
+    // The take found nothing: the replies alone say when.
+    ran: { kind: "none" },
+    own: undefined,
+  });
   const under = <A, E>(run: Effect.Effect<A, E>, wake: { count: number; limit?: number }) =>
     Effect.provideService(run, RequestCount, wake);
 
@@ -1105,7 +1115,7 @@ describe("the step's share of the wake's requests", () => {
   );
 
   it.effect(
-    "a PR past one PR's bound with the whole share to itself: a failed read, tried a minute on",
+    "a PR past one PR's bound with the whole share to itself: a failed read a minute on, the step done for the wake",
     () =>
       Effect.gen(function* () {
         const w = world({
@@ -1117,14 +1127,35 @@ describe("the step's share of the wake's requests", () => {
           costs: (pr) => ({ pull: 1, told: 1, threads: pr === PR ? 300 : 1 }),
         });
         const wake = { count: 0, limit: 400 };
-        expect(yield* under(w.run, wake)).toEqual([
-          { kind: "failed", pr: PR, next: NOW + RETRY_AFTER_MS },
-          { kind: "spent", pr: 8 },
-        ]);
+        const step = replies(w.d);
+        const failed = { kind: "failed", pr: PR, next: NOW + RETRY_AFTER_MS } as const;
+        const out = yield* under(step(NOW), wake);
+        // No outcome, and no request, for the PR behind it this wake.
+        expect(out).toEqual([failed]);
         expect([wake.count, w.cleared]).toEqual([250, []]);
-        // Not with the whole share to itself (the wake's earlier steps spent 200): its share spent,
-        // for the next wake.
-        const after = world({
+        expect(w.seen.filter((s) => s.endsWith(" 8"))).toEqual([]);
+        expect(nextPass(answer(out), Option.none(), NOW)).toEqual({
+          kind: "at",
+          at: NOW + RETRY_AFTER_MS,
+        });
+        // A later pass of the same wake, after the take's progress: its minute stands, nothing
+        // sooner, nothing read.
+        const seen = w.seen.length;
+        const later = yield* under(step(NOW + 1), wake);
+        expect(later).toEqual([failed]);
+        expect(w.seen.slice(seen)).toEqual(["replied 10"]);
+        expect(nextPass(answer(later), Option.none(), NOW + 1)).toEqual({
+          kind: "at",
+          at: NOW + RETRY_AFTER_MS,
+        });
+      }),
+  );
+
+  it.effect(
+    "a PR past one PR's bound alone: a later pass of the wake asks for nothing sooner",
+    () =>
+      Effect.gen(function* () {
+        const w = world({
           review: ONE_ASK,
           prs: [PR],
           replies: [kept("maint")],
@@ -1132,9 +1163,43 @@ describe("the step's share of the wake's requests", () => {
           counted: true,
           costs: () => ({ pull: 1, told: 1, threads: 300 }),
         });
-        expect(yield* under(after.run, { count: 200, limit: 400 })).toEqual([
-          { kind: "spent", pr: PR },
+        const wake = { count: 0, limit: 400 };
+        const step = replies(w.d);
+        const first = yield* under(step(NOW), wake);
+        const second = yield* under(step(NOW + 1_000), wake);
+        expect([first, second]).toEqual([
+          [{ kind: "failed", pr: PR, next: NOW + RETRY_AFTER_MS }],
+          [{ kind: "failed", pr: PR, next: NOW + RETRY_AFTER_MS }],
         ]);
+        expect(nextPass(answer(second), Option.none(), NOW + 1_000)).toEqual({
+          kind: "at",
+          at: NOW + RETRY_AFTER_MS,
+        });
+      }),
+  );
+
+  it.effect(
+    "a PR past what is left of the share, not the whole of it: spent, for the next wake",
+    () =>
+      Effect.gen(function* () {
+        for (const count of [200, 51]) {
+          const w = world({
+            review: ONE_ASK,
+            prs: [PR],
+            replies: [kept("maint")],
+            writers: ["maint"],
+            counted: true,
+            costs: () => ({ pull: 1, told: 1, threads: 300 }),
+          });
+          // The wake's earlier steps spent `count`: 51 leaves one short of the whole share.
+          const wake = { count, limit: 400 };
+          const out = yield* under(replies(w.d)(NOW), wake);
+          expect(out).toEqual([{ kind: "spent", pr: PR }]);
+          expect(nextPass(answer(out), Option.none(), NOW)).toEqual({
+            kind: "at",
+            at: NOW + PASS_GAP_MS,
+          });
+        }
       }),
   );
 });

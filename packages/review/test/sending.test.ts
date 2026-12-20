@@ -956,6 +956,37 @@ describe("a post whose GitHub fails", () => {
   }
 
   it.effect(
+    "a thread not opened again beside another finding's open thread: that one still replied in, its finding's",
+    () =>
+      Effect.gen(function* () {
+        const held = judged("f4", "The cache is never cleared");
+        const r = yield* ended([back, held]);
+        const gh = github({
+          threads: [
+            ...whole().filter((t) => t.id === "T1"),
+            {
+              id: "T5",
+              resolved: false,
+              commentId: 5,
+              comments: [{ body: opener("The cache is never cleared"), ours: true }],
+            },
+          ],
+          errors: { "resolve T1 false": new GitHubNotFound({ what: "thread T1" }) },
+        });
+        expect(yield* (yield* sender(gh)).sendPost({ review: r.id, end: 1 }, T0 + 1)).toMatchObject(
+          { kind: "posted", skipped: ["reopen T1", "reply 1"] },
+        );
+        // Only the finding whose thread was not opened again goes without its reply.
+        expect(gh.calls.filter((c) => c.startsWith("reply"))).toEqual(["reply 5"]);
+        const after = Option.getOrThrow(yield* (yield* Store.ReviewStore).review(r.id));
+        expect(after.findings.map((f) => [f.finding.id, f.threaded])).toEqual([
+          ["f1", false],
+          ["f4", true],
+        ]);
+      }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect(
     "a reply GitHub refuses in a thread opened again: skipped, the thread still its finding's",
     () =>
       Effect.gen(function* () {

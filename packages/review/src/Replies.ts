@@ -435,9 +435,13 @@ export const replies = (d: RepliesDeps) => {
   const onePr = (pr: PrNumber, kept: ReadonlyArray<KeptReply>, now: number) =>
     Effect.tap(decide(pr, kept, now), () => d.clear(kept));
 
-  /** The step's requests so far in the wake; whether it dropped the replies kept too long. */
+  /**
+   * The step's requests so far in the wake; whether it dropped the replies kept too long; the
+   * failed read of a PR past one PR's bound, which ends the step for the wake.
+   */
   let spent = 0;
   let expired = false;
+  let overran: ReplyOutcome | undefined;
 
   return (now: number): Effect.Effect<ReadonlyArray<ReplyOutcome>, unknown> =>
     Effect.gen(function* () {
@@ -458,7 +462,8 @@ export const replies = (d: RepliesDeps) => {
             : wake.limit - TAKE_RESERVE_REQUESTS - wake.count,
         );
         if (room <= 0) {
-          out.push({ kind: "spent", pr });
+          // After a PR past its bound, its minute stands: nothing sooner.
+          out.push(overran ?? { kind: "spent", pr });
           break;
         }
         // Its whole share to itself: nothing spent before it in this step, this wake.
@@ -487,12 +492,21 @@ export const replies = (d: RepliesDeps) => {
           continue;
         }
         // Its share spent mid-PR: kept, for the next wake's share, and the pass goes on. With the
-        // whole share to itself, more than one PR's bound: a failed read, tried again later.
-        if (isBudgetExceeded(r.failure) && !whole) {
-          out.push({ kind: "spent", pr });
+        // whole share to itself, more than one PR's bound: a failed read, tried a minute on, and
+        // the step done for the wake.
+        if (isBudgetExceeded(r.failure)) {
+          if (!whole) {
+            out.push({ kind: "spent", pr });
+            break;
+          }
+          yield* Effect.logWarning(
+            "a PR's replies cost more than one PR's bound: tried again",
+          ).pipe(Effect.annotateLogs({ pr }));
+          overran = { kind: "failed", pr, next: now + RETRY_AFTER_MS };
+          out.push(overran);
           break;
         }
-        const limit = isBudgetExceeded(r.failure) ? Option.none() : limitOf(r.failure);
+        const limit = limitOf(r.failure);
         if (Option.isSome(limit)) {
           out.push({ kind: "limited", pr, until: limit.value.until });
           break;

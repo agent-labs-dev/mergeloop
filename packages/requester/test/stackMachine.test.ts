@@ -8,6 +8,8 @@ import {
   again,
   asked,
   asking,
+  askRecorded,
+  askSettled,
   begun,
   cancelled,
   finished,
@@ -76,7 +78,7 @@ const through = (r: StackRecord, index: number, created: string, resolved = fals
 describe("a stack's run, layer by layer, on its record", () => {
   it("asks each layer once the ref below is made, each completion written, and ends created", () => {
     let r = fresh();
-    expect(owed(r)).toEqual({ make: [], gone: [], action: { kind: "next" } });
+    expect(owed(r)).toEqual({ make: [], gone: [], action: { kind: "next" }, asks: [] });
     r = must(askingOf(r, 0));
     expect(owed(r).action).toEqual({ kind: "ask", inFlight: { ...flight(0), asked: false } });
     expect(owed(must(asked(r))).action).toEqual({ kind: "wait" });
@@ -96,6 +98,7 @@ describe("a stack's run, layer by layer, on its record", () => {
       make: [{ ref: ref(1), sha: C1, made: false }],
       gone: [],
       action: { kind: "next" },
+      asks: [],
     });
     r = must(made(r, ref(1)));
     expect(owed(r).make).toEqual([]);
@@ -217,6 +220,7 @@ describe("a stack's run, layer by layer, on its record", () => {
       make: [],
       gone: [ref(1)],
       action: { kind: "halt", stop: { layer: 2, variant: FIRST } },
+      asks: [],
     });
     expect(settled(r)).toBe(false);
     const h = must(halted(r));
@@ -318,5 +322,12 @@ describe("a fix's or a re-check's commit, created on its layer", () => {
     expect(published(recheck, F, ref(2))).toBeDefined();
     expect(published(must(asking(recheck, flight(1), null)), F, ref(2))).toBeUndefined();
     expect(published(fresh(), F, ref(2))).toBeUndefined();
+  });
+
+  it("settles one ask of several, the others owed on", () => {
+    const r = must(askRecorded(must(askRecorded(fresh(), "q/1/1/0/1")), "q/1/1/0/2"));
+    expect(askRecorded(r, "q/1/1/0/1")).toBeUndefined();
+    expect(must(askSettled(r, "q/1/1/0/1")).asks).toEqual(["q/1/1/0/2"]);
+    expect(askSettled(r, "q/1/1/0/3")).toBeUndefined();
   });
 });

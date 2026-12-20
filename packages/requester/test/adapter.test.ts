@@ -928,12 +928,12 @@ describe("a job's fair-use count", () => {
     ]);
   });
 
-  it("asks nothing and takes its count back where the job's row cannot record the ask", async () => {
+  it("asks nothing and counts nothing where the job's row cannot record the ask", async () => {
     const w = world({ askedFails: true });
     w.record(rebaseJob());
     expect(Exit.isFailure(await w.start(rebaseJob()))).toBe(true);
-    expect(w.counted.map(([k]) => k)).toEqual([runKeyOf(ID, RID)]);
-    expect(w.takenBack).toEqual([[runKeyOf(ID, RID), "refused"]]);
+    expect(w.counted).toEqual([]);
+    expect(w.takenBack).toEqual([]);
     expect(w.runner.calls.filter((c) => c.startsWith("start"))).toEqual([]);
   });
 
@@ -961,7 +961,7 @@ describe("a job's fair-use count", () => {
     expect(w.jobs.get(ID)?.asked).toBe(RID);
   });
 
-  it("is taken back once where the same request's replay cannot record its ask", async () => {
+  it("takes back its earlier count once, and counts nothing again, where its replay cannot record its ask", async () => {
     const o = { askedFails: false };
     const w = world(o);
     w.record(rebaseJob());
@@ -969,7 +969,9 @@ describe("a job's fair-use count", () => {
     expect(JSON.stringify(await w.start(rebaseJob()))).toContain("SandboxNotYet");
     o.askedFails = true;
     expect(Exit.isFailure(await w.start(rebaseJob()))).toBe(true);
-    expect(w.takenBack).toEqual([[runKeyOf(ID, RID), "refused"]]);
+    // The first ask, never held, settled first; the replay's, unrecorded, counted nothing.
+    expect(w.takenBack).toEqual([[runKeyOf(ID, RID), "not held"]]);
+    expect(w.counted.map(([k]) => k)).toEqual([runKeyOf(ID, RID)]);
   });
 
   it("is kept as its job ends where one of its runners cannot say what it holds", async () => {

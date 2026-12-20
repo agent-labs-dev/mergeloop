@@ -43,7 +43,7 @@ const world = (o: {
       });
     const read$ = readPost({
       repo: REPO,
-      mention: "@mergeloop",
+      mention: Effect.succeed("@mergeloop"),
       store,
       pull: (pr) =>
         read(`pull ${pr}`, {

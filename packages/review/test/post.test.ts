@@ -298,6 +298,47 @@ describe("a finding about the whole PR", () => {
     expect(planPost(i)).toEqual([review(body)]);
   });
 
+  it("keeps room for every title before any goes in whole", () => {
+    // Whole, the first fits the room alone; beside the second's title, it does not.
+    const second = judged("f5", "Second whole", { sent_back: true, file: null });
+    const first = sized("First whole", ROOM - [...byTitle("Second whole")].length + 1);
+    const i = noFiles(first, second);
+    expect(planPost(i)).toEqual([
+      review(fitBefore(said(i), `${byTitle("First whole")}${inBody(second)}${TAIL}`)),
+    ]);
+  });
+
+  it("past the titles that fit, leaves the rest out, a shorter one after them too, and still requests changes", () => {
+    const title = (n: number, width: number) =>
+      `F${String(n).padStart(3, "0")} `.padEnd(width, "x");
+    const line = (width: number) => [...byTitle(title(0, width))].length;
+    // A width whose lines leave room enough after them for a short finding whole.
+    const least = [...inBody(judged("x", "Short whole", { sent_back: true, file: null }))].length;
+    const width = Array.from({ length: 200 }, (_, k) => 100 + k).find(
+      (w) => ROOM % line(w) >= least,
+    );
+    if (width === undefined) throw new Error("no width");
+    const fit = Math.floor(ROOM / line(width));
+    const long = Array.from({ length: fit + 1 }, (_, n) =>
+      judged(`w${n}`, title(n, width), { sent_back: true, file: null, finding: "y".repeat(3_000) }),
+    );
+    // Whole, it fits what the titles leave: left out all the same, after the one that did not fit.
+    const short = sized("Short whole", ROOM % line(width));
+    const i = noFiles(...long, short);
+    const titles = long.slice(0, fit).map((f) => byTitle(f.finding.title));
+    expect(planPost(i)).toEqual([review(fitBefore(said(i), `${titles.join("")}${TAIL}`))]);
+  });
+
+  it("puts each in whole where it fits, after one that does not", () => {
+    const one = judged("f1", "One whole", { sent_back: true, file: null });
+    const two = judged("x".repeat(70_000), "Two whole", { sent_back: true, file: null });
+    const three = judged("f3", "Three whole", { sent_back: true, file: null });
+    const i = noFiles(one, two, three);
+    expect(planPost(i)).toEqual([
+      review(fitBefore(said(i), `${inBody(one)}${byTitle("Two whole")}${inBody(three)}${TAIL}`)),
+    ]);
+  });
+
   it("keeps room for every one's title: where the first fills the room, the next goes by its title", () => {
     const second = judged("f5", "Second whole", { sent_back: true, file: null });
     const first = sized("First whole", ROOM - [...byTitle("Second whole")].length - 10);
@@ -496,6 +537,32 @@ describe("a thread a person started", () => {
     expect(planPost(input({ threads: [thread("t31", "Fixed since", { person: true })] }))).toEqual([
       dismiss,
     ]);
+  });
+});
+
+describe("a thread a person started, MergeLoop replying in it later", () => {
+  it("is not MergeLoop's", () => {
+    const back = judged("f1", "The loop never ends", { sent_back: true });
+    const mark = `${Review.FINDING_MARKS[0]}${Review.threadTitle("The loop never ends")} -->`;
+    const t = thread("t11", "The loop never ends", {
+      person: true,
+      resolved: true,
+      replies: [ours(`a finding\n\n${mark}`)],
+    });
+    const i = input({ findings: [back], threads: [t] });
+    expect(threadedAmong([back], i.threads)).toEqual([]);
+    expect(planPost(i)).toEqual([
+      {
+        kind: "review",
+        head: HEAD,
+        verdict: "REQUEST_CHANGES",
+        body: summary(i),
+        comments: [
+          { path: "src/a.rs", line: Option.some(3), body: marked(threadBody(back, SHORT)) },
+        ],
+      },
+    ]);
+    expect(planPost(input({ threads: [t] }))).toEqual([dismiss]);
   });
 });
 

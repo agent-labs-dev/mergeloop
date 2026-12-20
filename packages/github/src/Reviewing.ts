@@ -1,7 +1,10 @@
 // What the agent's review reads and writes of a PR on GitHub, as one installation:
 // `threads_marked`, `files_changed`, `can_write`, `review_lines`, `reply_in_thread`,
 // `resolve_thread`, `request_reviewers` and `comment` of `crates/github/src/repo.rs`, and the code
-// owners as the Rust's `codeowners` (`crates/mergepatrol/src/review.rs`) finds them.
+// owners as the Rust's `codeowners` (`crates/mergepatrol/src/review.rs`) finds them. And what the
+// post of a review reads, which the Rust did not: every thread with each comment and whether this
+// App wrote it (`threadComments`), the bodies of this App's reviews (`ourReviews`), and the PR's
+// first file (`firstFile`).
 //
 // Retries follow `writes/index.ts`: a review, a reply and a comment are each posted once, as a
 // repeat would post them twice; resolving a thread and asking for reviewers set a state, and are
@@ -14,9 +17,10 @@ import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import { App } from "./auth/Tokens.ts";
 import * as CodeOwners from "./codeOwners.ts";
 import { catchFailure, type GitHubError, GitHubFailed, GitHubNotFound } from "./errors.ts";
-import { defaultBranchFile } from "./files.ts";
+import { defaultBranchFile, isOurBot } from "./files.ts";
 import { Api, statusError } from "./http/Api.ts";
 import { part, refPath } from "./http/paths.ts";
 import { arr, at, bool, type Json, obj, str, u64, WireError } from "./wire/json.ts";
@@ -117,6 +121,150 @@ export const threadsMarked = (
       },
       catch: (e) => failed("review threads", e instanceof WireError ? e.message : String(e)),
     });
+  });
+
+/** A comment of a review thread: its text, and whether this App's bot wrote it. */
+export interface CommentInThread {
+  readonly body: string;
+  readonly ours: boolean;
+}
+
+/** A review thread of the PR with its comments, as the post of a review reads it. */
+export interface CommentedThread {
+  /** Its GraphQL id, to resolve it or open it again by. */
+  readonly id: string;
+  readonly resolved: boolean;
+  /** The comment that starts it, to reply to. */
+  readonly commentId: number;
+  /** Its comments, its first first. */
+  readonly comments: ReadonlyArray<CommentInThread>;
+}
+
+/**
+ * A PR's review threads, each with its first comment and its last 99, every one's author: all of
+ * a thread of up to 100 comments.
+ */
+export const THREAD_COMMENTS = `query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) { pullRequest(number: $number) {
+    reviewThreads(first: 100) { nodes { id isResolved
+      first: comments(first: 1) { nodes { databaseId body author { __typename login } } }
+      rest: comments(last: 99) { nodes { databaseId body author { __typename login } } } } } } }
+}`;
+
+/** A thread's comments of its `key` connection, read strictly. */
+const commentsOf = (t: unknown, key: "first" | "rest") => {
+  const nodes = arr(at(t, key, "nodes"));
+  if (nodes === undefined) throw new WireError(`missing field \`${key}\``);
+  return nodes.map((c) => {
+    const id = u64(at(c, "databaseId"));
+    const body = str(at(c, "body"));
+    if (id === undefined || body === undefined) throw new WireError("invalid comment");
+    return { id, body, type: at(c, "author", "__typename"), login: at(c, "author", "login") };
+  });
+};
+
+/**
+ * The PR's review threads, of its first 100, each with its comments (the first, and the last 99)
+ * and whether this App's bot wrote each, as `isOurBot` reads an author: whoever started the
+ * thread. A thread whose first comment is gone is none. The bot's login costs one request, once,
+ * where a bot wrote a comment.
+ *
+ * Requests: 1, and the bot's login.
+ */
+export const threadComments = (
+  api: Api_,
+  app: App["Service"],
+  repo: RepoName,
+  number: PrNumber,
+): Effect.Effect<ReadonlyArray<CommentedThread>, GitHubError> =>
+  Effect.gen(function* () {
+    const data = yield* api.graphqlMissingOk("review threads", THREAD_COMMENTS, {
+      owner: repo.owner,
+      name: repo.name,
+      number,
+    });
+    const r = at(data, "repository");
+    if (obj(r) === undefined) return yield* new GitHubNotFound({ what: `repo ${repo.toString()}` });
+    if (obj(at(r, "pullRequest")) === undefined)
+      return yield* new GitHubNotFound({
+        what: `no PR #${number} in ${repo.toString()}`,
+        pr: number,
+      });
+    const threads = yield* Effect.try({
+      try: () => {
+        const nodes = arr(at(r, "pullRequest", "reviewThreads", "nodes"));
+        if (nodes === undefined) throw new WireError("missing field `reviewThreads`");
+        return nodes.flatMap((t) => {
+          const id = str(at(t, "id"));
+          const resolved = bool(at(t, "isResolved"));
+          if (id === undefined || resolved === undefined) throw new WireError("invalid thread");
+          const [first] = commentsOf(t, "first");
+          if (first === undefined) return [];
+          const rest = commentsOf(t, "rest").filter((c) => c.id !== first.id);
+          return [{ id, resolved, commentId: first.id, comments: [first, ...rest] }];
+        });
+      },
+      catch: (e) => failed("review threads", e instanceof WireError ? e.message : String(e)),
+    });
+    return yield* Effect.forEach(threads, (t) =>
+      Effect.map(
+        Effect.forEach(t.comments, (c) =>
+          Effect.map(isOurBot(app, c.type, c.login, true), (ours) => ({ body: c.body, ours })),
+        ),
+        (comments): CommentedThread => ({ ...t, comments }),
+      ),
+    );
+  });
+
+/** The most pages of a PR's reviews read: 5000 reviews. */
+const REVIEW_PAGES = 50;
+
+/**
+ * The bodies of the PR's reviews this App's bot wrote, oldest first, 100 a page. The bot's login
+ * costs one request, once, where a bot wrote a review.
+ *
+ * Requests: 1 a page, and the bot's login.
+ */
+export const ourReviews = (
+  api: Api_,
+  app: App["Service"],
+  repo: RepoName,
+  number: PrNumber,
+): Effect.Effect<ReadonlyArray<string>, GitHubError> =>
+  Effect.gen(function* () {
+    const bodies: Array<string> = [];
+    for (let page = 1; ; page++) {
+      const path = `/repos/${repo.toString()}/pulls/${number}/reviews?per_page=100&page=${page}`;
+      const listed = arr(yield* api.rest("GET", path));
+      if (listed === undefined) return yield* failed(`GET ${path}`, "reviews");
+      for (const r of listed)
+        if (yield* isOurBot(app, at(r, "user", "type"), at(r, "user", "login"), false))
+          bodies.push(str(at(r, "body")) ?? "");
+      if (listed.length < 100) return bodies;
+      if (page >= REVIEW_PAGES)
+        return yield* failed(`GET ${path}`, `more than ${REVIEW_PAGES} pages`);
+    }
+  });
+
+/**
+ * The first file the PR changes, as GitHub lists them: where a finding about the whole PR goes,
+ * as the Rust's `pr.files.first()`. None for a PR that changes none.
+ *
+ * Requests: 1.
+ */
+export const firstFile = (
+  api: Api_,
+  repo: RepoName,
+  number: PrNumber,
+): Effect.Effect<Option.Option<string>, GitHubError> =>
+  Effect.gen(function* () {
+    const path = `/repos/${repo.toString()}/pulls/${number}/files?per_page=1`;
+    const files = arr(yield* api.rest("GET", path));
+    if (files === undefined) return yield* failed(`GET ${path}`, "files");
+    if (files.length === 0) return Option.none();
+    const name = str(at(files[0], "filename"));
+    if (name === undefined) return yield* failed(`GET ${path}`, "a file's name");
+    return Option.some(name);
   });
 
 /**
@@ -415,13 +563,27 @@ export class Reviewing extends Context.Service<
       number: PrNumber,
       body: string,
     ) => Effect.Effect<void, GitHubError>;
+    readonly threadComments: (
+      repo: RepoName,
+      number: PrNumber,
+    ) => Effect.Effect<ReadonlyArray<CommentedThread>, GitHubError>;
+    readonly ourReviews: (
+      repo: RepoName,
+      number: PrNumber,
+    ) => Effect.Effect<ReadonlyArray<string>, GitHubError>;
+    readonly firstFile: (
+      repo: RepoName,
+      number: PrNumber,
+    ) => Effect.Effect<Option.Option<string>, GitHubError>;
   }
 >()("@mergeloop/github/Reviewing") {
-  /** As the installation `Tokens` acts for. */
+  /** As the installation `Tokens` acts for, its App telling its bot's login. */
   static readonly layer = Layer.effect(
     Reviewing,
-    Api.useSync((api) =>
-      Reviewing.of({
+    Effect.gen(function* () {
+      const api = yield* Api;
+      const app = yield* App;
+      return Reviewing.of({
         threadsMarked: (repo, number, marks) => threadsMarked(api, repo, number, marks),
         filesChanged: (repo, base, head) => filesChanged(api, repo, base, head),
         canWrite: (repo, login) => canWrite(api, repo, login),
@@ -433,7 +595,10 @@ export class Reviewing extends Context.Service<
         resolveThread: (id, resolved) => resolveThread(api, id, resolved),
         requestReviewers: (repo, number, asked) => requestReviewers(api, repo, number, asked),
         comment: (repo, number, body) => comment(api, repo, number, body),
-      }),
-    ),
+        threadComments: (repo, number) => threadComments(api, app, repo, number),
+        ourReviews: (repo, number) => ourReviews(api, app, repo, number),
+        firstFile: (repo, number) => firstFile(api, repo, number),
+      });
+    }),
   ).pipe(Layer.provide(Api.layer));
 }

@@ -27,6 +27,9 @@ import { MARK, REPLY_MARK, stillHolds, threadBody } from "./ThreadText.ts";
 export const postMark = (review: number, end: number): string =>
   `<!-- mergeloop-post ${review}:${end} -->`;
 
+/** Whether `body` ends in `mark`, past whitespace GitHub may leave after it. */
+export const endsInMark = (body: string, mark: string): boolean => body.trimEnd().endsWith(mark);
+
 /** A comment in a thread: its text, and whether MergeLoop wrote it. */
 export interface PostComment {
   readonly body: string;
@@ -102,7 +105,7 @@ export interface PostInput {
 }
 
 /** Whether MergeLoop started the thread: only then is it about one of its findings. */
-const started = (t: PostThread) => t.comments[0]?.ours === true;
+export const started = (t: PostThread) => t.comments[0]?.ours === true;
 
 /** The finding title a thread is about: none where MergeLoop did not start it. */
 const titleOf = (t: PostThread) =>
@@ -171,9 +174,7 @@ export const planPost = (i: PostInput): ReadonlyArray<PostStep> => {
   const mark = postMark(r.id, i.end);
   // `text` ends in `end`, its own marks: the rest is fitted, then `end` and this end's mark go on.
   const marked = (text: string, end: string) => fitBefore(without(text, end), `${end}\n${mark}`);
-  // GitHub may leave whitespace after a comment's text.
-  const wrote = (t: PostThread) =>
-    t.comments.some((c) => c.ours && c.body.trimEnd().endsWith(mark));
+  const wrote = (t: PostThread) => t.comments.some((c) => c.ours && endsInMark(c.body, mark));
   const short = r.headSha.slice(0, 7);
   const judged = Option.isNone(r.error);
   const holding = held(r.findings);

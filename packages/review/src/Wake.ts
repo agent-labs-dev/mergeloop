@@ -4,12 +4,12 @@
 // One time for the repo: the earliest of everything a later pass has work for. A pass that met a
 // limit waits it out; one that made progress (the worker's own end concluded, whose post became
 // owed after the posts ran, or found stale; or its take started, dropped or ended a review, so
-// another may be ready, or it took a full page of replies) is followed at once, up to
+// another may be ready, or it took a full page of replies, none failed) is followed at once, up to
 // `PASSES_PER_WAKE` passes a wake. One whose replies answered a review is due at once, ending the
 // wake: the answer lets the PR go, and the queue runs at the alarm that time brings. Otherwise
 // the earliest of the posts' and the replies' next tries and the store's `dueAt`; none where
 // nothing is owed anywhere, for the next webhook or start to wake it. Every time is read from the
-// clock after the pass, and but an answer's is no sooner than `PASS_GAP_MS` from then.
+// clock after the pass and, an answer's aside, is no sooner than `PASS_GAP_MS` from then.
 import type { ReviewStore } from "@mergeloop/store";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
@@ -54,7 +54,8 @@ const settled = (a: PassAnswer, now: number): Next | undefined => {
   // An answer lets the PR go: the queue runs at the alarm's next, the soonest it takes.
   if (a.replies?.some((r) => r.kind === "answered")) return { kind: "at", at: now };
   if (
-    (a.replies?.length ?? 0) >= REPLY_PRS_PER_PASS ||
+    ((a.replies?.length ?? 0) >= REPLY_PRS_PER_PASS &&
+      !a.replies?.some((r) => r.kind === "failed")) ||
     a.own?.kind === "concluded" ||
     a.own?.kind === "stale" ||
     (a.ran !== undefined && PROGRESS.has(a.ran.kind))

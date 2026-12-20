@@ -85,6 +85,11 @@ describe("when the next pass is due", () => {
       ],
     });
     expect(nextPass(answeredOne, Option.some(NOW + 50_000), NOW)).toEqual(at(NOW));
+    // An answer asking a change lets the PR go to its author: at once too.
+    const changes = answer({
+      replies: [{ kind: "answered", pr: 7 as PrNumber, status: "changes" }],
+    });
+    expect(nextPass(changes, Option.none(), NOW)).toEqual(at(NOW));
     // A limit still wins.
     expect(
       nextPass({ ...answeredOne, limited: Option.some(NOW + 300_000) }, Option.none(), NOW),
@@ -108,6 +113,18 @@ describe("when the next pass is due", () => {
     expect(nextPass(answer({ replies: page.slice(1) }), Option.none(), NOW)).toEqual({
       kind: "none",
     });
+    // A full page with a failure in it waits that failure's retry: never at once.
+    const failing = answer({
+      replies: page.map((r) => ({ kind: "failed" as const, pr: r.pr, next: NOW + RETRY_AFTER_MS })),
+    });
+    expect(nextPass(failing, Option.none(), NOW)).toEqual(at(NOW + RETRY_AFTER_MS));
+    const oneFailed = answer({
+      replies: [
+        ...page.slice(1),
+        { kind: "failed", pr: 99 as PrNumber, next: NOW + RETRY_AFTER_MS },
+      ],
+    });
+    expect(nextPass(oneFailed, Option.none(), NOW)).toEqual(at(NOW + RETRY_AFTER_MS));
     const failedOne = answer({
       replies: [{ kind: "failed", pr: 7 as PrNumber, next: NOW + RETRY_AFTER_MS }],
     });

@@ -188,7 +188,10 @@ export const makeWorld = (
                       {
                         databaseId: t.first.databaseId,
                         body: t.first.body,
-                        author: { login: t.first.author.login },
+                        author: {
+                          __typename: t.first.author.__typename,
+                          login: t.first.author.login,
+                        },
                       },
                     ],
                   },

@@ -627,6 +627,17 @@ describe("when the repo's reviews fall due", () => {
       yield* exec("UPDATE reviews SET status = 'asks' WHERE number = 8");
       yield* heard.keep("d", [{ kind: "thread", pr: 8 as PrNumber, by: "ann" }], T0);
       expect(yield* store.workDueAt(LEASE, RETRY)).toEqual(Option.some(0));
+      // A reply of each kind counts, alone.
+      for (const reply of [
+        { kind: "approved", pr: 8 as PrNumber, by: "bo", commit: "c" },
+        { kind: "changes_requested", pr: 8 as PrNumber, by: "bo", commit: "c", note: "n" },
+        { kind: "said", pr: 8 as PrNumber, by: "bo" },
+      ] as const) {
+        yield* heard.clear(yield* heard.replies(8 as PrNumber));
+        expect(yield* store.workDueAt(LEASE, RETRY), reply.kind).toEqual(Option.none());
+        yield* heard.keep(`d-${reply.kind}`, [reply], T0);
+        expect(yield* store.workDueAt(LEASE, RETRY), reply.kind).toEqual(Option.some(0));
+      }
       // The queue's facts are not the review's work; once taken, the reply is none either.
       yield* heard.clear(yield* heard.replies(8 as PrNumber));
       yield* heard.keep("e", [{ kind: "pushed", pr: 8 as PrNumber, head: "c" }], T0);

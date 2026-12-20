@@ -453,14 +453,21 @@ describe("a review that asks a human, answered in its thread through the reposit
           expect(fixture.alarm ?? Number.MAX_SAFE_INTEGER).toBeLessThanOrEqual(
             now + ALARM_FLOOR_MS,
           );
+          const mark = w.calls.length;
           const answered = yield* fire(w);
+          const reviewSide = w.calls
+            .slice(mark)
+            .filter(([limit]) => limit === REVIEW_REQUESTS_PER_ALARM)
+            .map(([, name]) => name);
           expect(yield* status(w)).toEqual(["approved", "maint"]);
           // The answer's reads: who may write, once, and the threads as GitHub has them now.
           expect(answered.reviewHttp).toEqual([
             "GET /repos/o/r/collaborators/maint/permission",
             "graphql threads",
           ]);
-          expect(answered.reviewCalls).toBeLessThanOrEqual(REVIEW_REQUESTS_PER_ALARM);
+          // And the PR and its settings, read for whether it is still told to merge: 4 in all.
+          expect(reviewSide).toEqual(["pullRequest", "configFile"]);
+          expect(answered.reviewCalls + answered.reviewHttp.length).toBe(4);
           // Released: the queue runs at the alarm's floor, not a minute on.
           expect(answered.next).toBe(answered.at + ALARM_FLOOR_MS);
           expect(yield* heardLeft(w)).toEqual([]);

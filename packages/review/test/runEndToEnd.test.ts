@@ -18,6 +18,7 @@ import {
 import { defaultSettings } from "@mergeloop/queue";
 import * as Store from "@mergeloop/store";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import type { HttpClient } from "effect/http";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -29,6 +30,7 @@ import { keptOf } from "../src/Deliveries.ts";
 import { REVIEW_MARKS } from "../src/Pass.ts";
 import { openedMark, postMark } from "../src/Post.ts";
 import { type RunOf, reviewRun } from "../src/Run.ts";
+import { POST_RETRY_MS } from "../src/Sending.ts";
 import { wake } from "../src/Wake.ts";
 import { LEASE_MS } from "../src/Worker.ts";
 import { finding, HEAD, makeWorld, OLD_HEAD, OURS, PR, THREAD } from "./support/world.ts";
@@ -547,6 +549,124 @@ describe("people's replies in the review's threads, through the review's run", (
         expect(yield* latest()).toBe("asks");
         // The maintainer asked of GitHub once in the wake, the author never.
         expect(permissions()).toEqual(["GET /repos/o/r/collaborators/maint/permission"]);
+      }).pipe(Effect.provide(stores)),
+  );
+});
+
+/** Runs `effect` to its end, letting the transport's retry waits pass. */
+const passingTime = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+  Effect.gen(function* () {
+    const fiber = yield* Effect.forkChild(effect);
+    for (let i = 0; i < 40; i++) {
+      yield* Effect.promise(() => new Promise<void>((resolve) => setTimeout(resolve, 1)));
+      yield* TestClock.adjust("1 second");
+    }
+    return yield* Fiber.join(fiber);
+  });
+
+describe("an earlier review's thread, reused by the review's post", () => {
+  it.effect(
+    "answers nothing until the post marks its finding threaded; then a resolve made since answers it",
+    () =>
+      Effect.gen(function* () {
+        const title = "Is this the right timeout";
+        const failing = new Set(["graphql unresolve T_OLD"]);
+        const world = makeWorld({
+          writers: ["maint"],
+          fail500On: failing,
+          initialThreads: [{ ...THREAD("T_OLD", 101, title, true), resolvedBy: "maint" }],
+        });
+        const { store, run } = yield* delivered(world, {
+          kind: "reviewed",
+          output: {
+            summary: "One to ask about.",
+            findings: [finding("f1", title, "src/a.ts", 10, true)],
+          },
+        });
+        const heard = yield* Store.Heard;
+        const latest = () => Effect.map(store.latestReview(PR), (r) => Option.getOrThrow(r));
+        // Concluded; its post cannot reopen the old thread, so it is still owed.
+        yield* passingTime(wake(run, store));
+        expect((yield* latest()).status).toBe("asks");
+        expect((yield* latest()).findings.map((f) => f.threaded)).toEqual([false]);
+        expect((yield* store.postsDue).length).toBe(1);
+        // A maintainer's word comes while the post is owed: the old resolve answers nothing.
+        yield* heard.keep("d1", [{ kind: "thread", pr: PR, by: "maint" }], 2_000);
+        const owed = yield* run(2_000);
+        expect(owed.replies).toEqual([{ kind: "unanswered", pr: PR }]);
+        expect((yield* latest()).status).toBe("asks");
+        // The post goes: the thread reopened, its finding threaded.
+        failing.clear();
+        yield* TestClock.adjust(10 * POST_RETRY_MS);
+        yield* wake(run, store);
+        const thread = world.threads.find((t) => t.id === "T_OLD");
+        expect([thread?.isResolved, (yield* latest()).findings.map((f) => f.threaded)]).toEqual([
+          false,
+          [true],
+        ]);
+        // Resolved since: answered.
+        if (thread !== undefined) thread.isResolved = true;
+        yield* heard.keep("d2", [{ kind: "thread", pr: PR, by: "maint" }], 10_000_000);
+        const answered = yield* run(10_000_000);
+        expect(answered.replies).toEqual([{ kind: "answered", pr: PR, status: "approved" }]);
+        expect(Option.getOrUndefined((yield* latest()).answeredBy)).toBe("maint");
+      }).pipe(Effect.provide(stores)),
+  );
+});
+
+describe("a thread counts as the review's only where the App wrote its first comment", () => {
+  it.effect(
+    "a person's thread carrying a finding's mark answers nothing, resolved or replied in",
+    () =>
+      Effect.gen(function* () {
+        const title = "Is this the right timeout";
+        const world = makeWorld({ writers: ["maint"] });
+        const { store, run } = yield* delivered(world, {
+          kind: "reviewed",
+          output: {
+            summary: "One to ask about.",
+            findings: [finding("f1", title, "src/a.ts", 10, true)],
+          },
+        });
+        yield* wake(run, store);
+        const ours = world.threads[0];
+        if (ours === undefined) return yield* Effect.die("no thread posted");
+        const theirs = (id: string, isResolved: boolean, reply?: string) => ({
+          ...THREAD(id, 300 + world.threads.length, title, isResolved),
+          first: {
+            ...THREAD(id, 300 + world.threads.length, title, isResolved).first,
+            author: { __typename: "User", login: "eve" },
+          },
+          resolvedBy: "maint",
+          rest:
+            reply === undefined
+              ? []
+              : [
+                  {
+                    databaseId: 400 + world.threads.length,
+                    body: reply,
+                    author: { __typename: "User", login: "maint" },
+                  },
+                ],
+        });
+        // Before ours, as GitHub lists the older first.
+        world.threads.unshift(theirs("T_EVE_1", true), theirs("T_EVE_2", false, "looks good"));
+        const heard = yield* Store.Heard;
+        yield* heard.keep("d1", [{ kind: "thread", pr: PR, by: "maint" }], 2_000);
+        const out = yield* run(2_000);
+        expect(out.replies).toEqual([{ kind: "unanswered", pr: PR }]);
+        const latest = Option.getOrThrow(yield* store.latestReview(PR));
+        expect([latest.status, Option.getOrUndefined(latest.answeredBy)]).toEqual([
+          "asks",
+          undefined,
+        ]);
+        // Ours resolved by the maintainer: answered.
+        ours.isResolved = true;
+        ours.resolvedBy = "maint";
+        yield* heard.keep("d2", [{ kind: "thread", pr: PR, by: "maint" }], 3_000);
+        expect((yield* run(3_000)).replies).toEqual([
+          { kind: "answered", pr: PR, status: "approved" },
+        ]);
       }).pipe(Effect.provide(stores)),
   );
 });

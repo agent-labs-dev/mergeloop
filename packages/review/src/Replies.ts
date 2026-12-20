@@ -3,8 +3,10 @@
 // `answered`, `settle`). The kept reply is only the signal: what a thread says is what GitHub
 // says now, read once per PR however many replies came.
 //
-// - Only a review that asks a human (`asks`) is answered by its threads. A review with nothing
-//   to answer, a PR not told to merge, or replies by no one who may write, is taken and dropped.
+// - Only a review that asks a human (`asks`) is answered by its threads, each only where its
+//   post marked the finding threaded, and a thread counts only where the App wrote its first
+//   comment (`threadsMarked`). A review with nothing to answer, a PR not told to merge, or
+//   replies by no one who may write, is taken and dropped.
 // - In a thread of an asked finding: resolved, it is fine as it is, by whoever resolved it; open,
 //   its last reply asks for that change, unless it carries MergeLoop's reply mark or mentions the
 //   App (a question for the agent: not taken here).
@@ -15,12 +17,14 @@
 // - The replies of the other kinds (a review of the PR, something said) are taken and dropped:
 //   nothing here answers by them.
 // - What a person wrote is kept plain: a note without control or bidirectional characters, cut
-//   to `ANSWER_NOTE_CHARS`; a login kept only as GitHub makes them.
+//   to `ANSWER_NOTE_CHARS` and trimmed before and after; a login kept only as GitHub makes them
+//   (`isLogin` of `@mergeloop/github`).
 //
-// A PR's replies are cleared once taken, at the generations read. A limit stops the step there,
-// its replies kept for the wake after it; any other failure keeps that PR's for a later pass.
+// A PR's replies are cleared once taken, at the generations read, and a PR GitHub has none of is
+// dropped. A limit stops the step there, its replies kept for the wake after it; any other
+// failure keeps that PR's for a later pass.
 import { type PrNumber, Review, Str } from "@mergeloop/core";
-import type { ReviewThread } from "@mergeloop/github";
+import { GitHubNotFound, isLogin, type ReviewThread } from "@mergeloop/github";
 import type { KeptReply, ReviewAnswers, ReviewRecord, ReviewStore } from "@mergeloop/store";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -62,10 +66,6 @@ export type ReplyOutcome =
   /** Kept, for a pass at `next`. */
   | { readonly kind: "failed"; readonly pr: PrNumber; readonly next: number };
 
-/** A login as GitHub makes a person's: letters, digits and single hyphens, 39 at most. */
-export const isLogin = (login: string): boolean =>
-  /^[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}$/.test(login);
-
 /** Whether `c` is a control character but a tab or a new line, or a bidirectional mark. */
 const unplain = (c: string): boolean => {
   const n = c.codePointAt(0) ?? 0;
@@ -106,14 +106,18 @@ export interface ThreadAnswer {
   readonly by: string;
 }
 
-/** The Rust's `read`, for answers: each asked finding's thread as GitHub has it now. */
+/**
+ * The Rust's `read`, for answers: each asked finding's thread as GitHub has it now. Only a finding
+ * the review's post has marked threaded is answered by a thread: until then its thread, if any,
+ * is an earlier review's, and a finding folded into the review's body has none.
+ */
 export const threadAnswers = (
   review: ReviewRecord,
   threads: ReadonlyArray<ReviewThread>,
   mention: string,
 ): Array<ThreadAnswer> =>
   review.findings
-    .filter((f) => f.asked || f.sent_back)
+    .filter((f) => (f.asked || f.sent_back) && f.threaded)
     .flatMap((f): Array<ThreadAnswer> => {
       const title = Review.threadTitle(f.finding.title);
       const t = threads.find((t) => Option.getOrUndefined(Review.findingTitle(t.body)) === title);
@@ -127,7 +131,7 @@ export const threadAnswers = (
       const { login, body } = t.reply.value;
       if (login === "" || Review.REPLY_MARKS.some((m) => body.includes(m))) return [];
       if (mentions(body, mention) || !f.asked) return [];
-      const note = plain(Str.trim(body), ANSWER_NOTE_CHARS);
+      const note = Str.trim(plain(Str.trim(body), ANSWER_NOTE_CHARS));
       return [{ finding, answer: { call: "change", note }, by: login }];
     });
 
@@ -163,9 +167,8 @@ export const replies = (d: RepliesDeps) => {
         : Effect.tap(d.canWrite(login), (w) => Effect.sync(() => writers.set(key, w)));
     });
 
-  const onePr = (pr: PrNumber, now: number) =>
+  const onePr = (pr: PrNumber, kept: ReadonlyArray<KeptReply>, now: number) =>
     Effect.gen(function* () {
-      const kept = yield* d.replies(pr);
       const drop = (why: string) =>
         Effect.as(d.clear(kept), { kind: "dropped", pr, why } as ReplyOutcome);
       const latest = yield* d.store.latestReview(pr);
@@ -208,7 +211,22 @@ export const replies = (d: RepliesDeps) => {
     Effect.gen(function* () {
       const out: Array<ReplyOutcome> = [];
       for (const pr of yield* d.replied(REPLY_PRS_PER_PASS)) {
-        const r = yield* Effect.result(onePr(pr, now));
+        const r = yield* Effect.result(
+          Effect.flatMap(d.replies(pr), (kept) =>
+            onePr(pr, kept, now).pipe(
+              // GitHub has no such PR: nothing of it will be answered.
+              Effect.catchIf(
+                (e) => e instanceof GitHubNotFound && e.pr === pr,
+                () =>
+                  Effect.as(d.clear(kept), {
+                    kind: "dropped",
+                    pr,
+                    why: "no such PR",
+                  } as ReplyOutcome),
+              ),
+            ),
+          ),
+        );
         if (r._tag === "Success") {
           out.push(r.success);
           continue;

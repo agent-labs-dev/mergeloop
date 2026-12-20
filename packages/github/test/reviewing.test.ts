@@ -37,10 +37,16 @@ const withReviewing = <A, E>(
 const MARK = "<!-- mergeloop-finding: ";
 const LEGACY = "<!-- mergepatrol-finding: ";
 
-const comment = (databaseId: number, body: string, login: string | null = "mergeloop[bot]") => ({
+/** A comment, by this App's bot unless `login` names another, as GraphQL names an author. */
+const comment = (
+  databaseId: number,
+  body: string,
+  login: string | null = "mergeloop",
+  type = login === "mergeloop" ? "Bot" : "User",
+) => ({
   databaseId,
   body,
-  author: login === null ? null : { login },
+  author: login === null ? null : { __typename: type, login },
 });
 const thread = (
   id: string,
@@ -58,59 +64,76 @@ const threads = (nodes: ReadonlyArray<unknown>) =>
   ok({ data: { repository: { pullRequest: { reviewThreads: { nodes } } } } });
 
 describe("a PR's review threads", () => {
-  it.effect("are MergeLoop's own, each with its first comment and its last reply", () =>
-    Effect.gen(function* () {
-      const opener = comment(11, `**Sent back** ${MARK}retry loop -->`);
-      const { effect, calls } = withReviewing(
-        [
-          threads([
-            // Resolved by a person, who replied last.
-            thread("T1", [opener], [comment(12, "fixed in abc", "alice")], "alice"),
-            // Its opener is its last comment: no reply.
-            thread("T2", [comment(21, `${LEGACY}old -->`)], [comment(21, `${LEGACY}old -->`)]),
-            // Someone else's thread.
-            thread("T3", [comment(31, "a human's note", "bob")], [comment(32, `${MARK}x -->`)]),
-            // A reply whose author is gone.
-            thread("T4", [comment(41, `${MARK}y -->`)], [comment(42, "a ghost's", null)]),
-            // An opener GitHub no longer has.
-            thread("T5", [], [comment(52, `${MARK}z -->`)]),
-          ]),
-        ],
-        (r) => r.threadsMarked(repo(), 7, [MARK, LEGACY]),
-      );
-      expect(yield* effect).toEqual([
-        {
-          id: "T1",
-          resolved: true,
-          resolvedBy: Option.some("alice"),
-          commentId: 11,
-          body: opener.body,
-          reply: Option.some({ login: "alice", body: "fixed in abc" }),
-        },
-        {
-          id: "T2",
-          resolved: false,
-          resolvedBy: Option.none(),
-          commentId: 21,
-          body: `${LEGACY}old -->`,
-          reply: Option.none(),
-        },
-        {
-          id: "T4",
-          resolved: false,
-          resolvedBy: Option.none(),
-          commentId: 41,
-          body: `${MARK}y -->`,
-          reply: Option.some({ login: "", body: "a ghost's" }),
-        },
-      ]);
-      expect(calls.map((c) => `${c.method} ${c.path}`)).toEqual(["POST /graphql"]);
-      expect(JSON.parse(calls[0]?.body ?? "{}")).toMatchObject({
-        query: expect.stringContaining("reviewThreads(first: 100)"),
-        variables: { owner: "o", name: "r", number: 7 },
-      });
-      expect(THREADS).toContain("last: comments(last: 1)");
-    }),
+  it.effect(
+    "are MergeLoop's own, started by its bot, each with its first comment and its last reply",
+    () =>
+      Effect.gen(function* () {
+        const opener = comment(11, `**Sent back** ${MARK}retry loop -->`);
+        const { effect, calls } = withReviewing(
+          [
+            threads([
+              // Resolved by a person, who replied last.
+              thread("T1", [opener], [comment(12, "fixed in abc", "alice")], "alice"),
+              // Its opener is its last comment: no reply.
+              thread("T2", [comment(21, `${LEGACY}old -->`)], [comment(21, `${LEGACY}old -->`)]),
+              // Someone else's thread.
+              thread("T3", [comment(31, "a human's note", "bob")], [comment(32, `${MARK}x -->`)]),
+              // A reply whose author is gone.
+              thread("T4", [comment(41, `${MARK}y -->`)], [comment(42, "a ghost's", null)]),
+              // An opener GitHub no longer has.
+              thread("T5", [], [comment(52, `${MARK}z -->`)]),
+              // A mark in a thread a person started, another App's, or a person named as the App's
+              // bot: none is MergeLoop's.
+              thread(
+                "T6",
+                [comment(61, `${MARK}y -->`, "eve")],
+                [comment(61, `${MARK}y -->`, "eve")],
+              ),
+              thread("T7", [comment(71, `${MARK}y -->`, "other", "Bot")], [], "alice"),
+              thread("T8", [comment(81, `${MARK}y -->`, "mergeloop", "User")], [], "alice"),
+              thread("T9", [comment(91, `${MARK}y -->`, null)], [], "alice"),
+            ]),
+            ok({ slug: "mergeloop" }),
+          ],
+          (r) => r.threadsMarked(repo(), 7, [MARK, LEGACY]),
+        );
+        expect(yield* effect).toEqual([
+          {
+            id: "T1",
+            resolved: true,
+            resolvedBy: Option.some("alice"),
+            commentId: 11,
+            body: opener.body,
+            reply: Option.some({ login: "alice", body: "fixed in abc" }),
+          },
+          {
+            id: "T2",
+            resolved: false,
+            resolvedBy: Option.none(),
+            commentId: 21,
+            body: `${LEGACY}old -->`,
+            reply: Option.none(),
+          },
+          {
+            id: "T4",
+            resolved: false,
+            resolvedBy: Option.none(),
+            commentId: 41,
+            body: `${MARK}y -->`,
+            reply: Option.some({ login: "", body: "a ghost's" }),
+          },
+        ]);
+        // The bot's login, read once.
+        expect(calls.map((c) => `${c.method} ${c.path}`)).toEqual(["POST /graphql", "GET /app"]);
+        expect(THREADS).toContain(
+          "first: comments(first: 1) { nodes { databaseId body author { __typename login } } }",
+        );
+        expect(JSON.parse(calls[0]?.body ?? "{}")).toMatchObject({
+          query: expect.stringContaining("reviewThreads(first: 100)"),
+          variables: { owner: "o", name: "r", number: 7 },
+        });
+        expect(THREADS).toContain("last: comments(last: 1)");
+      }),
   );
 
   it.effect("of a PR or repo GitHub has not are not found; an answer of another shape fails", () =>

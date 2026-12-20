@@ -47,7 +47,7 @@ export interface ReviewThread {
 export const THREADS = `query($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) { pullRequest(number: $number) {
     reviewThreads(first: 100) { nodes { id isResolved resolvedBy { login }
-      first: comments(first: 1) { nodes { databaseId body author { login } } }
+      first: comments(first: 1) { nodes { databaseId body author { __typename login } } }
       last: comments(last: 1) { nodes { databaseId body author { login } } } } } } }
 }`;
 
@@ -65,18 +65,26 @@ const commentOf = (t: unknown, key: "first" | "last") => {
   const id = u64(at(c, "databaseId"));
   const body = str(at(c, "body"));
   if (id === undefined || body === undefined) throw new WireError("invalid comment");
-  return { id, body, login: str(at(c, "author", "login")) };
+  return {
+    id,
+    body,
+    login: str(at(c, "author", "login")),
+    type: at(c, "author", "__typename") as Json,
+  };
 };
 
 /**
- * The PR's review threads that start with a comment holding one of `marks`, of its first 100, as
- * the Rust reads them: MergeLoop's own, as its reviews post them. A thread whose first comment is
- * gone is none; a last reply is none when it is the first comment itself.
+ * The PR's review threads that this App's bot started with a comment holding one of `marks`, of
+ * its first 100: MergeLoop's own, as its reviews post them. A mark is text anyone can write, so a
+ * thread counts only where the App wrote its first comment (`isOurBot`), as the posts read them;
+ * the Rust took the mark alone. A thread whose first comment is gone is none; a last reply is
+ * none when it is the first comment itself.
  *
  * Requests: 1.
  */
 export const threadsMarked = (
   api: Api_,
+  app: App["Service"],
   repo: RepoName,
   number: PrNumber,
   marks: ReadonlyArray<string>,
@@ -94,34 +102,35 @@ export const threadsMarked = (
         what: `no PR #${number} in ${repo.toString()}`,
         pr: number,
       });
-    return yield* Effect.try({
+    const marked = yield* Effect.try({
       try: () => {
         const nodes = arr(at(r, "pullRequest", "reviewThreads", "nodes"));
         if (nodes === undefined) throw new WireError("missing field `reviewThreads`");
-        return nodes.flatMap((t): Array<ReviewThread> => {
+        return nodes.flatMap((t) => {
           const id = str(at(t, "id"));
           const resolved = bool(at(t, "isResolved"));
           if (id === undefined || resolved === undefined) throw new WireError("invalid thread");
           const first = commentOf(t, "first");
           if (first === undefined || !marks.some((m) => first.body.includes(m))) return [];
           const last = commentOf(t, "last");
-          return [
-            {
-              id,
-              resolved,
-              resolvedBy: Option.fromUndefinedOr(str(at(t, "resolvedBy", "login"))),
-              commentId: first.id,
-              body: first.body,
-              reply:
-                last === undefined || last.id === first.id
-                  ? Option.none()
-                  : Option.some({ login: last.login ?? "", body: last.body }),
-            },
-          ];
+          const thread: ReviewThread = {
+            id,
+            resolved,
+            resolvedBy: Option.fromUndefinedOr(str(at(t, "resolvedBy", "login"))),
+            commentId: first.id,
+            body: first.body,
+            reply:
+              last === undefined || last.id === first.id
+                ? Option.none()
+                : Option.some({ login: last.login ?? "", body: last.body }),
+          };
+          return [{ thread, type: first.type, login: first.login ?? null }];
         });
       },
       catch: (e) => failed("review threads", e instanceof WireError ? e.message : String(e)),
     });
+    const ours = yield* Effect.filter(marked, (m) => isOurBot(app, m.type, m.login, true));
+    return ours.map((m) => m.thread);
   });
 
 /** A comment of a review thread: its text, and whether this App's bot wrote it. */
@@ -680,7 +689,7 @@ export class Reviewing extends Context.Service<
       const api = yield* Api;
       const app = yield* App;
       return Reviewing.of({
-        threadsMarked: (repo, number, marks) => threadsMarked(api, repo, number, marks),
+        threadsMarked: (repo, number, marks) => threadsMarked(api, app, repo, number, marks),
         filesChanged: (repo, base, head) => filesChanged(api, repo, base, head),
         canWrite: (repo, login) => canWrite(api, repo, login),
         codeOwners: (repo) => codeOwners(api, repo),

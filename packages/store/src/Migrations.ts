@@ -491,10 +491,14 @@ export const HEARD_REPLIES_DDL = [
 
 /**
  * The end whose post owed has had a try begun (`post_begun`): marked before a try sends anything
- * (`postBegun`), so a post whose mark is not its review's end has never been tried.
+ * (`postBegun`), so a post whose mark is not its review's end has never been tried. A post owed
+ * when the column arrives is marked begun: a try GitHub's limits held left no record of itself
+ * before, so whether one was made is not known, and only a post known never to have begun is
+ * given up without a try.
  */
 const REVIEW_POST_BEGUN_DDL = [
   "ALTER TABLE reviews ADD COLUMN post_begun INTEGER CHECK (post_begun IS NULL OR post_begun >= 1)",
+  "UPDATE reviews SET post_begun = ends WHERE post_due = 1 AND ends >= 1",
 ];
 
 /** By `<id>_<name>`, as `Migrator.fromRecord` reads them: no files, so a Durable Object can run them. */

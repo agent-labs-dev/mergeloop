@@ -607,6 +607,26 @@ describe("Migrations", () => {
     }).pipe(Effect.provide(Sqlite)),
   );
 
+  it.effect("markAPostItFindsOwedBegunAtItsEndAndNoOther", () =>
+    Effect.gen(function* () {
+      const { "17_review_post_begun": _, ...before } = migrations;
+      yield* migrateWith(before);
+      yield* exec(
+        "INSERT INTO reviews (id, number, head_sha, status, created_at, updated_at, ends, post_due) VALUES (1, 7, 'h', 'failed', 0, 0, 2, 1), (2, 8, 'h', 'approved', 0, 0, 3, 0), (3, 9, 'h', 'running', 0, 0, 0, 0)",
+      );
+      expect(yield* migrate).toEqual([[17, "review_post_begun"]]);
+      expect(yield* migrate).toEqual([]);
+      // A try the limits held left no record before: the post owed counts as begun, at its end.
+      expect(yield* exec("SELECT id, post_begun FROM reviews ORDER BY id")).toEqual([
+        { id: 1, post_begun: 2 },
+        { id: 2, post_begun: null },
+        { id: 3, post_begun: null },
+      ]);
+      const refused = yield* Effect.exit(exec("UPDATE reviews SET post_begun = 0 WHERE id = 3"));
+      expect(Exit.isFailure(refused)).toBe(true);
+    }).pipe(Effect.provide(Sqlite)),
+  );
+
   it.effect("bringTheLabelHeadsUpToDateFromNone", () =>
     Effect.gen(function* () {
       yield* migrate;

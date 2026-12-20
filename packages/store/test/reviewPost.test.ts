@@ -1094,9 +1094,12 @@ describe("a post owed again", () => {
         expect(yield* store.postBegun(id, 1)).toBe(true);
         expect(yield* store.postDone(id, 1, T0 + 3, "dropped")).toBe(true);
         expect(Option.getOrThrow(yield* store.review(id)).postEnded).toBe("dropped");
+        // Never owed again: the record carries no round.
+        expect(Option.getOrThrow(yield* store.review(id)).postRound).toBeUndefined();
         expect(yield* store.reowePost(id, T0 + 4)).toBe(true);
         expect(yield* store.postsDue).toEqual([{ review: id, end: 1, round: 1, owedAt: T0 + 4 }]);
         expect(Option.getOrThrow(yield* store.review(id)).postEnded).toBeUndefined();
+        expect(Option.getOrThrow(yield* store.review(id)).postRound).toBe(1);
         // Owed already: not owed again.
         expect(yield* store.reowePost(id, T0 + 5)).toBe(false);
         // Posted: nothing to owe again.
@@ -1248,6 +1251,12 @@ describe("a post owed again", () => {
         expect(yield* store.postDone(resolved, 1, T0 + 2, "dropped")).toBe(true);
         expect(yield* store.approveResolved(resolved, T0 + 3)).toBe(true);
         expect((yield* postOf(resolved))[0]).toMatchObject({ post_ended: null });
+        // A post given up, likewise cleared by it.
+        const resolvedGiven = yield* owed(15 as PrNumber, HEAD, ending("changes"));
+        yield* store.markThreaded(resolvedGiven, ["f1"], T0 + 2);
+        expect(yield* store.postDone(resolvedGiven, 1, T0 + 2, "given_up")).toBe(true);
+        expect(yield* store.approveResolved(resolvedGiven, T0 + 3)).toBe(true);
+        expect((yield* postOf(resolvedGiven))[0]).toMatchObject({ post_ended: null });
         // An edit that leaves an approved review approved: its drop kept.
         const approved = yield* owed(12 as PrNumber, HEAD, ending("approved"));
         expect(yield* store.postDone(approved, 1, T0 + 2, "dropped")).toBe(true);

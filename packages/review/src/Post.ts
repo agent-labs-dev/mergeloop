@@ -10,10 +10,11 @@
 // thread is about one of its findings only where MergeLoop started it.
 // Every body is fitted to what GitHub takes before its marks go on, so no cut loses them.
 //
-// Unlike the Rust, on purpose: a review that did not judge (its error set, whatever its status
-// says since) clears no thread and dismisses nothing; the post of a review that is no longer the
-// PR's newest writes nothing; a finding about the whole PR on a PR with no files goes into the
-// review's body; and once a person answered the review, no one is asked for theirs.
+// Unlike the Rust, on purpose: a review that did not judge (its error set) clears no thread and
+// dismisses nothing, unless a person approved it, which posts as an approval (`asPosted`); the
+// post of a review that is no longer the PR's newest writes nothing; a finding about the whole PR
+// on a PR with no files goes into the review's body; and once a person answered the review, no
+// one is asked for theirs.
 import { type PrNumber, type RepoName, Review } from "@mergeloop/core";
 import { COMMENT_CHARS, fitBefore, type ThreadComment, type Verdict } from "@mergeloop/github";
 import type { ReviewRecord } from "@mergeloop/store";
@@ -147,7 +148,7 @@ export const readOpened = (line: string): Option.Option<ReadonlyArray<number>> =
  * `i.threads`, and on a file (its own, or the PR's first).
  */
 export const opening = (i: PostInput): ReadonlyArray<string> =>
-  held(i.review.findings)
+  held(asPosted(i.review).findings)
     .filter(
       (f) =>
         threadOf(f, i.threads) === undefined &&

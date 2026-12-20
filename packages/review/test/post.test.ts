@@ -9,6 +9,7 @@ import * as Schema from "effect/Schema";
 import { REVIEW_MARKS } from "../src/Pass.ts";
 import {
   openedMark,
+  opening,
   type PostComment,
   type PostInput,
   type PostThread,
@@ -433,6 +434,9 @@ describe("the post of a review that asks, or that approves", () => {
       { kind: "resolve", thread: "t31" },
       dismiss,
     ]);
+    // What it opens, read as the plan reads it: nothing.
+    expect(opening(i)).toEqual([]);
+    expect(opening({ ...i, review: { ...i.review, status: "changes" } })).toEqual(["f1"]);
     // One the agent could not review, approved by a person: it says nothing of its failure.
     const failed = input({
       threads: [thread("t31", "The loop never ends")],

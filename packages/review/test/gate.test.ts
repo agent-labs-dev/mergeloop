@@ -470,6 +470,10 @@ describe("the review gate", () => {
         yield* sql.unsafe("UPDATE reviews SET post_due = 0, post_ended = 'dropped'");
         expect((yield* hold([[1, "h1", 0]])).writes).toBe(0);
         expect(yield* owedAgain()).toEqual([]);
+        // Past it, as a row would be were the cap lowered: nothing issued either.
+        yield* sql.unsafe("UPDATE reviews SET post_round = ?", [Store.MAX_POST_ROUNDS + 2]);
+        expect((yield* hold([[1, "h1", 0]])).writes).toBe(0);
+        expect(yield* owedAgain()).toEqual([]);
       }),
     ),
   );

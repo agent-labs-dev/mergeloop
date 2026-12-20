@@ -805,6 +805,90 @@ describe("the findings a post marks threaded", () => {
   );
 });
 
+describe("a post owed again after a drop, settled by what its try met", () => {
+  /** Review `r`'s post dropped and owed again: its post due, at its first round. */
+  const again = (r: Store.ReviewRecord) =>
+    Effect.gen(function* () {
+      const store = yield* Store.ReviewStore;
+      expect(yield* store.postDone(r.id, 1, T0, "dropped")).toBe(true);
+      expect(yield* store.reowePost(r.id, T0 + 1)).toBe(true);
+      const [due] = yield* store.postsDue;
+      expect(due).toMatchObject({ review: r.id, end: 1, round: 1 });
+      return due as Store.PostDue;
+    });
+
+  it.effect(
+    "each line it then says is under its round's key: its PR gone, superseded, refused, given up past its day",
+    () =>
+      Effect.gen(function* () {
+        for (const how of ["gone", "superseded", "refused", "past its day"] as const)
+          yield* Effect.gen(function* () {
+            const store = yield* Store.ReviewStore;
+            const r = yield* ended(how === "refused" ? [back, fresh] : [back]);
+            const due = yield* again(r);
+            const gh = github(
+              how === "gone"
+                ? { errors: { threads: new GitHubNotFound({ what: "pull 7", pr: 7 }) } }
+                : how === "superseded"
+                  ? { head: B }
+                  : how === "refused"
+                    ? {
+                        threads: whole(),
+                        errors: { "review aaaaaaa": new GitHubRefused({ reason: "422" }) },
+                      }
+                    : {},
+            );
+            const s = yield* sender(gh);
+            const out =
+              how === "past its day"
+                ? yield* s.abandon(due, T0 + 2, true)
+                : yield* s.sendPost(due, T0 + 2);
+            expect(out.kind, how).toBe(how === "superseded" ? "superseded" : "given up");
+            const said = (yield* activity).at(-1);
+            expect(said?.key, how).toBe(postKey(r.id, 1, 1));
+            // A try of it began in an earlier round: not kept as given up unposted.
+            expect(Option.getOrThrow(yield* store.review(r.id)).postEnded, how).toBeUndefined();
+          }).pipe(Effect.provide(stores));
+      }),
+  );
+
+  it.effect(
+    "approved by a person while dropped: owed again, it clears the earlier thread, dismisses, and marks nothing threaded",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* Store.ReviewStore;
+        const r = yield* ended([ask], { status: "asks" });
+        expect(
+          yield* store.answerReview(
+            r.id,
+            { answers: new Map(), by: "mona", note: "", status: "approved" },
+            T0,
+          ),
+        ).toBe(true);
+        const due = yield* again(r);
+        // An earlier review's thread of the same finding, open on GitHub.
+        const gh = github({
+          threads: [
+            {
+              id: "T3",
+              resolved: false,
+              commentId: 3,
+              comments: [{ body: opener("Is this intended"), ours: true }],
+            },
+          ],
+        });
+        expect(yield* (yield* sender(gh)).sendPost(due, T0 + 2)).toMatchObject({ kind: "posted" });
+        expect(gh.calls.some((c) => c.startsWith("review "))).toBe(false);
+        expect(gh.calls).toContain("reply 3");
+        expect(gh.calls).toContain("resolve T3 true");
+        expect(gh.calls).toContain("dismiss 7");
+        expect(gh.calls.some((c) => c.startsWith("markThreaded"))).toBe(false);
+        const after = Option.getOrThrow(yield* store.review(r.id));
+        expect(after.findings.every((f) => !f.threaded)).toBe(true);
+      }).pipe(Effect.provide(stores)),
+  );
+});
+
 describe("a post settled by what its read said", () => {
   it.effect("superseded: settled with its line, keyed by the post, the review and the end", () =>
     Effect.gen(function* () {

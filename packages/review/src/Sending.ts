@@ -33,7 +33,7 @@ import {
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import { limitOf } from "./Conclusion.ts";
-import { held } from "./Decide.ts";
+import { asPosted, held } from "./Decide.ts";
 import { postKey } from "./Keys.ts";
 import { opening, type PostStep, planPost, threadedAmong } from "./Post.ts";
 import { ENDED, type PostReads, readPost } from "./Posting.ts";
@@ -436,7 +436,10 @@ export const sending = (deps: PostSends) => {
       // its review opened, which a lagging read may not show yet.
       const after = yield* Effect.result(deps.threads(r.number));
       if (after._tag === "Failure") return yield* failed(r, due, after.failure, now, onGitHub);
-      const threaded = new Set([...threadedAmong(held(r.findings), after.success), ...opened]);
+      const threaded = new Set([
+        ...threadedAmong(held(asPosted(r).findings), after.success),
+        ...opened,
+      ]);
       if (threaded.size > 0) yield* deps.store.markThreaded(r.id, [...threaded], now);
       yield* settle(r, due, now);
       return { kind: "posted", review: r.id, skipped } as const;

@@ -81,6 +81,8 @@ export interface ReviewRecord {
    * queue, owed again once the PR is back on this head; `given_up`, never posted. Absent otherwise.
    */
   readonly postEnded?: PostEnded;
+  /** How many times its post was owed again after a drop: absent where never. */
+  readonly postRound?: number;
 }
 
 /** How a post owed ended where it did not go out. */
@@ -142,6 +144,7 @@ type Row = {
   asked_at: number | null;
   answered_at: number | null;
   post_ended: string | null;
+  post_round: number;
   /** The review's questions, as a JSON array of `QuestionRow`s. */
   questions: string;
   /** One finding of the review, on each row the join gives it; NULL for a review without. */
@@ -167,7 +170,7 @@ type QuestionRow = typeof QuestionRow.Type;
  */
 const COLUMNS = `id, number, head_sha, since_head, diff_id, status, claim, ends, error, refused, ran_out,
   attempts, summary, asked, answers, answered_by, note, created_at, updated_at,
-  asked_at, answered_at, post_ended,
+  asked_at, answered_at, post_ended, post_round,
   (SELECT json_group_array(json_object('position', q.position, 'id', q.id,
       'finding', q.finding, 'question', q.question, 'asked_by', q.asked_by,
       'answer', q.answer, 'error', q.error))
@@ -291,6 +294,7 @@ const record = (rows: readonly [Row, ...Array<Row>]): Effect.Effect<ReviewRecord
       ...(row.post_ended === "dropped" || row.post_ended === "given_up"
         ? { postEnded: row.post_ended }
         : {}),
+      ...(row.post_round === 0 ? {} : { postRound: row.post_round }),
     };
   });
 
@@ -824,6 +828,12 @@ export class ReviewStore extends Context.Service<
           status: ReviewStatus.ReviewStatus,
           answered: boolean,
         ) => Option.Option<readonly [ReadonlyArray<Review.Judged>, ReviewStatus.ReviewStatus]>,
+        /**
+         * What an edit that approves the review clears of how its post ended: both marks, where its
+         * caller has seen nothing open on GitHub; a give-up alone; or nothing. An edit that leaves
+         * the status as it was clears nothing.
+         */
+        approving: "both" | "given up" | "nothing" = "nothing",
       ) =>
         Effect.andThen(
           naturals({ id, now }),
@@ -841,9 +851,13 @@ export class ReviewStore extends Context.Service<
               if (Option.isNone(edited)) return Option.none<ReviewStatus.ReviewStatus>();
               const [findings, status] = edited.value;
               yield* writeFindings(id, findings);
-              // Approved, its post no longer how it ended: nothing of it holds the PR.
+              const clears =
+                status === "approved" && row.status !== "approved" ? approving : "nothing";
               yield* sql`UPDATE reviews SET status = ${status}, updated_at = ${now},
-                  post_ended = CASE WHEN ${status} = 'approved' THEN NULL ELSE post_ended END
+                  post_ended = CASE
+                    WHEN ${clears} = 'both' THEN NULL
+                    WHEN ${clears} = 'given up' AND post_ended = 'given_up' THEN NULL
+                    ELSE post_ended END
                 WHERE id = ${id}`;
               yield* carryBackOutcomes(id, Review.newlySettled(before, findings), now);
               return Option.some(status);
@@ -1708,18 +1722,25 @@ export class ReviewStore extends Context.Service<
           }).pipe(wrap("answer a question")),
 
         withdrawFinding: (id, finding, outcome, now) =>
-          editFindings(id, now, (findings, status, answered) => {
-            const i = findings.findIndex((f) => f.finding.id === finding && f.sent_back);
-            const f = findings[i];
-            if (f === undefined) return Option.none();
-            const next = findings.map((g, j) =>
-              j === i ? Review.settle({ ...f, sent_back: false, withdrawn: true }, outcome) : g,
-            );
-            // Only the agent's own hold lifts: a human's request for changes stands.
-            const after =
-              status === "changes" && !answered ? Review.reviewStatus(next, false) : status;
-            return Option.some([next, after] as const);
-          }).pipe(wrap("withdraw a finding")),
+          editFindings(
+            id,
+            now,
+            (findings, status, answered) => {
+              const i = findings.findIndex((f) => f.finding.id === finding && f.sent_back);
+              const f = findings[i];
+              if (f === undefined) return Option.none();
+              const next = findings.map((g, j) =>
+                j === i ? Review.settle({ ...f, sent_back: false, withdrawn: true }, outcome) : g,
+              );
+              // Only the agent's own hold lifts: a human's request for changes stands.
+              const after =
+                status === "changes" && !answered ? Review.reviewStatus(next, false) : status;
+              return Option.some([next, after] as const);
+            },
+            // Approved with nothing seen of GitHub: a dropped post still goes out, to clear what
+            // the PR shows; one given up no longer holds it.
+            "given up",
+          ).pipe(wrap("withdraw a finding")),
 
         settleFindings: (id, outcomes, now) =>
           settle(id, outcomes, now).pipe(wrap("settle findings")),
@@ -1733,10 +1754,15 @@ export class ReviewStore extends Context.Service<
           ).pipe(Effect.asVoid, wrap("mark findings threaded")),
 
         approveResolved: (id, now) =>
-          editFindings(id, now, (findings, status, answered) =>
-            status === "changes" && !answered
-              ? Option.some([Review.dismissSentBack(findings), "approved"] as const)
-              : Option.none(),
+          editFindings(
+            id,
+            now,
+            (findings, status, answered) =>
+              status === "changes" && !answered
+                ? Option.some([Review.dismissSentBack(findings), "approved"] as const)
+                : Option.none(),
+            // Its caller has seen nothing open on GitHub: nothing of its post is owed.
+            "both",
           ).pipe(Effect.map(Option.isSome), wrap("approve a resolved review")),
 
         reviewsSince: (days, now) =>

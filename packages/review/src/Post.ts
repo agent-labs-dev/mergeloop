@@ -18,7 +18,7 @@ import { type PrNumber, type RepoName, Review } from "@mergeloop/core";
 import { COMMENT_CHARS, fitBefore, type ThreadComment, type Verdict } from "@mergeloop/github";
 import type { ReviewRecord } from "@mergeloop/store";
 import * as Option from "effect/Option";
-import { clears, dismisses, held } from "./Decide.ts";
+import { asPosted, clears, dismisses, held } from "./Decide.ts";
 import { REVIEW_MARKS } from "./Pass.ts";
 import { reviewBody } from "./ReviewBody.ts";
 import { MARK, REPLY_MARK, stillHolds, threadBody } from "./ThreadText.ts";
@@ -201,16 +201,15 @@ const reviewText = (
  */
 export const planPost = (i: PostInput): ReadonlyArray<PostStep> => {
   if (!i.newest) return [];
-  const r = i.review;
+  // As its post plans it: a review a person approved holds nothing, judged or not.
+  const r = asPosted(i.review);
   const mark = postMark(r.id, i.end);
   // `text` ends in `end`, its own marks: the rest is fitted, then `end` and this end's mark go on.
   const marked = (text: string, end: string) => fitBefore(without(text, end), `${end}\n${mark}`);
   const wrote = (t: PostThread) => t.comments.some((c) => c.ours && endsInMark(c.body, mark));
   const short = r.headSha.slice(0, 7);
   const judged = Option.isNone(r.error);
-  // A person's answer that approved it settles every finding: nothing of it holds the PR, though
-  // its findings still say what was asked or sent back.
-  const holding = Option.isSome(r.answeredBy) && r.status === "approved" ? [] : held(r.findings);
+  const holding = held(r.findings);
   const steps: Array<PostStep> = [];
   const comments: Array<ThreadComment> = [];
   const folded: Array<{ readonly whole: string; readonly title: string }> = [];

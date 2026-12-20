@@ -202,7 +202,9 @@ const dropped = (n: number, head: string) =>
 /** The reviews whose post is owed again, by PR and round. */
 const owedAgain = () =>
   Effect.flatMap(SqlClient.SqlClient, (sql) =>
-    sql.unsafe("SELECT number, post_round AS round FROM reviews WHERE post_due = 1"),
+    sql.unsafe(
+      "SELECT number, post_round AS round, post_owed_at AS at FROM reviews WHERE post_due = 1",
+    ),
   );
 
 const run = <A, E>(
@@ -389,7 +391,7 @@ describe("the review gate", () => {
         yield* dropped(1, "h1");
         const d = yield* hold([[1, "h1", 0]]);
         expect([d.hold, d.writes]).toEqual([Option.none(), 1]);
-        expect(yield* owedAgain()).toEqual([{ number: 1, round: 1 }]);
+        expect(yield* owedAgain()).toEqual([{ number: 1, round: 1, at: NOW }]);
       }),
     ),
   );
@@ -402,7 +404,7 @@ describe("the review gate", () => {
         yield* dropped(1, "h1");
         const d = yield* hold([[1, "h1", 0]]);
         expect([d.hold, d.writes]).toEqual([Option.some({ kind: "review_changes" }), 1]);
-        expect(yield* owedAgain()).toEqual([{ number: 1, round: 1 }]);
+        expect(yield* owedAgain()).toEqual([{ number: 1, round: 1, at: NOW }]);
       }),
     ),
   );
@@ -417,7 +419,7 @@ describe("the review gate", () => {
         // Back on its first head, whose own review stands: its dropped post owed again.
         const d = yield* hold([[1, "h1", 0]]);
         expect(d.writes).toBe(1);
-        expect(yield* owedAgain()).toEqual([{ number: 1, round: 1 }]);
+        expect(yield* owedAgain()).toEqual([{ number: 1, round: 1, at: NOW }]);
       }),
     ),
   );
@@ -436,6 +438,33 @@ describe("the review gate", () => {
         expect(yield* sql.unsafe("SELECT status, post_ended FROM reviews")).toEqual([
           { status: "approved", post_ended: null },
         ]);
+      }),
+    ),
+  );
+
+  it.effect("owesAgainTheDroppedPostOfAReviewThatAsksAHuman", () =>
+    run(
+      { open: { 1: 1 } },
+      Effect.gen(function* () {
+        yield* reviewed(1, "h1", "asks");
+        yield* dropped(1, "h1");
+        const d = yield* hold([[1, "h1", 0]]);
+        expect([d.hold, d.writes]).toEqual([Option.some({ kind: "review_asks" }), 1]);
+        expect(yield* owedAgain()).toEqual([{ number: 1, round: 1, at: NOW }]);
+      }),
+    ),
+  );
+
+  it.effect("issuesNothingForADroppedPostAtItsLastRound", () =>
+    run(
+      {},
+      Effect.gen(function* () {
+        yield* reviewed(1, "h1", "approved");
+        yield* dropped(1, "h1");
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql.unsafe("UPDATE reviews SET post_round = ?", [Store.MAX_POST_ROUNDS]);
+        expect((yield* hold([[1, "h1", 0]])).writes).toBe(0);
+        expect(yield* owedAgain()).toEqual([]);
       }),
     ),
   );

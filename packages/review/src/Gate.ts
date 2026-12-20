@@ -32,7 +32,7 @@ import {
   type ReviewStatus,
 } from "@mergeloop/core";
 import { GitHub, type GitHubError, type GitHubRateLimited } from "@mergeloop/github";
-import { type ReviewRecord, ReviewStore, type StoreError } from "@mergeloop/store";
+import { MAX_POST_ROUNDS, type ReviewRecord, ReviewStore, type StoreError } from "@mergeloop/store";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 
@@ -257,7 +257,11 @@ const reowed = (
   r: ReviewRecord,
   now: number,
 ): ReadonlyArray<Effect.Effect<void, StoreError>> =>
-  r.postEnded === "dropped" ? [Effect.asVoid(store.reowePost(r.id, now))] : [];
+  // Below the cap, here as in the store: a row past it, should the cap ever be lowered, writes
+  // nothing on each tick, and holds no merge asked of it.
+  r.postEnded === "dropped" && (r.postRound ?? 0) < MAX_POST_ROUNDS
+    ? [Effect.asVoid(store.reowePost(r.id, now))]
+    : [];
 
 /**
  * Whether the author resolved what the agent's review sent back to them alone: each finding had

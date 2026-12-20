@@ -1104,6 +1104,22 @@ describe("a post owed again", () => {
       }).pipe(Effect.provide(Stores)),
   );
 
+  it.effect(
+    "a review that asks, dropped: owed again, at the time it is owed again; an id or time of none refused",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* ReviewStore;
+        const id = yield* owed(PR, HEAD, ending("asks"));
+        expect(yield* store.postDone(id, 1, T0 + 2, "dropped")).toBe(true);
+        expect(yield* store.reowePost(id, T0 + 4)).toBe(true);
+        const r = Option.getOrThrow(yield* store.review(id));
+        expect([r.status, r.updatedAt]).toEqual(["asks", new Date(T0 + 4).toISOString()]);
+        expect(yield* store.postsDue).toEqual([{ review: id, end: 1, round: 1, owedAt: T0 + 4 }]);
+        for (const call of [store.reowePost(-1, T0), store.reowePost(id, -1)])
+          expect(yield* Effect.flip(call)).toBeInstanceOf(StoreError);
+      }).pipe(Effect.provide(Stores)),
+  );
+
   it.effect("owed again at most a few rounds: past the last, not owed again", () =>
     Effect.gen(function* () {
       const store = yield* ReviewStore;
@@ -1182,13 +1198,31 @@ describe("a post owed again", () => {
         expect(yield* postOf(id)).toEqual([
           { post_ended: null, post_round: 0, post_owed_at: null },
         ]);
-        // Approved as its findings were withdrawn: how its post ended no longer holds.
+        // Approved as its findings were withdrawn, nothing seen of GitHub: a drop kept, so its
+        // post still goes out; a give-up no longer so.
         const w = yield* owed(8 as PrNumber, HEAD, ending("changes"));
         expect(yield* store.postDone(w, 1, T0 + 2, "dropped")).toBe(true);
         expect(yield* store.withdrawFinding(w, "f1", "wrong", T0 + 3)).toEqual(
           Option.some("approved"),
         );
-        expect((yield* postOf(w))[0]).toMatchObject({ post_ended: null });
+        expect((yield* postOf(w))[0]).toMatchObject({ post_ended: "dropped" });
+        const g = yield* owed(10 as PrNumber, HEAD, ending("changes"));
+        expect(yield* store.postDone(g, 1, T0 + 2, "given_up")).toBe(true);
+        expect(yield* store.withdrawFinding(g, "f1", "wrong", T0 + 3)).toEqual(
+          Option.some("approved"),
+        );
+        expect((yield* postOf(g))[0]).toMatchObject({ post_ended: null });
+        // Approved as its threads were resolved, nothing open on GitHub: both cleared.
+        const resolved = yield* owed(11 as PrNumber, HEAD, ending("changes"));
+        yield* store.markThreaded(resolved, ["f1"], T0 + 2);
+        expect(yield* store.postDone(resolved, 1, T0 + 2, "dropped")).toBe(true);
+        expect(yield* store.approveResolved(resolved, T0 + 3)).toBe(true);
+        expect((yield* postOf(resolved))[0]).toMatchObject({ post_ended: null });
+        // An edit that leaves an approved review approved: its drop kept.
+        const approved = yield* owed(12 as PrNumber, HEAD, ending("approved"));
+        expect(yield* store.postDone(approved, 1, T0 + 2, "dropped")).toBe(true);
+        yield* store.settleFindings(approved, [], T0 + 3);
+        expect((yield* postOf(approved))[0]).toMatchObject({ post_ended: "dropped" });
         // A finding withdrawn with another still sent back: still changes, its drop kept.
         const two = yield* owed(
           9 as PrNumber,

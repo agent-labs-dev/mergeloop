@@ -6,7 +6,14 @@ import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Option from "effect/Option";
 import { TestClock } from "effect/testing";
-import { ALARM_FLOOR_MS, type Ran, RETRY_FIRST_MS, RETRY_MAX_MS } from "../src/Hosted.ts";
+import {
+  ALARM_FLOOR_MS,
+  heldAfter,
+  keepEarlier,
+  type Ran,
+  RETRY_FIRST_MS,
+  RETRY_MAX_MS,
+} from "../src/Hosted.ts";
 import {
   decodeReviewFailing,
   failingRow,
@@ -42,7 +49,7 @@ describe("a review wake in an alarm", () => {
   it.effect("is off by default, and runs no read of the repository", () =>
     Effect.gen(function* () {
       let read = 0;
-      const woke = yield* runReviewWake(RAN, 0, {
+      const woke = yield* runReviewWake(RAN, {
         repoId: Effect.sync(() => {
           read++;
           return Option.some(42);
@@ -68,8 +75,8 @@ describe("a review wake in an alarm", () => {
       );
       const failed: Ran = { kind: "failed", failure: "store", detail: "busy" };
       const idle: Ran = { kind: "idle", why: "off" };
-      expect(yield* wake(runReviewWake(failed, 0, repo(42)))).toEqual({ kind: "off" });
-      expect(yield* wake(runReviewWake(idle, 0, repo(42)))).toEqual({ kind: "off" });
+      expect(yield* wake(runReviewWake(failed, repo(42)))).toEqual({ kind: "off" });
+      expect(yield* wake(runReviewWake(idle, repo(42)))).toEqual({ kind: "off" });
       expect(woke).toBe(0);
     }),
   );
@@ -82,7 +89,7 @@ describe("a review wake in an alarm", () => {
           asked.push(id);
           return Option.some(7_000);
         }),
-      )(runReviewWake(RAN, 0, repo(42)));
+      )(runReviewWake(RAN, repo(42)));
       expect(woke).toEqual(wokeAt(Option.some(7_000)));
       expect(asked).toEqual([42]);
     }),
@@ -97,7 +104,7 @@ describe("a review wake in an alarm", () => {
           return Option.some(5);
         }),
       )(
-        runReviewWake(RAN, 0, {
+        runReviewWake(RAN, {
           repoId: Effect.succeed(Option.none()),
           limitUntil: Effect.succeed(0),
         }),
@@ -115,18 +122,18 @@ describe("a review wake in an alarm", () => {
         () => Effect.interrupt,
       ];
       for (const end of ends) {
-        const r = yield* given(end)(runReviewWake(RAN, 0, repo(42)));
+        const r = yield* given(end)(runReviewWake(RAN, repo(42)));
         expect(r.kind).toBe("failed");
       }
       const unread = yield* given(() => Effect.succeed(Option.none()))(
-        runReviewWake(RAN, 0, {
+        runReviewWake(RAN, {
           repoId: Effect.fail(new Error("no meta")),
           limitUntil: Effect.succeed(0),
         }),
       );
       expect(unread.kind).toBe("failed");
       const noLimit = yield* given(() => Effect.succeed(Option.none()))(
-        runReviewWake(RAN, 0, {
+        runReviewWake(RAN, {
           repoId: Effect.succeed(Option.some(42)),
           limitUntil: Effect.fail(new Error("no meta")),
         }),
@@ -144,8 +151,9 @@ describe("a review wake in an alarm", () => {
           return Option.some(5);
         }),
       );
+      yield* TestClock.setTime(1_000);
       const at = (until: number) =>
-        wake(runReviewWake(RAN, 1_000, { ...repo(42), limitUntil: Effect.succeed(until) }));
+        wake(runReviewWake(RAN, { ...repo(42), limitUntil: Effect.succeed(until) }));
       expect(yield* at(60_000)).toEqual({ kind: "held", until: 60_000 });
       expect(woke).toBe(0);
       // Lifted at now, or before: it runs.
@@ -158,7 +166,7 @@ describe("a review wake in an alarm", () => {
     Effect.gen(function* () {
       const r = yield* answering(() =>
         Effect.succeed({ next: Option.some(90_000), limitedUntil: Option.some(90_000) }),
-      )(runReviewWake(RAN, 0, repo(42)));
+      )(runReviewWake(RAN, repo(42)));
       expect(r).toEqual({
         kind: "woke",
         next: Option.some(90_000),
@@ -170,12 +178,13 @@ describe("a review wake in an alarm", () => {
   it.effect("answers failed where its answer holds a time that is not one", () =>
     Effect.gen(function* () {
       const answered = (next: Option.Option<number>, limitedUntil: Option.Option<number>) =>
-        answering(() => Effect.succeed({ next, limitedUntil }))(runReviewWake(RAN, 0, repo(42)));
+        answering(() => Effect.succeed({ next, limitedUntil }))(runReviewWake(RAN, repo(42)));
       for (const t of [
         Number.NaN,
         Number.POSITIVE_INFINITY,
         -Number.POSITIVE_INFINITY,
         MAX_TIME_MS + 1,
+        -MAX_TIME_MS - 1,
       ]) {
         const next = yield* answered(Option.some(t), Option.none());
         expect(next.kind, `next ${t}`).toBe("failed");
@@ -184,7 +193,7 @@ describe("a review wake in an alarm", () => {
         expect(limit.kind, `limit ${t}`).toBe("failed");
       }
       // A time past, or before the epoch, or the latest an alarm takes: a time, floored later.
-      for (const t of [-5_000, 0, MAX_TIME_MS])
+      for (const t of [-MAX_TIME_MS, -5_000, 0, MAX_TIME_MS])
         expect((yield* answered(Option.some(t), Option.some(t))).kind, `${t}`).toBe("woke");
     }),
   );
@@ -192,12 +201,10 @@ describe("a review wake in an alarm", () => {
   it.effect("answers failed when it runs past its time, and not before", () =>
     Effect.gen(function* () {
       const slow = given(() => Effect.as(Effect.sleep(REVIEW_WALL_MS - 1), Option.some(1)));
-      const inTime = yield* Effect.forkChild(slow(runReviewWake(RAN, 0, repo(42))));
+      const inTime = yield* Effect.forkChild(slow(runReviewWake(RAN, repo(42))));
       yield* TestClock.adjust(REVIEW_WALL_MS - 1);
       expect(yield* Fiber.join(inTime)).toEqual(wokeAt(Option.some(1)));
-      const late = yield* Effect.forkChild(
-        given(() => Effect.never)(runReviewWake(RAN, 0, repo(42))),
-      );
+      const late = yield* Effect.forkChild(given(() => Effect.never)(runReviewWake(RAN, repo(42))));
       yield* TestClock.adjust(REVIEW_WALL_MS);
       const r = yield* Fiber.join(late);
       expect(r.kind).toBe("failed");
@@ -278,7 +285,14 @@ describe("what the alarm keeps of a wake", () => {
   it("a stored time: 0 for none, or for anything that is not one", () => {
     expect(finiteOrZero(Option.some("60000"))).toBe(60_000);
     expect(finiteOrZero(Option.some(String(MAX_TIME_MS)))).toBe(MAX_TIME_MS);
-    for (const v of ["not a number", "Infinity", "NaN", "1e300", String(MAX_TIME_MS + 1)])
+    for (const v of [
+      "not a number",
+      "Infinity",
+      "NaN",
+      "1e300",
+      String(MAX_TIME_MS + 1),
+      String(-MAX_TIME_MS - 1),
+    ])
       expect(finiteOrZero(Option.some(v)), v).toBe(0);
     expect(finiteOrZero(Option.none())).toBe(0);
   });
@@ -286,5 +300,52 @@ describe("what the alarm keeps of a wake", () => {
   it("its count's row: empty for none", () => {
     expect(failingRow(Option.none())).toBe("");
     expect(failingRow(Option.some({ since: 1, count: 2 }))).toBe('{"since":1,"count":2}');
+  });
+});
+
+describe("the review's commit, after the queue's", () => {
+  /**
+   * The alarm after both commits, as the alarm makes them: the queue's (`heldAfter` from what was
+   * pending as the alarm fired, at `NOW`), a wake-up a delivery set meanwhile, then the review's
+   * at `now2`, which takes the queue's left alarm as live (`armed`) as an alarm set since is.
+   */
+  const NOW = 1_000;
+  const both = (o: {
+    pending: number | null;
+    queue: number | null;
+    meanwhile: number | null;
+    review: number | null;
+    now2: number;
+  }) => {
+    let alarm = o.pending;
+    let setSince = false;
+    const at1 = heldAfter(o.queue, alarm, false, NOW);
+    if (at1 !== null && at1 !== alarm) [alarm, setSince] = [at1, true];
+    const armed = at1 !== null;
+    if (o.meanwhile !== null) [alarm, setSince] = [keepEarlier(o.meanwhile, alarm), true];
+    const standing = { alarm, live: armed || setSince };
+    const at2 = heldAfter(o.review, alarm, setSince || armed, o.now2);
+    if (at2 !== null && at2 !== alarm) alarm = at2;
+    return { standing, alarm };
+  };
+
+  it("never sets the alarm later than one standing, nor unsets it, however long the wake ran", () => {
+    let cells = 0;
+    for (const pending of [null, NOW, 60_000])
+      for (const queue of [null, 60_000])
+        for (const meanwhile of [null, 20_000, 80_000])
+          for (const review of [null, 2_000, 30_000, 61_000, 90_000, 150_000])
+            for (const now2 of [NOW, 70_000, 121_000]) {
+              cells++;
+              const { standing, alarm } = both({ pending, queue, meanwhile, review, now2 });
+              const cell = JSON.stringify({ pending, queue, meanwhile, review, now2 });
+              if (standing.live && standing.alarm !== null) {
+                expect(alarm, cell).not.toBeNull();
+                expect(alarm ?? 0, cell).toBeLessThanOrEqual(standing.alarm);
+              }
+              // A review's time is never lost to an alarm that is not live.
+              if (review !== null && !standing.live) expect(alarm, cell).not.toBeNull();
+            }
+    expect(cells).toBe(324);
   });
 });

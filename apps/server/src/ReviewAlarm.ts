@@ -16,6 +16,7 @@
 //   alone. Failing, it is retried from `RETRY_FIRST_MS` to `RETRY_MAX_MS` as the queue is, its
 //   count in a `meta` row of its own (`REVIEW_FAILING`), reset by the first wake that answers.
 import { MAX_RATE_LIMIT_SECS } from "@mergeloop/github";
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -95,13 +96,13 @@ const NOTHING: ReviewWakeAnswer = { next: Option.none(), limitedUntil: Option.no
 
 /**
  * The review wake of the repository `repoId` reads after the queue's alarm `ran`, within
- * `REVIEW_WALL_MS`, at `now`: off where none is given or the queue did not run; held while the
+ * `REVIEW_WALL_MS`, at the clock's now: off where none is given or the queue did not run; held
+ * while the
  * limit `limitUntil` reads is ahead; nothing where the object holds no repository. Never fails,
  * however it ends.
  */
 export const runReviewWake = (
   ran: Ran,
-  now: number,
   reads: {
     readonly repoId: Effect.Effect<Option.Option<number>, unknown>;
     readonly limitUntil: Effect.Effect<number, unknown>;
@@ -110,6 +111,8 @@ export const runReviewWake = (
   Effect.gen(function* () {
     const { wake } = yield* ReviewWake;
     if (Option.isNone(wake) || ran.kind !== "ran") return { kind: "off" } as ReviewWoke;
+    // Read only once the wake runs: off, nothing is.
+    const now = yield* Clock.currentTimeMillis;
     const given = wake.value;
     const run = Effect.gen(function* () {
       const until = yield* reads.limitUntil;

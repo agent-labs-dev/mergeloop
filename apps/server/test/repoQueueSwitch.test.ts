@@ -682,6 +682,7 @@ describe("the review's wake in a repository's alarm", () => {
   type Obj = {
     readonly alarm: () => Effect.Effect<void>;
     readonly deliver: (m: unknown) => Effect.Effect<unknown, unknown>;
+    readonly start: (repoId: number, delayMs: number) => Effect.Effect<unknown, unknown>;
   };
   /** Every `meta` row, by key. */
   const meta = Effect.suspend(() =>
@@ -712,7 +713,7 @@ describe("the review's wake in a repository's alarm", () => {
    * wake runs after them.
    */
   const alarmed = (
-    around: (alarm: Effect.Effect<void>) => Effect.Effect<void>,
+    around: (alarm: Effect.Effect<void>, obj: Obj) => Effect.Effect<void>,
     seeded: Effect.Effect<void, unknown> = Effect.void,
     lifted: string | null = "0",
     queued = true,
@@ -735,7 +736,7 @@ describe("the review's wake in a repository's alarm", () => {
             fixture.afterRan = (
               fixture.store as { store: Store.RepoStore["Service"] }
             ).store.setMeta("rate_limit_until", lifted);
-          yield* around(obj.alarm());
+          yield* around(obj.alarm(), obj);
           fixture.afterRan = undefined;
           return { at: fixture.alarm, sets: fixture.sets, before, after: yield* meta };
         }),
@@ -786,7 +787,9 @@ describe("the review's wake in a repository's alarm", () => {
         // A clean wake with no count kept writes none.
         expect(first.after[REVIEW_FAILING]).toBeUndefined();
         expect(changed(first)).toEqual([]);
-        expect((yield* at(Option.some(90_000))).at).toBe(60_000);
+        const later = yield* at(Option.some(90_000));
+        // Later than the queue's: the queue's stands, and no alarm is set at all.
+        expect([later.at, later.sets]).toEqual([60_000, []]);
         expect((yield* at(Option.none())).at).toBe(60_000);
         // At once: floored as the queue's is.
         expect((yield* at(Option.some(0))).at).toBe(1_000 + ALARM_FLOOR_MS);
@@ -836,9 +839,57 @@ describe("the review's wake in a repository's alarm", () => {
           yield* Fiber.join(fiber);
         }),
       );
-      // The review's retry would be a minute on from now; the queue's own time, sooner, stands.
-      expect(r.at).toBeLessThan(1_000 + REVIEW_WALL_MS + 1 + RETRY_FIRST_MS);
+      // The queue's alarm, kept as it was pending before the alarm ran, stands though the wake
+      // ran past it: no alarm is set.
+      expect([r.at, r.sets]).toEqual([60_000, []]);
       expect(JSON.parse(r.after[REVIEW_FAILING] ?? "").count).toBe(1);
+    }),
+  );
+
+  /** One alarm whose wake sleeps `ms` of the test's clock, then answers `next`. */
+  const slowWake =
+    (ms: number, next: number, meanwhile: (obj: Obj) => Effect.Effect<unknown, unknown>) =>
+    (alarm: Effect.Effect<void>, obj: Obj) =>
+      Effect.gen(function* () {
+        const started = yield* Deferred.make<void>();
+        const fiber = yield* Effect.forkChild(
+          given(() =>
+            Effect.gen(function* () {
+              yield* Effect.orDie(meanwhile(obj));
+              yield* Deferred.succeed(started, undefined);
+              yield* Effect.sleep(ms);
+              return Option.some(next);
+            }),
+          )(alarm),
+        );
+        yield* Deferred.await(started);
+        yield* TestClock.adjust(ms);
+        yield* Fiber.join(fiber);
+      });
+
+  it.effect("a wake past the alarm the queue's commit set: that alarm stands", () =>
+    Effect.gen(function* () {
+      const r = yield* alarmed(
+        slowWake(70_000, 150_000, () => Effect.void),
+        // No alarm pending as it fires: the queue's commit sets its minute itself.
+        Effect.sync(() => {
+          fixture.alarm = null;
+        }),
+      );
+      expect([r.at, r.sets]).toEqual([60_000, [60_000]]);
+    }),
+  );
+
+  it.effect("a wake past an alarm set meanwhile: that alarm stands", () =>
+    Effect.gen(function* () {
+      const r = yield* alarmed(
+        // A start while the wake runs sets the alarm at 80 000, and the wake runs past it.
+        slowWake(90_000, 150_000, (obj) => obj.start(42, 79_000)),
+        Effect.void,
+        "0",
+        false,
+      );
+      expect([r.at, r.sets]).toEqual([80_000, [80_000]]);
     }),
   );
 

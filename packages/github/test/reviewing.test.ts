@@ -239,16 +239,20 @@ describe("the repo's code owners", () => {
     }),
   );
 
-  it.effect("are none where no place has them; a place GitHub cannot read is passed over", () =>
+  it.effect("are none where no place has them; a place GitHub cannot read fails the read", () =>
     Effect.gen(function* () {
       const none = withReviewing([file(null), file(null), file(null)], (r) => r.codeOwners(repo()));
       expect(yield* none.effect).toEqual(Option.none());
+      expect(none.calls.map((c) => JSON.parse(c.body).variables.path)).toEqual([...CODEOWNERS]);
       const forbidden = ok({
         data: null,
         errors: [{ type: "FORBIDDEN", message: "Resource not accessible" }],
       });
-      const passed = withReviewing([forbidden, file("* @alice\n")], (r) => r.codeOwners(repo()));
-      expect(yield* passed.effect).toMatchObject(Option.some({ lines: [["*", ["@alice"]]] }));
+      // Never a later place's file in its stead: the read fails where GitHub could not say, and
+      // the next place is not asked.
+      const failed = withReviewing([forbidden], (r) => Effect.flip(r.codeOwners(repo())));
+      expect(yield* failed.effect).toMatchObject({ _tag: "GitHubFailed" });
+      expect(failed.calls).toHaveLength(1);
     }),
   );
 

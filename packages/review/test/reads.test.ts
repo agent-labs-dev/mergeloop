@@ -1,7 +1,7 @@
 // What the review reads of GitHub, for one repo (`Reads.ts`): each read's calls, what it makes
 // of their answers, and every failure answered as the service failed it.
 import { describe, expect, it } from "@effect/vitest";
-import { type PrNumber, RepoConfig, RepoName, type Review, ReviewSettings } from "@mergeloop/core";
+import { type PrNumber, RepoConfig, RepoName, Review, ReviewSettings } from "@mergeloop/core";
 import {
   CodeOwners,
   GitHubBudgetExceeded,
@@ -50,7 +50,7 @@ const actor = (login: string): PullRequest.Actor => ({ login, avatarUrl: "", typ
 
 /** A repo whose GitHub answers `prs` and what `o` says, each call logged. */
 const world = (
-  prs: ReadonlyArray<PullRequest.PullRequest>,
+  prs: Array<PullRequest.PullRequest>,
   o: {
     config?: RepoConfig.ConfigText;
     layers?: ReadonlyArray<number>;
@@ -61,12 +61,19 @@ const world = (
     plan?: boolean;
     /** Every call fails with it. */
     fails?: unknown;
+    /** The repo is private. */
+    private?: boolean;
   } = {},
 ) => {
   const calls: Array<string> = [];
+  /** The calls named here fail once each, with a plain failure. */
+  const failOnce = new Set<string>();
+  /** Each threads read's marks. */
+  const marks: Array<ReadonlyArray<string>> = [];
   const call = <A>(name: string, a: () => A): Effect.Effect<A, never> =>
     Effect.suspend(() => {
       calls.push(name);
+      if (failOnce.delete(name)) return Effect.fail(new GitHubFailed({ reason: "once" }) as never);
       return o.fails === undefined ? Effect.succeed(a()) : Effect.fail(o.fails as never);
     });
   const byNumber = (n: number) => {
@@ -82,25 +89,28 @@ const world = (
     pullHead: (_repo, n) => call(`pull head ${n}`, () => `ref-${n}`),
   } as ReadsOf["github"];
   const reviewing: ReadsOf["reviewing"] = {
-    threadsMarked: (_repo, n) =>
-      call(`threads ${n}`, () => [
-        {
-          id: "t1",
-          resolved: true,
-          resolvedBy: Option.none(),
-          commentId: 1,
-          body: "first",
-          reply: Option.some({ login: "ada", body: "a reply" }),
-        },
-        {
-          id: "t2",
-          resolved: false,
-          resolvedBy: Option.none(),
-          commentId: 2,
-          body: "second",
-          reply: Option.none(),
-        },
-      ]),
+    threadsMarked: (_repo, n, m) =>
+      call(`threads ${n}`, () => {
+        marks.push(m);
+        return [
+          {
+            id: "t1",
+            resolved: true,
+            resolvedBy: Option.none(),
+            commentId: 1,
+            body: "first",
+            reply: Option.some({ login: "ada", body: "a reply" }),
+          },
+          {
+            id: "t2",
+            resolved: false,
+            resolvedBy: Option.none(),
+            commentId: 2,
+            body: "second",
+            reply: Option.none(),
+          },
+        ];
+      }),
     filesChanged: (_repo, base, head) => call(`files ${base}..${head}`, () => 7),
     codeOwners: () =>
       call("codeowners", () =>
@@ -113,11 +123,14 @@ const world = (
   const server = <A>(name: string, a: () => A) => call(name, a);
   return {
     calls,
+    failOnce,
+    marks,
+    prs,
     r: reads({
       repo: REPO,
       github,
       reviewing,
-      isPrivate: server("private", () => true),
+      isPrivate: server("private", () => o.private ?? true),
       defaults: server("defaults", () => defaultSettings("ship")),
       workspaceReview: server("workspace review", () => o.review ?? Option.none()),
       inLane: (n) => server(`in lane ${n}`, () => o.inLane ?? true),
@@ -155,21 +168,60 @@ describe("the PR as the review reads it", () => {
       // One gone: none.
       expect((yield* w.r.postPull(4 as PrNumber)).author).toEqual(Option.none());
       expect(w.calls).toEqual(["pull 3", "private", "pull 3", "private", "pull 4", "private"]);
+      // A public repo's: not private.
+      expect((yield* world([pr(5)], { private: false }).r.pull(5 as PrNumber)).private).toBe(false);
     }),
   );
 });
 
-describe("one read of a PR for the reads after it", () => {
-  it.effect("told and asked read the labels, author and reviewers of the PR's last read", () =>
+describe("the PR read by pull, for told and asked handed its value", () => {
+  const pulls = (calls: ReadonlyArray<string>, n: number) =>
+    calls.filter((c) => c === `pull ${n}`).length;
+
+  it.effect(
+    "the same read: the very value pull answered, of that PR; a failed pull answers none",
+    () =>
+      Effect.gen(function* () {
+        const w = world([pr(1)]);
+        const first = yield* w.r.pull(1 as PrNumber);
+        // The label comes off on GitHub, and the next pull fails.
+        w.prs[0] = pr(1, { labels: [] });
+        w.failOnce.add("pull 1");
+        expect(yield* Effect.flip(w.r.pull(1 as PrNumber))).toBeInstanceOf(GitHubFailed);
+        // The first value is still its own read's truth: told and asked read it, not GitHub.
+        expect((yield* w.r.told(1 as PrNumber, first)).requested).toBe(true);
+        yield* w.r.asked(1 as PrNumber, first, []);
+        expect(pulls(w.calls, 1)).toBe(2);
+        // A value pull did not answer reads the PR afresh, as GitHub has it now.
+        const made = { ...first };
+        expect((yield* w.r.told(1 as PrNumber, made)).requested).toBe(false);
+        expect(pulls(w.calls, 1)).toBe(3);
+      }),
+  );
+
+  it.effect("each pull's value its own read: a later pull's, the later read", () =>
     Effect.gen(function* () {
-      const w = world([pr(1)]);
-      const now = yield* w.r.pull(1 as PrNumber);
-      yield* w.r.told(1 as PrNumber, now);
-      yield* w.r.asked(1 as PrNumber, now, []);
-      expect(w.calls.filter((c) => c === "pull 1")).toEqual(["pull 1"]);
-      // A later read of it is GitHub's again.
-      yield* w.r.pull(1 as PrNumber);
-      expect(w.calls.filter((c) => c === "pull 1")).toEqual(["pull 1", "pull 1"]);
+      const w = world([pr(1, { labels: [] })]);
+      const first = yield* w.r.pull(1 as PrNumber);
+      w.prs[0] = pr(1);
+      const second = yield* w.r.pull(1 as PrNumber);
+      expect((yield* w.r.told(1 as PrNumber, first)).requested).toBe(false);
+      expect((yield* w.r.told(1 as PrNumber, second)).requested).toBe(true);
+      expect(pulls(w.calls, 1)).toBe(2);
+    }),
+  );
+
+  it.effect("the posts' read remembers nothing; one PR's value is not another's", () =>
+    Effect.gen(function* () {
+      const w = world([pr(1), pr(2)]);
+      const posted = yield* w.r.postPull(1 as PrNumber);
+      yield* w.r.told(1 as PrNumber, posted);
+      expect(pulls(w.calls, 1)).toBe(2);
+      const two = yield* w.r.pull(2 as PrNumber);
+      yield* w.r.told(1 as PrNumber, two);
+      expect(pulls(w.calls, 1)).toBe(3);
+      yield* w.r.told(2 as PrNumber, two);
+      expect(pulls(w.calls, 2)).toBe(1);
     }),
   );
 });
@@ -188,7 +240,9 @@ describe("whether the PR is told to merge", () => {
     "open, labeled, in a lane: the settings, and the workspace's bars under the repo's",
     () =>
       Effect.gen(function* () {
-        const saved = { ...ReviewSettings.DEFAULT_SETTINGS, require_resolved: true };
+        // Unlike the defaults, so a bar from the defaults would show.
+        const saved = { ...ReviewSettings.DEFAULT_SETTINGS, require_resolved: false };
+        expect(ReviewSettings.DEFAULT_SETTINGS.require_resolved).toBe(true);
         const w = world([pr(1)], { review: Option.some(saved) });
         const told = yield* w.r.told(1 as PrNumber, NOW);
         expect(told).toEqual({
@@ -206,6 +260,20 @@ describe("whether the PR is told to merge", () => {
             defaultSettings("ship").review,
           ),
         );
+      }),
+  );
+
+  it.effect(
+    "reads no more once it knows: closed, no stack's layers nor lane; unlabeled, no lane",
+    () =>
+      Effect.gen(function* () {
+        const stack = Option.some({ number: 9 as PrNumber, baseRefName: "main" });
+        const closed = world([pr(1, { state: "CLOSED", labels: [], stack })], { layers: [1, 2] });
+        expect(yield* closed.r.told(1 as PrNumber, NOW)).toEqual({ requested: false });
+        expect(closed.calls).toEqual(["config", "defaults", "pull 1"]);
+        const unlabeled = world([pr(1, { labels: [] })]);
+        expect(yield* unlabeled.r.told(1 as PrNumber, NOW)).toEqual({ requested: false });
+        expect(unlabeled.calls).toEqual(["config", "defaults", "pull 1"]);
       }),
   );
 
@@ -287,6 +355,8 @@ describe("what the worker reads besides the PR", () => {
       expect(yield* w.r.headOf("main")).toBe("sha-main");
       expect(yield* w.r.filesChanged("b", "h")).toBe(7);
       expect(w.calls).toEqual(["threads 5", "head main", "files b..h"]);
+      // The threads read for the finding marks, either kind.
+      expect(w.marks).toEqual([Review.FINDING_MARKS]);
     }),
   );
 
@@ -346,6 +416,24 @@ describe("whom a review asks", () => {
       ]);
       expect(asked).toEqual(["Bo", "org/team"]);
       expect(w.calls).toEqual(["pull 1", "codeowners"]);
+    }),
+  );
+
+  it.effect("a place whose only owner is the author: nobody asked, no fallback", () =>
+    Effect.gen(function* () {
+      const w = world(
+        [
+          pr(1, {
+            details: {
+              ...PullRequest.emptyPrDetails,
+              author: Option.some(actor("ada")),
+              requestedReviewers: [actor("rex")],
+            },
+          }),
+        ],
+        { owners: "*.ts @Ada\n" },
+      );
+      expect(yield* w.r.asked(1 as PrNumber, NOW, [finding("f1", "a.ts", true)])).toEqual([]);
     }),
   );
 

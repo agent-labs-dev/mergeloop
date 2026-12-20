@@ -6,7 +6,6 @@
 // the review as stale), and a store's failure stays a store's (the pass tries again). Nothing
 // calls these yet.
 import {
-  mergeRequested,
   type PrNumber,
   type Provider,
   RepoConfig,
@@ -14,11 +13,13 @@ import {
   Review,
   ReviewSettings,
 } from "@mergeloop/core";
-import { CodeOwners, type GitHub, PullRequest, type Reviewing } from "@mergeloop/github";
+import { type GitHub, PullRequest, type Reviewing } from "@mergeloop/github";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Result from "effect/Result";
+import { askees } from "./Decide.ts";
 import type { PostPull, PostReads } from "./Posting.ts";
+import { postPull as postPullOf } from "./Wiring.ts";
 import type { PullNow, ThreadRead, Told } from "./Worker.ts";
 
 /** The services, and what the server knows of the repo, its reads are made from. */
@@ -76,64 +77,58 @@ const labeledForQueue = (r: ReadsOf, pr: PullRequest.PullRequest, label: string)
     return false;
   });
 
-/** The code owners of the files the asks are about, at every place: users, and teams. */
-const ownersOf = (
-  owners: CodeOwners.CodeOwners,
-  findings: ReadonlyArray<Review.Judged>,
-): Array<string> =>
-  findings
-    .filter((f) => f.asked)
-    .flatMap((f) => Review.locations(f.finding).map(([file]) => file))
-    .flatMap((file) => CodeOwners.owners(owners, file))
-    .flatMap((o) => (o.startsWith("@") ? [o.slice(1)] : []));
-
 /** The review's reads of GitHub, for the repo `r` names. */
 export const reads = (r: ReadsOf) => {
   /**
-   * Each PR's last read, kept for the reads after it: the worker and the conclusion read a PR
-   * (`pull`) before whether it is told to merge (`told`) or whom it asks (`asked`), which read its
-   * labels, author and reviewers from that same read, as the Rust's did. One not read yet is read.
+   * The read each `pull` made, by the very value it answered: `told` and `asked`, handed that
+   * value, read the same PR's labels, author and reviewers from that same read, as the Rust's
+   * shared one; handed any other, they read the PR afresh. Kept by nothing but the value, so
+   * nothing outlives the pass's own, and a `pull` that failed answered none.
    */
-  const lastRead = new Map<PrNumber, PullRequest.PullRequest>();
-  const pullRequest = (n: PrNumber) =>
+  const readOf = new WeakMap<
+    PullNow,
+    { readonly n: PrNumber; readonly pr: PullRequest.PullRequest }
+  >();
+  const pullRequest = (n: PrNumber, now: PullNow) =>
     Effect.suspend(() => {
-      const kept = lastRead.get(n);
-      return kept === undefined ? r.github.pullRequest(r.repo, n) : Effect.succeed(kept);
+      const kept = readOf.get(now);
+      return kept !== undefined && kept.n === n
+        ? Effect.succeed(kept.pr)
+        : r.github.pullRequest(r.repo, n);
     });
 
   /** A PR, as GitHub has it now, and the review's view of it. */
   const read = (n: PrNumber) =>
     Effect.gen(function* () {
       const pr = yield* r.github.pullRequest(r.repo, n);
-      lastRead.set(n, pr);
       return { pr, now: pullNowOf(pr, yield* r.isPrivate) };
     });
 
-  /** The PR as the worker and the conclusion read it. */
-  const pull = (n: PrNumber) => Effect.map(read(n), (x) => x.now);
+  /** The PR as the worker and the conclusion read it, the read kept by the value answered. */
+  const pull = (n: PrNumber) =>
+    Effect.map(read(n), ({ pr, now }) => {
+      readOf.set(now, { n, pr });
+      return now;
+    });
 
   /** The PR as the posts read it: and its author, none for one gone. */
   const postPull = (n: PrNumber): Effect.Effect<PostPull, unknown> =>
-    Effect.map(read(n), ({ pr, now }) => ({
-      ...now,
-      author: Option.map(pr.details.author, (a) => a.login),
-    }));
+    Effect.map(read(n), ({ pr, now }) => postPullOf(now, pr));
 
   /**
    * Whether the PR is told to merge and, where it is, the repo's settings and the review's bars:
-   * the settings first, then whether it is open, labeled through its stack, and in a lane, then
-   * the workspace's review settings with the repo's over them. Its labels are those of its last
-   * read.
+   * the settings first, then whether it is open, labeled through its stack, and in a lane, each
+   * read only while the answer is still open; then the workspace's review settings with the
+   * repo's over them.
    */
-  const told = (n: PrNumber, _now: PullNow): Effect.Effect<Told, unknown> =>
+  const told = (n: PrNumber, now: PullNow): Effect.Effect<Told, unknown> =>
     Effect.gen(function* () {
       const settings = yield* settingsOf(r);
-      const pr = yield* pullRequest(n);
-      const requested = mergeRequested(
-        PullRequest.isOpen(pr),
-        yield* labeledForQueue(r, pr, RepoConfig.labels(settings).trigger),
-        yield* r.inLane(n),
-      );
+      const pr = yield* pullRequest(n, now);
+      const requested =
+        PullRequest.isOpen(pr) &&
+        (yield* labeledForQueue(r, pr, RepoConfig.labels(settings).trigger)) &&
+        (yield* r.inLane(n));
       if (!requested) return { requested: false } as const;
       const saved = yield* r.workspaceReview;
       const bars = ReviewSettings.withOverrides(
@@ -153,21 +148,15 @@ export const reads = (r: ReadsOf) => {
       })),
     );
 
-  /** Whom a review that asks a human, or failed, asks: the code owners of what it asks about,
-   * else the PR's requested reviewers; never its author, nor anyone twice. */
-  const asked = (n: PrNumber, _now: PullNow, findings: ReadonlyArray<Review.Judged>) =>
+  /** Whom a review that asks a human, or failed, asks, as `askees` finds them. */
+  const asked = (n: PrNumber, now: PullNow, findings: ReadonlyArray<Review.Judged>) =>
     Effect.gen(function* () {
-      const pr = yield* pullRequest(n);
-      const owners = yield* r.reviewing.codeOwners(r.repo);
-      let logins = Option.match(owners, { onNone: () => [], onSome: (o) => ownersOf(o, findings) });
-      if (logins.length === 0) logins = pr.details.requestedReviewers.map((a) => a.login);
-      const author = Option.map(pr.details.author, (a) => a.login.toLowerCase());
-      const seen = new Set<string>();
-      return logins.filter((l) => {
-        const k = l.toLowerCase();
-        if (Option.contains(author, k) || seen.has(k)) return false;
-        seen.add(k);
-        return true;
+      const pr = yield* pullRequest(n, now);
+      return askees({
+        codeOwners: yield* r.reviewing.codeOwners(r.repo),
+        requested: pr.details.requestedReviewers.map((a) => a.login),
+        author: Option.map(pr.details.author, (a) => a.login),
+        findings,
       }) as ReadonlyArray<string>;
     });
 

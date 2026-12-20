@@ -1,0 +1,466 @@
+// People's replies in the review's threads, as the review's pass takes them: the Rust's `heard`
+// for a thread (`crates/web/src/pr_reply.rs`), over fakes of what the step reads and writes.
+import { describe, expect, it } from "@effect/vitest";
+import { type PrNumber, Review } from "@mergeloop/core";
+import { GitHubFailed, GitHubRateLimited, type ReviewThread } from "@mergeloop/github";
+import type { KeptReply, ReviewAnswers, ReviewRecord } from "@mergeloop/store";
+import * as DateTime from "effect/DateTime";
+import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
+import {
+  isLogin,
+  mentions,
+  plain,
+  type RepliesDeps,
+  replies,
+  threadAnswers,
+} from "../src/Replies.ts";
+import { RETRY_AFTER_MS } from "../src/Worker.ts";
+import { finding } from "./support/world.ts";
+
+const PR = 7 as PrNumber;
+const NOW = 1_000_000;
+const MENTION = "@mergeloop";
+
+const judged = (id: string, o: { asked?: boolean; sentBack?: boolean } = {}) =>
+  ({
+    finding: finding(id, `title ${id}`, "a.ts", 1, true),
+    asked: o.asked ?? true,
+    sent_back: o.sentBack ?? false,
+    withdrawn: false,
+    threaded: true,
+    bar: "high",
+    outcome: Option.none(),
+  }) as unknown as Review.Judged;
+
+const record = (findings: ReadonlyArray<Review.Judged>, status = "asks"): ReviewRecord =>
+  ({ id: 3, number: PR, status, findings }) as unknown as ReviewRecord;
+
+const thread = (
+  id: string,
+  o: { resolvedBy?: string; reply?: { login: string; body: string } } = {},
+): ReviewThread => ({
+  id: `T_${id}`,
+  resolved: o.resolvedBy !== undefined,
+  resolvedBy: Option.fromNullishOr(o.resolvedBy),
+  commentId: 1,
+  body: `a finding\n\n${Review.FINDING_MARKS[0]}${Review.threadTitle(`title ${id}`)} -->`,
+  reply: Option.fromNullishOr(o.reply),
+});
+
+const kept = (by: string, kind: KeptReply["fact"]["kind"] = "thread", pr = PR): KeptReply =>
+  ({
+    fact: { kind, pr, by, ...(kind === "approved" ? { commit: "c" } : {}) },
+    gen: 1,
+    delivery: "d",
+    heardAt: 0,
+  }) as KeptReply;
+
+/** The step over a world: what it read and wrote, in order. */
+const world = (o: {
+  review?: ReviewRecord;
+  replies?: ReadonlyArray<KeptReply>;
+  threads?: ReadonlyArray<ReviewThread> | Error;
+  writers?: ReadonlyArray<string>;
+  author?: string;
+  told?: boolean;
+  answered?: boolean;
+  prs?: ReadonlyArray<PrNumber>;
+  failOn?: PrNumber;
+}) => {
+  const seen: Array<string> = [];
+  const answers: Array<ReviewAnswers> = [];
+  const cleared: Array<ReadonlyArray<KeptReply>> = [];
+  const d: RepliesDeps = {
+    replied: (limit) =>
+      Effect.sync(() => {
+        seen.push(`replied ${limit}`);
+        return o.prs ?? [PR];
+      }),
+    replies: (pr) =>
+      Effect.suspend(() => {
+        seen.push(`replies ${pr}`);
+        return pr === o.failOn
+          ? Effect.fail(new GitHubFailed({ reason: "down" }))
+          : Effect.succeed(
+              (o.replies ?? [kept("ann")]).map(
+                (k) => ({ ...k, fact: { ...k.fact, pr } }) as KeptReply,
+              ),
+            );
+      }),
+    clear: (taken) =>
+      Effect.sync(() => {
+        cleared.push(taken);
+        return taken.length;
+      }),
+    store: {
+      latestReview: () => Effect.succeed(Option.fromNullishOr(o.review)),
+      answerReview: (_id, a) =>
+        Effect.sync(() => {
+          answers.push(a);
+          return o.answered ?? true;
+        }),
+    } as RepliesDeps["store"],
+    pull: (pr) =>
+      Effect.sync(() => {
+        seen.push(`pull ${pr}`);
+        return { now: {} as never, author: Option.fromNullishOr(o.author ?? "ada") };
+      }),
+    told: () =>
+      Effect.sync(() => {
+        seen.push("told");
+        return (o.told ?? true) ? ({ requested: true } as never) : { requested: false };
+      }),
+    threads: (pr) =>
+      Effect.suspend(() => {
+        seen.push(`threads ${pr}`);
+        return o.threads instanceof Error
+          ? Effect.fail(o.threads)
+          : Effect.succeed(o.threads ?? []);
+      }),
+    canWrite: (login) =>
+      Effect.sync(() => {
+        seen.push(`canWrite ${login}`);
+        return (o.writers ?? ["ann", "bo"]).includes(login.toLowerCase());
+      }),
+    mention: Effect.succeed(MENTION),
+  };
+  return { d, seen, answers, cleared, run: replies(d)(NOW) };
+};
+
+const ONE_ASK = record([judged("f1")]);
+
+describe("a thread of an asked finding, as GitHub has it now", () => {
+  it.effect("resolved by someone who may write: fine as it is, the review approved by them", () =>
+    Effect.gen(function* () {
+      const w = world({ review: ONE_ASK, threads: [thread("f1", { resolvedBy: "bo" })] });
+      expect(yield* w.run).toEqual([{ kind: "answered", pr: PR, status: "approved" }]);
+      expect(w.answers).toEqual([
+        { answers: new Map([["f1", { call: "fine" }]]), by: "bo", note: "", status: "approved" },
+      ]);
+      expect(w.cleared.map((c) => c.length)).toEqual([1]);
+      expect(w.seen).toEqual([
+        "replied 10",
+        "replies 7",
+        "canWrite ann",
+        "pull 7",
+        "told",
+        "threads 7",
+        "canWrite bo",
+      ]);
+    }),
+  );
+
+  it.effect("replied in: the change asked for, its note trimmed and plain", () =>
+    Effect.gen(function* () {
+      const body = "  rename\u202e it\u0007\n\tplease  ";
+      const w = world({
+        review: ONE_ASK,
+        threads: [thread("f1", { reply: { login: "bo", body } })],
+      });
+      expect(yield* w.run).toEqual([{ kind: "answered", pr: PR, status: "changes" }]);
+      expect(w.answers[0]?.answers.get("f1")).toEqual({
+        call: "change",
+        note: "rename it\n\tplease",
+      });
+      expect(w.answers[0]?.by).toBe("bo");
+    }),
+  );
+
+  it.effect("with one ask still open, nothing is answered: the replies taken", () =>
+    Effect.gen(function* () {
+      const w = world({
+        review: record([judged("f1"), judged("f2")]),
+        threads: [thread("f1", { resolvedBy: "bo" }), thread("f2")],
+      });
+      expect(yield* w.run).toEqual([{ kind: "unanswered", pr: PR }]);
+      expect([w.answers, w.cleared.length]).toEqual([[], 1]);
+    }),
+  );
+
+  it.effect("every ask answered, by the last who answered; a change makes it changes", () =>
+    Effect.gen(function* () {
+      const w = world({
+        review: record([judged("f1"), judged("f2")]),
+        threads: [
+          thread("f1", { resolvedBy: "bo" }),
+          thread("f2", { reply: { login: "ann", body: "use the other API" } }),
+        ],
+      });
+      expect(yield* w.run).toEqual([{ kind: "answered", pr: PR, status: "changes" }]);
+      expect(w.answers[0]?.by).toBe("ann");
+      expect([...(w.answers[0]?.answers.keys() ?? [])]).toEqual(["f1", "f2"]);
+    }),
+  );
+
+  it.effect("all fine, but something sent back still owed: changes", () =>
+    Effect.gen(function* () {
+      const w = world({
+        review: record([judged("f1"), judged("s1", { asked: false, sentBack: true })]),
+        threads: [thread("f1", { resolvedBy: "bo" }), thread("s1", { resolvedBy: "bo" })],
+      });
+      expect(yield* w.run).toEqual([{ kind: "answered", pr: PR, status: "changes" }]);
+      // The sent-back finding's thread is no answer: only an ask is answered.
+      expect([...(w.answers[0]?.answers.keys() ?? [])]).toEqual(["f1"]);
+    }),
+  );
+
+  it.effect("a reply that asks the App, or carries MergeLoop's reply mark, answers nothing", () =>
+    Effect.gen(function* () {
+      for (const body of [
+        "@MergeLoop is this right?",
+        "why, @mergeloop?",
+        `done ${Review.REPLY_MARKS[0]}`,
+        `done ${Review.REPLY_MARKS[1]}`,
+      ]) {
+        const w = world({
+          review: ONE_ASK,
+          threads: [thread("f1", { reply: { login: "bo", body } })],
+        });
+        expect(yield* w.run, body).toEqual([{ kind: "unanswered", pr: PR }]);
+      }
+    }),
+  );
+
+  it.effect("a reply of no one named, or resolved by no one named, answers nothing", () =>
+    Effect.gen(function* () {
+      const w = world({
+        review: ONE_ASK,
+        threads: [thread("f1", { reply: { login: "", body: "fix" } })],
+      });
+      expect(yield* w.run).toEqual([{ kind: "unanswered", pr: PR }]);
+      const gone = { ...thread("f1"), resolved: true, resolvedBy: Option.none() };
+      const v = world({ review: ONE_ASK, threads: [gone] });
+      expect(yield* v.run).toEqual([{ kind: "unanswered", pr: PR }]);
+    }),
+  );
+
+  it.effect(
+    "a reply in a thread of a finding sent back is no answer, nor a review that asks none",
+    () =>
+      Effect.gen(function* () {
+        const w = world({
+          review: record([judged("f1"), judged("s1", { asked: false, sentBack: true })]),
+          threads: [
+            thread("f1", { resolvedBy: "bo" }),
+            thread("s1", { reply: { login: "bo", body: "that one is fine too" } }),
+          ],
+        });
+        expect(yield* w.run).toEqual([{ kind: "answered", pr: PR, status: "changes" }]);
+        expect([...(w.answers[0]?.answers.keys() ?? [])]).toEqual(["f1"]);
+        // Asking no one in a thread, as a review the agent could not make: never answered by one.
+        const none = world({
+          review: record([judged("s1", { asked: false, sentBack: true })]),
+          threads: [thread("s1", { resolvedBy: "bo" })],
+        });
+        expect(yield* none.run).toEqual([{ kind: "unanswered", pr: PR }]);
+        expect(none.answers).toEqual([]);
+      }),
+  );
+
+  it("reads no answer from a thread resolved by no one named, or a reply of no one named", () => {
+    const gone = { ...thread("f1"), resolved: true, resolvedBy: Option.none<string>() };
+    expect(threadAnswers(ONE_ASK, [gone], MENTION)).toEqual([]);
+    expect(
+      threadAnswers(ONE_ASK, [thread("f1", { reply: { login: "", body: "fix" } })], MENTION),
+    ).toEqual([]);
+    expect(
+      threadAnswers(ONE_ASK, [thread("f1", { reply: { login: "bo", body: "fix" } })], MENTION),
+    ).toEqual([{ finding: "f1", answer: { call: "change", note: "fix" }, by: "bo" }]);
+    // A long reply: its note cut to 4,000 characters.
+    const long = threadAnswers(
+      ONE_ASK,
+      [thread("f1", { reply: { login: "bo", body: "x".repeat(4_001) } })],
+      MENTION,
+    );
+    expect(long.map((a) => (a.answer.call === "change" ? a.answer.note.length : 0))).toEqual([
+      4_000,
+    ]);
+  });
+
+  it.effect("a thread of no finding the review keeps answers nothing", () =>
+    Effect.gen(function* () {
+      const w = world({ review: ONE_ASK, threads: [thread("other", { resolvedBy: "bo" })] });
+      expect(yield* w.run).toEqual([{ kind: "unanswered", pr: PR }]);
+    }),
+  );
+});
+
+describe("who answers", () => {
+  it.effect("the PR's author: a change they ask of themselves is no answer, a resolve is", () =>
+    Effect.gen(function* () {
+      const asked = world({
+        review: ONE_ASK,
+        author: "Bo",
+        threads: [thread("f1", { reply: { login: "bo", body: "I'll fix it" } })],
+      });
+      expect(yield* asked.run).toEqual([{ kind: "unanswered", pr: PR }]);
+      const resolved = world({
+        review: ONE_ASK,
+        author: "bo",
+        threads: [thread("f1", { resolvedBy: "bo" })],
+      });
+      expect(yield* resolved.run).toEqual([{ kind: "answered", pr: PR, status: "approved" }]);
+    }),
+  );
+
+  it.effect("someone who may not write: nothing, and no thread read", () =>
+    Effect.gen(function* () {
+      const w = world({
+        review: ONE_ASK,
+        replies: [kept("cy")],
+        threads: [thread("f1", { resolvedBy: "cy" })],
+      });
+      expect(yield* w.run).toEqual([{ kind: "dropped", pr: PR, why: "by no one who may write" }]);
+      expect(w.seen).toEqual(["replied 10", "replies 7", "canWrite cy"]);
+      expect(w.cleared.length).toBe(1);
+    }),
+  );
+
+  it.effect("a stranger's reply first, then a writer's: their threads read", () =>
+    Effect.gen(function* () {
+      const w = world({
+        review: ONE_ASK,
+        replies: [kept("cy"), kept("bo")],
+        threads: [thread("f1", { resolvedBy: "bo" })],
+      });
+      expect(yield* w.run).toEqual([{ kind: "answered", pr: PR, status: "approved" }]);
+      expect(w.seen.filter((s) => s.startsWith("canWrite"))).toEqual([
+        "canWrite cy",
+        "canWrite bo",
+      ]);
+    }),
+  );
+
+  it.effect("an answer in the thread by someone who may not write is not taken", () =>
+    Effect.gen(function* () {
+      const w = world({ review: ONE_ASK, threads: [thread("f1", { resolvedBy: "cy" })] });
+      expect(yield* w.run).toEqual([{ kind: "unanswered", pr: PR }]);
+    }),
+  );
+
+  it.effect("GitHub is asked once per login in a wake, in any case", () =>
+    Effect.gen(function* () {
+      const w = world({
+        review: ONE_ASK,
+        replies: [kept("Ann"), kept("ann")],
+        threads: [thread("f1", { resolvedBy: "ANN" })],
+        prs: [PR, 8 as PrNumber],
+      });
+      yield* w.run;
+      expect(w.seen.filter((s) => s.startsWith("canWrite"))).toEqual(["canWrite Ann"]);
+    }),
+  );
+
+  it.effect("a login GitHub does not make is no one who may write, never asked", () =>
+    Effect.gen(function* () {
+      for (const login of ["a b", "ann\u202e", "-ann", "ann-", "a--b", "x".repeat(40), "bot[bot]"])
+        expect(isLogin(login), login).toBe(false);
+      for (const login of ["a", "ann", "a-b", "A1-b2", "x".repeat(39)])
+        expect(isLogin(login), login).toBe(true);
+      const w = world({ review: ONE_ASK, replies: [kept("ann\u202e")], writers: ["ann\u202e"] });
+      expect(yield* w.run).toEqual([{ kind: "dropped", pr: PR, why: "by no one who may write" }]);
+      expect(w.seen.some((s) => s.startsWith("canWrite"))).toBe(false);
+    }),
+  );
+});
+
+describe("what is taken and dropped", () => {
+  it.effect("no review, or one that asks no one, is dropped with nothing read of GitHub", () =>
+    Effect.gen(function* () {
+      for (const [review, why] of [
+        [undefined, "no review"],
+        [record([judged("f1")], "approved"), "asks no one"],
+        [record([judged("f1")], "changes"), "asks no one"],
+        [record([judged("f1")], "failed"), "asks no one"],
+      ] as const) {
+        const w = world({ ...(review === undefined ? {} : { review }) });
+        expect(yield* w.run).toEqual([{ kind: "dropped", pr: PR, why }]);
+        expect(w.seen).toEqual(["replied 10", "replies 7"]);
+        expect(w.cleared.length).toBe(1);
+      }
+    }),
+  );
+
+  it.effect(
+    "a review of the PR, or something said, is taken and dropped: no thread replied in",
+    () =>
+      Effect.gen(function* () {
+        const w = world({
+          review: ONE_ASK,
+          replies: [kept("ann", "approved"), kept("ann", "said")],
+        });
+        expect(yield* w.run).toEqual([{ kind: "dropped", pr: PR, why: "no thread replied in" }]);
+        expect(w.cleared[0]?.length).toBe(2);
+      }),
+  );
+
+  it.effect("a PR not told to merge is dropped before its threads are read", () =>
+    Effect.gen(function* () {
+      const w = world({ review: ONE_ASK, told: false });
+      expect(yield* w.run).toEqual([{ kind: "dropped", pr: PR, why: "not told to merge" }]);
+      expect(w.seen.includes("threads 7")).toBe(false);
+    }),
+  );
+
+  it.effect("a review answered already is dropped, its replies taken", () =>
+    Effect.gen(function* () {
+      const w = world({
+        review: ONE_ASK,
+        threads: [thread("f1", { resolvedBy: "bo" })],
+        answered: false,
+      });
+      expect(yield* w.run).toEqual([{ kind: "dropped", pr: PR, why: "answered already" }]);
+      expect(w.cleared.length).toBe(1);
+    }),
+  );
+
+  it.effect("a limit stops the step there, keeping the PR's replies and the PRs after it", () =>
+    Effect.gen(function* () {
+      const until = DateTime.makeUnsafe(NOW + 5_000);
+      const w = world({
+        review: ONE_ASK,
+        threads: new GitHubRateLimited({ until }),
+        prs: [PR, 8 as PrNumber],
+      });
+      expect(yield* w.run).toEqual([{ kind: "limited", pr: PR, until: Option.some(NOW + 5_000) }]);
+      expect([w.cleared, w.seen.includes("replies 8")]).toEqual([[], false]);
+    }),
+  );
+
+  it.effect("any other failure keeps that PR's replies, for a pass a minute on, and goes on", () =>
+    Effect.gen(function* () {
+      const w = world({ review: ONE_ASK, prs: [PR, 8 as PrNumber], failOn: PR, threads: [] });
+      expect(yield* w.run).toEqual([
+        { kind: "failed", pr: PR, next: NOW + RETRY_AFTER_MS },
+        { kind: "unanswered", pr: 8 },
+      ]);
+      expect(w.cleared.length).toBe(1);
+    }),
+  );
+});
+
+describe("what a person wrote, kept plain", () => {
+  it("strips control and bidirectional characters but tabs and new lines, cut to its most", () => {
+    expect(
+      plain(
+        "a\u0000b\u001bc\u007fd\u0085e\u061cf\u200eg\u200fh\u202ai\u202ej\u2066k\u2069l\r\n\tm",
+        100,
+      ),
+    ).toBe("abcdefghijkl\n\tm");
+    expect([...plain("é".repeat(4_005), 4_000)].length).toBe(4_000);
+    expect(plain("😀".repeat(3), 2)).toBe("😀😀");
+  });
+
+  it("tells a mention of the App as GitHub would: whole, in any case", () => {
+    expect(mentions("ask @MERGELOOP here", MENTION)).toBe(true);
+    expect(mentions("@mergeloop", MENTION)).toBe(true);
+    expect(mentions("(@mergeloop)", MENTION)).toBe(true);
+    expect(mentions("@mergeloop-bot", MENTION)).toBe(false);
+    expect(mentions("@mergeloop_x", MENTION)).toBe(false);
+    expect(mentions("x@mergeloop", MENTION)).toBe(false);
+    expect(mentions("@mergeloopé", MENTION)).toBe(false);
+    expect(mentions("x@mergeloop and @mergeloop", MENTION)).toBe(true);
+    expect(mentions("nothing here", MENTION)).toBe(false);
+  });
+});

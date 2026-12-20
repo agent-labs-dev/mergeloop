@@ -100,7 +100,11 @@ const workspace = Layer.mergeAll(
 /** The object's own stores, on a database of their own. */
 const objectStores = Effect.map(
   Layer.build(Store.layer.pipe(Layer.provideMerge(SqliteClient.layer({ filename: ":memory:" })))),
-  (c) => ({ store: Context.get(c, Store.ReviewStore), repoStore: Context.get(c, Store.RepoStore) }),
+  (c) => ({
+    store: Context.get(c, Store.ReviewStore),
+    repoStore: Context.get(c, Store.RepoStore),
+    heard: Context.get(c, Store.Heard),
+  }),
 );
 
 const fakeClients = {
@@ -249,6 +253,12 @@ describe("the review's inputs for one repository", () => {
         publicUrl: "https://mergeloop.example.com",
       });
       expect([i.repo, i.store, i.repoStore]).toEqual([REPO, o.store, o.repoStore]);
+      // The object's replies, read and cleared by its own store.
+      expect(i.heard).toEqual({
+        replied: o.heard.replied,
+        replies: o.heard.replies,
+        clear: o.heard.clear,
+      });
       expect(i.github).toBe(fakeClients.github);
       expect(i.reviewing).toBe(fakeClients.reviewing);
       expect(yield* i.botLogin).toBe("mergeloop[bot]");

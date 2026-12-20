@@ -58,6 +58,7 @@ const makeRun = (
     const layer = sharedLayers(world.http);
     const store = yield* Store.ReviewStore;
     const repoStore = yield* Store.RepoStore;
+    const heard = yield* Store.Heard;
     const made = Effect.gen(function* () {
       const app = yield* App;
       const i: RunOf = {
@@ -68,6 +69,7 @@ const makeRun = (
         place: { installationId: 1, repoId: 2, publicUrl: "https://example.com" },
         store,
         repoStore,
+        heard,
         start: (ask) =>
           Effect.gen(function* () {
             o.started?.push(`start ${ask.repo} ${ask.pr} ${ask.attempt}`);
@@ -504,6 +506,47 @@ describe("a rate limit, a spent budget or a failure at each stage", () => {
         yield* store.postDone(r.id, 1, 2_001);
         yield* wake(yield* makeRun(quiet, { started }), store);
         expect(quiet.seen).not.toContain("GET /app");
+      }).pipe(Effect.provide(stores)),
+  );
+});
+
+describe("people's replies in the review's threads, through the review's run", () => {
+  it.effect(
+    "the App's mention and the PR's author as GitHub reads them, and who may write asked once a wake",
+    () =>
+      Effect.gen(function* () {
+        const world = makeWorld({ writers: ["maint", "ada"], author: "ada" });
+        const f1 = finding("f1", "Is this the right timeout", "src/a.ts", 10, true);
+        const { store, run } = yield* delivered(world, {
+          kind: "reviewed",
+          output: { summary: "One to ask about.", findings: [f1] },
+        });
+        yield* wake(run, store);
+        const latest = () => Effect.map(store.latestReview(PR), (r) => Option.getOrThrow(r).status);
+        expect(yield* latest()).toBe("asks");
+        const thread = world.threads[0];
+        if (thread === undefined) return yield* Effect.die("no thread posted");
+        const heard = yield* Store.Heard;
+        const said = (body: string, login: string) =>
+          thread.rest.push({
+            databaseId: 700 + thread.rest.length,
+            body,
+            author: { __typename: "User", login },
+          });
+        const permissions = () => world.seen.filter((s) => s.includes("/collaborators/"));
+        // A maintainer asks the App in the thread: a question, no answer.
+        said("@mergeloop why this value?", "maint");
+        yield* heard.keep("d1", [{ kind: "thread", pr: PR, by: "maint" }], 2_000);
+        const asked = yield* run(2_000);
+        expect(asked.replies).toEqual([{ kind: "unanswered", pr: PR }]);
+        // The PR's author asks the change of themselves: theirs to make, no answer.
+        said("I'll change it", "ada");
+        yield* heard.keep("d2", [{ kind: "thread", pr: PR, by: "maint" }], 3_000);
+        const own = yield* run(3_000);
+        expect(own.replies).toEqual([{ kind: "unanswered", pr: PR }]);
+        expect(yield* latest()).toBe("asks");
+        // The maintainer asked of GitHub once in the wake, the author never.
+        expect(permissions()).toEqual(["GET /repos/o/r/collaborators/maint/permission"]);
       }).pipe(Effect.provide(stores)),
   );
 });

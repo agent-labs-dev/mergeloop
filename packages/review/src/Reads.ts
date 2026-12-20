@@ -111,6 +111,13 @@ export const reads = (r: ReadsOf) => {
       return now;
     });
 
+  /** The PR as the replies read it: as `pull`, kept by the value answered, and its author. */
+  const pullAuthor = (n: PrNumber) =>
+    Effect.map(read(n), ({ pr, now }) => {
+      readOf.set(now, { n, pr });
+      return { now, author: Option.map(pr.details.author, (a) => a.login) };
+    });
+
   /** The PR as the posts read it: and its author, none for one gone. */
   const postPull = (n: PrNumber): Effect.Effect<PostPull, unknown> =>
     Effect.map(read(n), ({ pr, now }) => postPullOf(now, pr));
@@ -169,6 +176,7 @@ export const reads = (r: ReadsOf) => {
 
   return {
     pull,
+    pullAuthor,
     postPull,
     told,
     threads,

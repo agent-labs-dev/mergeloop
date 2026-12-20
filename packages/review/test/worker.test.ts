@@ -800,7 +800,15 @@ describe("what a ready review's run is asked from", () => {
         w.failing.set("pull", limit);
         const { store, r } = yield* started();
         // While the PR is read, another takes the review over.
-        w.before.set("pull", exec("UPDATE reviews SET claim = claim + 1 WHERE id = ?", r.id));
+        const sql = yield* SqlClient.SqlClient;
+        w.before.set(
+          "pull",
+          Effect.provideService(
+            exec("UPDATE reviews SET claim = claim + 1 WHERE id = ?", r.id),
+            SqlClient.SqlClient,
+            sql,
+          ),
+        );
         const out = yield* prepared(w, store);
         expect(out).toMatchObject({ kind: "limited", until: Option.some(T0 + 300_000) });
         const [row] = (yield* exec(

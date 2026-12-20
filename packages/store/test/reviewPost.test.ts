@@ -1078,6 +1078,32 @@ describe("a post owed again", () => {
       }).pipe(Effect.provide(Stores)),
   );
 
+  it.effect(
+    "owed again only where nothing is owed, and untried whatever its row kept of a try",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* ReviewStore;
+        // A row owing its post, though it says dropped: not owed again over it.
+        const a = yield* owed();
+        yield* exec("UPDATE reviews SET post_ended = 'dropped' WHERE id = ?", a);
+        expect(yield* store.reowePost(a, T0 + 2)).toBe(false);
+        expect(yield* postOf(a)).toEqual([
+          { post_ended: "dropped", post_round: 0, post_owed_at: null },
+        ]);
+        // A dropped row that kept a try's time: owed again, untried.
+        const b = yield* owed(8 as PrNumber);
+        expect(yield* store.postDone(b, 1, T0 + 2, "dropped")).toBe(true);
+        yield* exec("UPDATE reviews SET post_tried_at = ? WHERE id = ?", T0 + 2, b);
+        expect(yield* store.reowePost(b, T0 + 3)).toBe(true);
+        expect((yield* store.postsDue).find((p) => p.review === b)).toEqual({
+          review: b,
+          end: 1,
+          round: 1,
+          owedAt: T0 + 3,
+        });
+      }).pipe(Effect.provide(Stores)),
+  );
+
   it.effect("owed again at most a few rounds: past the last, not owed again", () =>
     Effect.gen(function* () {
       const store = yield* ReviewStore;

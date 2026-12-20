@@ -345,10 +345,18 @@ export const stopped = (r: StackRecord, layer: number, reason: string): StackRec
       })
     : undefined;
 
+/**
+ * The outcome as a settled run keeps it: a failed run's delivery, which only its telling reads
+ * (`stackEnd.ts`, `failedOf` and `proposedTitle`), dropped; nothing reads a settled record's
+ * outcome after.
+ */
+const spent = (o: StackOutcome | null): StackOutcome | null =>
+  o?.kind === "failed" && o.delivery !== null ? { ...o, delivery: null } : o;
+
 /** The queue told of the outcome, and the telling returned: once any stop owed is confirmed. */
 export const told = (r: StackRecord): StackRecord | undefined =>
   r.phase === "ending" && r.stop === null
-    ? next(r, { phase: "done", refs: allGone(r) })
+    ? next(r, { phase: "done", refs: allGone(r), outcome: spent(r.outcome) })
     : undefined;
 
 /** The queue no longer waits: the layer in flight owed a stop, every ref owed gone. */
@@ -356,6 +364,8 @@ export const cancelled = (r: StackRecord): StackRecord | undefined =>
   r.phase === "running" || r.phase === "ending"
     ? next(r, {
         phase: "cancelled",
+        // Never told now: its delivery is read no more.
+        outcome: spent(r.outcome),
         inFlight: null,
         stop:
           r.inFlight === null ? r.stop : { layer: r.inFlight.layer, variant: r.inFlight.variant },

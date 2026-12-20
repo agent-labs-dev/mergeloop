@@ -28,6 +28,7 @@ import * as ConfigProvider from "effect/ConfigProvider";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
@@ -621,6 +622,29 @@ describe("a review's run the provider would not run, billing on", () => {
   );
 
   it.effect(
+    "its repository's visibility not known: its notice fails and its count stands; known again, taken back",
+    () =>
+      inSetting(
+        PUBLIC,
+        Effect.gen(function* () {
+          const w = yield* worldWith(PUBLIC);
+          yield* Effect.orDie(w.obj.deliver(labelled(PR, "d1")));
+          yield* until(w, () => w.runners.asked.length > 0);
+          const sql = Context.get(
+            w.workspace as Context.Context<SqlClient.SqlClient>,
+            SqlClient.SqlClient,
+          );
+          yield* sql.unsafe("UPDATE repos SET private = NULL WHERE repo_id = 42");
+          expect(Exit.isFailure(yield* Effect.exit(notRun(w, 0)))).toBe(true);
+          expect(yield* fairUse(w)).toEqual({ job: 1, pr: 1 });
+          yield* sql.unsafe("UPDATE repos SET private = 0 WHERE repo_id = 42");
+          expect(yield* notRun(w, 0)).toBe("acked");
+          expect(yield* fairUse(w)).toEqual({ pr: 1 });
+        }),
+      ),
+  );
+
+  it.effect(
     "the runner's word alone takes nothing back: the proxy's record shows the model answered",
     () =>
       inSetting(
@@ -663,7 +687,7 @@ describe("a review's run the provider would not run, billing on", () => {
     ),
   );
 
-  it.effect("a private repo's: nothing counted, nothing recorded, the review goes on", () => {
+  it.effect("a private repo's: nothing counted, its spend recorded, the review goes on", () => {
     const PRIVATE = { review: "true", billing: true, private: true } as const;
     return inSetting(
       PRIVATE,
@@ -699,20 +723,21 @@ describe("a review's run the provider would not run, billing on", () => {
             review: f.reviewCalls + f.reviewHttp.length,
             statements: f.statements,
           }));
-          // Measured; the posting alarm reads whether its PR is still queued and marks its try begun.
+          // Measured: one statement more each review pass (the PRs replied on, read), and the posting
+          // alarm's read of whether its PR is still queued and the mark of its try.
           expect(per).toEqual([
-            { at: 1, queue: 0, review: 0, statements: 41 },
-            { at: 10_000, queue: 7, review: 6, statements: 111 },
-            { at: 11_000, queue: 0, review: 10, statements: 46 },
-            { at: 70_000, queue: 22, review: 0, statements: 187 },
-            { at: 85_000, queue: 5, review: 0, statements: 42 },
-            { at: 100_000, queue: 5, review: 0, statements: 42 },
-            { at: 115_000, queue: 5, review: 0, statements: 42 },
-            { at: 130_000, queue: 9, review: 0, statements: 111 },
-            { at: 145_000, queue: 5, review: 0, statements: 42 },
-            { at: 160_000, queue: 5, review: 0, statements: 42 },
-            { at: 175_000, queue: 5, review: 0, statements: 42 },
-            { at: 190_000, queue: 26, review: 0, statements: 164 },
+            { at: 1, queue: 0, review: 0, statements: 42 },
+            { at: 10_000, queue: 7, review: 6, statements: 113 },
+            { at: 11_000, queue: 0, review: 10, statements: 47 },
+            { at: 70_000, queue: 22, review: 0, statements: 188 },
+            { at: 85_000, queue: 5, review: 0, statements: 43 },
+            { at: 100_000, queue: 5, review: 0, statements: 43 },
+            { at: 115_000, queue: 5, review: 0, statements: 43 },
+            { at: 130_000, queue: 9, review: 0, statements: 112 },
+            { at: 145_000, queue: 5, review: 0, statements: 43 },
+            { at: 160_000, queue: 5, review: 0, statements: 43 },
+            { at: 175_000, queue: 5, review: 0, statements: 43 },
+            { at: 190_000, queue: 26, review: 0, statements: 165 },
           ]);
           withinBudgets(all);
           expect(yield* fairUse(w)).toEqual({ job: 1, pr: 1 });

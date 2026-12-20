@@ -95,9 +95,12 @@ export const makeWorld = (
     loseFirstReviewPost?: boolean;
     codeowners?: string | null;
     author?: string;
+    /** Who may write to the repo, as its collaborators' permission answers: none unless named. */
+    writers?: ReadonlyArray<string>;
     initialThreads?: Array<{
       id: string;
       isResolved: boolean;
+      resolvedBy?: string;
       first: { databaseId: number; body: string; author: { __typename: string; login: string } };
       rest: Array<{
         databaseId: number;
@@ -178,13 +181,17 @@ export const makeWorld = (
                 nodes: threads.map((t) => ({
                   id: t.id,
                   isResolved: t.isResolved,
-                  resolvedBy: null,
+                  resolvedBy:
+                    t.isResolved && t.resolvedBy !== undefined ? { login: t.resolvedBy } : null,
                   first: {
                     nodes: [
                       {
                         databaseId: t.first.databaseId,
                         body: t.first.body,
-                        author: { login: t.first.author.login },
+                        author: {
+                          __typename: t.first.author.__typename,
+                          login: t.first.author.login,
+                        },
                       },
                     ],
                   },
@@ -234,6 +241,11 @@ export const makeWorld = (
       });
     }
     if (name === "GET /repositories/42") return ok({ id: 42, node_id: "R_kgDOrepo" });
+    const permission = /^GET \/repos\/o\/r\/collaborators\/([^/]+)\/permission$/.exec(name);
+    if (permission !== null)
+      return (opts.writers ?? []).includes(decodeURIComponent(permission[1] ?? ""))
+        ? ok({ permission: "write" })
+        : [404, "", JSON.stringify({ message: "Not Found" })];
     if (name === "GET /repos/o/r/git/ref/heads/main")
       return ok({ object: { sha: "e".repeat(40) } });
     if (name === "GET /repos/o/r/pulls/7/reviews?per_page=100&page=1") return ok(reviews);

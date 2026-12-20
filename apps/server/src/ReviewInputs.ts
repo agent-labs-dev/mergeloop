@@ -14,7 +14,7 @@ import type { PrNumber } from "@mergeloop/core";
 import { Lane } from "@mergeloop/core";
 import { InstanceDefaults } from "@mergeloop/handlers";
 import type { RunOf } from "@mergeloop/review";
-import type { RepoStore, ReviewStore } from "@mergeloop/store";
+import type { Heard, RepoStore, ReviewStore } from "@mergeloop/store";
 import { Scope, Vault } from "@mergeloop/vault";
 import { Settings, Workspaces } from "@mergeloop/workspace";
 import * as Data from "effect/Data";
@@ -41,6 +41,8 @@ export interface ReviewInputsOf {
   readonly start: RunOf["start"];
   readonly store: ReviewStore["Service"];
   readonly repoStore: RepoStore["Service"];
+  /** What the object heard of people's replies: the review takes them, and the object clears them. */
+  readonly heard: Heard["Service"];
 }
 
 /** Whether a lane of the repo's queue holds a place for `pr`: alone, or as a stack's layer. */
@@ -79,6 +81,7 @@ export const reviewInputs = (i: ReviewInputsOf) =>
       place: { installationId, repoId, publicUrl: i.publicUrl },
       store: i.store,
       repoStore: i.repoStore,
+      heard: { replied: i.heard.replied, replies: i.heard.replies, clear: i.heard.clear },
       start: i.start,
       isPrivate: privacyOf(workspaces, i.held),
       defaults: settings.inherited(installationId, instance),

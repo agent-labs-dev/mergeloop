@@ -921,20 +921,21 @@ describe("the review end to end: what an alarm costs", () => {
             review: f.reviewCalls + f.reviewHttp.length,
             statements: f.statements,
           }));
-          // GitHub's requests per alarm, the queue's and the review's, and SQLite's statements.
+          // GitHub's requests per alarm, the queue's and the review's, and SQLite's statements: each
+          // review pass reads the PRs replied on, one statement, and asks GitHub nothing for none.
           expect(per).toEqual([
-            { at: 1, queue: 0, review: 0, statements: 41 },
-            { at: 10_000, queue: 7, review: 6, statements: 106 },
-            { at: 11_000, queue: 0, review: 10, statements: 46 },
-            { at: 70_000, queue: 22, review: 0, statements: 185 },
-            { at: 85_000, queue: 5, review: 0, statements: 42 },
-            { at: 100_000, queue: 5, review: 0, statements: 42 },
-            { at: 115_000, queue: 5, review: 0, statements: 42 },
-            { at: 130_000, queue: 9, review: 0, statements: 107 },
-            { at: 145_000, queue: 5, review: 0, statements: 42 },
-            { at: 160_000, queue: 5, review: 0, statements: 42 },
-            { at: 175_000, queue: 5, review: 0, statements: 42 },
-            { at: 190_000, queue: 26, review: 0, statements: 160 },
+            { at: 1, queue: 0, review: 0, statements: 42 },
+            { at: 10_000, queue: 7, review: 6, statements: 108 },
+            { at: 11_000, queue: 0, review: 10, statements: 47 },
+            { at: 70_000, queue: 22, review: 0, statements: 186 },
+            { at: 85_000, queue: 5, review: 0, statements: 43 },
+            { at: 100_000, queue: 5, review: 0, statements: 43 },
+            { at: 115_000, queue: 5, review: 0, statements: 43 },
+            { at: 130_000, queue: 9, review: 0, statements: 108 },
+            { at: 145_000, queue: 5, review: 0, statements: 43 },
+            { at: 160_000, queue: 5, review: 0, statements: 43 },
+            { at: 175_000, queue: 5, review: 0, statements: 43 },
+            { at: 190_000, queue: 26, review: 0, statements: 161 },
           ]);
           for (const p of per) {
             expect(p.queue, `${p.at}`).toBeLessThanOrEqual(GITHUB_REQUESTS_PER_ALARM);
@@ -963,10 +964,10 @@ describe("the review end to end: what an alarm costs", () => {
               statements: f.statements,
             });
           }
-          // Idle, no PR: the switch on costs 8 statements more, the review's wake reading its
-          // repository's row and finding nothing; no request to GitHub.
+          // Idle, no PR: the switch on costs 9 statements more, the review's wake reading its
+          // repository's row and finding nothing, and no PR replied on; no request to GitHub.
           expect(idle).toEqual([
-            { review: "true", queue: 2, review_: 0, statements: 70 },
+            { review: "true", queue: 2, review_: 0, statements: 71 },
             { review: "unset", queue: 2, review_: 0, statements: 62 },
           ]);
         }),

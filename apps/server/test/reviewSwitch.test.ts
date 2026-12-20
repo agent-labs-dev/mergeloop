@@ -468,6 +468,8 @@ describe("what an alarm with no review work does more with the switch on", () =>
           n > (off.get(q) ?? 0) ? [[q, n - (off.get(q) ?? 0)] as const] : [],
         );
         expect(Object.fromEntries(more)).toEqual({
+          // The replies' step: the PRs replied on, none.
+          "SELECT pr FROM heard_facts": 1,
           "SELECT value FROM meta": 3,
           "SELECT d.review, d.attempt, d.delivery,": 1,
           "SELECT id, ends, post_tried_at,": 1,
@@ -632,7 +634,7 @@ describe("arming the alarm for review work that appears outside it", () => {
   const reviewed = Effect.suspend(() =>
     Effect.orDie(
       (fixture.sql as SqlClient.SqlClient).unsafe(
-        "INSERT INTO reviews (number, head_sha, status, created_at, updated_at) VALUES (7, 'h', 'approved', 0, 0)",
+        "INSERT INTO reviews (number, head_sha, status, created_at, updated_at) VALUES (7, 'h', 'asks', 0, 0)",
       ),
     ),
   );

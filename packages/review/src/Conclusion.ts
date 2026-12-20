@@ -30,6 +30,7 @@ import * as Option from "effect/Option";
 import { ended, heldLine, judge, type Output } from "./Decide.ts";
 import { type DeliveredEnd, keptEnd } from "./Deliveries.ts";
 import { endSaid } from "./Keys.ts";
+import type { ReplyOutcome } from "./Replies.ts";
 import type { PostOutcome } from "./Sending.ts";
 import {
   earlierOf,
@@ -435,7 +436,8 @@ const heldBy = (o: {
 /**
  * One pass of the worker: every end due concluded first, so that a later review of the same PR
  * reads what they came to; then every post owed sent (`sendDue`), so a review's post goes before
- * the next review of its PR is taken; then the next review taken, prepared and started, and
+ * the next review of its PR is taken; then people's replies in its threads taken (`replies`), so
+ * an answer lands before the next take reads the PR's reviews; then the next review taken, prepared and started, and
  * concluded under its claim where any of those ends it unreviewed. A rate limit, or the calls'
  * budget spent, answers `limited`, saying when the limit lifts where GitHub said, from whichever
  * part met it, and nothing after that part runs: on an end due or a post it stops the pass before
@@ -447,17 +449,24 @@ export const pass =
     w: ReturnType<typeof worker>,
     c: ReturnType<typeof conclusion>,
     posts: (now: number) => Effect.Effect<ReadonlyArray<PostOutcome>, unknown>,
+    replies: (now: number) => Effect.Effect<ReadonlyArray<ReplyOutcome>, unknown> = () =>
+      Effect.succeed([]),
   ) =>
   (now: number) =>
     Effect.gen(function* () {
       const due = yield* c.concludeDue(now);
       const stopped = due.map(heldBy).find((h) => h !== undefined);
       if (stopped !== undefined)
-        return { due, posts: [], limited: stopped, ran: undefined, own: undefined };
+        return { due, posts: [], replies: [], limited: stopped, ran: undefined, own: undefined };
       const sent = yield* posts(now);
       const held = sent.map(heldBy).find((h) => h !== undefined);
       if (held !== undefined)
-        return { due, posts: sent, limited: held, ran: undefined, own: undefined };
+        return { due, posts: sent, replies: [], limited: held, ran: undefined, own: undefined };
+      // People's replies in the review's threads, once its posts are sent: a thread is there.
+      const heard = yield* replies(now);
+      const limit = heard.map(heldBy).find((h) => h !== undefined);
+      if (limit !== undefined)
+        return { due, posts: sent, replies: heard, limited: limit, ran: undefined, own: undefined };
       // The take, its prep, its start and its own end, one unit: begun where the wake stands now.
       const from = yield* requestsSoFar;
       const taken: Taken = yield* w.take(now, from);
@@ -472,6 +481,7 @@ export const pass =
       return {
         due,
         posts: sent,
+        replies: heard,
         limited: (own === undefined ? undefined : heldBy(own)) ?? heldBy(ran),
         ran,
         own,

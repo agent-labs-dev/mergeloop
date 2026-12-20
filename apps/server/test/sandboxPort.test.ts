@@ -1041,6 +1041,25 @@ describe("a runner's notice, read over the port", () => {
         const none = over({ _tag: "Delivered", delivered: told }, true, "");
         expect(Exit.isFailure(yield* Effect.exit(none.notice(notice)))).toBe(true);
         expect(none.asked).toEqual(["result 1"]);
+        // A run the provider would not run, where the port is given no privacy for reviews: its
+        // take-back cannot be judged, so the take fails, nothing acked; given it, acked.
+        const notRun = {
+          _tag: "Delivered",
+          delivered: {
+            ...delivered(
+              built.request,
+              failure("NotStarted"),
+              { outcome: { type: "unavailable", reason: "refused" }, events: [] },
+              "review",
+            ),
+          },
+        };
+        const blind = over(notRun, true, "", store);
+        expect(Exit.isFailure(yield* Effect.exit(blind.notice(notice)))).toBe(true);
+        expect(blind.asked).toEqual(["result 1"]);
+        const known = over(notRun, true, "", { ...store, isPrivate: Effect.succeed(false) });
+        expect(yield* known.notice(notice)).toBe("acked");
+        expect(known.asked).toEqual(["result 1", "ack 1"]);
       }),
   );
 

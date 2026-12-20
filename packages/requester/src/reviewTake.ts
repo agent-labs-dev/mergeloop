@@ -76,7 +76,7 @@ export interface ReviewTakeDeps {
   readonly store: ReviewStore;
   /** Its runs' counts, as the start counted them (`askCounted`). */
   readonly runs: RunCounts;
-  /** Where a run's spend is written, for billing to judge a take-back by. */
+  /** Where each run's spend is written, as a queue job's is; billing judges a take-back by it. */
   readonly history: Pick<History, "spent">;
   /** The repository's node id, a run's key's first part. */
   readonly repoNodeId: Effect.Effect<string, unknown>;
@@ -98,6 +98,8 @@ export const reviewTake = (deps: ReviewTakeDeps) => {
    */
   const kept = (named: Named, d: Delivered) =>
     Effect.gen(function* () {
+      // Nothing to write and nothing to take back: its key, and the node id it needs, not read.
+      if (d.metered === null && !notRun(d)) return;
       const run = runKeyOf(yield* deps.repoNodeId, reviewIdOf(named));
       if (d.metered !== null)
         yield* deps.history.spent({

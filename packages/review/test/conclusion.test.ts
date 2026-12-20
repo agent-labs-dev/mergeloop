@@ -32,6 +32,7 @@ import {
 } from "../src/Conclusion.ts";
 import { heldLine } from "../src/Decide.ts";
 import { type DeliveredEnd, keptOf } from "../src/Deliveries.ts";
+import type { ReplyOutcome } from "../src/Replies.ts";
 import type { PostOutcome } from "../src/Sending.ts";
 import { nextPass, type PassAnswer } from "../src/Wake.ts";
 import {
@@ -49,6 +50,7 @@ import {
 const idle = {
   due: [],
   posts: [],
+  replies: [],
   limited: undefined,
   ran: { kind: "none" },
   own: undefined,
@@ -1044,6 +1046,7 @@ describe("a rate limit, or the calls' budget spent", () => {
         expect(out).toEqual({
           due: [{ kind: "limited", review: a.id, until }],
           posts: [],
+          replies: [],
           limited: until,
           ran: undefined,
           own: undefined,
@@ -1439,6 +1442,7 @@ describe("a pass of the worker", () => {
       expect(out).toEqual({
         due: [{ kind: "concluded", review: d.id, status: "approved" }],
         posts: sent,
+        replies: [],
         limited: undefined,
         ran: expect.objectContaining({ kind: "started" }),
         own: undefined,
@@ -1467,6 +1471,7 @@ describe("a pass of the worker", () => {
       expect(out).toEqual({
         due: [],
         posts: sent,
+        replies: [],
         limited: Option.some(T0 + 60_000),
         ran: undefined,
         own: undefined,
@@ -1481,6 +1486,47 @@ describe("a pass of the worker", () => {
         postsOf(w.reads, [{ kind: "limited", review: 91, by: "budget", until: Option.none() }]),
       )(T0 + 3);
       expect([spent.limited, spent.ran]).toEqual([Option.none(), undefined]);
+    }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect("replies taken after the posts and before the take; a limit there stops the take", () =>
+    Effect.gen(function* () {
+      const w = yield* world();
+      const store = yield* Store.ReviewStore;
+      const r = yield* store.startReview(73 as PrNumber, HEAD, Option.none(), Option.none(), T0);
+      const started: Array<string> = [];
+      const heard = (out: ReadonlyArray<ReplyOutcome>) => (now: number) =>
+        Effect.sync(() => {
+          w.reads.push(`replies ${now}`);
+          return out;
+        });
+      const limited: ReadonlyArray<ReplyOutcome> = [
+        { kind: "answered", pr: 70 as PrNumber, status: "approved" },
+        { kind: "limited", pr: 71 as PrNumber, until: Option.some(T0 + 60_000) },
+      ];
+      const out = yield* pass(
+        workerOf(store, w, { kind: "started" }, started),
+        w.c,
+        postsOf(w.reads, []),
+        heard(limited),
+      )(T0 + 2);
+      expect([out.replies, out.limited, out.ran]).toEqual([
+        limited,
+        Option.some(T0 + 60_000),
+        undefined,
+      ]);
+      expect(w.reads).toEqual([`posts ${T0 + 2}`, `replies ${T0 + 2}`]);
+      expect(started).toEqual([]);
+      expect(Option.getOrThrow(yield* store.review(r.id)).status).toBe("pending");
+      // No limit: the take goes on, the replies answered.
+      const taken: ReadonlyArray<ReplyOutcome> = [{ kind: "unanswered", pr: 70 as PrNumber }];
+      const on = yield* pass(
+        workerOf(store, w, { kind: "started" }, started),
+        w.c,
+        postsOf(w.reads, []),
+        heard(taken),
+      )(T0 + 3);
+      expect([on.replies, on.limited, on.ran?.kind]).toEqual([taken, undefined, "started"]);
     }).pipe(Effect.provide(stores)),
   );
 

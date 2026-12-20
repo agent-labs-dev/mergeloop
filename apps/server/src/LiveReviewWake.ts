@@ -12,7 +12,7 @@
 // of a rate limit. What it holds a day is ended or given up, saying MergeLoop's own budget held it.
 import { RequestCount } from "@mergeloop/github";
 import { type RunOf, reviewRun, wake } from "@mergeloop/review";
-import type { RepoStore, ReviewStore } from "@mergeloop/store";
+import type { Heard, RepoStore, ReviewStore } from "@mergeloop/store";
 import { isOn, Workspaces } from "@mergeloop/workspace";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -52,6 +52,7 @@ export interface LiveWakeOf<R = never> {
   readonly startFor: (held: Held, clients: Clients) => Effect.Effect<RunOf["start"], unknown, R>;
   readonly store: ReviewStore["Service"];
   readonly repoStore: RepoStore["Service"];
+  readonly heard: Heard["Service"];
   /** Its requests' ceiling: `REVIEW_REQUESTS_PER_ALARM`. */
   readonly requests: number;
 }
@@ -79,6 +80,7 @@ export const liveReviewWake =
           start: yield* o.startFor(held, clients),
           store: o.store,
           repoStore: o.repoStore,
+          heard: o.heard,
         });
         return wakeAnswerOf(yield* wake(reviewRun(inputs), o.store));
       }).pipe(Effect.provideService(RequestCount, counter));

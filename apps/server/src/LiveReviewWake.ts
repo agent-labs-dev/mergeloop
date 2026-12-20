@@ -1,0 +1,69 @@
+// The review's live wake for one repository, as an alarm runs it after the queue's steps
+// (`ReviewWake`): the repository read live, the App's clients and the run's start for it, the
+// review's inputs (`reviewInputs`), and `wake` over its pass (`reviewRun`), answered as the alarm
+// takes it (`wakeAnswerOf`). Built afresh by every wake: nothing of one alarm's is kept for the
+// next. Nothing provides it to the alarm yet.
+//
+// Its requests to GitHub are counted on a counter of its own (`REVIEW_REQUESTS_PER_ALARM`), set
+// for each wake, whatever counter the fiber that runs it carries: the queue's requests never count
+// against it, nor its against the queue's (`GITHUB_REQUESTS_PER_ALARM`). Spent, its pass stops
+// where it is and waits for the next wake: nothing is ended or given up for it, and nothing tells
+// the queue of a rate limit.
+import { RequestCount } from "@mergeloop/github";
+import { type RunOf, reviewRun, wake } from "@mergeloop/review";
+import type { RepoStore, ReviewStore } from "@mergeloop/store";
+import { Workspaces } from "@mergeloop/workspace";
+import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
+import type { appClients, Held } from "./QueueEnv.ts";
+import { type ReviewWakeAnswer, wakeAnswerOf } from "./ReviewAlarm.ts";
+import { reviewInputs } from "./ReviewInputs.ts";
+
+/**
+ * At most the HTTP requests to GitHub one review wake sends, apart from the queue's. A pass at its
+ * heaviest: an end concluded (the PR, its config, its code owners at three places, the PR again,
+ * about 8), a post with about twenty thread steps (its reads, the review, a reply or a resolve
+ * each, the dismissal's listing and writes, the reviewers asked: about 60), a run started (the PR,
+ * its config, its threads, the base's head: about 6), and a token minted: about 80. A wake runs
+ * at most `PASSES_PER_WAKE` (5) passes: 400. With the queue's 900, an alarm sends at most 1,300,
+ * well under the platform's 10,000 subrequests an invocation (`Hosted.ts`).
+ */
+export const REVIEW_REQUESTS_PER_ALARM = 400;
+
+type Clients = Effect.Success<ReturnType<typeof appClients>>;
+
+/** What the object hands the live wake: each read for the alarm it runs in. */
+export interface LiveWakeOf {
+  readonly publicUrl: string;
+  /** The App's clients for the installation, as the alarm built them. */
+  readonly clientsFor: (installationId: number) => Effect.Effect<Clients, unknown>;
+  /** The run's start for `held`, over `clients`: the runners' port's `review.startFor`. */
+  readonly startFor: (held: Held, clients: Clients) => Effect.Effect<RunOf["start"], unknown>;
+  readonly store: ReviewStore["Service"];
+  readonly repoStore: RepoStore["Service"];
+  /** Its requests' ceiling: `REVIEW_REQUESTS_PER_ALARM`. */
+  readonly requests: number;
+}
+
+const NOTHING: ReviewWakeAnswer = { next: Option.none(), limitedUntil: Option.none() };
+
+/** The review's wake for repository `repoId`: none where no workspace has it. */
+export const liveReviewWake = (o: LiveWakeOf) => (repoId: number) =>
+  Effect.gen(function* () {
+    const row = yield* (yield* Workspaces).liveRepo(repoId);
+    if (Option.isNone(row)) return NOTHING;
+    const held = { repo: row.value.repo, repoId, installationId: row.value.installationId };
+    const counter = { count: 0, limit: o.requests };
+    return yield* Effect.gen(function* () {
+      const clients = yield* o.clientsFor(held.installationId);
+      const inputs = yield* reviewInputs({
+        held,
+        publicUrl: o.publicUrl,
+        clients,
+        start: yield* o.startFor(held, clients),
+        store: o.store,
+        repoStore: o.repoStore,
+      });
+      return wakeAnswerOf(yield* wake(reviewRun(inputs), o.store));
+    }).pipe(Effect.provideService(RequestCount, counter));
+  });

@@ -62,6 +62,7 @@ import {
   ranAlarm,
   setsAlarm,
 } from "./Hosted.ts";
+import { liveReviewWake, REVIEW_REQUESTS_PER_ALARM } from "./LiveReviewWake.ts";
 import { failureTagOf } from "./Notices.ts";
 import { publicUrlAtRuntime } from "./PublicUrl.ts";
 import {
@@ -96,10 +97,16 @@ import {
   finiteOrZero,
   limitCeiling,
   REVIEW_FAILING,
+  ReviewWake,
   reviewAlarmAfter,
   runReviewWake,
 } from "./ReviewAlarm.ts";
-import { runnersFor, runnersUnlessDev, sandboxSwitchAtRuntime } from "./Runners.ts";
+import {
+  reviewSwitchAtRuntime,
+  runnersFor,
+  runnersUnlessDev,
+  sandboxSwitchAtRuntime,
+} from "./Runners.ts";
 import { noticeOver, portOf, type RunnerNamespace, reviewDeliveriesOver } from "./SandboxPort.ts";
 import { secretKeyAtRuntime } from "./Secrets.ts";
 import { storesOn } from "./Services.ts";
@@ -284,6 +291,7 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
       };
       const on = yield* queueSwitchAtRuntime;
       const sandboxOn = yield* sandboxSwitchAtRuntime;
+      const reviewOn = yield* reviewSwitchAtRuntime;
       // This activation's platform context, where it has one: what a job's fact handed over is run
       // in, whichever call hands it over.
       const runtime = yield* Effect.serviceOption(RuntimeContext);
@@ -297,6 +305,12 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
       // A dev stack's test may run the queue against its fakes, with the clock it advances; a
       // deployment never reads either (`DevSeams.ts`).
       const seams = yield* seamsFor(dev);
+      // The runners a review runs on: where the review's switch and the sandbox's are on and the
+      // stack binds them, never beside a dev stack's fakes. One value, for the activation's alarms:
+      // it lets the gate start reviews and gives the alarm the wake that runs them.
+      const reviewRunners = reviewOn
+        ? runnersFor(sandboxOn, runners, Option.isSome(seams))
+        : Option.none();
       let skew = Option.isSome(seams)
         ? Option.getOrElse(number(yield* store.meta(DEV_SKEW)), () => 0)
         : 0;
@@ -443,6 +457,33 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
           return clients;
         });
 
+      /**
+       * The review's wake (`liveReviewWake`), where reviews run: over the App's clients as the alarm
+       * keeps them and the runners' port over the repo's billing, the workspace's world beside it.
+       */
+      const liveWake = Option.map(
+        reviewRunners,
+        (asked) => (repoId: number) =>
+          liveReviewWake<Layer.Success<typeof world> | Scope.Scope>({
+            publicUrl,
+            clientsFor: (installationId) =>
+              Effect.flatMap(readApp, (app) => gitHubFor(app, installationId)),
+            startFor: (held, clients) =>
+              Effect.gen(function* () {
+                const setup = yield* billingSetup;
+                const billed = yield* Layer.build(
+                  yield* billing(held, { billing: setup, publicUrl }),
+                );
+                const runs = runCountsOf(Context.get(billed, Billing));
+                return portFor(held, clients, asked, yield* Vault, yield* Projection)(runs).review
+                  .startFor;
+              }),
+            store: Context.get(context, Store.ReviewStore),
+            repoStore: Context.get(context, Store.RepoStore),
+            requests: REVIEW_REQUESTS_PER_ALARM,
+          })(repoId).pipe(Effect.scoped, Effect.provide(world)),
+      );
+
       /** What one alarm runs: the switch, the repository, its queue's due steps. */
       const runAlarm = Effect.gen(function* () {
         yield* store.transaction(
@@ -508,6 +549,7 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
           publicUrl,
           ...(fakes?.sandbox === undefined ? {} : { sandbox: fakes.sandbox }),
           ...(port === undefined ? {} : { port }),
+          ...(Option.isSome(reviewRunners) ? { reviews: true } : {}),
         };
         // The review gate reads and writes the object's own reviews, beside the queue's rows.
         const env = queueEnv(held, given).pipe(
@@ -750,7 +792,13 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
             );
           }
           // Then the review's wake, after the queue's own commit: whatever it does, that stands.
-          yield* reviewStep(ran, armed);
+          yield* Option.match(liveWake, {
+            onNone: () => reviewStep(ran, armed),
+            onSome: (wake) =>
+              reviewStep(ran, armed).pipe(
+                Effect.provideService(ReviewWake, { wake: Option.some(wake) }),
+              ),
+          });
           return ran;
         }).pipe(Effect.tap(sweepStep), timed),
       );

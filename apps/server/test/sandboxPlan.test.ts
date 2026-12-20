@@ -23,7 +23,7 @@ import { STACK } from "../../../alchemy.run.ts";
 import { DEV_ROUTES } from "../src/DevRoutes.ts";
 import { JOBBOX, PUBLISHER } from "../src/Images.ts";
 import { NOTICE_RETRIES, NOTICE_RETRY_DELAY } from "../src/Notices.ts";
-import { SANDBOX_SWITCH } from "../src/Runners.ts";
+import { REVIEW_SWITCH, SANDBOX_SWITCH } from "../src/Runners.ts";
 import { COMPATIBILITY_DATE, CPU_MS, SLOTS_CRON } from "../src/Sandbox.ts";
 import { SECRET_KEY } from "../src/Secrets.ts";
 
@@ -236,6 +236,25 @@ describe("the Api's reach of the runners, planned", () => {
     Effect.gen(function* () {
       const { plan } = yield* planned(true);
       expect(itemsOf(plan, "JobRunner")).toEqual([]);
+    }),
+  );
+
+  it.effect("binds the review's switch off, unless the deployer set it on, and never in dev", () =>
+    Effect.gen(function* () {
+      const off = { type: "plain_text", name: REVIEW_SWITCH, text: "false" };
+      const on = { type: "plain_text", name: REVIEW_SWITCH, text: "true" };
+      expect(itemsOf((yield* planned(false)).plan, REVIEW_SWITCH)).toEqual([off]);
+      for (const value of ["TRUE", "1", "yes", "", "true "])
+        expect(
+          itemsOf((yield* planned(false, { [REVIEW_SWITCH]: value })).plan, REVIEW_SWITCH),
+          JSON.stringify(value),
+        ).toEqual([off]);
+      expect(
+        itemsOf((yield* planned(false, { [REVIEW_SWITCH]: "true" })).plan, REVIEW_SWITCH),
+      ).toEqual([on]);
+      expect(
+        itemsOf((yield* planned(true, { [REVIEW_SWITCH]: "true" })).plan, REVIEW_SWITCH),
+      ).toEqual([off]);
     }),
   );
 

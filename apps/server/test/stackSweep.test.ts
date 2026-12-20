@@ -193,6 +193,60 @@ describe("an alarm's sweep of the stack runs owing", () => {
     expect(heldUntil(NOW + 10, NOW)).toBe(NOW + ALARM_FLOOR_MS);
   });
 
+  it.effect("floors its time from the clock as a slow pass ends, though it did not time out", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(NOW);
+      const fiber = yield* Effect.forkChild(
+        runStackSweep(
+          ids(1),
+          NOW,
+          allDue(() => Effect.as(Effect.sleep(5_000), { next: NOW + 2_000, ran: true })),
+        ),
+      );
+      yield* TestClock.adjust(5_000);
+      expect(yield* Fiber.join(fiber)).toEqual(Option.some(NOW + 5_000 + ALARM_FLOOR_MS));
+    }),
+  );
+
+  it.effect("sweeps none whose due time says it owes nothing, and retries none of them", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(NOW);
+      const swept: Array<string> = [];
+      const next = yield* runStackSweep(
+        ids(2),
+        NOW,
+        Effect.succeed({
+          dueAt: () => Effect.succeed(undefined),
+          sweepDue: (id) =>
+            Effect.sync(() => {
+              swept.push(id);
+              return { next: undefined, ran: true };
+            }),
+        }),
+      );
+      expect([swept, next]).toEqual([[], Option.none()]);
+    }),
+  );
+
+  it.effect("counts a run it did not sweep against none of the alarm's runs", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(NOW);
+      const all = ids(SWEEP_RUNS + 1);
+      const swept: Array<string> = [];
+      yield* runStackSweep(
+        all,
+        NOW,
+        allDue((id) =>
+          Effect.sync(() => {
+            swept.push(id);
+            return { next: undefined, ran: id !== all[0] };
+          }),
+        ),
+      );
+      expect(swept).toEqual(all);
+    }),
+  );
+
   it.effect("sends its GitHub requests on a counter of its own, bounded", () =>
     Effect.gen(function* () {
       yield* TestClock.setTime(NOW);

@@ -481,8 +481,8 @@ export const sendDue =
         .map((l) => ({ due: l.due, since: undefined }));
       const out: Array<PostOutcome> = [];
       for (const { due, since } of [...known, ...unknown]) {
-        const from = since ?? now;
-        const until = due.triedAt === undefined ? now : nextTry(from, due.triedAt);
+        const owedFrom = since ?? now;
+        const until = due.triedAt === undefined ? now : nextTry(owedFrom, due.triedAt);
         if (now < until) {
           out.push({ kind: "waiting", review: due.review, until });
           continue;
@@ -508,7 +508,8 @@ export const sendDue =
           // meanwhile is not owed, limited.
           const limit = one.success;
           const gave =
-            now - from >= POST_OWED_MS && !spared(limit, sentFrom, now - from >= 2 * POST_OWED_MS)
+            now - owedFrom >= POST_OWED_MS &&
+            !spared(limit, sentFrom, now - owedFrom >= 2 * POST_OWED_MS)
               ? yield* Effect.result(
                   s.abandon(
                     due,
@@ -533,10 +534,10 @@ export const sendDue =
             ? "a review's post could not be sent: it stays owed"
             : "a review's post is left owed",
         ).pipe(Effect.annotateLogs({ review: due.review, end: due.end, why }));
-        const next = nextTry(from, now);
+        const next = nextTry(owedFrom, now);
         // Owed its bound, this try was its last: left owed by GitHub, it is given up. One the
         // store failed is not: the next pass tries it again.
-        if (!stored && now - from >= POST_OWED_MS) {
+        if (!stored && now - owedFrom >= POST_OWED_MS) {
           const gave = yield* Effect.result(s.abandon(due, now, onGitHub));
           if (gave._tag === "Success") {
             out.push(gave.success);

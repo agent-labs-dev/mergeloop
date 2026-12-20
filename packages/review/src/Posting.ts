@@ -93,7 +93,13 @@ export type PostRead =
  */
 export const reviewedHead = (others: ReadonlyArray<OtherReview>, head: string) =>
   others
-    .filter((o) => o.commitId === head && o.state !== "PENDING" && o.state !== "DISMISSED")
+    .filter(
+      (o) =>
+        o.commitId === head &&
+        o.state !== undefined &&
+        o.state !== "PENDING" &&
+        o.state !== "DISMISSED",
+    )
     .map((o) => o.login);
 
 /** The statuses of a review that ended: what a post is owed for. */

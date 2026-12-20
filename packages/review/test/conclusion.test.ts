@@ -418,6 +418,24 @@ describe("an end due whose reads keep failing", () => {
       }),
   );
 
+  it.effect(
+    "two ends due in one wake, the first concluded, the second past its day meeting the budget: the second spared",
+    () =>
+      Effect.gen(function* () {
+        const w = yield* world();
+        const first = yield* due(reviewed());
+        const second = yield* due(reviewed(), 8 as PrNumber);
+        w.fails.set("pull 8", new GitHubBudgetExceeded(400));
+        yield* spentBy(0);
+        const out = yield* w.c.concludeDue(T0 + 1 + END_DUE_MS);
+        expect(out.map((o) => [o.kind, o.review])).toEqual([
+          ["concluded", first.id],
+          ["limited", second.id],
+        ]);
+        expect(yield* seen(second.id)).toMatchObject({ due: true, post: 0, activity: [] });
+      }).pipe(Effect.provide(stores)),
+  );
+
   it.effect("begun on a fresh budget, met past its day: ended, its wake its own", () =>
     Effect.gen(function* () {
       const w = yield* world();

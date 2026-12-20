@@ -129,7 +129,11 @@ const github = (o: {
   /** Those who reviewed the PR's head, as its reviews' read lists them. */
   reviewedBy?: ReadonlyArray<string>;
   /** Other reviews on the PR, as given. */
-  otherReviews?: ReadonlyArray<{ login: string; commitId: string | undefined; state: string }>;
+  otherReviews?: ReadonlyArray<{
+    login: string;
+    commitId: string | undefined;
+    state: string | undefined;
+  }>;
 }) => {
   const state = {
     threads: o.threads ?? [],
@@ -1146,6 +1150,70 @@ describe("whom a post asks for their review", () => {
         expect(gh.calls.filter((c) => c.startsWith("request"))).toEqual([
           "request 7 lisa,octo/team",
         ]);
+      }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect(
+    "one who approved this head, or asked for changes on it, is not asked again either; one whose review names no state is",
+    () =>
+      Effect.gen(function* () {
+        const r = yield* ended([ask], {
+          status: "asks",
+          asked: ["alice", "dave", "erin"],
+        });
+        const gh = github({
+          otherReviews: [
+            { login: "alice", commitId: A, state: "APPROVED" },
+            { login: "dave", commitId: A, state: "CHANGES_REQUESTED" },
+            { login: "erin", commitId: A, state: undefined },
+          ],
+        });
+        expect(yield* (yield* sender(gh)).sendPost({ review: r.id, end: 1 }, T0 + 1)).toEqual({
+          kind: "posted",
+          review: r.id,
+          skipped: ["request alice: reviewed this head", "request dave: reviewed this head"],
+        });
+        expect(gh.calls.filter((c) => c.startsWith("request"))).toEqual(["request 7 erin"]);
+      }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect("a login matched in any case, whichever side names it in capitals", () =>
+    Effect.gen(function* () {
+      for (const [asked, reviewed] of [
+        ["Mona", "mona"],
+        ["mona", "Mona"],
+      ] as const)
+        yield* Effect.gen(function* () {
+          const r = yield* ended([ask], { status: "asks", asked: [asked, "lisa"] });
+          const gh = github({ reviewedBy: [reviewed] });
+          expect(
+            yield* (yield* sender(gh)).sendPost({ review: r.id, end: 1 }, T0 + 1),
+            asked,
+          ).toEqual({
+            kind: "posted",
+            review: r.id,
+            skipped: [`request ${asked}: reviewed this head`],
+          });
+          expect(
+            gh.calls.filter((c) => c.startsWith("request")),
+            asked,
+          ).toEqual(["request 7 lisa"]);
+        }).pipe(Effect.provide(stores));
+    }),
+  );
+
+  it.effect(
+    "the PR's author, or one asked already, who also reviewed this head is left out for that, not as reviewed",
+    () =>
+      Effect.gen(function* () {
+        const r = yield* ended([ask], { status: "asks", asked: ["ada", "lisa", "mona"] });
+        const gh = github({ requested: ["lisa"], reviewedBy: ["Ada", "lisa"] });
+        expect(yield* (yield* sender(gh)).sendPost({ review: r.id, end: 1 }, T0 + 1)).toEqual({
+          kind: "posted",
+          review: r.id,
+          skipped: [],
+        });
+        expect(gh.calls.filter((c) => c.startsWith("request"))).toEqual(["request 7 mona"]);
       }).pipe(Effect.provide(stores)),
   );
 

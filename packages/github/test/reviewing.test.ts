@@ -500,14 +500,14 @@ describe("what the post of a review reads", () => {
         const review = (
           body: string | null,
           type: string,
-          login: string,
+          login: string | null,
           extra: { commit_id?: string; state?: string } = {},
         ) => ({
           id: 1,
           state: "COMMENTED",
           commit_id: "c1",
           body,
-          user: { type, login },
+          user: login === null ? null : { type, login },
           ...extra,
         });
         const full = Array.from({ length: 100 }, (_, n) =>
@@ -521,6 +521,8 @@ describe("what the post of a review reads", () => {
               review("another App's", "Bot", "other[bot]", { commit_id: "c2", state: "DISMISSED" }),
               review(null, "Bot", "MERGELOOP[bot]"),
               review("by its slug alone", "Bot", "mergeloop"),
+              // One whose user GitHub no longer has: no one's, not listed.
+              review("a ghost's", "User", null),
             ]),
           ],
           (r) => r.ourReviews(repo(), 7),

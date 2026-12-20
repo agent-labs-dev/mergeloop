@@ -765,7 +765,7 @@ describe("the alarm's sweep of a stack's run", () => {
       },
     ],
     [
-      "the port's reads find no repository",
+      "the port's reads, finding no repository,",
       () => {
         fixture.liveReads = 1;
         fixture.liveGone = true;

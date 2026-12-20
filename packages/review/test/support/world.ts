@@ -52,6 +52,8 @@ export interface Opinion {
   state: string;
   login: string;
   commit: string;
+  /** Its author's kind, as GraphQL names it: a person unless given. */
+  type?: string;
 }
 
 export const prNode = (
@@ -82,7 +84,7 @@ export const prNode = (
   standingReviews: {
     nodes: opinions.map((o) => ({
       state: o.state,
-      author: { login: o.login },
+      author: { __typename: o.type ?? "User", login: o.login },
       commit: { oid: o.commit },
     })),
   },

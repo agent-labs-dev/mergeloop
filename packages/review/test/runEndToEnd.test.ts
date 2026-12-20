@@ -757,3 +757,42 @@ describe("a review of the PR answers only as it stands on GitHub", () => {
       }).pipe(Effect.provide(stores)),
   );
 });
+
+describe("a standing review counts only from a person", () => {
+  it.effect(
+    "an App's review under a person's login neither answers for them nor hides their own",
+    () =>
+      Effect.gen(function* () {
+        const world = makeWorld({ writers: ["maint"] });
+        const { store, r, run } = yield* delivered(world, {
+          kind: "failed",
+          why: "the run failed",
+        });
+        yield* wake(run, store);
+        const heard = yield* Store.Heard;
+        const latest = () => Effect.map(store.review(r.id), Option.getOrThrow);
+        const approval = { kind: "approved", pr: PR, by: "maint", commit: HEAD } as const;
+        // An App's approval listed first; the person's own review asks for changes.
+        world.opinions.push(
+          { state: "APPROVED", login: "maint", commit: HEAD, type: "Bot" },
+          { state: "CHANGES_REQUESTED", login: "maint", commit: HEAD },
+        );
+        yield* heard.keep("d1", [approval], 2_000);
+        expect((yield* run(2_000)).replies).toEqual([
+          { kind: "dropped", pr: PR, why: "no longer stands" },
+        ]);
+        expect((yield* latest()).status).toBe("failed");
+        // An App's request for changes listed first; the person's own review approves.
+        world.opinions.splice(
+          0,
+          2,
+          { state: "CHANGES_REQUESTED", login: "maint", commit: HEAD, type: "Bot" },
+          { state: "APPROVED", login: "maint", commit: HEAD },
+        );
+        yield* heard.keep("d2", [approval], 3_000);
+        expect((yield* run(3_000)).replies).toEqual([
+          { kind: "answered", pr: PR, status: "approved" },
+        ]);
+      }).pipe(Effect.provide(stores)),
+  );
+});

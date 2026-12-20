@@ -84,7 +84,10 @@ export interface Standing {
 export interface PrRead {
   readonly now: PullNow;
   readonly author: Option.Option<string>;
-  /** Each person's standing review, of the first 20 GitHub lists (`latestOpinionatedReviews`). */
+  /**
+   * Each person's standing review, of the latest 20 writers' that GitHub lists
+   * (`standingReviews`), a person's alone.
+   */
   readonly standing: ReadonlyArray<Standing>;
 }
 

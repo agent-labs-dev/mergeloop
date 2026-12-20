@@ -67,13 +67,16 @@ const reviewNode = (v: Json): ReviewNode | undefined =>
         viewerDidAuthor: defaulted(v, "viewerDidAuthor", bool, false),
       };
 
-/** A writer's standing review: none of a deleted account, which names no one. */
+/**
+ * A writer's standing review: one counts only from a person. None of a deleted account, which
+ * names no one, nor of an App or any other kind of author, whose login may equal a person's.
+ */
 const standingReview = (v: Json): ReadonlyArray<StandingReview> | undefined => {
   if (obj(v) === undefined) return undefined;
   const login = str(at(v, "author", "login"));
   const state = str(at(v, "state"));
   if (state === undefined) return undefined;
-  return login === undefined
+  return login === undefined || at(v, "author", "__typename") !== "User"
     ? []
     : [{ login, state, commit: Option.fromUndefinedOr(str(at(v, "commit", "oid"))) }];
 };

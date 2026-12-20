@@ -125,6 +125,23 @@ export const threadedAmong = (
   findings.filter((f) => threadOf(f, threads) !== undefined).map((f) => f.finding.id);
 
 /**
+ * The mark of which of a review's findings its review opened a thread for, on their lines: each
+ * by its place in the review's findings. It goes just before the review's own mark, at the end of
+ * the lines MergeLoop writes last, so a replay reads what that review opened off GitHub.
+ */
+export const openedMark = (places: ReadonlyArray<number>): string =>
+  places.length === 0
+    ? "<!-- mergeloop-opened -->"
+    : `<!-- mergeloop-opened ${places.join(",")} -->`;
+
+/** The places an `openedMark` lists, read strictly: none where `line` is not one. */
+export const readOpened = (line: string): Option.Option<ReadonlyArray<number>> => {
+  const m = /^<!-- mergeloop-opened(?: (\d{1,6}(?:,\d{1,6})*))? -->$/.exec(line);
+  if (m === null) return Option.none();
+  return Option.some(m[1] === undefined ? [] : m[1].split(",").map(Number));
+};
+
+/**
  * The ids of the findings the plan's review opens a thread for: held, with no thread among
  * `i.threads`, and on a file (its own, or the PR's first).
  */
@@ -194,6 +211,7 @@ export const planPost = (i: PostInput): ReadonlyArray<PostStep> => {
   const steps: Array<PostStep> = [];
   const comments: Array<ThreadComment> = [];
   const folded: Array<{ readonly whole: string; readonly title: string }> = [];
+  const opened: Array<number> = [];
   for (const f of holding) {
     const t = threadOf(f, i.threads);
     if (t !== undefined) {
@@ -216,12 +234,14 @@ export const planPost = (i: PostInput): ReadonlyArray<PostStep> => {
         whole: `${WHOLE_PR}${without(threadBody(f, short), findingMark(f))}`,
         title: `${WHOLE_PR}**${Review.clip(f.finding.title, Review.TITLE_CHARS)}**: too long to show here with the rest; the PR's review in MergeLoop shows it whole.`,
       });
-    else
+    else {
+      opened.push(r.findings.indexOf(f));
       comments.push({
         path: path.value,
         line: Option.isSome(f.finding.file) ? f.finding.line : Option.none(),
         body: marked(threadBody(f, short), findingMark(f)),
       });
+    }
   }
   if (!i.posted && (!judged || holding.length > 0))
     steps.push({
@@ -231,7 +251,7 @@ export const planPost = (i: PostInput): ReadonlyArray<PostStep> => {
       body: reviewText(
         reviewBody(i.mention, i.repo, i.number, r, folded.length > 0),
         folded,
-        `\n\n${REVIEW_MARKS[0]}\n${mark}`,
+        `\n\n${openedMark(opened)}\n${REVIEW_MARKS[0]}\n${mark}`,
       ),
       comments,
     });

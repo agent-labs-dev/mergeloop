@@ -21,7 +21,14 @@ import type { PostDue, ReviewRecord, ReviewStore } from "@mergeloop/store";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import { REVIEW_MARKS } from "./Pass.ts";
-import { endsInMark, type PostInput, type PostThread, postMark, started } from "./Post.ts";
+import {
+  endsInMark,
+  type PostInput,
+  type PostThread,
+  postMark,
+  readOpened,
+  started,
+} from "./Post.ts";
 import type { PullNow } from "./Worker.ts";
 
 /** The PR as the post reads it: the worker's read, and its author's login, none for one gone. */
@@ -70,29 +77,53 @@ export const ENDED: ReadonlySet<ReviewStatus.ReviewStatus> = new Set([
   "changes",
 ]);
 
-/** Where a posted review's comments went: threads on their lines, or its own body. */
-export type Placed = "lines" | "body" | "unknown";
+/** Where a posted review's comments went, as GitHub shows them. */
+export type Placed =
+  /**
+   * On their lines: the findings it opened a thread for, by their place in its findings, as its
+   * body lists them; none for a review posted before its body listed them.
+   */
+  | { readonly kind: "lines"; readonly opened: Option.Option<ReadonlyArray<number>> }
+  /** Into its own body: it opened no thread. */
+  | { readonly kind: "body" }
+  /** Seen by a thread of its own, its review not read yet: what it opened cannot be read yet. */
+  | { readonly kind: "behind" }
+  /** Its body ends otherwise, or lists what it opened in a form that does not read. */
+  | { readonly kind: "unknown" };
 
 /**
- * Where the comments of `mark`'s review went, where it is posted: none where it is not. A thread
- * MergeLoop started ending in `mark` went out with it, on its line. Else a review of MergeLoop's
- * ending in `mark`: the line before that mark is MergeLoop's own, `REVIEW_MARKS[0]` where its
- * comments went on their lines, `COMMENTS_IN_BODY` where they went into its body; any other is
- * `unknown`.
+ * Where the comments of `mark`'s review went, where it is posted: none where it is not. Read off
+ * the body of MergeLoop's review ending in `mark`, from the lines MergeLoop writes last:
+ *
+ * - the line before `mark` is `COMMENTS_IN_BODY` where its comments went into its body;
+ * - else it is `REVIEW_MARKS[0]`, and the line before that, `openedMark`, lists what it opened;
+ *   a review whose body has no such line was posted before it did (`opened` none), and one whose
+ *   line does not read is `unknown`.
+ *
+ * Where no such review is read but a thread MergeLoop started ends in `mark`, the review is
+ * posted and its body not read yet: `behind`.
  */
 export const placedBy = (
   mark: string,
   threads: ReadonlyArray<PostThread>,
   reviews: ReadonlyArray<string>,
 ): Option.Option<Placed> => {
-  if (threads.some((t) => started(t) && endsInMark(t.comments[0]?.body ?? "", mark)))
-    return Option.some("lines");
   const body = reviews.find((b) => endsInMark(b, mark));
-  if (body === undefined) return Option.none();
+  if (body === undefined)
+    return threads.some((t) => started(t) && endsInMark(t.comments[0]?.body ?? "", mark))
+      ? Option.some({ kind: "behind" })
+      : Option.none();
   const before = body.trimEnd().slice(0, -mark.length).trimEnd();
-  if (before.endsWith(COMMENTS_IN_BODY)) return Option.some("body");
-  if (before.endsWith(REVIEW_MARKS[0])) return Option.some("lines");
-  return Option.some("unknown");
+  if (before.endsWith(COMMENTS_IN_BODY)) return Option.some({ kind: "body" });
+  if (!before.endsWith(REVIEW_MARKS[0])) return Option.some({ kind: "unknown" });
+  const rest = before.slice(0, -REVIEW_MARKS[0].length).trimEnd();
+  const line = rest.slice(rest.lastIndexOf("\n") + 1);
+  if (!line.startsWith("<!-- mergeloop-opened"))
+    return Option.some({ kind: "lines", opened: Option.none() });
+  return Option.match(readOpened(line), {
+    onNone: () => Option.some({ kind: "unknown" } as const),
+    onSome: (places) => Option.some({ kind: "lines", opened: Option.some(places) } as const),
+  });
 };
 
 /** Whether `mark`'s review is posted: a review of MergeLoop's, or a thread it started, ends in it. */

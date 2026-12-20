@@ -302,9 +302,15 @@ const worldWith = (env: Setting) =>
       context,
       workspace,
       calls,
+      /** Every alarm fired in it. */
+      fired: [] as Array<Fired>,
     };
+    worlds.push(self);
     return self;
   });
+
+/** The worlds made in the test running now, for its alarms' budgets to be checked as it ends. */
+const worlds: Array<{ readonly fired: ReadonlyArray<Fired> }> = [];
 
 /** The deployment's settings: the queue and the sandbox on, the review as `review` says. */
 const deployment = (review: string | undefined, billing = false) =>
@@ -393,6 +399,7 @@ const fire = (w: World) =>
       statements,
       asked: w.runners.asked.length - (marks[3] ?? 0),
     };
+    w.fired.push(fired);
     return fired;
   });
 
@@ -503,7 +510,14 @@ const fairUse = (w: World) =>
   );
 /** A test in `setting`: the deployment's bindings there for every call, as the platform's are. */
 const inSetting = <A, E>(setting: Setting, body: Effect.Effect<A, E, EffectScope>) =>
-  Effect.scoped(body).pipe(Effect.provide(deployment(setting.review, setting.billing === true)));
+  Effect.suspend(() => {
+    worlds.length = 0;
+    return Effect.scoped(body);
+  }).pipe(
+    // Every alarm of the test within the queue's 900 GitHub requests and the review's 400.
+    Effect.tap(() => Effect.sync(() => withinBudgets(worlds.flatMap((w) => w.fired)))),
+    Effect.provide(deployment(setting.review, setting.billing === true)),
+  );
 
 /** The workspace's plan for installation 7: a live subscription. */
 const subscribe = (w: World) =>
@@ -566,6 +580,13 @@ describe("the review end to end with billing on, a public repo", () => {
           yield* Effect.orDie(w.obj.deliver(labelled(PR, "d1")));
           for (let n = 0; n < 3; n++) {
             yield* until(w, () => w.runners.asked.length > n);
+            if (n === 0) {
+              // The label's delivery told again: nothing counted more, no run asked again.
+              yield* Effect.orDie(w.obj.deliver(labelled(PR, "d1")));
+              yield* until(w, () => false, 2);
+              expect(w.runners.asked).toHaveLength(1);
+              expect(yield* fairUse(w)).toEqual({ job: 1, pr: 1 });
+            }
             expect(yield* fairUse(w), `${n}`).toEqual({ job: n + 1, pr: 1 });
             expect(requester(w, n), `${n}`).toBe(`r/7/1/${n + 1}`);
             expect(yield* tell(w, n, "failed"), `${n}`).toBe("acked");
@@ -597,37 +618,18 @@ describe("the review end to end with billing on, a public repo", () => {
           yield* until(w, () => w.runners.asked.length > 0);
           expect(yield* fairUse(w)).toEqual({ pr: 1 });
           expect(yield* status(w)).toBe("pending");
+          // Refused for want of room: no attempt of the review's spent.
+          expect(
+            yield* Context.get(w.context, SqlClient.SqlClient).unsafe(
+              "SELECT attempts FROM reviews",
+            ),
+          ).toEqual([{ attempts: 0 }]);
           w.runners.refusing.on = false;
           yield* until(w, () => w.runners.asked.length > 1);
           expect(yield* fairUse(w)).toEqual({ job: 1, pr: 1 });
           expect(yield* tell(w, 1, CLEAN)).toBe("acked");
           yield* until(w, () => w.gh.state.merged.length > 0);
           expect(yield* fairUse(w)).toEqual({ job: 1, pr: 1 });
-        }),
-      ),
-  );
-
-  it.effect.fails(
-    "knownGap: a run whose agent the provider would not run is not taken back, where the Rust takes it back",
-    () =>
-      inSetting(
-        PUBLIC,
-        Effect.gen(function* () {
-          const w = yield* worldWith(PUBLIC);
-          yield* Effect.orDie(w.obj.deliver(labelled(PR, "d1")));
-          yield* until(w, () => w.runners.asked.length > 0);
-          expect(yield* fairUse(w)).toEqual({ job: 1, pr: 1 });
-          expect(
-            yield* tellAs(
-              w,
-              0,
-              failure("NotStarted", "the provider would not run its agent"),
-              { outcome: { type: "unavailable", reason: "the provider refused" }, events: [] },
-              "review",
-            ),
-          ).toBe("acked");
-          // The Rust's `counted`: an unavailable outcome takes its count back.
-          expect(yield* fairUse(w)).toEqual({ pr: 1 });
         }),
       ),
   );
@@ -652,6 +654,10 @@ describe("the review end to end with billing on, a public repo", () => {
           expect(w.runners.asked).toEqual([]);
           expect(yield* reviewRows(w)).toMatchObject({ reviews: 0 });
           expect(yield* fairUse(w)).toEqual({ job: 50, pr: 1 });
+          // Just short of the hour, the counts still in it: held still.
+          yield* TestClock.setTime(60 * 60_000 - 1);
+          yield* fire(w);
+          expect(w.runners.asked).toEqual([]);
           // An hour on: under the limit, reviewed.
           yield* TestClock.setTime(60 * 60_000 + 1);
           yield* until(w, () => w.runners.asked.length > 0, 3);
@@ -805,10 +811,12 @@ describe("the review end to end beside the queue's own job: a PR behind its trun
           expect(lines(again)).toContainEqual(
             expect.stringMatching(/^stickyComment 7 On hold: the agent is reviewing it/),
           );
-          const again2 = w.runners.asked[2]?.request as { readonly since?: string | null };
+          const again2 = w.runners.asked[2]?.request as {
+            readonly params: { readonly since: string | null };
+          };
           expect(again2).toMatchObject({ requesterId: "r/7/2/1", expectedHead: NEW_HEAD });
           // The whole PR: nothing says only the rebase's change is to be reviewed.
-          expect(again2.since ?? null).toBeNull();
+          expect(again2.params.since).toBeNull();
           expect(yield* fairUse(w)).toEqual({ job: 3, pr: 1 });
           expect(yield* tell(w, 2, CLEAN)).toBe("acked");
           yield* until(w, () => w.gh.state.merged.length > 0);

@@ -556,6 +556,8 @@ describe("a post's last try", () => {
           ),
         ).toBe(true);
         expect(yield* store.postsDue).toEqual([{ review: id, end: 2 }]);
+        expect(yield* store.postBegun(id, 2)).toBe(true);
+        expect(yield* store.postsDue).toEqual([{ review: id, end: 2, begun: true }]);
         expect(yield* store.postDone(id, 2, T0 + 9)).toBe(true);
         expect(yield* store.postBegun(id, 2)).toBe(false);
         expect(

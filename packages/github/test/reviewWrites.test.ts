@@ -116,6 +116,16 @@ describe("a comment GitHub takes", () => {
     expect(all).toBe(
       `**MergeLoop's review**\n\n**\`a.rs:1\`**\na finding\n\n**\`b.rs:2\`**\nToo long to show here with the rest: the PR's review in MergeLoop shows it whole, with its test to download.${MARKS}`,
     );
+    // A comment that fits only where the marks would be: pointed at, the marks whole after it.
+    const fills = (n: number) => line("c.rs", 3, "z".repeat(n));
+    const head = "**MergeLoop's review**\n\n**`c.rs:3`**\n";
+    const over = COMMENT_CHARS - [...head].length - [...MARKS].length + 1;
+    expect(withComments(`**MergeLoop's review**${MARKS}`, [fills(over)])).toBe(
+      `**MergeLoop's review**\n\n**\`c.rs:3\`**\nToo long to show here with the rest: the PR's review in MergeLoop shows it whole, with its test to download.${MARKS}`,
+    );
+    expect(withComments(`**MergeLoop's review**${MARKS}`, [fills(over - 1)])).toBe(
+      `${head}${"z".repeat(over - 1)}${MARKS}`,
+    );
     // A body too long with them: it is cut, its marks kept.
     const cut = withComments(`${"y".repeat(COMMENT_CHARS)}${MARKS}`, [line("a.rs", 1, "a")]);
     expect([...cut].length).toBe(COMMENT_CHARS);

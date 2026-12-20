@@ -395,7 +395,8 @@ export const marksOf = (body: string): string => {
   for (;;) {
     const head = body.slice(0, start).trimEnd();
     const open = head.lastIndexOf("<!--");
-    if (!head.endsWith("-->") || open < 0 || head.indexOf("-->", open) !== head.length - 3) break;
+    // Only where its last `-->` closes its last `<!--`, and ends it.
+    if (open < 0 || head.indexOf("-->", open) !== head.length - 3) break;
     start = open;
   }
   return body.slice(body.slice(0, start).trimEnd().length);

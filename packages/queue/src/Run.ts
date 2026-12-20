@@ -22,6 +22,12 @@ export type Waiting =
        * ejected, never run again for another.
        */
       readonly notYet?: boolean;
+      /**
+       * Its PR was pushed past the heads it runs on, as the Rust's `JobSlots` stops a job: its stop
+       * is to be asked (`asking`), until the sandbox takes it (`taken`). Its result, once it comes,
+       * says what it did; one the stop ended starts the unit over on the new heads.
+       */
+      readonly stopping?: "asking" | "taken";
     }
   /**
    * The merge saved in `lane.merging`, to ask GitHub for; `waited`, the heads it waits at for the

@@ -16,7 +16,15 @@ const match = (text: string, re: RegExp): string => {
 
 describe("queries", () => {
   it("theQueriesAreTheRusts", () => {
-    const summary = match(repoRs, /macro_rules! summary_fields \{\n\s*\(\) => \{\n\s*"([^"]*)"/);
+    // Differs from the Rust on purpose: each opinionated review's commit.
+    const opinions = (q: string) =>
+      q.replace(
+        "latestOpinionatedReviews(first: 20) { nodes { state viewerDidAuthor author { login avatarUrl } } }",
+        "latestOpinionatedReviews(first: 20) { nodes { state viewerDidAuthor author { login avatarUrl } commit { oid } } }",
+      );
+    const summary = opinions(
+      match(repoRs, /macro_rules! summary_fields \{\n\s*\(\) => \{\n\s*"([^"]*)"/),
+    );
     const prTail = match(repoRs, /summary_fields!\(\),\n\s*"([^"]*)"/);
     // Differs from the Rust on purpose: the PR's label events follow its fields.
     expect(Q.PR_FIELDS).toBe(summary + prTail + Q.LABEL_EVENTS_FIELDS);

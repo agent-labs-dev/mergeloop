@@ -14,10 +14,10 @@ export interface Spent {
    * know whether the provider ran the run's agent.
    */
   readonly jobKey: string;
-  /** The queue job's own numbering of its requests' attempts (`rowAttempt`). */
+  /** The queue job's own numbering of its requests' attempts (`rowAttempt`); a review's, the runner's. */
   readonly attempt: number;
   readonly pr: number;
-  readonly task: "rebase" | "fix";
+  readonly task: "rebase" | "fix" | "review";
   readonly effort: string;
   readonly metered: Metered.Summary;
   readonly events: ReadonlyArray<JobEvent>;

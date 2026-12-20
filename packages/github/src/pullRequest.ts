@@ -28,6 +28,8 @@ export interface ReviewNode {
   readonly author: Option.Option<Actor>;
   /** Whoever read the PR wrote it: read as the App, MergeLoop's own review. */
   readonly viewerDidAuthor: boolean;
+  /** The commit it is of; `None` where the read did not ask. */
+  readonly commit: Option.Option<string>;
 }
 
 /**

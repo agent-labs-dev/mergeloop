@@ -44,6 +44,7 @@ const review = (state: string, viewerDidAuthor: boolean): PullRequest.ReviewNode
   state,
   author: Option.none(),
   viewerDidAuthor,
+  commit: Option.none(),
 });
 
 describe("pullRequest", () => {
@@ -131,6 +132,7 @@ describe("pullRequest", () => {
             state: "APPROVED",
             author: Option.some({ login: "ann", avatarUrl: "a", typename: "" }),
             viewerDidAuthor: false,
+            commit: Option.none(),
           },
           review("CHANGES_REQUESTED", false),
         ],

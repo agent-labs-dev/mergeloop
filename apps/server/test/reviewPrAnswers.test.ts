@@ -415,6 +415,24 @@ const approvedBy = (number: PrNumber, by: string, commit: string, delivery: stri
     replied: Option.some({ pr: number, by, kind: "approved", commit }),
   });
 
+/** `by`'s review of PR 7 as GitHub has it now: their latest that approves, of `commit`. */
+const standsOnGitHub = (w: World, by: string, commit: string) =>
+  Effect.sync(() => {
+    const pr = w.gh.state.prs.get(PR);
+    if (pr === undefined) throw new Error("no PR 7");
+    pr.details = {
+      ...pr.details,
+      latestOpinionatedReviews: [
+        {
+          state: "APPROVED",
+          viewerDidAuthor: false,
+          author: Option.some({ login: by, avatarUrl: "", typename: "User" }),
+          commit: Option.some(commit),
+        },
+      ],
+    };
+  });
+
 /** Labelled, its review's runs failed three times: the review failed, the PR held. */
 const failedForGood = (w: World) =>
   Effect.gen(function* () {
@@ -441,6 +459,7 @@ describe("a person's review of the PR, through the repository's object", () => {
         Effect.gen(function* () {
           const w = yield* worldWith({ review: "true" });
           yield* failedForGood(w);
+          yield* standsOnGitHub(w, "maint", HEAD);
           yield* Effect.orDie(w.obj.deliver(approvedBy(PR, "maint", HEAD, "d2")));
           const answered = yield* fire(w);
           expect(yield* status(w)).toEqual(["approved", "maint"]);
@@ -487,6 +506,26 @@ describe("a person's review of the PR, through the repository's object", () => {
           expect(yield* status(w)).toEqual(["failed", undefined]);
           expect(w.gh.state.merged).toEqual([]);
           expect(yield* Context.get(w.context, Store.Heard).replied(10)).toEqual([]);
+        }),
+      ),
+  );
+
+  it.effect(
+    "an approval no longer standing on GitHub when its wake comes: no answer, still held",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const w = yield* worldWith({ review: "true" });
+          yield* failedForGood(w);
+          // Approved, then dismissed before the wake: GitHub lists no standing review of theirs.
+          yield* Effect.orDie(w.obj.deliver(approvedBy(PR, "maint", HEAD, "d2")));
+          const taken = yield* fire(w);
+          expect(taken.reviewHttp).toEqual(["GET /repos/o/r/collaborators/maint/permission"]);
+          expect(yield* status(w)).toEqual(["failed", undefined]);
+          expect(w.scripted.issueComments).toEqual([]);
+          expect(yield* Context.get(w.context, Store.Heard).replied(10)).toEqual([]);
+          yield* until(w, () => false, 3);
+          expect(w.gh.state.merged).toEqual([]);
         }),
       ),
   );

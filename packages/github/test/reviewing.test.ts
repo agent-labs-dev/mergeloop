@@ -136,6 +136,31 @@ describe("a PR's review threads", () => {
       }),
   );
 
+  it.effect("name a reply's writer only where a person wrote it, whatever login a bot bears", () =>
+    Effect.gen(function* () {
+      const opener = (id: number) => comment(id, `${MARK}retry loop -->`);
+      const { effect } = withReviewing(
+        [
+          threads([
+            thread("T1", [opener(11)], [comment(12, "change it", "alice", "Bot")]),
+            thread("T2", [opener(21)], [comment(22, "change it", "alice", "Mannequin")]),
+            thread("T3", [opener(31)], [comment(32, "change it", "alice")]),
+          ]),
+          ok({ slug: "mergeloop" }),
+        ],
+        (r) => r.threadsMarked(repo(), 7, [MARK]),
+      );
+      expect((yield* effect).map((t) => Option.getOrUndefined(t.reply)?.login)).toEqual([
+        "",
+        "",
+        "alice",
+      ]);
+      expect(THREADS).toContain(
+        "last: comments(last: 1) { nodes { databaseId body author { __typename login } } }",
+      );
+    }),
+  );
+
   it.effect("of a PR or repo GitHub has not are not found; an answer of another shape fails", () =>
     Effect.gen(function* () {
       const { effect } = withReviewing(

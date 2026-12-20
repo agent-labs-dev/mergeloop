@@ -138,25 +138,31 @@ export const outputOf = (e: DeliveredEnd): Output => {
   }
 };
 
+/** The budget an output says ran out: known whatever becomes of its conclusion. */
+const ranOutOf = (output: Output): ReviewDone["ranOut"] =>
+  output.kind === "unreviewed" ? output.ranOut : Option.none();
+
 export { limitOf };
 
 export const conclusion = (deps: ConclusionDeps) => {
   /**
    * Review `r` ended failed for `by`, saying `why`, with nothing read: given up past its bound,
-   * refused as it was (`refused`), and on a limit that still holds, `limited`.
+   * refused as it was (`refused`), its budget run out as it was known to be (`ranOut`), and on a
+   * limit that still holds, `limited`.
    */
   const giveUp = (
     r: ReviewRecord,
     by: ConcludeBy,
     why: string,
     refused: boolean,
+    ranOut: ReviewDone["ranOut"],
     now: number,
     limited?: Option.Option<number>,
   ) =>
     Effect.gen(function* () {
       const done: ReviewDone = {
         refused,
-        ranOut: Option.none(),
+        ranOut,
         status: "failed",
         error: Option.some(why),
         summary: "",
@@ -216,8 +222,18 @@ export const conclusion = (deps: ConclusionDeps) => {
         const why = said(read.failure);
         const limit = limitOf(read.failure);
         const past = bound !== undefined && now >= bound;
-        if (Option.isSome(limit) && past)
-          return yield* giveUp(r, by, limitHeld(by.kind === "due"), refused, now, limit.value);
+        const ranOut = ranOutOf(output);
+        if (Option.isSome(limit) && past) {
+          const gave = yield* Effect.result(
+            giveUp(r, by, limitHeld(by.kind === "due"), refused, ranOut, now, limit.value),
+          );
+          if (gave._tag === "Success") return gave.success;
+          // The give-up not kept: the review stays as it was, and the limit it met is still told.
+          yield* Effect.logWarning(
+            "a review given up on a limit could not be ended: the limit still stops the pass",
+          ).pipe(Effect.annotateLogs({ review: r.id, why: said(gave.failure) }));
+          return { kind: "limited", review: r.id, until: limit.value } as const;
+        }
         // The worker's own end: its own reason stands, and that GitHub could not be read.
         if (by.kind === "claim" && past)
           return yield* giveUp(
@@ -231,6 +247,7 @@ export const conclusion = (deps: ConclusionDeps) => {
               ...(output.kind === "unreviewed" ? { reason: output.why } : {}),
             }),
             refused,
+            ranOut,
             now,
           );
         // The worker's own end waits a minute, or out the limit as the worker's pause does.
@@ -273,6 +290,7 @@ export const conclusion = (deps: ConclusionDeps) => {
     r: ReviewRecord,
     e: EndDue,
     out: Extract<Concluded, { readonly kind: "left due" }>,
+    ranOut: ReviewDone["ranOut"],
     now: number,
   ) =>
     Effect.gen(function* () {
@@ -283,6 +301,7 @@ export const conclusion = (deps: ConclusionDeps) => {
           { kind: "due", attempt: e.attempt },
           unconcluded(out.why),
           false,
+          ranOut,
           now,
         );
       const wait = Option.match(e.wait, {
@@ -312,7 +331,7 @@ export const conclusion = (deps: ConclusionDeps) => {
         e.concludedAt + END_DUE_MS,
         trunk,
       );
-      if (out.kind === "left due") return yield* leftDue(r, e, out, now);
+      if (out.kind === "left due") return yield* leftDue(r, e, out, ranOutOf(output), now);
       // Said once, where the store took the failed end it came to, not one given up on a limit.
       if (Option.isNone(kept) && out.kind === "concluded" && out.limited === undefined)
         yield* Effect.logWarning(

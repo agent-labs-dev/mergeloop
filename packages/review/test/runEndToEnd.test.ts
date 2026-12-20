@@ -11,6 +11,7 @@ import {
   GitHub,
   GitHubBudgetExceeded,
   MAX_RATE_LIMIT_SECS,
+  RequestCount,
   Reviewing,
   Tokens,
 } from "@mergeloop/github";
@@ -279,6 +280,30 @@ describe("a review, end to end", () => {
         expect(again.next).toEqual(Option.none());
         expect(yield* store.postsDue).toEqual([]);
         expect(Option.getOrThrow(yield* store.review(r.id)).findings[0]?.threaded).toBe(true);
+      }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect(
+    "a review naming hundreds of owners: fifteen asked in one request, the post settled within one wake's request budget",
+    () =>
+      Effect.gen(function* () {
+        const owners = Array.from({ length: 390 }, (_, n) => `@owner${n}`).join(" ");
+        const world = makeWorld({ codeowners: `src/a.ts ${owners}\n` });
+        const f1 = finding("f1", "Needs an owner", "src/a.ts", 10, true);
+        const { store, run } = yield* delivered(world, {
+          kind: "reviewed",
+          output: { summary: "One item.", findings: [f1] },
+        });
+        world.seen.length = 0;
+        const budget = { count: 0, limit: 400 };
+        const woke = yield* wake(run, store).pipe(Effect.provideService(RequestCount, budget));
+        const asks = world.seen.filter((n) => n === "POST /repos/o/r/pulls/7/requested_reviewers");
+        expect(asks).toHaveLength(1);
+        expect(yield* store.postsDue).toEqual([]);
+        expect(woke.passes.every((p) => p.limited === undefined)).toBe(true);
+        // Every request this wake sent, counted on its budget: far within it.
+        expect(budget.count).toBe(world.seen.length);
+        expect(budget.count).toBeLessThan(40);
       }).pipe(Effect.provide(stores)),
   );
 

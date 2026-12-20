@@ -1,7 +1,7 @@
 // A sandbox that publishes `<branch>-r<n>` onto the trunk, as a job would, or fails as told: the
 // Rust tests' `Scripted`. A fix publishes `<head>-f<n>`, whose checks pass if `fixWorks`. A job's
 // branch changes land as it starts; its result comes back `delay` later, through the driver.
-import type { Job } from "@mergeloop/core";
+import type { Job, PrNumber } from "@mergeloop/core";
 import {
   type BillingUnavailable,
   commitOnly,
@@ -28,6 +28,11 @@ export interface Completion {
   readonly result: JobResult;
   /** Whether its repo is private: what its run's count is taken back by. */
   readonly private?: boolean;
+  /**
+   * Of a job that publishes at its end (`publishesAtEnd`): each branch it moves, from the head it
+   * found, as its delivery makes them, all or none.
+   */
+  readonly publish?: ReadonlyArray<readonly [PrNumber, string, string]>;
 }
 
 /**
@@ -99,6 +104,51 @@ export class Scripted {
 
   /** The ids asked to stop, in order, each time asked: the job's result still comes. */
   readonly cancelled: Array<string> = [];
+  /**
+   * A stop it takes ends the job's run at once, as a runner's: the job's result is the stop's
+   * error, not the script's. Only of a job not past its publish (`stoppable`).
+   */
+  stopEnds = false;
+  /** The stacks' jobs started. */
+  private readonly stacked = new Set<string>();
+  /** Whether it says what may be stopped (`stoppable`): a sandbox that does not is never asked a stop. */
+  saysStoppable = true;
+  /** The jobs whose script moved a branch: past their publish, as a runner would be. */
+  readonly published = new Set<string>();
+  /**
+   * Whether a rebase moves its branches only as it ends, as a runner publishes last: until then
+   * it may be stopped, and a branch pushed to meanwhile is not moved (`HeadMoved`).
+   */
+  publishesAtEnd = false;
+  /** The job a rebase is run for, while it is: what its moves are held under. */
+  private running: string | undefined;
+  private readonly moves = new Map<string, Array<readonly [PrNumber, string, string]>>();
+
+  /** Moves PR `pr`'s branch to `to`: now, or held for the job's end (`publishesAtEnd`). */
+  private pushOf(pr: PrNumber, to: string): void {
+    const s = this.gh.state;
+    if (!this.publishesAtEnd || this.running === undefined) {
+      s.push(pr, to);
+      return;
+    }
+    const moves = this.moves.get(this.running) ?? [];
+    moves.push([pr, s.head(pr), to]);
+    this.moves.set(this.running, moves);
+  }
+
+  /**
+   * The result of job `c` as it is delivered: its held moves made, where every branch is still at
+   * the head it found, or none, and the head moved.
+   */
+  delivered(c: Completion): JobResult {
+    if (c.publish === undefined) return c.result;
+    const s = this.gh.state;
+    if (c.publish.some(([pr, from]) => s.head(pr) !== from))
+      return { kind: "event", event: { kind: "HeadMoved" } };
+    for (const [pr, , to] of c.publish) s.push(pr, to);
+    this.published.add(c.id);
+    return c.result;
+  }
 
   /** The ids started, each once: a replayed start attaches to the job. */
   readonly started: Array<string> = [];
@@ -152,8 +202,16 @@ export class Scripted {
       if (self.started.includes(job.id)) return undefined;
       self.started.push(job.id);
       const now = yield* Clock.currentTimeMillis;
+      const before = job.layers.map((l) => self.gh.state.head(l.number)).join();
+      self.running = job.id;
+      if (job.stacked) self.stacked.add(job.id);
       const scripted =
         self.custom === undefined ? { result: self.run(job) } : self.custom(job, self.gh);
+      self.running = undefined;
+      const publish = self.moves.get(job.id);
+      // The script moves a branch as the job starts, which a runner does as it publishes, last.
+      if (job.layers.map((l) => self.gh.state.head(l.number)).join() !== before)
+        self.published.add(job.id);
       if (self.atOnce) return scripted.result;
       if (self.lost) return undefined;
       const after = Duration.toMillis(scripted.after ?? self.delay);
@@ -162,13 +220,46 @@ export class Scripted {
         at: now + after,
         result: scripted.result,
         private: job.private ?? false,
+        ...(publish === undefined ? {} : { publish }),
       });
       return undefined;
     });
   }
 
   cancel(id: string): Effect.Effect<void> {
-    return Effect.sync(() => void this.cancelled.push(id));
+    return Effect.andThen(
+      Effect.sync(() => void this.cancelled.push(id)),
+      this.stopped(id),
+    );
+  }
+
+  /** Whether job `id` started and has yet to publish or end: one a stop ends with nothing pushed. */
+  stoppable(id: string): Effect.Effect<boolean> {
+    return Effect.sync(
+      () =>
+        this.started.includes(id) &&
+        !this.published.has(id) &&
+        (this.lost || this.completions.some((c) => c.id === id)),
+    );
+  }
+
+  /** With `stopEnds`, job `id`'s run ended by its stop: its result the stop's error, now. */
+  private stopped(id: string): Effect.Effect<void> {
+    const self = this;
+    return Effect.gen(function* () {
+      if (!self.stopEnds || !(yield* self.stoppable(id))) return;
+      const now = yield* Clock.currentTimeMillis;
+      const was = self.completions.find((c) => c.id === id);
+      self.completions = self.completions.filter((c) => c.id !== id);
+      // A stack's run, stopped, tells the queue nothing: its run is cancelled, its layers stopped.
+      if (self.stacked.has(id)) return;
+      self.completions.push({
+        id,
+        at: now,
+        result: { kind: "error", reason: "the job was stopped", agentUnavailable: null },
+        private: was?.private ?? false,
+      });
+    });
   }
 
   /** How many stops the sandbox does not take, as one whose call failed. */
@@ -176,11 +267,15 @@ export class Scripted {
 
   /** Asks job `id` to stop, as `cancel`: whether the sandbox took the ask. */
   stop(id: string): Effect.Effect<boolean> {
-    return Effect.sync(() => {
-      this.cancelled.push(id);
-      if (this.stopsRefused === 0) return true;
-      this.stopsRefused -= 1;
-      return false;
+    const self = this;
+    return Effect.gen(function* () {
+      self.cancelled.push(id);
+      if (self.stopsRefused > 0) {
+        self.stopsRefused -= 1;
+        return false;
+      }
+      yield* self.stopped(id);
+      return true;
     });
   }
 
@@ -252,7 +347,7 @@ export class Scripted {
     for (const pr of job.layers) {
       head = `${pr.headRefName}-r${n}`;
       this.publishedFrom.set(head, pr.headRefOid);
-      s.push(pr.number, head);
+      this.pushOf(pr.number, head);
       // On the trunk, it conflicts no longer, as GitHub says once it reads the push.
       const ofPr = s.prs.get(pr.number);
       if (resolves && ofPr !== undefined) ofPr.conflicting = false;

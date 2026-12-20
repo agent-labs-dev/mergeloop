@@ -123,6 +123,7 @@ export const makeWorld = (
   let nextCommentId = 500;
   let nextReviewId = 900;
   let lostOnce = false;
+  const requested: Array<string> = [];
 
   const answer = (c: Call): Scripted => {
     const name = named(c);
@@ -295,7 +296,17 @@ export const makeWorld = (
       if (r) r.state = "DISMISSED";
       return ok({ id, state: "DISMISSED" });
     }
-    if (name === "POST /repos/o/r/pulls/7/requested_reviewers") return ok({});
+    if (name === "POST /repos/o/r/pulls/7/requested_reviewers") {
+      const parsed = JSON.parse(c.body) as {
+        reviewers?: Array<string>;
+        team_reviewers?: Array<string>;
+      };
+      const more = [...(parsed.reviewers ?? []), ...(parsed.team_reviewers ?? [])];
+      if (requested.length + more.length > 15)
+        return [422, "", JSON.stringify({ message: "too many reviewers" })];
+      requested.push(...more);
+      return ok({});
+    }
     if (name.startsWith("GET /repos/o/r/compare/"))
       return ok({ files: [{ filename: "src/a.ts" }, { filename: "src/b.ts" }] });
     return [404, "", JSON.stringify({ message: `no answer for ${name}` })];

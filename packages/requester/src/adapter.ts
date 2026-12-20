@@ -32,7 +32,7 @@ import {
   type SandboxJob,
   SandboxNotYet,
 } from "@mergeloop/queue";
-import { Front } from "@mergeloop/sandbox";
+import { Front, Runner } from "@mergeloop/sandbox";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -539,6 +539,25 @@ export const make = (deps: Deps) => {
           { onFailure: () => false, onSuccess: (stopped) => stopped },
         );
 
+  /**
+   * Whether job `id`'s run is still before its publish: a stack's by its run's record alone; one
+   * PR's where a request of it is in a runner state that takes a cancel. One that cannot be said
+   * of is taken as past it: the job is left running, and asked of again at the next tick, as the
+   * Rust leaves a job running whose head it cannot read.
+   */
+  const stoppable = (id: string): Effect.Effect<boolean> =>
+    partsOf(id) === undefined
+      ? Effect.succeed(false)
+      : Effect.gen(function* () {
+          const stacked = yield* stack.stoppable(id);
+          if (stacked !== undefined) return stacked;
+          for (const v of VARIANTS) {
+            const s = yield* runner.status(jobNamed(id, v));
+            if (s !== undefined && (Runner.ACCEPTS[s.state] ?? []).includes("Cancel")) return true;
+          }
+          return false;
+        }).pipe(Effect.orElseSucceed(() => false));
+
   /** Whether `who` names a job of this requester, installation and repository. */
   const oursOf = (who: Who): Named | undefined => {
     const named = fromRequesterId(who.requesterId);
@@ -732,6 +751,7 @@ export const make = (deps: Deps) => {
       cancel,
       ending: jobEnding,
       stop,
+      stoppable,
       waitsMs: JOB_WAIT_MS,
     } satisfies Sandbox["Service"],
     delivered,

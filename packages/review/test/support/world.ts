@@ -127,6 +127,8 @@ export const makeWorld = (
   let nextReviewId = 900;
   let lostOnce = false;
   const requested: Array<string> = [];
+  /** The comments the App posted on the PR's conversation, each body. */
+  const issueComments: Array<string> = [];
 
   const answer = (c: Call): Scripted => {
     const name = named(c);
@@ -308,6 +310,10 @@ export const makeWorld = (
       if (r) r.state = "DISMISSED";
       return ok({ id, state: "DISMISSED" });
     }
+    if (name === "POST /repos/o/r/issues/7/comments") {
+      issueComments.push((JSON.parse(c.body) as { body: string }).body);
+      return [201, "", JSON.stringify({ id: nextCommentId++ })];
+    }
     if (name === "POST /repos/o/r/pulls/7/requested_reviewers") {
       const parsed = JSON.parse(c.body) as {
         reviewers?: Array<string>;
@@ -332,6 +338,7 @@ export const makeWorld = (
     bodies,
     threads,
     reviews,
+    issueComments,
     setHead: (h: string) => {
       head = h;
     },

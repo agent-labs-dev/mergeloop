@@ -957,6 +957,37 @@ describe("the step's share of the wake's requests", () => {
     }),
   );
 
+  it.effect("the heaviest PR, 50 people of each kind a writer check reads, fits one share", () =>
+    Effect.gen(function* () {
+      // 50 approvals, 50 requests for changes and 50 thread replies, none by a writer: 150
+      // writer checks, the PR's read, and one comment.
+      const heaviest = [
+        ...Array.from({ length: 50 }, (_, i) => approval(`a${i}`)),
+        ...Array.from({ length: 50 }, (_, i) => changes(`c${i}`, "n")),
+        ...Array.from({ length: 50 }, (_, i) => kept(`t${i}`)),
+      ];
+      const w = world({
+        review: ONE_ASK,
+        replies: heaviest,
+        prs: nine,
+        counted: true,
+        perPr: true,
+        writers: [],
+      });
+      const wake = { count: 0, limit: 400 };
+      const out = yield* under(w.run, wake);
+      // The first PR taken whole: its 150 checks within the share; the next PR's not.
+      expect(out).toEqual([
+        { kind: "nudged", pr: 1 },
+        { kind: "spent", pr: 2 },
+      ]);
+      expect(wake.count).toBe(200);
+      expect(w.cleared.length).toBe(1);
+      // What the share leaves the take: half the wake.
+      expect(wake.limit - wake.count).toBe(200);
+    }),
+  );
+
   it.effect("a wake already past its reserve: nothing spent, nothing read", () =>
     Effect.gen(function* () {
       const w = world({

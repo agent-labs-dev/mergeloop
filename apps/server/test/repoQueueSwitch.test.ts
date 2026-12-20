@@ -203,9 +203,11 @@ const objectWith = <A>(
       const store: Store.RepoStore["Service"] = {
         ...stored,
         meta: (key) =>
-          fixture.metaDies?.(key) === true
-            ? Effect.die(new Error("the read died"))
-            : stored.meta(key),
+          Effect.suspend(() =>
+            fixture.metaDies?.(key) === true
+              ? Effect.die(new Error("the read died"))
+              : stored.meta(key),
+          ),
       };
       if (o.repo !== false) yield* store.setMeta("door.repo_id", "42");
       fixture.starts = [];

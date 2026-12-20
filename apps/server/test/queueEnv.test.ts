@@ -154,6 +154,22 @@ const around = (w: World = {}) =>
     Layer.succeed(Workspaces, {
       setConfigError: (installationId: number, repoId: number, error: Option.Option<string>) =>
         Effect.sync(() => void asked.push(["configError", installationId, repoId, error])),
+      setRepoRead: (
+        installationId: number,
+        repoId: number,
+        isPrivate: boolean,
+        agent: ReadonlyArray<{ readonly task: string }>,
+      ) =>
+        Effect.sync(
+          () =>
+            void asked.push([
+              "repoRead",
+              installationId,
+              repoId,
+              isPrivate,
+              agent.map((t) => t.task),
+            ]),
+        ),
     } as unknown as Workspaces["Service"]),
     Layer.succeed(BillingStore, w.plans ?? plansOf(w)),
     // A job's record of its calls, as `w.calls` gives it: else none, and it counts as run.
@@ -169,13 +185,19 @@ const objectStores = Store.layer.pipe(
   Layer.provideMerge(SqliteClient.layer({ filename: ":memory:" })),
 );
 
-const env = (w: World = {}, billing: BillingSetup = "off", sandbox?: Sandbox["Service"]) =>
+const env = (
+  w: World = {},
+  billing: BillingSetup = "off",
+  sandbox?: Sandbox["Service"],
+  reviews?: boolean,
+) =>
   queueEnv(held, {
     github: failingGitHub(held.installationId, "no call expected"),
     webhooks: false,
     billing,
     publicUrl: "https://mergeloop.test",
     ...(sandbox === undefined ? {} : { sandbox }),
+    ...(reviews === undefined ? {} : { reviews }),
   }).pipe(Layer.provide(around(w)), Layer.provideMerge(objectStores));
 
 /** A repo's settings, its review overrides as given. */
@@ -315,6 +337,18 @@ describe("the queue's world in a repository's object", () => {
     }).pipe(Effect.provide(env())),
   );
 
+  it.effect("recordsWhatAReadSawOnTheRowOfTheRepoItHolds", () =>
+    Effect.gen(function* () {
+      asked.length = 0;
+      yield* (yield* RepoStatus).setRepoRead(true, repoWith(Option.some(true)));
+      yield* (yield* RepoStatus).setRepoRead(false, repoWith(Option.some(false)));
+      expect(asked.filter((a) => a[0] === "repoRead")).toEqual([
+        ["repoRead", 7, 42, true, ["rebase", "fix", "review"]],
+        ["repoRead", 7, 42, false, ["rebase", "fix"]],
+      ]);
+    }).pipe(Effect.provide(env())),
+  );
+
   it.effect("givesTheQueueTheGitHubItIsHanded", () =>
     Effect.gen(function* () {
       const gh = yield* GitHub;
@@ -350,6 +384,27 @@ describe("the review gate", () => {
       }),
     );
   }
+
+  // The deployment's reviews, as the review's switch with the runners gives them: off, the review
+  // on is refused as not ported, as with no sandbox; on, the gate decides it, as with one.
+  it.effect("refusesTheReviewWhereTheDeploymentRunsNoneAndDecidesItWhereItRunsThem", () =>
+    Effect.gen(function* () {
+      for (const [reviews, isRefused] of [
+        [undefined, true],
+        [false, true],
+        [true, false],
+      ] as const) {
+        const r = yield* Effect.gen(function* () {
+          return yield* Effect.result(
+            (yield* ReviewGate)
+              .hold(repoWith(Option.some(true)), false, [[1 as never, "h", 0]], "main", NO_STEP, [])
+              .pipe(Effect.provideService(GitHub, failingGitHub(held.installationId, "none"))),
+          );
+        }).pipe(Effect.provide(env({}, "off", undefined, reviews)));
+        expect(refused(r), `${reviews}`).toBe(isRefused);
+      }
+    }),
+  );
 
   // With a sandbox, a repo with the review on is held for the review the gate starts, in the
   // object's own store once the step commits; it reads GitHub as the step does, each call the

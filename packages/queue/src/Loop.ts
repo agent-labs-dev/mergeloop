@@ -193,6 +193,7 @@ import {
   PullRequest,
 } from "@mergeloop/github";
 import { FORK_FAILURES, QueueStore, RepoStore, type StoreError } from "@mergeloop/store";
+import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -267,6 +268,14 @@ export const MERGE_STATUS_POLL = Duration.seconds(2);
  */
 export const MERGE_PENDING_FOR = Duration.minutes(30);
 export { RERUN_POLL, RERUN_STARTS_WITHIN };
+/**
+ * How long a read's record of what it saw may take (`RepoStatus.setRepoRead`): a few statements on
+ * the workspace's database, milliseconds each when it answers. Past it, the record is a warning
+ * and the tick goes on; it is well within `TICK_GAP`, so a store that hangs never holds a tick past
+ * the next one's turn.
+ */
+export const RECORD_READ_WITHIN = Duration.seconds(5);
+
 /** The least time between two ticks a webhook starts: Rust's `TICK_GAP`. */
 export const TICK_GAP = Duration.seconds(10);
 /** What a tick keeps of finished jobs and of failures: a day. */
@@ -1040,6 +1049,20 @@ export const readRepo = (
     const planUnread = Option.filter(
       failed,
       (e): e is BillingUnavailable => e._tag === "BillingUnavailable",
+    );
+    // What this read saw, recorded where the Rust records it: last, after the gate. Its failing,
+    // however (a defect too), or taking past `RECORD_READ_WITHIN`, is said with the repo and its
+    // cause, and the read goes on: the row is the dashboard's and the review's, not the queue's.
+    // Only an interruption, as the alarm's wall time, stops the read.
+    yield* status.setRepoRead(snap.private, settings).pipe(
+      Effect.timeout(RECORD_READ_WITHIN),
+      Effect.catchCause((cause) =>
+        Cause.hasInterruptsOnly(cause)
+          ? Effect.interrupt
+          : Effect.logWarning("what the repo's read saw could not be recorded").pipe(
+              Effect.annotateLogs({ repo: repo.toString(), why: Cause.pretty(cause) }),
+            ),
+      ),
     );
     return Option.some({
       settings,

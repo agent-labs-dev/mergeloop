@@ -26,6 +26,7 @@ import { SecretRows } from "@mergeloop/vault";
 import { DoorMessage } from "@mergeloop/webhooks";
 import { Projection, Workspaces } from "@mergeloop/workspace";
 import { RuntimeContext } from "alchemy/RuntimeContext";
+import * as Clock from "effect/Clock";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Context from "effect/Context";
 import * as Deferred from "effect/Deferred";
@@ -43,6 +44,7 @@ import { begun } from "../../../packages/requester/src/stackMachine.ts";
 import { HEAD, rebaseJob, TRUNK_SHA } from "../../../packages/requester/test/support.ts";
 import { RETRY_FIRST_MS } from "../src/Hosted.ts";
 import type { AppNow } from "../src/QueueEnv.ts";
+import { ReviewWake } from "../src/ReviewAlarm.ts";
 import { SWEEP_WALL_MS } from "../src/StackSweep.ts";
 
 const fixture = vi.hoisted(() => ({
@@ -71,6 +73,8 @@ const fixture = vi.hoisted(() => ({
   sweepDue: undefined as ((id: string, now: number) => Effect.Effect<unknown, unknown>) | undefined,
   /** Where set, reading the runs not settled dies. */
   unsettledDies: false,
+  /** Reads of the workspace's live repository that answer before the next ones fail. */
+  liveReads: Number.POSITIVE_INFINITY,
 }));
 
 vi.mock("@alchemy.run/cloudflare", async (original) => {
@@ -121,15 +125,19 @@ vi.mock("../src/Services.ts", () => ({
       Layer.succeed(Projection, {} as never),
       Layer.succeed(Workspaces, {
         liveRepo: () =>
-          Effect.succeed(
-            Option.some({
-              repo: Option.getOrThrow(RepoName.parse("o/r")),
-              repoId: 42,
-              installationId: 7,
-              enabled: Option.some(true),
-              hasConfig: true,
-              suspended: false,
-            }),
+          Effect.suspend(() =>
+            fixture.liveReads-- <= 0
+              ? Effect.fail(new Error("the workspace's store is down"))
+              : Effect.succeed(
+                  Option.some({
+                    repo: Option.getOrThrow(RepoName.parse("o/r")),
+                    repoId: 42,
+                    installationId: 7,
+                    enabled: Option.some(true),
+                    hasConfig: true,
+                    suspended: false,
+                  }),
+                ),
           ),
       } as unknown as Workspaces["Service"]),
     ),
@@ -372,6 +380,7 @@ const reset = () => {
     backDown: false,
     sweepDue: undefined,
     unsettledDies: false,
+    liveReads: Number.POSITIVE_INFINITY,
   });
 };
 
@@ -439,7 +448,7 @@ describe("the alarm's sweep of a stack's run", () => {
         ]);
         yield* objectWith(
           {},
-          seed(false, { ...REFS, swept: { count: SWEEPS_MAX - 1, at: 0 } }),
+          seed(false, { ...REFS, swept: { count: SWEEPS_MAX - 1, at: 0, closed: true } }),
           (obj) =>
             Effect.gen(function* () {
               yield* obj.alarm();
@@ -461,12 +470,16 @@ describe("the alarm's sweep of a stack's run", () => {
       }),
   );
 
-  /** The queue's commit, with its rate limit held to a minute on: its alarm at 60 000. */
+  /**
+   * The queue's alarm pending at 60 000, as a delivery under GitHub's limit set it, the limit since
+   * lifted: the queue's commit keeps it, and the sweep runs.
+   */
   const queueHeld = (obj: Obj) =>
     Effect.gen(function* () {
       const store = (fixture.store as { store: Store.RepoStore["Service"] }).store;
       yield* store.setMeta("rate_limit_until", "60000");
       yield* Effect.orDie(obj.deliver(Schema.encodeSync(DoorMessage)(QUIET)));
+      yield* store.setMeta("rate_limit_until", "0");
       fixture.sets = [];
     });
 
@@ -518,7 +531,9 @@ describe("the alarm's sweep of a stack's run", () => {
         );
       reset();
       const without = yield* outcomeOf(() => Effect.void);
-      expect(without).toEqual({ at: 60_000, sets: [], failing: null });
+      // The queue's own alarm, sooner than any retry of the sweep's: the one to keep.
+      expect(without.failing).toBeNull();
+      expect(without.at ?? Number.MAX_SAFE_INTEGER).toBeLessThan(1_000 + RETRY_FIRST_MS);
       for (const [label, sweepDue] of outcomes) {
         reset();
         // Due at once: its sweep runs in this alarm.
@@ -546,7 +561,10 @@ describe("the alarm's sweep of a stack's run", () => {
           (obj) =>
             Effect.gen(function* () {
               yield* pastItsTime(obj, 1_000, label === "hangs");
-              expect(fixture.alarm).toBe(1_000 + RETRY_FIRST_MS);
+              // A minute after the sweep ended: past its time, that is a minute past its time.
+              const ended = 1_000 + (label === "hangs" ? SWEEP_WALL_MS : 0);
+              expect(fixture.alarm).toBe(ended + RETRY_FIRST_MS);
+              expect(fixture.alarm ?? 0).toBeGreaterThan(yield* Clock.currentTimeMillis);
             }),
         );
       }),
@@ -634,6 +652,109 @@ describe("the alarm's sweep of a stack's run", () => {
       );
     }),
   );
+
+  const DUE = { ...STOP, swept: { count: 0, at: -SWEEP_FIRST_MS } };
+
+  it.effect("keeps the queue's alarm its commit kept, though the review ran past it", () =>
+    Effect.gen(function* () {
+      reset();
+      yield* objectWith({}, seed(false, DUE), (obj) =>
+        Effect.gen(function* () {
+          // The queue's wake-up pending, as the delivery set it: its commit keeps it, setting none.
+          yield* Effect.orDie(obj.deliver(Schema.encodeSync(DoorMessage)(QUIET)));
+          const pending = fixture.alarm;
+          fixture.sets = [];
+          const began = yield* Deferred.make<void>();
+          const slow = Effect.andThen(
+            Deferred.succeed(began, undefined),
+            Effect.as(Effect.sleep(70_000), { next: Option.none(), limitedUntil: Option.none() }),
+          );
+          const fiber = yield* Effect.forkChild(
+            obj.alarm().pipe(Effect.provideService(ReviewWake, { wake: Option.some(() => slow) })),
+          );
+          yield* Deferred.await(began);
+          yield* TestClock.adjust(70_000);
+          yield* Fiber.join(fiber);
+          expect(pending).not.toBeNull();
+          expect(pending ?? 0).toBeLessThan(70_000);
+          expect([fixture.alarm, fixture.sets]).toEqual([pending, []]);
+          // The sweep ran all the same.
+          expect(fixture.calls).toContain("status");
+        }),
+      );
+    }),
+  );
+
+  it.effect("keeps a wake-up set while it ran, though the review ran past it", () =>
+    Effect.gen(function* () {
+      reset();
+      yield* objectWith({}, seed(false, DUE), (obj) =>
+        Effect.gen(function* () {
+          const began = yield* Deferred.make<void>();
+          // A delivery as the review wakes: its wake-up set while the alarm ran, soon.
+          const slow = Effect.gen(function* () {
+            yield* Effect.orDie(obj.deliver(Schema.encodeSync(DoorMessage)(QUIET)));
+            yield* Deferred.succeed(began, undefined);
+            yield* Effect.sleep(70_000);
+            return { next: Option.none(), limitedUntil: Option.none() };
+          });
+          const fiber = yield* Effect.forkChild(
+            obj.alarm().pipe(Effect.provideService(ReviewWake, { wake: Option.some(() => slow) })),
+          );
+          yield* Deferred.await(began);
+          const set = fixture.alarm;
+          yield* TestClock.adjust(70_000);
+          yield* Fiber.join(fiber);
+          expect(set ?? Number.MAX_SAFE_INTEGER).toBeLessThan(70_000);
+          expect(fixture.alarm).toBe(set);
+        }),
+      );
+    }),
+  );
+
+  it.effect("is held while GitHub's limit the queue keeps is ahead: nothing asked, no sooner", () =>
+    Effect.gen(function* () {
+      reset();
+      yield* objectWith({}, seed(false, DUE), (obj) =>
+        Effect.gen(function* () {
+          const store = (fixture.store as { store: Store.RepoStore["Service"] }).store;
+          yield* store.setMeta("rate_limit_until", "600000");
+          yield* obj.alarm();
+          expect([fixture.calls, (yield* record)?.swept]).toEqual([[], DUE.swept]);
+          expect(fixture.alarm ?? 0).toBeGreaterThanOrEqual(600_000);
+        }),
+      );
+    }),
+  );
+
+  for (const [what, failing] of [
+    [
+      "the port's reads",
+      () => {
+        fixture.liveReads = 1;
+      },
+    ],
+    [
+      "the read of the runs owing",
+      () => {
+        fixture.unsettledDies = true;
+      },
+    ],
+  ] as const)
+    it.effect(`arms a retry a minute on where ${what} fail, nothing else arming one`, () =>
+      Effect.gen(function* () {
+        reset();
+        yield* objectWith({}, seed(false, DUE), (obj) =>
+          Effect.gen(function* () {
+            failing();
+            yield* alarmAt(obj, 7_000);
+            expect([fixture.alarm, fixture.calls]).toEqual([7_000 + RETRY_FIRST_MS, []]);
+            fixture.unsettledDies = false;
+            expect(yield* unsettled).toEqual([ID]);
+          }),
+        );
+      }),
+    );
 
   it.effect("sweeps nothing where the runners are not bound", () =>
     Effect.gen(function* () {

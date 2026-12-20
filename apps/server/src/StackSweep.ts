@@ -8,13 +8,16 @@
 //   adapter's `sweepDue`: a stop the runner did not hear asked again, a restack ref GitHub refused
 //   to delete deleted, a later layer refused for now asked again, a count owed back taken back. A
 //   run past its job still owing after `SWEEPS_MAX` sweeps is given up there, loudly.
-// - Bounded: at most `SWEEP_RUNS` runs swept an alarm, within `SWEEP_WALL_MS`, on a request
-//   counter of its own (`SWEEP_GITHUB_REQUESTS`). Its runs are runner and GitHub calls, each a
-//   subrequest: with the queue's 900 and the review's, far under the platform's 10,000.
-// - Never fails: a run whose sweep failed, or that a pass past its time or interrupted did not
-//   reach, is due again `RETRY_FIRST_MS` on, as the queue retries its own.
+// - Bounded: the reads that build its port and at most `SWEEP_RUNS` runs swept an alarm, the due
+//   ones oldest-due first, all within `SWEEP_WALL_MS`, on a request counter of its own
+//   (`SWEEP_GITHUB_REQUESTS`). Its runs are runner and GitHub calls, each a subrequest: with the
+//   queue's 900 and the review's, far under the platform's 10,000.
+// - Never fails: a run whose sweep failed, or that a pass past its time, interrupted, or whose
+//   port could not be built did not reach, is due again `RETRY_FIRST_MS` after the pass ends, as
+//   the queue retries its own; every time it answers is past the clock as the pass ends.
 import { RequestCount } from "@mergeloop/github";
 import type { Swept } from "@mergeloop/requester";
+import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Option from "effect/Option";
@@ -29,28 +32,50 @@ export const SWEEP_GITHUB_REQUESTS = 200;
 /** At most the runs one alarm's sweep settles again: the rest wait for the next. */
 export const SWEEP_RUNS = 20;
 
+/** The sweep's next time where it could not run, its runs owed, as of `now`: a minute on. */
+export const retried = (now: number): number => now + RETRY_FIRST_MS;
+
+/** The sweep's next time while GitHub's limit the queue keeps holds the repo `until`. */
+export const heldUntil = (until: number, now: number): number =>
+  Math.max(until, now + ALARM_FLOOR_MS);
+
 const SLOW = `ran past its ${SWEEP_WALL_MS / 1000} seconds`;
 
+/** What sweeps the runs: the adapter's, over the runners' port. */
+export interface Sweeper {
+  readonly dueAt: (id: string, now: number) => Effect.Effect<number | undefined, unknown>;
+  readonly sweepDue: (id: string, now: number) => Effect.Effect<Swept, unknown>;
+}
+
 /**
- * Sweeps each of `owing` where due at `now` (`sweepDue`): when the alarm is next due for them, at
- * least `ALARM_FLOOR_MS` on; none where every one settled or was given up. Never fails.
+ * Sweeps each of `owing` due at `now`, oldest-due first, over the sweeper `of` builds: when the
+ * alarm is next due for them, at least `ALARM_FLOOR_MS` past the clock as it ends; none where
+ * every one settled or was given up. Never fails.
  */
-export const runStackSweep = (
+export const runStackSweep = <R>(
   owing: ReadonlyArray<string>,
   now: number,
-  sweepDue: (id: string, now: number) => Effect.Effect<Swept, unknown>,
-): Effect.Effect<Option.Option<number>> =>
+  of: Effect.Effect<Sweeper, unknown, R>,
+): Effect.Effect<Option.Option<number>, never, R> =>
   Effect.gen(function* () {
     const answered = new Map<string, number | undefined>();
     const pass = Effect.gen(function* () {
-      let swept = 0;
+      const sweeper = yield* of;
+      const due: Array<readonly [string, number]> = [];
       for (const id of owing) {
+        const at = yield* Effect.exit(sweeper.dueAt(id, now));
+        if (Exit.isFailure(at)) yield* failed(id, at.cause);
+        else if (at.value === undefined || at.value > now) answered.set(id, at.value);
+        else due.push([id, at.value]);
+      }
+      // The oldest due first, so the runs past the bound wait at most their turn.
+      due.sort((a, b) => a[1] - b[1]);
+      let swept = 0;
+      for (const [id] of due) {
         if (swept >= SWEEP_RUNS) return;
-        const s = yield* Effect.exit(sweepDue(id, now));
+        const s = yield* Effect.exit(sweeper.sweepDue(id, now));
         if (Exit.isFailure(s)) {
-          yield* Effect.logWarning("a stack run's sweep failed").pipe(
-            Effect.annotateLogs({ run: id, detail: detail(s.cause) }),
-          );
+          yield* failed(id, s.cause);
           continue;
         }
         answered.set(id, s.value.next);
@@ -65,11 +90,18 @@ export const runStackSweep = (
       yield* Effect.logWarning("a repo's stack sweep stopped short").pipe(
         Effect.annotateLogs({ detail: detail(exit.cause) }),
       );
-    const due = owing.flatMap((id) => {
-      const next = answered.has(id) ? answered.get(id) : now + RETRY_FIRST_MS;
+    // From the clock as the pass ends: a time before it would be an alarm the platform runs at once.
+    const done = Math.max(now, yield* Clock.currentTimeMillis);
+    const times = owing.flatMap((id) => {
+      const next = answered.has(id) ? answered.get(id) : done + RETRY_FIRST_MS;
       return next === undefined ? [] : [next];
     });
-    return due.length === 0
+    return times.length === 0
       ? Option.none()
-      : Option.some(Math.max(Math.min(...due), now + ALARM_FLOOR_MS));
+      : Option.some(Math.max(Math.min(...times), done + ALARM_FLOOR_MS));
   });
+
+const failed = (id: string, cause: Parameters<typeof detail>[0]) =>
+  Effect.logWarning("a stack run's sweep failed").pipe(
+    Effect.annotateLogs({ run: id, detail: detail(cause) }),
+  );

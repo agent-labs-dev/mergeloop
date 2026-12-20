@@ -3,6 +3,7 @@
 // job that still owes something after `SWEEPS_MAX` sweeps.
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as Logger from "effect/Logger";
 import { FIRST, requesterIdOf, runKeyOf } from "../src/request.ts";
 import { restackRef } from "../src/stack.ts";
@@ -172,6 +173,93 @@ describe("a stack's run, swept by the alarm", () => {
           ran: false,
         });
         expect(w.runner.calls.length).toBe(calls);
+      }),
+  );
+
+  it.effect(
+    "counts a sweep before its work: one that hangs backs off, and at its bound is given up unswept",
+    () =>
+      Effect.gen(function* () {
+        const w = world();
+        yield* w.run.begin(stack());
+        close(w);
+        w.runner.hangs = true;
+        expect(yield* w.run.dueAt(ID, 0)).toBe(SWEEP_FIRST_MS);
+        // Each sweep hangs on the runner until the alarm's pass gives up on it.
+        let at = SWEEP_FIRST_MS;
+        for (const count of [1, 2, 3]) {
+          const fiber = yield* Effect.forkChild(w.run.sweepDue(ID, at));
+          yield* Effect.yieldNow;
+          yield* Fiber.interrupt(fiber);
+          expect(w.records.get(ID)?.swept).toEqual({ count, at, closed: true });
+          at = (yield* w.run.dueAt(ID, at)) ?? 0;
+        }
+        // Backed off: due a minute on, then two, four and eight minutes after each.
+        expect(at).toBe((1 + 2 + 4 + 8) * SWEEP_FIRST_MS);
+        // Its bound's sweep hung too: the next gives it up, asking the runner nothing.
+        const r = w.records.get(ID);
+        if (r === undefined) throw new Error("no record");
+        w.records.set(ID, { ...r, swept: { count: SWEEPS_MAX, at: 0, closed: true } });
+        expect(yield* w.run.sweepDue(ID, SWEEP_WAIT_MAX_MS)).toEqual({
+          next: undefined,
+          ran: true,
+        });
+        expect([w.records.get(ID)?.givenUp, yield* w.owing]).toEqual([true, []]);
+      }),
+  );
+
+  it.effect(
+    "counts toward the bound only the sweeps with its job closed: its first closed one counts from one",
+    () =>
+      Effect.gen(function* () {
+        const w = world();
+        yield* w.run.begin(stack());
+        w.runner.refusing = "AtCapacity";
+        yield* Effect.exit(w.deliver(1, out(C1)));
+        const r = w.records.get(ID);
+        if (r === undefined) throw new Error("no record");
+        // Swept long with its job open, far past the bound in all.
+        w.records.set(ID, { ...r, swept: { count: SWEEPS_MAX + 50, at: 0 } });
+        close(w);
+        w.refusing.set(restackRef(ID, 1), 1_000_000);
+        const s = yield* w.run.sweepDue(ID, SWEEP_WAIT_MAX_MS);
+        expect([s.next !== undefined, w.records.get(ID)?.swept]).toEqual([
+          true,
+          { count: 1, at: SWEEP_WAIT_MAX_MS, closed: true },
+        ]);
+      }),
+  );
+
+  it.effect(
+    "gives up deleting by name the ref of every layer, and says the stop and the count it still owes",
+    () =>
+      Effect.gen(function* () {
+        const logs: Array<string> = [];
+        const w = world();
+        w.runner.startsLost = 1;
+        yield* Effect.exit(w.run.begin(stack()));
+        close(w);
+        // The runner unreachable, and the plan's store down: the stop and the count stay owed.
+        w.runner.down = true;
+        w.counts.backDown = true;
+        yield* w.run.cancel(ID);
+        const r = w.records.get(ID);
+        if (r === undefined) throw new Error("no record");
+        w.records.set(ID, { ...r, swept: { count: SWEEPS_MAX - 1, at: 0, closed: true } });
+        const deletes = w.log.length;
+        yield* w.run
+          .sweepDue(ID, SWEEP_WAIT_MAX_MS)
+          .pipe(
+            Effect.provide(
+              Logger.layer([Logger.make((l) => void logs.push(Logger.formatLogFmt.log(l)))]),
+            ),
+          );
+        expect(w.log.slice(deletes).filter((l) => l.startsWith("delete"))).toEqual(
+          [1, 2, 3].map((n) => `delete ${restackRef(ID, n)}`),
+        );
+        const line = logs.find((l) => l.includes("gave up")) ?? "";
+        expect(line).toContain("stop=1");
+        expect(line).toContain(`counts=${rid(1)}`);
       }),
   );
 

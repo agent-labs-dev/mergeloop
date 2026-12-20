@@ -3,7 +3,13 @@ import { describe, expect, it } from "@effect/vitest";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
-import { runnersFor, SANDBOX_SWITCH, sandboxSwitchAtRuntime } from "../src/Runners.ts";
+import {
+  REVIEW_SWITCH,
+  reviewSwitchAtRuntime,
+  runnersFor,
+  SANDBOX_SWITCH,
+  sandboxSwitchAtRuntime,
+} from "../src/Runners.ts";
 
 const read = (env: Record<string, string>) =>
   sandboxSwitchAtRuntime.pipe(
@@ -17,6 +23,24 @@ describe("the sandbox's switch, running", () => {
       expect(yield* read({})).toBe(false);
       for (const v of ["false", "TRUE", "1", "yes", " true", ""])
         expect(yield* read({ [SANDBOX_SWITCH]: v }), JSON.stringify(v)).toBe(false);
+    }),
+  );
+});
+
+describe("the review's switch, running", () => {
+  it.effect("is on for exactly true, and off unset or for anything else", () =>
+    Effect.gen(function* () {
+      const read = (env: Record<string, string>) =>
+        reviewSwitchAtRuntime.pipe(
+          Effect.provide(ConfigProvider.layer(ConfigProvider.fromUnknown(env))),
+        );
+      expect(REVIEW_SWITCH).toBe("MERGELOOP_REVIEW");
+      expect(yield* read({ [REVIEW_SWITCH]: "true" })).toBe(true);
+      expect(yield* read({})).toBe(false);
+      for (const v of ["false", "TRUE", "1", "yes", " true", ""])
+        expect(yield* read({ [REVIEW_SWITCH]: v }), JSON.stringify(v)).toBe(false);
+      // Apart from the sandbox's: one on is not the other.
+      expect(yield* read({ [SANDBOX_SWITCH]: "true" })).toBe(false);
     }),
   );
 });

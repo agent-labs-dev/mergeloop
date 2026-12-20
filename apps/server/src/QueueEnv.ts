@@ -9,12 +9,14 @@
 // - Workspace: the workspace's repo defaults over the deployment's (`Settings.inherited`), the
 //   Rust's `inherited`.
 // - RepoStatus: the config file's error on the repo's row (`Workspaces.setConfigError`), which
-//   the dashboard shows: the Rust's `set_config_error`.
+//   the dashboard shows: the Rust's `set_config_error`; and what each read of the repo saw, its
+//   visibility and the agent's tasks (`repoReadRecorded`): the Rust's `set_repo_read`.
 // - ReviewGate: on as the Rust's `read_repo` decides it (the workspace's saved settings, the
 //   repo's over them, on by default only with a key for the review's model), over the object's
-//   own reviews (`@mergeloop/review`). With no sandbox to run a review in, where it is on, the
-//   unit leaves once, told MergeLoop cannot yet review here (`NotPorted`, `review`). Where it is
-//   off, nothing holds a PR, as the Rust's `review_hold` returns at once.
+//   own reviews (`@mergeloop/review`). Where the deployment runs no review (its switch,
+//   `MERGELOOP_REVIEW`, off, or no runners: `Given.reviews`), where it is on, the unit leaves once,
+//   told MergeLoop cannot yet review here (`NotPorted`, `review`). Where it is off, nothing holds a
+//   PR, as the Rust's `review_hold` returns at once.
 // - Billing: as the deployment's Stripe bindings say (`billingSetup`). All set: the plan's gate
 //   (`@mergeloop/billing`) over the workspace's store, its counts kept there, a job taken back
 //   when its record of calls in history says the provider would not run it, and counted as one
@@ -61,7 +63,13 @@ import type { RunCounts } from "@mergeloop/requester";
 import { reviewGate } from "@mergeloop/review";
 import { StoreError } from "@mergeloop/store";
 import { CHATGPT_LOGIN, GITHUB_APP, Scope, Vault } from "@mergeloop/vault";
-import { Billing as BillingStore, History, Settings, Workspaces } from "@mergeloop/workspace";
+import {
+  type AgentTask,
+  Billing as BillingStore,
+  History,
+  Settings,
+  Workspaces,
+} from "@mergeloop/workspace";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Data from "effect/Data";
@@ -233,10 +241,15 @@ export interface Given {
   readonly sandbox?: Sandbox["Service"];
   /**
    * The job runners' sandbox (`SandboxPort.ts`), where the deployment's switch lets it: built over
-   * the repo's own billing, which counts each run it asks. It runs jobs, never the review: the
-   * review gate keeps refusing as with no sandbox, as no worker runs a review yet.
+   * the repo's own billing, which counts each run it asks. It runs the queue's jobs; the review
+   * runs on the runners only where the deployment runs reviews (`reviews`).
    */
   readonly port?: (runs: RunCounts) => Sandbox["Service"];
+  /**
+   * Whether this deployment runs the agent's review (`MERGELOOP_REVIEW`, with the runners): the
+   * gate starts reviews, which the alarm's review wake runs. Off, the gate refuses as not ported.
+   */
+  readonly reviews?: boolean;
 }
 
 /**
@@ -260,6 +273,40 @@ const reviewSettings = (installationId: number, repo: RepoConfig.RepoSettings) =
       (cause) => new StoreError({ message: "could not read the workspace's model key", cause }),
     );
     return { ...review, enabled: keyed };
+  });
+
+/**
+ * The agent's tasks a repo with `settings` runs, and on whose models, as the Rust's `read_repo`
+ * records them: the rebase always, the CI fix where it may try, the review where it is on.
+ */
+export const agentTasks = (
+  settings: RepoConfig.RepoSettings,
+  reviewOn: boolean,
+): ReadonlyArray<AgentTask> =>
+  (
+    [
+      ["rebase", true],
+      ["fix", RepoConfig.fixCiAllowed(settings.fix_ci) > 0],
+      ["review", reviewOn],
+    ] as const
+  )
+    .filter(([, runs]) => runs)
+    .map(([task]) => ({ task, provider: RepoConfig.agentModel(settings.agent, task)[0] }));
+
+/**
+ * What a read of `held` saw, recorded on its workspace's row as the Rust's `set_repo_read`: its
+ * visibility, and the agent's tasks its settings run with the review as the gate decides it. The
+ * row is written only where either differs (`Workspaces.setRepoRead`).
+ */
+export const repoReadRecorded = (held: Held, isPrivate: boolean, repo: RepoConfig.RepoSettings) =>
+  Effect.gen(function* () {
+    const review = yield* reviewSettings(held.installationId, repo);
+    yield* (yield* Workspaces).setRepoRead(
+      held.installationId,
+      held.repoId,
+      isPrivate,
+      agentTasks(repo, review.enabled),
+    );
   });
 
 /**
@@ -314,10 +361,10 @@ const withCause = (e: StoreError): string =>
 export const queueEnv = (held: Held, given: Given) =>
   Layer.unwrap(
     Effect.gen(function* () {
-      const context = yield* Effect.context<Settings | Vault | BillingStore>();
+      const context = yield* Effect.context<Settings | Vault | BillingStore | Workspaces>();
       const review = yield* reviewGate({
         repo: held.repo,
-        sandbox: given.sandbox !== undefined,
+        sandbox: given.sandbox !== undefined || given.reviews === true,
         settingsOf: (repo) =>
           reviewSettings(held.installationId, repo).pipe(
             Effect.mapError((e) => new ReviewUnavailable({ reason: withCause(e) })),
@@ -340,6 +387,8 @@ export const queueEnv = (held: Held, given: Given) =>
           RepoStatus.of({
             setConfigError: (error) =>
               workspaces.setConfigError(held.installationId, held.repoId, error),
+            setRepoRead: (isPrivate, repo) =>
+              repoReadRecorded(held, isPrivate, repo).pipe(Effect.provide(context)),
           }),
         ),
         Layer.succeed(ReviewGate, review),

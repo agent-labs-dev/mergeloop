@@ -947,6 +947,27 @@ describe("what a ready review's run is asked from", () => {
   );
 
   it.effect(
+    "one request before it is enough to spare a take; a take given no mark begins on a fresh budget",
+    () =>
+      Effect.gen(function* () {
+        for (const [from, kind] of [
+          [1, "limited"],
+          [undefined, "failed"],
+        ] as const)
+          yield* Effect.gen(function* () {
+            const w = world();
+            w.fails.add("told");
+            w.failing.set("told", new GitHubBudgetExceeded(400));
+            const { store } = yield* started();
+            const deps = yield* w.deps(store);
+            const now = T0 + HELD_FOR_MS;
+            const t = from === undefined ? yield* deps.take(now) : yield* deps.take(now, from);
+            expect(t.kind, `${from}`).toBe(kind);
+          }).pipe(Effect.provide(stores));
+      }),
+  );
+
+  it.effect(
     "a review begun after the wake's earlier work, the budget met: paused just before twice the day, ended at it",
     () =>
       Effect.gen(function* () {

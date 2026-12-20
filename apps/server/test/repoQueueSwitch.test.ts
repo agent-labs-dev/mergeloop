@@ -34,7 +34,12 @@ import {
 } from "../../../packages/requester/test/support.ts";
 import { ALARM_FLOOR_MS, RETRY_FIRST_MS } from "../src/Hosted.ts";
 import type { AppNow } from "../src/QueueEnv.ts";
-import { REVIEW_FAILING, REVIEW_WALL_MS, ReviewWake } from "../src/ReviewAlarm.ts";
+import {
+  REVIEW_FAILING,
+  REVIEW_WALL_MS,
+  ReviewWake,
+  type ReviewWakeAnswer,
+} from "../src/ReviewAlarm.ts";
 
 const fixture = vi.hoisted(() => ({
   construct: undefined as unknown,
@@ -157,14 +162,16 @@ vi.mock("../src/QueueEnv.ts", async (original) => {
       // What the test asks to happen while the alarm runs, and whether its run then fails.
       const during = fixture.during;
       const afterRan = fixture.afterRan;
-      if (afterRan !== undefined)
-        return Layer.effectDiscard(Effect.addFinalizer(() => Effect.orDie(afterRan))).pipe(
-          Layer.provideMerge(actual.doorEnv),
-        );
-      if (during === undefined) return actual.doorEnv;
+      const env =
+        afterRan === undefined
+          ? actual.doorEnv
+          : Layer.effectDiscard(Effect.addFinalizer(() => Effect.orDie(afterRan))).pipe(
+              Layer.provideMerge(actual.doorEnv),
+            );
+      if (during === undefined) return env;
       return Layer.effectDiscard(
         Effect.andThen(during, Effect.die(new Error("the alarm's run failed"))),
-      ).pipe(Layer.provideMerge(actual.doorEnv));
+      ).pipe(Layer.provideMerge(env));
     },
   };
 });
@@ -689,12 +696,20 @@ describe("the review's wake in a repository's alarm", () => {
       );
       yield* Effect.orDie(obj.deliver(Schema.encodeSync(DoorMessage)(QUIET)));
     });
+  /** A wake answering `wake`'s time, no limit met. */
   const given = (wake: (repoId: number) => Effect.Effect<Option.Option<number>, unknown>) =>
+    answering((id) => Effect.map(wake(id), (next) => ({ next, limitedUntil: Option.none() })));
+  const answering = (wake: (repoId: number) => Effect.Effect<ReviewWakeAnswer, unknown>) =>
     Effect.provideService(ReviewWake, { wake: Option.some(wake) });
-  /** One alarm at 1 000, `around` the object's alarm: the alarm set, the sets made, `meta` after. */
+  /**
+   * One alarm at 1 000, `around` the object's alarm: the alarm set, the sets made, `meta` after.
+   * The queue's limit is `lifted` to that once its steps ran (null: it holds), so the review's
+   * wake runs after them.
+   */
   const alarmed = (
     around: (alarm: Effect.Effect<void>) => Effect.Effect<void>,
     seeded: Effect.Effect<void, unknown> = Effect.void,
+    lifted: string | null = "0",
   ) =>
     Effect.gen(function* () {
       yield* TestClock.setTime(1_000);
@@ -705,14 +720,21 @@ describe("the review's wake in a repository's alarm", () => {
           yield* Effect.orDie(seeded);
           const before = yield* meta;
           fixture.sets = [];
+          if (lifted !== null)
+            fixture.afterRan = (
+              fixture.store as { store: Store.RepoStore["Service"] }
+            ).store.setMeta("rate_limit_until", lifted);
           yield* around(obj.alarm());
+          fixture.afterRan = undefined;
           return { at: fixture.alarm, sets: fixture.sets, before, after: yield* meta };
         }),
       );
     });
-  /** The `meta` rows an alarm changed. */
+  /** The `meta` rows an alarm changed, but the limit the harness lifts. */
   const changed = (r: { before: Record<string, string>; after: Record<string, string> }) =>
-    Object.keys({ ...r.before, ...r.after }).filter((k) => r.before[k] !== r.after[k]);
+    Object.keys({ ...r.before, ...r.after }).filter(
+      (k) => k !== "rate_limit_until" && r.before[k] !== r.after[k],
+    );
 
   it.effect("off by default: the alarm the queue's alone, and no row written for the review", () =>
     Effect.gen(function* () {
@@ -818,6 +840,51 @@ describe("the review's wake in a repository's alarm", () => {
       );
       expect(JSON.parse(rows.twice ?? "")).toEqual({ since: 1_000, count: 2 });
       expect(rows.after).toBe("");
+    }),
+  );
+
+  it.effect("held while the queue's limit is ahead: not run, its count as it was", () =>
+    Effect.gen(function* () {
+      let woke = 0;
+      const r = yield* alarmed(
+        (alarm) =>
+          given(() =>
+            Effect.sync(() => {
+              woke++;
+              return Option.some(5_000);
+            }),
+          )(alarm),
+        Effect.suspend(() =>
+          (fixture.store as { store: Store.RepoStore["Service"] }).store.setMeta(
+            REVIEW_FAILING,
+            JSON.stringify({ since: 1, count: 3 }),
+          ),
+        ),
+        null,
+      );
+      expect(woke).toBe(0);
+      expect(r.at).toBe(60_000);
+      expect(changed(r)).toEqual([]);
+    }),
+  );
+
+  it.effect("keeps a limit the wake met for the queue, the latest heard of", () =>
+    Effect.gen(function* () {
+      const met = (until: number) =>
+        alarmed(
+          (alarm) =>
+            answering(() =>
+              Effect.succeed({ next: Option.some(until), limitedUntil: Option.some(until) }),
+            )(alarm),
+          Effect.void,
+          "500",
+        );
+      const later = yield* met(90_000);
+      expect(later.after.rate_limit_until).toBe("90000");
+      // Its own time, later than the queue's, leaves the queue's minute the alarm.
+      expect(later.at).toBe(60_000);
+      // Older than the one the queue keeps: that one stands.
+      expect((yield* met(300)).after.rate_limit_until).toBe("500");
     }),
   );
 

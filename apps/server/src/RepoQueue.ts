@@ -13,7 +13,14 @@ import {
   repoLanes,
   reviewRead,
 } from "@mergeloop/handlers";
-import { Billing, type JobResult, Queue, type QueueEnv, type Sandbox } from "@mergeloop/queue";
+import {
+  Billing,
+  type JobResult,
+  META,
+  Queue,
+  type QueueEnv,
+  type Sandbox,
+} from "@mergeloop/queue";
 import { memoryJobLock, type RunCounts } from "@mergeloop/requester";
 import { retryForAuthor, reviewAttemptsOf, reviewDeliveriesOf } from "@mergeloop/review";
 import * as Store from "@mergeloop/store";
@@ -87,6 +94,7 @@ import {
 import {
   decodeReviewFailing,
   REVIEW_FAILING,
+  type ReviewFailing,
   reviewAlarmAfter,
   runReviewWake,
 } from "./ReviewAlarm.ts";
@@ -573,10 +581,12 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
                 detail: detail(exit.cause),
               };
           // Then the review's wake, its outcome its own: the queue's stands whatever it does.
-          const woke = yield* runReviewWake(
-            ran,
-            Effect.map(store.meta(REPO_ID), (id) => number(id)),
-          );
+          const woke = yield* runReviewWake(ran, yield* Clock.currentTimeMillis, {
+            repoId: Effect.map(store.meta(REPO_ID), (id) => number(id)),
+            limitUntil: Effect.map(store.meta(META.rateLimitUntil), (v) =>
+              Option.getOrElse(number(v), () => 0),
+            ),
+          });
           const now = yield* Clock.currentTimeMillis;
           const failing = yield* store.transaction(
             Effect.gen(function* () {
@@ -593,10 +603,21 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
                   decodeReviewFailing,
                 );
                 const review = reviewAlarmAfter(now, woke, wasReview);
-                if (Option.isSome(review.failing)) {
-                  yield* store.setMeta(REVIEW_FAILING, JSON.stringify(review.failing.value));
-                } else if (Option.isSome(wasReview)) yield* store.setMeta(REVIEW_FAILING, "");
+                // Written only where it changed: held, it stands as it was.
+                const kept = (f: Option.Option<ReviewFailing>) =>
+                  Option.match(f, { onNone: () => "", onSome: (v) => JSON.stringify(v) });
+                if (kept(review.failing) !== kept(wasReview))
+                  yield* store.setMeta(REVIEW_FAILING, kept(review.failing));
                 reviewAt = review.at;
+                // A limit the wake met, kept as the queue keeps its own: the latest heard of.
+                if (woke.kind === "woke" && Option.isSome(woke.limitedUntil)) {
+                  const known = Option.getOrElse(
+                    number(yield* store.meta(META.rateLimitUntil)),
+                    () => 0,
+                  );
+                  if (woke.limitedUntil.value > known)
+                    yield* store.setMeta(META.rateLimitUntil, String(woke.limitedUntil.value));
+                }
               }
               // A pending alarm set while this one ran stands, however soon; any other is its own.
               const pending = yield* alarms.get;

@@ -11,26 +11,42 @@ import {
   REVIEW_WALL_MS,
   type ReviewFailing,
   ReviewWake,
+  type ReviewWakeAnswer,
   reviewAlarmAfter,
   runReviewWake,
 } from "../src/ReviewAlarm.ts";
 
 const RAN: Ran = { kind: "ran", steps: [], next: Option.none() };
+/** A wake answering `wake`'s time, no limit met. */
 const given = (wake: (repoId: number) => Effect.Effect<Option.Option<number>, unknown>) =>
+  answering((id) => Effect.map(wake(id), (next) => ({ next, limitedUntil: Option.none() })));
+const answering = (wake: (repoId: number) => Effect.Effect<ReviewWakeAnswer, unknown>) =>
   Effect.provideService(ReviewWake, { wake: Option.some(wake) });
-const repo = (id: number) => Effect.succeed(Option.some(id));
+/** The reads of an object holding repository `id`, no limit ahead. */
+const repo = (id: number) => ({
+  repoId: Effect.succeed(Option.some(id)),
+  limitUntil: Effect.succeed(0),
+});
+const wokeAt = (next: Option.Option<number>) => ({
+  kind: "woke",
+  next,
+  limitedUntil: Option.none(),
+});
 
 describe("a review wake in an alarm", () => {
   it.effect("is off by default, and runs no read of the repository", () =>
     Effect.gen(function* () {
       let read = 0;
-      const woke = yield* runReviewWake(
-        RAN,
-        Effect.sync(() => {
+      const woke = yield* runReviewWake(RAN, 0, {
+        repoId: Effect.sync(() => {
           read++;
           return Option.some(42);
         }),
-      );
+        limitUntil: Effect.sync(() => {
+          read++;
+          return 0;
+        }),
+      });
       expect(woke).toEqual({ kind: "off" });
       expect(read).toBe(0);
     }),
@@ -47,8 +63,8 @@ describe("a review wake in an alarm", () => {
       );
       const failed: Ran = { kind: "failed", failure: "store", detail: "busy" };
       const idle: Ran = { kind: "idle", why: "off" };
-      expect(yield* wake(runReviewWake(failed, repo(42)))).toEqual({ kind: "off" });
-      expect(yield* wake(runReviewWake(idle, repo(42)))).toEqual({ kind: "off" });
+      expect(yield* wake(runReviewWake(failed, 0, repo(42)))).toEqual({ kind: "off" });
+      expect(yield* wake(runReviewWake(idle, 0, repo(42)))).toEqual({ kind: "off" });
       expect(woke).toBe(0);
     }),
   );
@@ -61,8 +77,8 @@ describe("a review wake in an alarm", () => {
           asked.push(id);
           return Option.some(7_000);
         }),
-      )(runReviewWake(RAN, repo(42)));
-      expect(woke).toEqual({ kind: "woke", next: Option.some(7_000) });
+      )(runReviewWake(RAN, 0, repo(42)));
+      expect(woke).toEqual(wokeAt(Option.some(7_000)));
       expect(asked).toEqual([42]);
     }),
   );
@@ -75,8 +91,13 @@ describe("a review wake in an alarm", () => {
           woke++;
           return Option.some(5);
         }),
-      )(runReviewWake(RAN, Effect.succeed(Option.none())));
-      expect(r).toEqual({ kind: "woke", next: Option.none() });
+      )(
+        runReviewWake(RAN, 0, {
+          repoId: Effect.succeed(Option.none()),
+          limitUntil: Effect.succeed(0),
+        }),
+      );
+      expect(r).toEqual(wokeAt(Option.none()));
       expect(woke).toBe(0);
     }),
   );
@@ -89,23 +110,67 @@ describe("a review wake in an alarm", () => {
         () => Effect.interrupt,
       ];
       for (const end of ends) {
-        const r = yield* given(end)(runReviewWake(RAN, repo(42)));
+        const r = yield* given(end)(runReviewWake(RAN, 0, repo(42)));
         expect(r.kind).toBe("failed");
       }
       const unread = yield* given(() => Effect.succeed(Option.none()))(
-        runReviewWake(RAN, Effect.fail(new Error("no meta"))),
+        runReviewWake(RAN, 0, {
+          repoId: Effect.fail(new Error("no meta")),
+          limitUntil: Effect.succeed(0),
+        }),
       );
       expect(unread.kind).toBe("failed");
+      const noLimit = yield* given(() => Effect.succeed(Option.none()))(
+        runReviewWake(RAN, 0, {
+          repoId: Effect.succeed(Option.some(42)),
+          limitUntil: Effect.fail(new Error("no meta")),
+        }),
+      );
+      expect(noLimit.kind).toBe("failed");
+    }),
+  );
+
+  it.effect("is held, waking nothing, while GitHub's limit the queue keeps is ahead", () =>
+    Effect.gen(function* () {
+      let woke = 0;
+      const wake = given(() =>
+        Effect.sync(() => {
+          woke++;
+          return Option.some(5);
+        }),
+      );
+      const at = (until: number) =>
+        wake(runReviewWake(RAN, 1_000, { ...repo(42), limitUntil: Effect.succeed(until) }));
+      expect(yield* at(60_000)).toEqual({ kind: "held", until: 60_000 });
+      expect(woke).toBe(0);
+      // Lifted at now, or before: it runs.
+      expect((yield* at(1_000)).kind).toBe("woke");
+      expect(woke).toBe(1);
+    }),
+  );
+
+  it.effect("answers the limit it met, where GitHub said when", () =>
+    Effect.gen(function* () {
+      const r = yield* answering(() =>
+        Effect.succeed({ next: Option.some(90_000), limitedUntil: Option.some(90_000) }),
+      )(runReviewWake(RAN, 0, repo(42)));
+      expect(r).toEqual({
+        kind: "woke",
+        next: Option.some(90_000),
+        limitedUntil: Option.some(90_000),
+      });
     }),
   );
 
   it.effect("answers failed when it runs past its time, and not before", () =>
     Effect.gen(function* () {
       const slow = given(() => Effect.as(Effect.sleep(REVIEW_WALL_MS - 1), Option.some(1)));
-      const inTime = yield* Effect.forkChild(slow(runReviewWake(RAN, repo(42))));
+      const inTime = yield* Effect.forkChild(slow(runReviewWake(RAN, 0, repo(42))));
       yield* TestClock.adjust(REVIEW_WALL_MS - 1);
-      expect(yield* Fiber.join(inTime)).toEqual({ kind: "woke", next: Option.some(1) });
-      const late = yield* Effect.forkChild(given(() => Effect.never)(runReviewWake(RAN, repo(42))));
+      expect(yield* Fiber.join(inTime)).toEqual(wokeAt(Option.some(1)));
+      const late = yield* Effect.forkChild(
+        given(() => Effect.never)(runReviewWake(RAN, 0, repo(42))),
+      );
       yield* TestClock.adjust(REVIEW_WALL_MS);
       const r = yield* Fiber.join(late);
       expect(r.kind).toBe("failed");
@@ -125,9 +190,20 @@ describe("the alarm a review wake asks for", () => {
     });
   });
 
+  it("held: when the limit lifts, floored, its failures as they were", () => {
+    expect(reviewAlarmAfter(NOW, { kind: "held", until: 70_000 }, was(2))).toEqual({
+      at: 70_000,
+      failing: was(2),
+    });
+    expect(reviewAlarmAfter(NOW, { kind: "held", until: NOW }, Option.none())).toEqual({
+      at: NOW + ALARM_FLOOR_MS,
+      failing: Option.none(),
+    });
+  });
+
   it("woke: its time, floored, and its failures gone", () => {
     const woke = (next: Option.Option<number>) =>
-      reviewAlarmAfter(NOW, { kind: "woke", next }, was(2));
+      reviewAlarmAfter(NOW, { kind: "woke", next, limitedUntil: Option.none() }, was(2));
     expect(woke(Option.some(50_000))).toEqual({ at: 50_000, failing: Option.none() });
     expect(woke(Option.some(NOW + ALARM_FLOOR_MS))).toEqual({
       at: NOW + ALARM_FLOOR_MS,

@@ -7,6 +7,9 @@
 // - It runs only once the queue's alarm `ran`, so never where the queue is idle or failed, and
 //   whatever it does (fails, runs past `REVIEW_WALL_MS`, is interrupted) the queue's outcome and
 //   its next alarm stand: it answers `failed`, never a failure of the alarm's.
+// - Not while GitHub's rate limit, as the queue keeps it (`rate_limit_until`), holds the repo: it
+//   is then due when the limit lifts. A limit it meets, where GitHub said when, is kept there for
+//   the queue as the queue keeps its own.
 // - Its next time is floored as the queue's is (`ALARM_FLOOR_MS`), and "none" leaves the queue's
 //   alone. Failing, it is retried from `RETRY_FIRST_MS` to `RETRY_MAX_MS` as the queue is, its
 //   count in a `meta` row of its own (`REVIEW_FAILING`), reset by the first wake that answers.
@@ -23,20 +26,26 @@ export const REVIEW_WALL_MS = 2 * 60_000;
 /** The review wake's failures in a row, as the alarm keeps them in `meta`. */
 export const REVIEW_FAILING = "review.failing";
 
-/**
- * The review's wake for repository `repoId`: its next time, none for no alarm. None by default:
- * no review wake runs.
- */
+/** What a review wake answers: its next time (none for no alarm), and GitHub's limit it met. */
+export interface ReviewWakeAnswer {
+  readonly next: Option.Option<number>;
+  /** When a rate limit it met lifts, where GitHub said. */
+  readonly limitedUntil: Option.Option<number>;
+}
+
+/** The review's wake for repository `repoId`. None by default: no review wake runs. */
 export const ReviewWake = Context.Reference<{
-  readonly wake: Option.Option<(repoId: number) => Effect.Effect<Option.Option<number>, unknown>>;
+  readonly wake: Option.Option<(repoId: number) => Effect.Effect<ReviewWakeAnswer, unknown>>;
 }>("@mergeloop/server/ReviewWake", { defaultValue: () => ({ wake: Option.none() }) });
 
 /** What a review wake came to in an alarm. */
 export type ReviewWoke =
   /** None ran: none is given, or the queue's alarm did not run. */
   | { readonly kind: "off" }
-  /** It ran: its next time, none for no alarm. */
-  | { readonly kind: "woke"; readonly next: Option.Option<number> }
+  /** None ran: GitHub's rate limit holds the repo `until`. */
+  | { readonly kind: "held"; readonly until: number }
+  /** It ran: what it answered. */
+  | ({ readonly kind: "woke" } & ReviewWakeAnswer)
   /** It failed, ran past its time, or was interrupted: what, for the log. */
   | { readonly kind: "failed"; readonly detail: string };
 
@@ -52,31 +61,43 @@ export const decodeReviewFailing = Schema.decodeUnknownOption(
 
 const SLOW = `ran past its ${REVIEW_WALL_MS / 60_000} minutes`;
 
+const NOTHING: ReviewWakeAnswer = { next: Option.none(), limitedUntil: Option.none() };
+
 /**
  * The review wake of the repository `repoId` reads after the queue's alarm `ran`, within
- * `REVIEW_WALL_MS`: off where none is given or the queue did not run; no time where the object
- * holds no repository. Never fails, however it ends.
+ * `REVIEW_WALL_MS`, at `now`: off where none is given or the queue did not run; held while the
+ * limit `limitUntil` reads is ahead; nothing where the object holds no repository. Never fails,
+ * however it ends.
  */
 export const runReviewWake = (
   ran: Ran,
-  repoId: Effect.Effect<Option.Option<number>, unknown>,
+  now: number,
+  reads: {
+    readonly repoId: Effect.Effect<Option.Option<number>, unknown>;
+    readonly limitUntil: Effect.Effect<number, unknown>;
+  },
 ): Effect.Effect<ReviewWoke> =>
   Effect.gen(function* () {
     const { wake } = yield* ReviewWake;
     if (Option.isNone(wake) || ran.kind !== "ran") return { kind: "off" } as ReviewWoke;
     const given = wake.value;
-    const run = Effect.flatMap(repoId, (id) =>
-      Option.match(id, { onNone: () => Effect.succeed(Option.none<number>()), onSome: given }),
-    ).pipe(Effect.timeoutOrElse({ duration: REVIEW_WALL_MS, orElse: () => Effect.die(SLOW) }));
+    const run = Effect.gen(function* () {
+      const until = yield* reads.limitUntil;
+      if (until > now) return { kind: "held", until } as ReviewWoke;
+      const id = yield* reads.repoId;
+      const answer = Option.isSome(id) ? yield* given(id.value) : NOTHING;
+      return { kind: "woke", ...answer } as ReviewWoke;
+    }).pipe(Effect.timeoutOrElse({ duration: REVIEW_WALL_MS, orElse: () => Effect.die(SLOW) }));
     const exit = yield* Effect.exit(run);
     return Exit.isSuccess(exit)
-      ? ({ kind: "woke", next: exit.value } as ReviewWoke)
+      ? exit.value
       : ({ kind: "failed", detail: detail(exit.cause) } as ReviewWoke);
   });
 
 /**
  * The alarm the review wake asks for after `woke` at `now`, and its failures now: its next time
- * floored; failed, a retry backed off as the queue's; off, none and no failure.
+ * floored; held, when the limit lifts, its failures as they were; failed, a retry backed off as
+ * the queue's; off, none and no failure.
  */
 export const reviewAlarmAfter = (
   now: number,
@@ -86,6 +107,8 @@ export const reviewAlarmAfter = (
   switch (woke.kind) {
     case "off":
       return { at: null, failing: Option.none() };
+    case "held":
+      return { at: Math.max(woke.until, now + ALARM_FLOOR_MS), failing };
     case "woke":
       return {
         at: Option.match(woke.next, {

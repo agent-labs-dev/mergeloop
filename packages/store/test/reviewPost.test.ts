@@ -1364,6 +1364,22 @@ describe("a drop leaves nothing of the dropped review open", () => {
   );
 
   it.effect(
+    "its runs not concluded, the drop is undone whole: the review as it was, owed still",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* ReviewStore;
+        const id = yield* concludedFully();
+        const before = yield* exec("SELECT * FROM reviews WHERE id = ?", id);
+        yield* exec(
+          "CREATE TRIGGER refuse_attempts BEFORE UPDATE ON review_attempts BEGIN SELECT RAISE(ABORT, 'refused'); END",
+        );
+        expect(Exit.isFailure(yield* Effect.exit(store.postDone(id, 2, T0 + 9, true)))).toBe(true);
+        expect(yield* exec("SELECT * FROM reviews WHERE id = ?", id)).toEqual(before);
+        expect(yield* childrenOf(id)).toEqual({ findings: 1, questions: 1 });
+      }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect(
     "its runs concluded are its own: another review's run still awaited stays awaited",
     () =>
       Effect.gen(function* () {

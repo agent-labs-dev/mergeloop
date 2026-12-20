@@ -379,6 +379,18 @@ describe("the wiring's adapters", () => {
         const p = postPass(store, repo);
         expect(yield* p.postsDue).toEqual([{ review: r.id, end: 1 }]);
         expect(yield* p.owedSince({ review: r.id, end: 1 })).toEqual(Option.some(T0 + 1));
+        // Owed again after a drop: owed since the later of its end's line and then; with no line,
+        // since then.
+        expect(yield* p.owedSince({ review: r.id, end: 1, owedAt: T0 + 50 })).toEqual(
+          Option.some(T0 + 50),
+        );
+        expect(yield* p.owedSince({ review: r.id, end: 1, owedAt: T0 - 50 })).toEqual(
+          Option.some(T0 + 1),
+        );
+        expect(yield* p.owedSince({ review: r.id, end: 9, owedAt: T0 + 50 })).toEqual(
+          Option.some(T0 + 50),
+        );
+        expect(yield* p.owedSince({ review: r.id, end: 9 })).toEqual(Option.none());
         expect(yield* p.tried({ review: r.id, end: 1 }, T0 + 2)).toBe(true);
         expect(yield* p.postsDue).toEqual([{ review: r.id, end: 1, triedAt: T0 + 2 }]);
         const posted = {

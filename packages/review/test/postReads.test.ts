@@ -55,6 +55,8 @@ const world = (o: {
           changedFiles: 1,
           author: Option.some("ada"),
         }),
+      // Still told to merge: the sending tests read what one that is not comes to.
+      told: () => Effect.succeed({ requested: true } as never),
       pullHead: (pr) =>
         Effect.flatMap(read(`pull head ${pr}`, o.ref ?? o.head), (ref) =>
           typeof ref === "string" ? Effect.succeed(ref) : Effect.fail(ref),

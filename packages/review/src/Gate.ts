@@ -32,7 +32,7 @@ import {
   type ReviewStatus,
 } from "@mergeloop/core";
 import { GitHub, type GitHubError, type GitHubRateLimited } from "@mergeloop/github";
-import { type ReviewRecord, ReviewStore, type StoreError } from "@mergeloop/store";
+import { MAX_POST_ROUNDS, type ReviewRecord, ReviewStore, type StoreError } from "@mergeloop/store";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 
@@ -199,14 +199,19 @@ const decide = (
           events: [["review-resolved", "the author resolved every comment"]],
         };
       }
-      return { status: r.status, started: false, rows: [], events: [] };
+      return { status: r.status, started: false, rows: reowed(store, r, now), events: [] };
     }
     const reviews = yield* reads.read("reviews", store.reviewsOf(number, Number.MAX_SAFE_INTEGER));
     const atHead = reviews.find((r) => r.headSha === head);
     // A head with a review of its own keeps it, as `startReview` would: a stale one runs
     // again, any other stands, and nothing is read, written or told for it.
     if (atHead !== undefined && atHead.status !== "stale") {
-      return { status: atHead.status, started: false, rows: [], events: [] };
+      return {
+        status: atHead.status,
+        started: false,
+        rows: reowed(store, atHead, now),
+        events: [],
+      };
     }
     const diffId = yield* reads.read(
       "diffId",
@@ -242,6 +247,21 @@ const decide = (
       events,
     };
   });
+
+/**
+ * A concluded review the gate stands on, whose post was dropped as its PR left the queue: the PR
+ * is back on its head, so the same post is owed again, in the tick's own commit. None otherwise.
+ */
+const reowed = (
+  store: ReviewStore["Service"],
+  r: ReviewRecord,
+  now: number,
+): ReadonlyArray<Effect.Effect<void, StoreError>> =>
+  // Below the cap, here as in the store: a row past it, should the cap ever be lowered, writes
+  // nothing on each tick, and holds no merge asked of it.
+  r.postEnded === "dropped" && (r.postRound ?? 0) < MAX_POST_ROUNDS
+    ? [Effect.asVoid(store.reowePost(r.id, now))]
+    : [];
 
 /**
  * Whether the author resolved what the agent's review sent back to them alone: each finding had

@@ -840,7 +840,7 @@ describe("the review end to end, the switch flipped mid-flight", () => {
   );
 
   it.effect(
-    "on to off with a post owed: ejected; the post stays owed while off, and goes out to the ejected PR once back on",
+    "on to off with a post owed: ejected; the post stays owed while off, and is dropped once back on, nothing sent to the ejected PR",
     () =>
       Effect.scoped(
         Effect.gen(function* () {
@@ -866,12 +866,16 @@ describe("the review end to end, the switch flipped mid-flight", () => {
           expect(off.flatMap((f) => f.reviewHttp)).toEqual([]);
           expect(yield* owed(w)).toMatchObject({ posts: 1 });
           expect(yield* status(w)).toBe("changes");
-          // Back on: the owed post goes out to the ejected PR.
+          // Back on: its PR no longer in the queue, the owed post is dropped, said once, and
+          // nothing is written to it.
           w.obj = yield* objectOf({ review: "true" });
           yield* w.obj.start(42, 0);
           const on = yield* until(w, () => false, 2);
-          expect(on.flatMap((f) => f.reviewHttp)).toContain("POST /repos/o/r/pulls/7/reviews");
+          expect(on.flatMap((f) => f.reviewHttp)).not.toContain("POST /repos/o/r/pulls/7/reviews");
+          expect(lines(on)).toEqual([]);
           expect(yield* owed(w)).toEqual(NOTHING_OWED);
+          const said = yield* Context.get(w.context, Store.RepoStore).events(Option.some(PR), 20);
+          expect(said.filter((e) => e.kind === "review-post-dropped")).toHaveLength(1);
         }),
       ),
   );
@@ -905,6 +909,198 @@ describe("the review end to end, the switch flipped mid-flight", () => {
   );
 });
 
+/** PR 7 labelled for the queue again, its ejection's label gone: told by a webhook. */
+const relabel = (w: World, delivery: string) =>
+  Effect.gen(function* () {
+    const pr = w.gh.state.pr(PR);
+    pr.labels = [
+      ...pr.labels.filter((l) => l !== "mergeloop:failed" && l !== "mergeloop"),
+      "mergeloop",
+    ];
+    yield* Effect.orDie(w.obj.deliver(labelled(PR, delivery)));
+  });
+
+/** PR 7's label taken off: the queue reads it gone at its next tick. */
+const unlabel = (w: World) =>
+  Effect.sync(() => {
+    const pr = w.gh.state.pr(PR);
+    pr.labels = pr.labels.filter((l) => l !== "mergeloop");
+  });
+
+const POSTED = "POST /repos/o/r/pulls/7/reviews";
+
+/** When GitHub's limit, met by a post, lifts: some alarms on, on the test's clock. */
+const LIFTS = 400_000;
+
+/** The post's first read: met by GitHub's limit from then, its post is left owed, unwritten. */
+const limitedFromThePostsFirstRead = (w: World) => {
+  const has = w.failing.has.bind(w.failing);
+  w.failing.has = (name: string) => {
+    if (name === "graphql thread comments" && fixture.reviewLimitedUntil === 0)
+      fixture.reviewLimitedUntil = LIFTS;
+    return has(name);
+  };
+};
+
+/** The review's posts to GitHub in `fs`, each of its reviews written. */
+const reviewsWritten = (fs: ReadonlyArray<Fired>) =>
+  fs.flatMap((f) => f.reviewHttp).filter((h) => h === POSTED).length;
+
+/** The PR's activity lines of a review's post, oldest first. */
+const postLines = (w: World) =>
+  Effect.map(Context.get(w.context, Store.RepoStore).events(Option.some(PR), 50), (es) =>
+    es
+      .filter((e) => e.kind.startsWith("review-post"))
+      .map((e) => e.kind)
+      .reverse(),
+  );
+
+describe("the review end to end: a post dropped as its PR left, owed again on its return", () => {
+  it.effect(
+    "ejected with a post owed, back on, labelled again on the same head: the same review goes out once, no run asked again",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const w = yield* worldWith({ review: "true" });
+          yield* Effect.orDie(w.obj.deliver(labelled(PR, "d1")));
+          yield* until(w, () => w.runners.asked.length > 0);
+          w.failing.add(POSTED);
+          expect(yield* tell(w, 0, ONE_TO_FIX)).toBe("acked");
+          yield* until(w, () => false, 2);
+          w.obj = yield* objectOf({ review: "false" });
+          w.failing.clear();
+          yield* until(w, () => false, 3);
+          w.obj = yield* objectOf({ review: "true" });
+          yield* w.obj.start(42, 0);
+          const dropped = yield* until(w, () => false, 2);
+          expect(reviewsWritten(dropped)).toBe(0);
+          expect(yield* owed(w)).toEqual(NOTHING_OWED);
+          // Labelled again on the same head: the same post owed again, and sent.
+          yield* relabel(w, "d2");
+          const back = yield* until(w, () => false, 4);
+          expect(reviewsWritten(back)).toBe(1);
+          expect(w.runners.asked).toHaveLength(1);
+          expect(yield* owed(w)).toEqual(NOTHING_OWED);
+          expect(yield* status(w)).toBe("changes");
+          expect(yield* postLines(w)).toEqual(["review-post-dropped"]);
+          // Nothing more: later alarms write no review again.
+          expect(reviewsWritten(yield* until(w, () => false, 3))).toBe(0);
+        }),
+      ),
+  );
+
+  it.effect(
+    "an approved review's post dropped: owed again on its return, sent, and the PR merged",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const w = yield* worldWith({ review: "true" });
+          yield* Effect.orDie(w.obj.deliver(labelled(PR, "d1")));
+          yield* until(w, () => w.runners.asked.length > 0);
+          limitedFromThePostsFirstRead(w);
+          expect(yield* tell(w, 0, CLEAN)).toBe("acked");
+          yield* until(w, () => false, 1);
+          expect(yield* owed(w)).toMatchObject({ posts: 1 });
+          // Turned off with its post owed: the PR ejected; back on after GitHub's limit lifts.
+          w.obj = yield* objectOf({ review: "false" });
+          yield* until(w, () => false, 3);
+          yield* TestClock.setTime(LIFTS);
+          w.obj = yield* objectOf({ review: "true" });
+          yield* w.obj.start(42, 0);
+          yield* until(w, () => false, 2);
+          expect(yield* postLines(w)).toEqual(["review-post-dropped"]);
+          const review = Context.get(w.context, Store.ReviewStore);
+          const r = Option.getOrThrow(yield* review.latestReview(PR));
+          expect([r.status, r.postEnded]).toEqual(["approved", "dropped"]);
+          yield* relabel(w, "d2");
+          yield* until(w, () => w.gh.state.merged.length > 0);
+          expect(w.gh.state.mergedHeads).toEqual([[PR, HEAD]]);
+          expect(yield* owed(w)).toEqual(NOTHING_OWED);
+          const sent = Option.getOrThrow(yield* review.latestReview(PR));
+          expect(sent.postEnded).toBeUndefined();
+          expect(w.runners.asked).toHaveLength(1);
+        }),
+      ),
+  );
+
+  it.effect(
+    "approved by a person while its post was dropped: owed again, it opens nothing, and the PR merged",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const w = yield* worldWith({ review: "true" });
+          yield* Effect.orDie(w.obj.deliver(labelled(PR, "d1")));
+          yield* until(w, () => w.runners.asked.length > 0);
+          expect(
+            yield* tell(w, 0, {
+              summary: "one for a person",
+              findings: [finding("f1", "Is this safe?", "src/a.ts", 10, true)],
+            }),
+          ).toBe("acked");
+          w.failing.add(POSTED);
+          yield* until(w, () => false, 1);
+          w.obj = yield* objectOf({ review: "false" });
+          w.failing.clear();
+          yield* until(w, () => false, 3);
+          w.obj = yield* objectOf({ review: "true" });
+          yield* w.obj.start(42, 0);
+          yield* until(w, () => false, 2);
+          const review = Context.get(w.context, Store.ReviewStore);
+          expect(Option.getOrThrow(yield* review.latestReview(PR)).status).toBe("asks");
+          const r = Option.getOrThrow(yield* review.latestReview(PR));
+          expect(
+            yield* review.answerReview(
+              r.id,
+              { answers: new Map(), by: "mona", note: "", status: "approved" },
+              yield* Clock.currentTimeMillis,
+            ),
+          ).toBe(true);
+          yield* relabel(w, "d2");
+          const back = yield* until(w, () => w.gh.state.merged.length > 0);
+          // Its findings settled by the answer: no review written, no thread opened.
+          expect(reviewsWritten(back)).toBe(0);
+          expect(back.flatMap((f) => f.reviewHttp).filter((h) => h.startsWith("POST"))).toEqual([]);
+          expect(yield* owed(w)).toEqual(NOTHING_OWED);
+        }),
+      ),
+  );
+
+  it.effect(
+    "labels flapping: owed again a few times, then the drop at its last round gives it up, owed no more",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const w = yield* worldWith({ review: "true" });
+          yield* Effect.orDie(w.obj.deliver(labelled(PR, "d1")));
+          yield* until(w, () => w.runners.asked.length > 0);
+          // Every try of its post fails: it is owed whenever its PR leaves.
+          w.failing.add(POSTED);
+          expect(yield* tell(w, 0, ONE_TO_FIX)).toBe("acked");
+          yield* until(w, () => false, 2);
+          for (let round = 0; round <= Store.MAX_POST_ROUNDS; round++) {
+            if (round > 0) {
+              yield* relabel(w, `d${round + 1}`);
+              yield* until(w, () => false, 2);
+              expect(yield* owed(w), `${round}`).toMatchObject({ posts: 1 });
+            }
+            yield* unlabel(w);
+            yield* until(w, () => false, 4);
+            expect(yield* owed(w), `${round}`).toEqual(NOTHING_OWED);
+          }
+          const review = Context.get(w.context, Store.ReviewStore);
+          expect(Option.getOrThrow(yield* review.latestReview(PR)).postEnded).toBe("given_up");
+          // Labelled again: given up, not owed again.
+          yield* relabel(w, "dz");
+          yield* until(w, () => false, 3);
+          expect(yield* owed(w)).toEqual(NOTHING_OWED);
+          expect(yield* postLines(w)).toEqual(
+            Array.from({ length: Store.MAX_POST_ROUNDS + 1 }, () => "review-post-dropped"),
+          );
+        }),
+      ),
+  );
+});
+
 describe("the review end to end: what an alarm costs", () => {
   it.effect(
     "the plain path, per alarm: GitHub's requests by side within the queue's 900 and the review's 400; an idle alarm with the switch on or off",
@@ -927,7 +1123,7 @@ describe("the review end to end: what an alarm costs", () => {
           expect(per).toEqual([
             { at: 1, queue: 0, review: 0, statements: 42 },
             { at: 10_000, queue: 7, review: 6, statements: 108 },
-            { at: 11_000, queue: 0, review: 9, statements: 43 },
+            { at: 11_000, queue: 0, review: 10, statements: 47 },
             { at: 70_000, queue: 22, review: 0, statements: 186 },
             { at: 85_000, queue: 5, review: 0, statements: 43 },
             { at: 100_000, queue: 5, review: 0, statements: 43 },

@@ -78,6 +78,8 @@ it.effect(
             changedFiles: 1,
             author: Option.some("ada"),
           }),
+        // Still told to merge.
+        told: () => Effect.succeed({ requested: true } as never),
         pullHead: () => Effect.succeed(HEAD),
         // GitHub's reviews endpoint has caught up, but its threads query has not.
         threads: () => Effect.sync(() => (lagging ? [] : [...acceptedThreads])),

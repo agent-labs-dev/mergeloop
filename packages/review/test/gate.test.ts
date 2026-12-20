@@ -11,6 +11,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import * as SqlClient from "effect/sql/SqlClient";
 import { reviewHold } from "../src/Gate.ts";
 
 const REPO = Option.getOrThrow(RepoName.parse("o/r"));
@@ -188,8 +189,28 @@ const reviewed = (
     expect(ok).toBe(true);
   });
 
-const run = <A, E>(hub: Hub, body: Effect.Effect<A, E, Store.ReviewStore | GitHub>) =>
-  body.pipe(Effect.provide(Layer.mergeAll(stores, github(hub))));
+/** PR `n`'s review of `head`, its post dropped as the PR left the queue. */
+const dropped = (n: number, head: string) =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    yield* sql.unsafe(
+      "UPDATE reviews SET post_ended = 'dropped' WHERE number = ? AND head_sha = ?",
+      [n, head],
+    );
+  });
+
+/** The reviews whose post is owed again, by PR and round. */
+const owedAgain = () =>
+  Effect.flatMap(SqlClient.SqlClient, (sql) =>
+    sql.unsafe(
+      "SELECT number, post_round AS round, post_owed_at AS at FROM reviews WHERE post_due = 1",
+    ),
+  );
+
+const run = <A, E>(
+  hub: Hub,
+  body: Effect.Effect<A, E, Store.ReviewStore | GitHub | SqlClient.SqlClient>,
+) => body.pipe(Effect.provide(Layer.mergeAll(stores, github(hub))));
 
 describe("the review gate", () => {
   it.effect("holdsNothingWithTheReviewOff", () =>
@@ -358,6 +379,114 @@ describe("the review gate", () => {
         expect(d.events).toEqual([
           { pr: 1, kind: "review-resolved", message: "the author resolved every comment" },
         ]);
+      }),
+    ),
+  );
+
+  it.effect("owesAgainTheDroppedPostOfTheApprovedReviewItLetsGo", () =>
+    run(
+      {},
+      Effect.gen(function* () {
+        yield* reviewed(1, "h1", "approved");
+        yield* dropped(1, "h1");
+        const d = yield* hold([[1, "h1", 0]]);
+        expect([d.hold, d.writes]).toEqual([Option.none(), 1]);
+        expect(yield* owedAgain()).toEqual([{ number: 1, round: 1, at: NOW }]);
+      }),
+    ),
+  );
+
+  it.effect("owesAgainTheDroppedPostOfTheReviewItHoldsOn", () =>
+    run(
+      { open: { 1: 1 } },
+      Effect.gen(function* () {
+        yield* reviewed(1, "h1", "changes", Option.none(), { sentBack: true, threaded: false });
+        yield* dropped(1, "h1");
+        const d = yield* hold([[1, "h1", 0]]);
+        expect([d.hold, d.writes]).toEqual([Option.some({ kind: "review_changes" }), 1]);
+        expect(yield* owedAgain()).toEqual([{ number: 1, round: 1, at: NOW }]);
+      }),
+    ),
+  );
+
+  it.effect("owesAgainTheDroppedPostOfAHeadsOwnReviewNotTheNewest", () =>
+    run(
+      { open: { 1: 1 } },
+      Effect.gen(function* () {
+        yield* reviewed(1, "h1", "changes", Option.none(), { sentBack: true, threaded: false });
+        yield* dropped(1, "h1");
+        yield* reviewed(1, "h2", "approved");
+        // Back on its first head, whose own review stands: its dropped post owed again.
+        const d = yield* hold([[1, "h1", 0]]);
+        expect(d.writes).toBe(1);
+        expect(yield* owedAgain()).toEqual([{ number: 1, round: 1, at: NOW }]);
+      }),
+    ),
+  );
+
+  it.effect("approvesAResolvedReviewBeforeOwingItsDroppedPostAgain", () =>
+    run(
+      { open: { 1: 0 } },
+      Effect.gen(function* () {
+        yield* reviewed(1, "h1", "changes", Option.none(), { sentBack: true, threaded: true });
+        yield* dropped(1, "h1");
+        const d = yield* hold([[1, "h1", 0]]);
+        expect([d.hold, d.writes]).toEqual([Option.none(), 1]);
+        // Approved as resolved: its post no longer how it ended, nothing owed again.
+        expect(yield* owedAgain()).toEqual([]);
+        const sql = yield* SqlClient.SqlClient;
+        expect(yield* sql.unsafe("SELECT status, post_ended FROM reviews")).toEqual([
+          { status: "approved", post_ended: null },
+        ]);
+      }),
+    ),
+  );
+
+  it.effect("owesAgainTheDroppedPostOfAReviewThatAsksAHuman", () =>
+    run(
+      { open: { 1: 1 } },
+      Effect.gen(function* () {
+        yield* reviewed(1, "h1", "asks");
+        yield* dropped(1, "h1");
+        const d = yield* hold([[1, "h1", 0]]);
+        expect([d.hold, d.writes]).toEqual([Option.some({ kind: "review_asks" }), 1]);
+        expect(yield* owedAgain()).toEqual([{ number: 1, round: 1, at: NOW }]);
+      }),
+    ),
+  );
+
+  it.effect("issuesNothingForADroppedPostAtItsLastRound", () =>
+    run(
+      {},
+      Effect.gen(function* () {
+        yield* reviewed(1, "h1", "approved");
+        yield* dropped(1, "h1");
+        const sql = yield* SqlClient.SqlClient;
+        // One round below it: owed again, its last.
+        yield* sql.unsafe("UPDATE reviews SET post_round = ?", [Store.MAX_POST_ROUNDS - 1]);
+        expect((yield* hold([[1, "h1", 0]])).writes).toBe(1);
+        expect(yield* owedAgain()).toEqual([{ number: 1, round: Store.MAX_POST_ROUNDS, at: NOW }]);
+        // At it: nothing issued.
+        yield* sql.unsafe("UPDATE reviews SET post_due = 0, post_ended = 'dropped'");
+        expect((yield* hold([[1, "h1", 0]])).writes).toBe(0);
+        expect(yield* owedAgain()).toEqual([]);
+        // Past it, as a row would be were the cap lowered: nothing issued either.
+        yield* sql.unsafe("UPDATE reviews SET post_round = ?", [Store.MAX_POST_ROUNDS + 2]);
+        expect((yield* hold([[1, "h1", 0]])).writes).toBe(0);
+        expect(yield* owedAgain()).toEqual([]);
+      }),
+    ),
+  );
+
+  it.effect("owesNothingAgainOfAReviewWhosePostWasNotDropped", () =>
+    run(
+      {},
+      Effect.gen(function* () {
+        yield* reviewed(1, "h1", "approved");
+        const sql = yield* SqlClient.SqlClient;
+        yield* sql.unsafe("UPDATE reviews SET post_ended = 'given_up'");
+        expect((yield* hold([[1, "h1", 0]])).writes).toBe(0);
+        expect(yield* owedAgain()).toEqual([]);
       }),
     ),
   );

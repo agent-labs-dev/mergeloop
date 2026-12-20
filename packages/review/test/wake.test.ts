@@ -250,6 +250,13 @@ describe("a wake", () => {
     }),
   );
 
+  it.effect("answers from the clock after the store, however long it took to say", () =>
+    Effect.gen(function* () {
+      const slow = run([answer()], Effect.as(TestClock.adjust(30_000), Option.some(0)));
+      expect((yield* slow.go).next).toEqual(Option.some(30_000 + PASS_GAP_MS));
+    }),
+  );
+
   it.effect("asks the store nothing where the pass says when: a limit's time stands", () =>
     Effect.gen(function* () {
       const busy = Effect.fail(new Store.StoreError({ message: "the store is busy" }));

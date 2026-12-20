@@ -990,7 +990,8 @@ export class ReviewStore extends Context.Service<
             );
           }).pipe(wrap("retry an author's review")),
 
-        // The open reviews in one branch over `status IN (...)`, so it reads `reviews_todo`.
+        // The open reviews in one branch over `status IN (...)`, so it reads `reviews_todo`; a
+        // running one with no claim's time is null, which `min` skips.
         dueAt: (stale) =>
           Effect.gen(function* () {
             yield* naturals({ stale });
@@ -999,7 +1000,6 @@ export class ReviewStore extends Context.Service<
                   ELSE claimed_at + ${stale} END AS at
                 FROM reviews
                 WHERE status IN ('pending', 'running')
-                  AND (status = 'pending' OR claimed_at IS NOT NULL)
                 UNION ALL
                 SELECT 0 FROM review_attempts d JOIN reviews r ON r.id = d.review
                   WHERE d.conclusion_due = 1 AND r.status IN ('pending', 'running')

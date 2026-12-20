@@ -641,8 +641,7 @@ describe("when the repo's reviews fall due", () => {
         `EXPLAIN QUERY PLAN SELECT CASE status WHEN 'pending' THEN coalesce(retry_at, 0)
            ELSE claimed_at + 1 END AS at
          FROM reviews
-         WHERE status IN ('pending', 'running')
-           AND (status = 'pending' OR claimed_at IS NOT NULL)`,
+         WHERE status IN ('pending', 'running')`,
       )) as ReadonlyArray<{ detail: string }>;
       const detail = plan.map((p) => p.detail).join("\n");
       expect(detail).toContain("USING INDEX reviews_todo");

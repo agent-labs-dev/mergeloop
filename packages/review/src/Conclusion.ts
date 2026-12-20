@@ -8,12 +8,13 @@
 // before the worker takes a review (`pass`), whatever the review's claim; and the worker's own
 // (`unreviewed`: refused, no key, a carried limit, attempts spent), under its claim, yielding to
 // an end due. A read of GitHub that fails concludes nothing: an end due stays due for the next
-// pass, and the worker's own gives its claim back a minute on; neither spends an attempt. One end
+// pass, and the worker's own gives its claim back a minute on, or until a limit lifts; neither
+// spends an attempt. One end
 // that fails leaves the others to go on; GitHub's rate limit, or the calls' budget spent, stops
 // the pass, which says when the limit lifts. Nothing is posted here: the post owed is the post's
 // own step.
 import { Review, type ReviewStatus } from "@mergeloop/core";
-import { GitHubNotFound, GitHubRateLimited, isBudgetExceeded } from "@mergeloop/github";
+import { GitHubNotFound } from "@mergeloop/github";
 import type {
   ConcludeBy,
   ConcludeEnd,
@@ -22,7 +23,6 @@ import type {
   ReviewRecord,
   ReviewStore,
 } from "@mergeloop/store";
-import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import { ended, judge, type Output } from "./Decide.ts";
@@ -31,6 +31,8 @@ import { endSaid } from "./Keys.ts";
 import type { PostOutcome } from "./Sending.ts";
 import {
   earlierOf,
+  limitOf,
+  limitWait,
   type PullNow,
   RETRY_AFTER_MS,
   said,
@@ -61,7 +63,7 @@ export type Concluded =
   | { readonly kind: "waiting"; readonly review: number; readonly why: string }
   /**
    * GitHub's rate limit, or the calls' budget spent: no end written (the worker's own end gives
-   * its claim back, as on any failed read), and the pass goes no further. When the limit lifts,
+   * its claim back until the limit lifts, `limitWait`), and the pass goes no further. When the limit lifts,
    * where GitHub said.
    */
   | { readonly kind: "limited"; readonly review: number; readonly until: Option.Option<number> };
@@ -110,13 +112,7 @@ export const outputOf = (e: DeliveredEnd): Output => {
   }
 };
 
-/** Where the read failed on GitHub's rate limit, or the calls' budget spent: when it lifts. */
-export const limitOf = (e: unknown): Option.Option<Option.Option<number>> =>
-  e instanceof GitHubRateLimited
-    ? Option.some(Option.some(DateTime.toEpochMillis(e.until)))
-    : isBudgetExceeded(e)
-      ? Option.some(Option.none())
-      : Option.none();
+export { limitOf };
 
 export const conclusion = (deps: ConclusionDeps) => {
   /**
@@ -159,8 +155,13 @@ export const conclusion = (deps: ConclusionDeps) => {
       if (read._tag === "Failure" && !gone) {
         const why = said(read.failure);
         const limit = limitOf(read.failure);
+        // The worker's own end waits a minute, or out the limit as the worker's pause does.
+        const wait = Option.match(limit, {
+          onNone: () => RETRY_AFTER_MS,
+          onSome: (until) => limitWait(until, now),
+        });
         const given =
-          by.kind === "due" || (yield* deps.store.waitReview(r.id, by.claim, RETRY_AFTER_MS, now));
+          by.kind === "due" || (yield* deps.store.waitReview(r.id, by.claim, wait, now));
         if (Option.isSome(limit))
           return { kind: "limited", review: r.id, until: limit.value } as const;
         if (by.kind === "due") return { kind: "left due", review: r.id, why } as const;
@@ -289,11 +290,13 @@ export const pass =
         ran.kind === "unreviewed"
           ? yield* c.concludeOwn(ran.review, ran.unreviewed, now)
           : undefined;
-      // The worker's own end on a limit says so too, for the wake to wait it out.
+      // The take's reads on a limit, or the worker's own end on one, say so too, for the wake to
+      // wait it out.
       return {
         due,
         posts: sent,
-        limited: own?.kind === "limited" ? own.until : undefined,
+        limited:
+          own?.kind === "limited" ? own.until : ran.kind === "limited" ? ran.until : undefined,
         ran,
         own,
       };

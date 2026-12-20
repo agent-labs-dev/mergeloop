@@ -7,8 +7,8 @@
 // Its requests to GitHub are counted on a counter of its own (`REVIEW_REQUESTS_PER_ALARM`), set
 // for each wake, whatever counter the fiber that runs it carries: the queue's requests never count
 // against it, nor its against the queue's (`GITHUB_REQUESTS_PER_ALARM`). Spent, its pass stops
-// where it is and waits for the next wake: nothing is ended or given up for it, and nothing tells
-// the queue of a rate limit.
+// where it is and goes on at the next wake from the steps already taken; nothing tells the queue
+// of a rate limit. What it holds a day is ended or given up, saying MergeLoop's own budget held it.
 import { RequestCount } from "@mergeloop/github";
 import { type RunOf, reviewRun, wake } from "@mergeloop/review";
 import type { RepoStore, ReviewStore } from "@mergeloop/store";

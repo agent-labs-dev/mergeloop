@@ -156,7 +156,7 @@ describe("the review's live wake", () => {
   );
 
   it.effect(
-    "spends its request budget mid-post: no limit for the queue, nothing given up; the next wake finishes it without posting again",
+    "spends its request budget mid-post: no limit for the queue, the post still owed; the next wake finishes it without posting again",
     () =>
       Effect.gen(function* () {
         // Started on a wake of its own; then a wake whose budget runs out after the review.

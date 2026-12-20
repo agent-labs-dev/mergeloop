@@ -363,12 +363,22 @@ describe("the wiring's adapters", () => {
       private: false,
       changedFiles: 1,
     };
-    const pr = (author: Option.Option<{ login: string }>) =>
-      ({ details: { author } }) as unknown as PullRequest.PullRequest;
-    expect(postPull(now, pr(Option.some({ login: "ada" })))).toEqual({
+    const pr = (
+      author: Option.Option<{ login: string }>,
+      requested: ReadonlyArray<{ login: string }> = [],
+    ) =>
+      ({
+        details: { author, requestedReviewers: requested },
+      }) as unknown as PullRequest.PullRequest;
+    expect(postPull(now, pr(Option.some({ login: "ada" }), [{ login: "mona" }]))).toEqual({
       ...now,
       author: Option.some("ada"),
+      requested: ["mona"],
     });
-    expect(postPull(now, pr(Option.none()))).toEqual({ ...now, author: Option.none() });
+    expect(postPull(now, pr(Option.none()))).toEqual({
+      ...now,
+      author: Option.none(),
+      requested: [],
+    });
   });
 });

@@ -500,9 +500,11 @@ const through = (run: Run) => {
     status: Effect.gen(function* () {
       yield* settled(k);
       const h = held.get(k);
-      return h === undefined
-        ? undefined
-        : ({ attempt: h.attempt, digest: h.digest, state: h.state } satisfies Status);
+      if (h === undefined) return undefined;
+      // A job whose script moved a branch as it began is past its publish, as a runner's would be.
+      const published = [...asked].some(([id, at]) => at === k && run.rebase.published.has(id));
+      const state = published && h.state === "Running:working" ? "Publishing:working" : h.state;
+      return { attempt: h.attempt, digest: h.digest, state } satisfies Status;
     }),
     cancel: (digest) =>
       Effect.gen(function* () {
@@ -820,6 +822,11 @@ const through = (run: Run) => {
                 adapter.sandbox.stop?.(id) ?? Effect.succeed(true),
               ),
         ),
+      // The script's own, as the script answers it; else the adapter's, on what the runner says.
+      stoppable: (id: string) =>
+        bypassed.has(id)
+          ? run.rebase.stoppable(id)
+          : (adapter.sandbox.stoppable?.(id) ?? Effect.succeed(true)),
       waitsMs: adapter.sandbox.waitsMs,
     },
   };

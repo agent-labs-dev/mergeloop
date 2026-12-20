@@ -152,6 +152,7 @@ describe("the PR as the review reads it", () => {
           ...PullRequest.emptyPrDetails,
           changedFiles: 12,
           author: Option.some(actor("ada")),
+          requestedReviewers: [actor("rex")],
         },
       });
       const w = world([layer, pr(4)]);
@@ -164,7 +165,12 @@ describe("the PR as the review reads it", () => {
         changedFiles: 12,
       };
       expect(yield* w.r.pull(3 as PrNumber)).toEqual(now);
-      expect(yield* w.r.postPull(3 as PrNumber)).toEqual({ ...now, author: Option.some("ada") });
+      // Who it asks already, as GitHub shows them: not asked again.
+      expect(yield* w.r.postPull(3 as PrNumber)).toEqual({
+        ...now,
+        author: Option.some("ada"),
+        requested: ["rex"],
+      });
       // One gone: none.
       expect((yield* w.r.postPull(4 as PrNumber)).author).toEqual(Option.none());
       expect(w.calls).toEqual(["pull 3", "private", "pull 3", "private", "pull 4", "private"]);

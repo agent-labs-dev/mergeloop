@@ -354,5 +354,9 @@ describe("where a posted review's comments went", () => {
     expect(placedBy(mark, [], [])).toEqual(Option.none());
     expect(placedBy(mark, [], [`said\n${postMark(12, 1)}`])).toEqual(Option.none());
     expect(placedBy(mark, [], [`edited\n${mark}`])).toEqual(Option.some("unknown"));
+    // The review's mark earlier in it is not the line before its own.
+    expect(placedBy(mark, [], [`x ${REVIEW_MARKS[0]} y\nedited\n${mark}`])).toEqual(
+      Option.some("unknown"),
+    );
   });
 });

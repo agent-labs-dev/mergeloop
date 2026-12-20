@@ -16,7 +16,11 @@ import { postPass, settle } from "../src/Wiring.ts";
 const T0 = 1_000_000;
 const PR = 7 as PrNumber;
 const HEAD = "a".repeat(40);
-const { "17_review_post_begun": _17, ...before } = Store.Migrations.migrations;
+const {
+  "17_review_post_begun": _17,
+  "18_review_post_reowe": _18,
+  ...before
+} = Store.Migrations.migrations;
 const stores = Layer.mergeAll(Store.ReviewStore.layer, Store.RepoStore.layer).pipe(
   Layer.provideMerge(Layer.effectDiscard(Store.Migrations.migrateWith(before))),
   Layer.provideMerge(SqliteClient.layer({ filename: ":memory:" })),

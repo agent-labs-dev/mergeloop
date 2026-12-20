@@ -15,14 +15,15 @@
 // own step.
 import { Review, type ReviewStatus } from "@mergeloop/core";
 import { GitHubNotFound } from "@mergeloop/github";
-import type {
-  ConcludeBy,
-  ConcludeEnd,
-  EndDue,
-  EndSaid,
-  ReviewDone,
-  ReviewRecord,
-  ReviewStore,
+import {
+  type ConcludeBy,
+  type ConcludeEnd,
+  type EndDue,
+  type EndSaid,
+  type ReviewDone,
+  type ReviewRecord,
+  type ReviewStore,
+  StoreError,
 } from "@mergeloop/store";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -46,11 +47,15 @@ import {
 
 /** What a review's conclusion came to. */
 export type Concluded =
-  /** Ended, with this status; its post owed. */
+  /**
+   * Ended, with this status; its post owed. `limited`: given up on GitHub's rate limit, or the
+   * calls' budget spent, which still holds: the pass goes no further, as on any limit.
+   */
   | {
       readonly kind: "concluded";
       readonly review: number;
       readonly status: ReviewStatus.ReviewStatus;
+      readonly limited?: Option.Option<number>;
     }
   /**
    * Its PR pushed to, merging into another trunk than its run was asked against, no longer told
@@ -58,15 +63,15 @@ export type Concluded =
    */
   | { readonly kind: "stale"; readonly review: number }
   /** The store took nothing: its end was the conclusion's, or another's, already. */
-  | { readonly kind: "lost"; readonly review: number }
+  | { readonly kind: "lost"; readonly review: number; readonly limited?: Option.Option<number> }
   /** A read or a write failed, saying why: its end stays due for the next pass. */
   | { readonly kind: "left due"; readonly review: number; readonly why: string }
   /** A read failed, saying why: the worker's own end, its claim given back a minute on. */
   | { readonly kind: "waiting"; readonly review: number; readonly why: string }
   /**
    * GitHub's rate limit, or the calls' budget spent: no end written (the worker's own end gives
-   * its claim back until the limit lifts, `limitWait`), and the pass goes no further. When the limit lifts,
-   * where GitHub said.
+   * its claim back until the limit lifts, `limitWait`), and the pass goes no further. When the
+   * limit lifts, where GitHub said.
    */
   | { readonly kind: "limited"; readonly review: number; readonly until: Option.Option<number> };
 
@@ -137,12 +142,20 @@ export { limitOf };
 
 export const conclusion = (deps: ConclusionDeps) => {
   /**
-   * Review `r` ended failed for `by`, saying `why`, with nothing read: given up past its bound.
+   * Review `r` ended failed for `by`, saying `why`, with nothing read: given up past its bound,
+   * refused as it was (`refused`), and on a limit that still holds, `limited`.
    */
-  const giveUp = (r: ReviewRecord, by: ConcludeBy, why: string, now: number) =>
+  const giveUp = (
+    r: ReviewRecord,
+    by: ConcludeBy,
+    why: string,
+    refused: boolean,
+    now: number,
+    limited?: Option.Option<number>,
+  ) =>
     Effect.gen(function* () {
       const done: ReviewDone = {
-        refused: false,
+        refused,
         ranOut: Option.none(),
         status: "failed",
         error: Option.some(why),
@@ -151,14 +164,17 @@ export const conclusion = (deps: ConclusionDeps) => {
         asked: [],
       };
       const end: ConcludeEnd = { kind: "done", done, settles: [] };
+      const held = limited === undefined ? {} : { limited };
       return (yield* deps.concluded(r, by, end, endSaid(r, ended(done, "failed")), now))
-        ? ({ kind: "concluded", review: r.id, status: "failed" } as const)
-        : ({ kind: "lost", review: r.id } as const);
+        ? ({ kind: "concluded", review: r.id, status: "failed", ...held } as const)
+        : ({ kind: "lost", review: r.id, ...held } as const);
     });
 
   /**
    * Review `r` concluded for `by` with `output`, the PR read as it is now first; `trunk`, the
-   * one its run was asked against, where it ran. A limit at or past `bound` is its last: given up.
+   * one its run was asked against, where it ran. A limit at or past `bound` is its last: given
+   * up; so is the worker's own end's failed read. The store's failure is the store's: it fails the
+   * conclusion, nothing kept.
    */
   const conclude = (
     r: ReviewRecord,
@@ -189,6 +205,8 @@ export const conclusion = (deps: ConclusionDeps) => {
           return { judged, asked, earlier };
         }),
       );
+      if (read._tag === "Failure" && read.failure instanceof StoreError)
+        return yield* Effect.fail(read.failure);
       // GitHub has no such PR, its repo and the App reached: it is gone, never coming back.
       const gone =
         read._tag === "Failure" &&
@@ -197,8 +215,24 @@ export const conclusion = (deps: ConclusionDeps) => {
       if (read._tag === "Failure" && !gone) {
         const why = said(read.failure);
         const limit = limitOf(read.failure);
-        if (Option.isSome(limit) && bound !== undefined && now >= bound)
-          return yield* giveUp(r, by, limitHeld(by.kind === "due"), now);
+        const past = bound !== undefined && now >= bound;
+        if (Option.isSome(limit) && past)
+          return yield* giveUp(r, by, limitHeld(by.kind === "due"), refused, now, limit.value);
+        // The worker's own end: its own reason stands, and that GitHub could not be read.
+        if (by.kind === "claim" && past)
+          return yield* giveUp(
+            r,
+            by,
+            heldLine({
+              ran: false,
+              by: "reads",
+              hours: END_DUE_MS / 3_600_000,
+              last: why,
+              ...(output.kind === "unreviewed" ? { reason: output.why } : {}),
+            }),
+            refused,
+            now,
+          );
         // The worker's own end waits a minute, or out the limit as the worker's pause does.
         const wait = Option.match(limit, {
           onNone: () => RETRY_AFTER_MS,
@@ -244,7 +278,13 @@ export const conclusion = (deps: ConclusionDeps) => {
     Effect.gen(function* () {
       const bound = e.concludedAt + END_DUE_MS;
       if (now >= bound)
-        return yield* giveUp(r, { kind: "due", attempt: e.attempt }, unconcluded(out.why), now);
+        return yield* giveUp(
+          r,
+          { kind: "due", attempt: e.attempt },
+          unconcluded(out.why),
+          false,
+          now,
+        );
       const wait = Option.match(e.wait, {
         onNone: () => END_RETRY_MS,
         onSome: (w) => Math.min(2 * w, END_DUE_MS),
@@ -273,8 +313,8 @@ export const conclusion = (deps: ConclusionDeps) => {
         trunk,
       );
       if (out.kind === "left due") return yield* leftDue(r, e, out, now);
-      // Said once, where the store took the failed end it came to.
-      if (Option.isNone(kept) && out.kind === "concluded")
+      // Said once, where the store took the failed end it came to, not one given up on a limit.
+      if (Option.isNone(kept) && out.kind === "concluded" && out.limited === undefined)
         yield* Effect.logWarning(
           "a review's delivery kept could not be read: the review ended failed, saying so",
         ).pipe(Effect.annotateLogs({ review: r.id, attempt: e.attempt }));
@@ -304,15 +344,17 @@ export const conclusion = (deps: ConclusionDeps) => {
         }
         if (one.success === undefined) continue;
         out.push(one.success);
-        if (one.success.kind === "limited") break;
+        if (heldBy(one.success) !== undefined) break;
       }
       return out;
     });
 
-  /** The worker's own end of review `r`, under its claim. */
   /**
    * The worker's own end of review `r`, under its claim. Its run never started: a limit a day
-   * after the review last began waiting to start (`waitingSince`) is its last, as at the start.
+   * after the review last began waiting to start (`waitingSince`) is its last, as at the start,
+   * and so is a failed read: its own reason stands, saying GitHub could not be read. Before that,
+   * a failed read gives its claim back a minute on, each time: nothing stored says how long the
+   * last wait was.
    */
   const concludeOwn = (r: ReviewRecord, u: Unreviewed, now: number) =>
     Effect.gen(function* () {
@@ -329,6 +371,17 @@ export const conclusion = (deps: ConclusionDeps) => {
 
   return { concludeDue, concludeOwn };
 };
+
+/**
+ * The limit an outcome says still holds: a limit met (`until`), or one an end was given up on
+ * (`limited`); undefined where none.
+ */
+const heldBy = (o: {
+  readonly kind: string;
+  readonly until?: unknown;
+  readonly limited?: Option.Option<number>;
+}): Option.Option<number> | undefined =>
+  o.kind === "limited" ? (o.until as Option.Option<number>) : o.limited;
 
 /**
  * One pass of the worker: every end due concluded first, so that a later review of the same PR
@@ -349,13 +402,13 @@ export const pass =
   (now: number) =>
     Effect.gen(function* () {
       const due = yield* c.concludeDue(now);
-      const stopped = due.find((d) => d.kind === "limited");
+      const stopped = due.map(heldBy).find((h) => h !== undefined);
       if (stopped !== undefined)
-        return { due, posts: [], limited: stopped.until, ran: undefined, own: undefined };
+        return { due, posts: [], limited: stopped, ran: undefined, own: undefined };
       const sent = yield* posts(now);
-      const held = sent.find((p) => p.kind === "limited");
-      if (held !== undefined && held.kind === "limited")
-        return { due, posts: sent, limited: held.until, ran: undefined, own: undefined };
+      const held = sent.map(heldBy).find((h) => h !== undefined);
+      if (held !== undefined)
+        return { due, posts: sent, limited: held, ran: undefined, own: undefined };
       const taken: Taken = yield* w.take(now);
       const prepared = taken.kind === "ready" ? yield* w.prepare(taken, now) : taken;
       const ran = prepared.kind === "asking" ? yield* w.start(prepared, now) : prepared;
@@ -368,8 +421,7 @@ export const pass =
       return {
         due,
         posts: sent,
-        limited:
-          own?.kind === "limited" ? own.until : ran.kind === "limited" ? ran.until : undefined,
+        limited: (own === undefined ? undefined : heldBy(own)) ?? heldBy(ran),
         ran,
         own,
       };

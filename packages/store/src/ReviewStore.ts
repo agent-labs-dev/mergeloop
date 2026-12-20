@@ -426,8 +426,9 @@ export class ReviewStore extends Context.Service<
     /**
      * The earliest time anything of the repo's reviews falls due, for the next pass to take it:
      * a pending review's retry time (none: now, 0), a running one's claim `stale` milliseconds on,
-     * an end a delivery handed to the conclusion when it is next tried (never tried: now, 0).
-     * None where nothing will.
+     * each only where `claimReview` would take it (no end due on its PR), and an end a delivery
+     * handed to the conclusion when it is next tried (never tried: now, 0). None where nothing
+     * will.
      */
     readonly dueAt: (stale: number) => Effect.Effect<Option.Option<number>, StoreError>;
     /**
@@ -1008,7 +1009,8 @@ export class ReviewStore extends Context.Service<
           }).pipe(wrap("retry an author's review")),
 
         // The open reviews in one branch over `status IN (...)`, so it reads `reviews_todo`; a
-        // running one with no claim's time is null, which `min` skips.
+        // running one with no claim's time is null, which `min` skips. A review on a PR with an
+        // end due is not one the claim takes (the same fragment): the end's own time stands.
         dueAt: (stale) =>
           Effect.gen(function* () {
             yield* naturals({ stale });
@@ -1016,7 +1018,7 @@ export class ReviewStore extends Context.Service<
                 SELECT CASE status WHEN 'pending' THEN coalesce(retry_at, 0)
                   ELSE claimed_at + ${stale} END AS at
                 FROM reviews
-                WHERE status IN ('pending', 'running')
+                WHERE status IN ('pending', 'running') AND ${noEndDueOnItsPr}
                 UNION ALL
                 SELECT coalesce(d.conclusion_next_at, 0)
                   FROM review_attempts d JOIN reviews r ON r.id = d.review
@@ -1183,7 +1185,9 @@ export class ReviewStore extends Context.Service<
                 // Its claim moves on: no worker holding the one it had writes past its end.
                 yield* sql`UPDATE reviews SET claim = claim + 1 WHERE id = ${id}`;
                 if (by.kind === "due")
-                  yield* sql`UPDATE review_attempts SET conclusion_due = 0 WHERE ${dueOf(by.attempt)}`;
+                  yield* sql`UPDATE review_attempts
+                    SET conclusion_due = 0, conclusion_wait = NULL, conclusion_next_at = NULL
+                    WHERE ${dueOf(by.attempt)}`;
                 if (end.kind === "done")
                   for (const [earlier, outcomes] of end.settles)
                     yield* settle(earlier, outcomes, now);

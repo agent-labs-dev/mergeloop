@@ -73,8 +73,16 @@ export type Sent =
   | { readonly kind: "posted"; readonly review: number; readonly skipped: ReadonlyArray<string> }
   /** No longer the PR's newest: settled, nothing sent. */
   | { readonly kind: "superseded"; readonly review: number }
-  /** The PR gone, or its review refused: settled, saying so. */
-  | { readonly kind: "given up"; readonly review: number; readonly why: string }
+  /**
+   * The PR gone, its review refused, or owed past its bound: settled, saying so. `limited`: given
+   * up on a limit that still holds, for the pass to stop on.
+   */
+  | {
+      readonly kind: "given up";
+      readonly review: number;
+      readonly why: string;
+      readonly limited?: Option.Option<number>;
+    }
   /** Not owed for this end now (an author's retry), or its review gone: nothing sent or settled. */
   | { readonly kind: "not owed"; readonly review: number }
   /**
@@ -87,8 +95,16 @@ export type Sent =
       readonly why: string;
       readonly onGitHub: boolean;
     }
-  /** GitHub's rate limit, or the calls' budget spent: owed still; when it lifts, where GitHub said. */
-  | { readonly kind: "limited"; readonly review: number; readonly until: Option.Option<number> };
+  /**
+   * GitHub's rate limit, or the calls' budget spent: owed still; when it lifts, where GitHub said.
+   * `onGitHub`: this try knew its review is on GitHub.
+   */
+  | {
+      readonly kind: "limited";
+      readonly review: number;
+      readonly until: Option.Option<number>;
+      readonly onGitHub?: boolean;
+    };
 
 /** What giving a post up came to: given up, or not owed by the time the store was asked. */
 type GivenUp = Extract<Sent, { readonly kind: "given up" | "not owed" }>;
@@ -145,7 +161,7 @@ export const sending = (deps: PostSends) => {
   const failed = (r: ReviewRecord, end: number, e: unknown, now: number, onGitHub: boolean) => {
     const limit = limitOf(e);
     if (Option.isSome(limit))
-      return Effect.succeed<Sent>({ kind: "limited", review: r.id, until: limit.value });
+      return Effect.succeed<Sent>({ kind: "limited", review: r.id, until: limit.value, onGitHub });
     if (e instanceof GitHubNotFound && e.pr === r.number)
       return giveUp(r, end, now, "the PR is gone", onGitHub);
     return Effect.succeed<Sent>({ kind: "left owed", review: r.id, why: said(e), onGitHub });
@@ -306,13 +322,17 @@ export const sending = (deps: PostSends) => {
     });
 
   /**
-   * Post `due` given up, owed past `POST_OWED_MS` and its last try left owed by GitHub: settled,
-   * saying so (`onGitHub`: that try knew its review is on GitHub), where its review still has that
-   * end and the store takes it; else not owed.
+   * Post `due` given up, owed past `POST_OWED_MS` and its last try left owed or held by limits
+   * (`why`): settled, saying so (`onGitHub`: that try knew its review is on GitHub), where its
+   * review still has that end and the store takes it; else not owed.
    */
-  const abandon = (due: Pick<PostDue, "review" | "end">, now: number, onGitHub: boolean) =>
+  const abandon = (
+    due: Pick<PostDue, "review" | "end">,
+    now: number,
+    onGitHub: boolean,
+    why = `${POST_OWED_MS / 3_600_000} hours passed`,
+  ) =>
     Effect.flatMap(deps.store.review(due.review), (r) => {
-      const why = `${POST_OWED_MS / 3_600_000} hours passed`;
       return Option.isNone(r) || r.value.ends !== due.end
         ? Effect.succeed<GivenUp>({ kind: "not owed", review: due.review })
         : giveUp(r.value, due.end, now, why, onGitHub);
@@ -323,6 +343,9 @@ export const sending = (deps: PostSends) => {
 
 /** How long a post may stay owed: past it, its next try is its last. */
 export const POST_OWED_MS = 24 * 60 * 60 * 1000;
+
+/** Why a post held by GitHub's limits past `POST_OWED_MS` was given up. */
+export const LIMITS_HELD_POST = `GitHub's rate limits held it for ${POST_OWED_MS / 3_600_000} hours`;
 /** The least wait between two tries of a post owed. */
 export const POST_RETRY_MS = 60 * 1000;
 
@@ -416,9 +439,22 @@ export const sendDue =
         } else if (one.success.kind === "left owed") {
           why = one.success.why;
           onGitHub = one.success.onGitHub;
+        } else if (one.success.kind === "limited") {
+          // Held by limits at or past its bound, this try was its last: given up, the limit still
+          // told. One the store fails to give up stays owed, limited.
+          const limit = one.success;
+          const gave =
+            now - from >= POST_OWED_MS
+              ? yield* Effect.result(s.abandon(due, now, limit.onGitHub === true, LIMITS_HELD_POST))
+              : undefined;
+          out.push(
+            gave?._tag === "Success" && gave.success.kind === "given up"
+              ? { ...gave.success, limited: limit.until }
+              : limit,
+          );
+          break;
         } else {
           out.push(one.success);
-          if (one.success.kind === "limited") break;
           continue;
         }
         yield* Effect.logWarning(

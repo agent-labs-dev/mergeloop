@@ -825,6 +825,54 @@ describe("what a ready review's run is asked from", () => {
     }).pipe(Effect.provide(stores)),
   );
 
+  it.effect("a day on, but a run of it may be in flight: paused, and its delivery taken", () =>
+    Effect.gen(function* () {
+      const w = world();
+      const { store, r } = yield* started();
+      // A run asked for half an hour before the day; its lease runs out after the day.
+      const asked = T0 + HELD_FOR_MS - 30 * 60_000;
+      const c = Option.getOrThrow(yield* store.claimReview(LEASE_MS, asked));
+      const attempt = { review: r.id, kind: "review", attempt: c.claim } as const;
+      yield* store.attemptAwaited(attempt, asked);
+      const now = asked + LEASE_MS;
+      w.fails.add("pull");
+      w.failing.set("pull", new GitHubRateLimited({ until: DateTime.makeUnsafe(now + 60_000) }));
+      expect(yield* prepared(w, store, now)).toMatchObject({
+        kind: "limited",
+        until: Option.some(now + 60_000),
+      });
+      expect(Option.getOrThrow(yield* store.review(r.id)).status).toBe("pending");
+      // The run ends: its delivery is the review's end.
+      expect(
+        yield* store.attemptDelivered(attempt, HEAD, "{}", { kind: "conclude" }, now + 1),
+      ).toBe("due");
+    }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect("a day on, its claim lost while the PR was read: lost, the limit still told", () =>
+    Effect.gen(function* () {
+      const w = world();
+      const { store, r } = yield* started();
+      const now = T0 + HELD_FOR_MS;
+      w.fails.add("pull");
+      w.failing.set("pull", new GitHubRateLimited({ until: DateTime.makeUnsafe(now + 60_000) }));
+      const sql = yield* SqlClient.SqlClient;
+      w.before.set(
+        "pull",
+        Effect.provideService(
+          exec("UPDATE reviews SET claim = claim + 1 WHERE id = ?", r.id),
+          SqlClient.SqlClient,
+          sql,
+        ),
+      );
+      expect(yield* prepared(w, store, now)).toMatchObject({
+        kind: "lost",
+        limited: Option.some(now + 60_000),
+      });
+      expect(Option.getOrThrow(yield* store.review(r.id)).status).toBe("running");
+    }).pipe(Effect.provide(stores)),
+  );
+
   it.effect(
     "the day counts from when it last began waiting: an author's retry starts it again",
     () =>

@@ -227,6 +227,8 @@ export type Taken =
       /** `lost`: its claim over, nothing written. `waiting`: taken again later, no attempt spent. */
       readonly kind: "stale" | "retried" | "failed" | "lost" | "waiting";
       readonly review: ReviewRecord;
+      /** Ended, or lost, on a limit that still holds: when it lifts, for the pass to wait it out. */
+      readonly limited?: Option.Option<number>;
     }
   | {
       readonly kind: "unreviewed";
@@ -395,16 +397,18 @@ export const worker = (deps: WorkerDeps) => {
    * A read that met a limit (`limitOf`): the review's claim given back until it lifts
    * (`limitWait`), no attempt spent. Limited whether or not the claim was still its own: the
    * limit is the installation's, not the review's. A review waiting to start `HELD_FOR_MS` or
-   * longer ends failed instead, saying so, under its claim.
+   * longer ends failed instead, saying so, under its claim, the limit still told; never while a
+   * run of it may be in flight (`mayRun`), whose delivery is its end.
    */
   const paused = (r: ReviewRecord, until: Option.Option<number>, now: number) =>
     Effect.gen(function* () {
       const since = yield* store.waitingSince(r.id);
-      if (Option.isSome(since) && now - since.value >= HELD_FOR_MS) {
+      const held = Option.isSome(since) && now - since.value >= HELD_FOR_MS;
+      if (held && !mayRun(yield* newestAwaited(r), now)) {
         const done = failedEnd(HELD, HELD);
         return (yield* deps.failed(r, done, endSaid(r, ended(done, done.status)), now))
-          ? ({ kind: "failed", review: r } as const)
-          : ({ kind: "lost", review: r } as const);
+          ? ({ kind: "failed", review: r, limited: until } as const)
+          : ({ kind: "lost", review: r, limited: until } as const);
       }
       yield* store.waitReview(r.id, r.claim, limitWait(until, now), now);
       return { kind: "limited", review: r, until } as const;

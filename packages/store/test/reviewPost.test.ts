@@ -804,3 +804,137 @@ describe("when a review began waiting to start", () => {
     }).pipe(Effect.provide(Stores)),
   );
 });
+
+describe("the repo's due time is one a pass acts on", () => {
+  const NOW = T0 + 10 * 3_600_000;
+  type Open = "pending" | "pending later" | "running, its lease past" | "running";
+  type End = "none" | "never tried" | "its time past" | "its time ahead";
+  type Sibling = "none" | "pending" | "running, its lease past";
+  /** A review row on PR `pr`, as `open` says. */
+  const review = (pr: number, head: string, open: Open | "pending" | Sibling) => {
+    const [status, claimedAt, retryAt] =
+      open === "pending"
+        ? ["pending", null, null]
+        : open === "pending later"
+          ? ["pending", null, NOW + 60_000]
+          : open === "running"
+            ? ["running", NOW - 1_000, null]
+            : ["running", NOW - LEASE - 1, null];
+    return exec(
+      `INSERT INTO reviews (number, head_sha, status, claim, claimed_at, retry_at, created_at, updated_at)
+       VALUES (?, ?, ?, 1, ?, ?, ?, ?) RETURNING id`,
+      pr,
+      head,
+      status as string,
+      claimedAt as unknown as number,
+      retryAt as unknown as number,
+      T0,
+      T0,
+    ) as Effect.Effect<ReadonlyArray<{ id: number }>, unknown>;
+  };
+  const endOn = (id: number, end: End) =>
+    end === "none"
+      ? Effect.void
+      : exec(
+          `INSERT INTO review_attempts (review, kind, question, attempt, awaited_at, concluded_at,
+             delivery, conclusion_due, conclusion_wait, conclusion_next_at)
+           VALUES (?, 'review', '', 1, ?, ?, '{}', 1, ?, ?)`,
+          id,
+          T0,
+          T0 + 1,
+          (end === "never tried" ? null : 60_000) as unknown as number,
+          (end === "never tried"
+            ? null
+            : end === "its time past"
+              ? NOW - 1
+              : NOW + 60_000) as unknown as number,
+        );
+
+  it.effect(
+    "whenever it answers a time at or before now, the claim takes a review or an end is listed",
+    () =>
+      Effect.gen(function* () {
+        let states = 0;
+        let acted = 0;
+        for (const open of [
+          "pending",
+          "pending later",
+          "running, its lease past",
+          "running",
+        ] as const)
+          for (const end of ["none", "never tried", "its time past", "its time ahead"] as const)
+            for (const sibling of ["none", "pending", "running, its lease past"] as const)
+              for (const other of [false, true])
+                yield* Effect.gen(function* () {
+                  states++;
+                  const store = yield* ReviewStore;
+                  const [a] = yield* review(7, "a".repeat(40), open);
+                  yield* endOn(a?.id ?? 0, end);
+                  if (sibling !== "none") yield* review(7, "b".repeat(40), sibling);
+                  if (other) yield* review(8, "c".repeat(40), "pending later");
+                  const state = JSON.stringify({ open, end, sibling, other });
+                  const due = yield* store.dueAt(LEASE);
+                  if (Option.isNone(due) || due.value > NOW) return;
+                  acted++;
+                  const listed = (yield* store.endsDue(NOW)).length > 0;
+                  const claimed = Option.isSome(yield* store.claimReview(LEASE, NOW));
+                  expect(listed || claimed, state).toBe(true);
+                }).pipe(Effect.provide(Stores));
+        expect(states).toBe(96);
+        // The property was tested, not passed for want of a due time.
+        expect(acted).toBeGreaterThan(20);
+      }),
+  );
+
+  it.effect("an end whose next try is past its review's lease: its time, not the lease's", () =>
+    Effect.gen(function* () {
+      const store = yield* ReviewStore;
+      const c = yield* endDue();
+      expect(yield* store.endTried(c.id, c.claim, 2 * LEASE, T0 + 2 * LEASE)).toBe(true);
+      // The review's lease is past at T0 + LEASE; the claim would not take it, its end due.
+      expect(yield* store.claimReview(LEASE, T0 + LEASE + 1)).toEqual(Option.none());
+      expect(yield* store.dueAt(LEASE)).toEqual(Option.some(T0 + 2 * LEASE));
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("an end due on a review pending again: its time, not the review's", () =>
+    Effect.gen(function* () {
+      const store = yield* ReviewStore;
+      const r = yield* store.startReview(PR, HEAD, Option.none(), Option.none(), T0);
+      const c = Option.getOrThrow(yield* store.claimReview(LEASE, T0));
+      const at = { review: r.id, kind: "review", attempt: c.claim } as const;
+      yield* store.attemptAwaited(at, T0);
+      expect(yield* store.waitReview(r.id, c.claim, 1, T0)).toBe(true);
+      expect(yield* store.attemptDelivered(at, HEAD, "{}", { kind: "conclude" }, T0 + 1)).toBe(
+        "due",
+      );
+      expect(yield* store.endTried(r.id, c.claim, 60_000, T0 + 60_000)).toBe(true);
+      expect(yield* store.dueAt(LEASE)).toEqual(Option.some(T0 + 60_000));
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("a newer review pending on the PR of an end due: the end's time, not at once", () =>
+    Effect.gen(function* () {
+      const store = yield* ReviewStore;
+      const c = yield* endDue();
+      expect(yield* store.endTried(c.id, c.claim, 60_000, T0 + 60_000)).toBe(true);
+      yield* store.startReview(PR, "n".repeat(40), Option.none(), Option.none(), T0 + 2);
+      expect(yield* store.claimReview(LEASE, T0 + 3)).toEqual(Option.none());
+      expect(yield* store.dueAt(LEASE)).toEqual(Option.some(T0 + 60_000));
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("keeps an end's try on its review pending again", () =>
+    Effect.gen(function* () {
+      const store = yield* ReviewStore;
+      const r = yield* store.startReview(PR, HEAD, Option.none(), Option.none(), T0);
+      const c = Option.getOrThrow(yield* store.claimReview(LEASE, T0));
+      const at = { review: r.id, kind: "review", attempt: c.claim } as const;
+      yield* store.attemptAwaited(at, T0);
+      expect(yield* store.waitReview(r.id, c.claim, 1, T0)).toBe(true);
+      yield* store.attemptDelivered(at, HEAD, "{}", { kind: "conclude" }, T0 + 1);
+      expect(Option.getOrThrow(yield* store.review(r.id)).status).toBe("pending");
+      expect(yield* store.endTried(r.id, c.claim, 60_000, T0 + 60_000)).toBe(true);
+    }).pipe(Effect.provide(Stores)),
+  );
+});

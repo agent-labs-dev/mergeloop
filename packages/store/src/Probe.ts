@@ -784,13 +784,14 @@ export const probe: Effect.Effect<
             now,
           );
           yield* expectThat(answered, `question ${i} not answered`);
-          yield* reviews.answerQuestion(
+          const failed = yield* reviews.answerQuestion(
             started.id,
             0,
             q.id,
             { error: worst(QUESTION_CAPS.error) },
             now,
           );
+          yield* expectThat(failed, `question ${i}'s error not written`);
         }
         const more = yield* reviews
           .addQuestion(started.id, "f1", "one more", PROBE_PREFIX, now)

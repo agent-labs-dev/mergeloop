@@ -28,6 +28,24 @@ describe("a stack's run over, its layers' counts", () => {
     }),
   );
 
+  it.effect("keep a layer's count owed while the runner cannot say it held it", () =>
+    Effect.gen(function* () {
+      const w = world();
+      yield* w.run.begin(stack());
+      // The runner unreachable as the run is cancelled: nothing is taken back on no answer.
+      w.runner.down = true;
+      yield* w.run.cancel(ID);
+      expect(w.takenBack).toEqual([]);
+      expect(yield* w.owing).toEqual([ID]);
+      // Reached again, it says it held the layer, which ran: its count stands.
+      w.runner.down = false;
+      w.runner.delivery(rid(1), failure("Cancelled"));
+      yield* w.run.sweep(ID);
+      expect(w.takenBack).toEqual([]);
+      expect(yield* w.owing).toEqual([]);
+    }),
+  );
+
   it.effect("take back a refusal's count whose take-back failed, once the run is over", () =>
     Effect.gen(function* () {
       const w = world();

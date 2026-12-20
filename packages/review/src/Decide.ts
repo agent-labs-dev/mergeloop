@@ -278,6 +278,23 @@ export interface Thread {
   readonly body: string;
 }
 
+/**
+ * A review as its post plans it. One a person answered as approved is settled by that answer: it
+ * posts as an approval with nothing found, whatever its findings still say was asked or sent back,
+ * and whether or not the agent could review the PR. The Rust posts nothing for an answer.
+ */
+export const asPosted = <
+  R extends Pick<Judgement, "error" | "findings"> & {
+    readonly status: string;
+    readonly answeredBy: Option.Option<string>;
+  },
+>(
+  r: R,
+): R =>
+  Option.isSome(r.answeredBy) && r.status === "approved"
+    ? { ...r, findings: [], error: Option.none() }
+    : r;
+
 /** The findings that hold the PR, each in a thread: sent back, or asked of a human. */
 export const held = (findings: ReadonlyArray<Review.Judged>): Array<Review.Judged> =>
   findings.filter((f) => f.sent_back || f.asked);

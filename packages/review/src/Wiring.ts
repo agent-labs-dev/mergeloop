@@ -9,6 +9,7 @@ import {
   type RepoStore,
   type ReviewStore,
 } from "@mergeloop/store";
+import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import type { ConclusionDeps } from "./Conclusion.ts";
 import { endKey } from "./Keys.ts";
@@ -20,13 +21,22 @@ type Reviews = ReviewStore["Service"];
 type Repo = RepoStore["Service"];
 
 /**
- * The posts owed, how long each has been owed (when its end's line was recorded, by `endKey`),
- * and a try that left one owed kept (`postTried`).
+ * The posts owed, how long each has been owed (when its end's line was recorded, by `endKey`, or,
+ * owed again after a drop, the later of that and when it was owed again), and a try that left one
+ * owed kept (`postTried`).
  */
 export const postPass = (store: Reviews, repo: Repo): PostPass => ({
   postsDue: store.postsDue,
-  owedSince: (due) => repo.recordedAt(endKey(due.review, due.end)),
+  owedSince: (due) =>
+    Effect.map(repo.recordedAt(endKey(due.review, due.end)), (said) => {
+      const again = due.owedAt;
+      if (again === undefined) return said;
+      return Option.some(
+        Option.match(said, { onNone: () => again, onSome: (t) => Math.max(t, again) }),
+      );
+    }),
   tried: (due, now) => store.postTried(due.review, due.end, now),
+  begun: (due) => store.postBegun(due.review, due.end),
 });
 
 /** A post settled, its line, if any, recorded in the same commit. */

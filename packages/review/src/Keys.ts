@@ -9,8 +9,14 @@ import type { EndSaid, ReviewRecord } from "@mergeloop/store";
  */
 export const endKey = (review: number, end: number) => `review:${review}:end:${end}`;
 
-/** The key of a post's line: its own prefix, the review, the end. */
-export const postKey = (review: number, end: number) => `review-post:${review}:end:${end}`;
+/**
+ * The key of a post's line: its own prefix, the review, the end, and, for a post owed again after
+ * a drop, its round. Round 0, a post owed once, keeps the key it always had.
+ */
+export const postKey = (review: number, end: number, round = 0) =>
+  round === 0
+    ? `review-post:${review}:end:${end}`
+    : `review-post:${review}:end:${end}:round:${round}`;
 
 /** What review `r`'s next end says, `[kind, message]`, under that end's key (`r.ends + 1`). */
 export const endSaid = (r: ReviewRecord, [kind, message]: readonly [string, string]): EndSaid => ({

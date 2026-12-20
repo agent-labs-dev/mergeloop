@@ -489,6 +489,30 @@ export const HEARD_REPLIES_DDL = [
   "CREATE INDEX heard_facts_by_age ON heard_facts (heard_at)",
 ];
 
+/**
+ * The end whose post owed has had a try begun (`post_begun`): marked before a try sends anything
+ * (`postBegun`), so a post whose mark is not its review's end has never been tried. A post owed
+ * when the column arrives is marked begun: a try GitHub's limits held left no record of itself
+ * before, so whether one was made is not known, and only a post known never to have begun is
+ * given up without a try.
+ */
+const REVIEW_POST_BEGUN_DDL = [
+  "ALTER TABLE reviews ADD COLUMN post_begun INTEGER CHECK (post_begun IS NULL OR post_begun >= 1)",
+  "UPDATE reviews SET post_begun = ends WHERE post_due = 1 AND ends >= 1",
+];
+
+/**
+ * How a post owed ended where it did not go out (`post_ended`): `dropped`, its PR no longer in the
+ * queue, owed again (`reowePost`) once the PR is back on that head; or `given_up`, never posted.
+ * When a post was last owed again (`post_owed_at`), what its bound is reckoned from; and how many
+ * times it has been (`post_round`), which names its activity lines apart and caps the rounds.
+ */
+const REVIEW_POST_REOWE_DDL = [
+  "ALTER TABLE reviews ADD COLUMN post_ended TEXT CHECK (post_ended IS NULL OR post_ended IN ('dropped', 'given_up'))",
+  "ALTER TABLE reviews ADD COLUMN post_owed_at INTEGER CHECK (post_owed_at IS NULL OR post_owed_at >= 0)",
+  "ALTER TABLE reviews ADD COLUMN post_round INTEGER NOT NULL DEFAULT 0 CHECK (post_round >= 0)",
+];
+
 /** By `<id>_<name>`, as `Migrator.fromRecord` reads them: no files, so a Durable Object can run them. */
 export const migrations = {
   "1_repo_store": statements(...REPO_STORE_DDL),
@@ -507,6 +531,8 @@ export const migrations = {
   "14_review_backoff": statements(...REVIEW_BACKOFF_DDL),
   "15_stack_unsettled": statements(...STACK_UNSETTLED_DDL),
   "16_heard_replies": statements(...HEARD_REPLIES_DDL),
+  "17_review_post_begun": statements(...REVIEW_POST_BEGUN_DDL),
+  "18_review_post_reowe": statements(...REVIEW_POST_REOWE_DDL),
 };
 
 /**

@@ -977,35 +977,145 @@ describe("a post settled by what its read said", () => {
 });
 
 describe("a post whose GitHub fails", () => {
-  it.effect("a thread gone on reopen and on resolve, on a replay of an owed post: skipped", () =>
-    Effect.gen(function* () {
-      const r = yield* ended([back, fresh]);
-      const gh = github({
-        threads: whole(),
-        errors: {
-          "resolve T1 false": new GitHubNotFound({ what: "thread T1" }),
-          "resolve T9 true": new GitHubNotFound({ what: "thread T9" }),
-        },
-      });
-      const s = yield* sender(gh);
-      gh.cut.at = 1;
-      expect((yield* s.sendPost({ review: r.id, end: 1 }, T0 + 1)).kind).toBe("left owed");
-      expect(gh.calls).toEqual([...READS, "resolve T1 false", "reply 1"]);
-      gh.cut.at = undefined;
-      gh.calls.length = 0;
-      expect(yield* s.sendPost({ review: r.id, end: 1 }, T0 + 2)).toEqual({
-        kind: "posted",
-        review: r.id,
-        skipped: ["reopen T1", "resolve T9"],
-      });
-      expect(gh.calls).toEqual([
-        ...READS,
-        ...SENT,
-        "threads 7",
-        `markThreaded ${r.id} f1,f2`,
-        `settle ${r.id} 1`,
-      ]);
-    }).pipe(Effect.provide(stores)),
+  it.effect(
+    "a thread gone on reopen and on resolve, on a replay of an owed post: skipped, the finding not reopened left without a thread",
+    () =>
+      Effect.gen(function* () {
+        const r = yield* ended([back, fresh]);
+        const gh = github({
+          threads: whole(),
+          errors: {
+            "resolve T1 false": new GitHubNotFound({ what: "thread T1" }),
+            "resolve T9 true": new GitHubNotFound({ what: "thread T9" }),
+          },
+        });
+        const s = yield* sender(gh);
+        gh.cut.at = 1;
+        expect((yield* s.sendPost({ review: r.id, end: 1 }, T0 + 1)).kind).toBe("left owed");
+        // Its earlier thread not opened again, no reply is written to it.
+        expect(gh.calls).toEqual([
+          ...READS,
+          "resolve T1 false",
+          "review aaaaaaa REQUEST_CHANGES 1",
+        ]);
+        gh.cut.at = undefined;
+        gh.calls.length = 0;
+        // The replay plans the reopening again: still not opened, still no reply.
+        expect(yield* s.sendPost({ review: r.id, end: 1 }, T0 + 2)).toEqual({
+          kind: "posted",
+          review: r.id,
+          skipped: ["reopen T1", "reply 1", "resolve T9"],
+        });
+        expect(gh.calls).toEqual([
+          ...READS,
+          ...SENT.filter((c) => c !== "reply 1"),
+          "threads 7",
+          // Its earlier thread was not opened again: it is no thread of this review's.
+          `markThreaded ${r.id} f2`,
+          `settle ${r.id} 1`,
+        ]);
+        const after = Option.getOrThrow(yield* (yield* Store.ReviewStore).review(r.id));
+        expect(after.findings.map((f) => [f.finding.id, f.threaded])).toEqual([
+          ["f1", false],
+          ["f2", true],
+        ]);
+        expect(yield* (yield* Store.ReviewStore).postsDue).toEqual([]);
+      }).pipe(Effect.provide(stores)),
+  );
+
+  for (const [kind, finding, status] of [
+    [
+      "asks a human",
+      judged("f1", "The loop never ends", { asked: true, sent_back: false }),
+      "asks",
+    ],
+    ["sent it back", back, "changes"],
+  ] as const) {
+    it.effect(
+      `a thread not opened again, a later step failing once, the replay: no reply in it and no thread of this review's, of a review that ${kind}`,
+      () =>
+        Effect.gen(function* () {
+          const r = yield* ended([finding, fresh], { status });
+          const gh = github({
+            threads: whole(),
+            errors: { "resolve T1 false": new GitHubNotFound({ what: "thread T1" }) },
+          });
+          const s = yield* sender(gh);
+          gh.cut.at = 1;
+          expect((yield* s.sendPost({ review: r.id, end: 1 }, T0 + 1)).kind).toBe("left owed");
+          gh.cut.at = undefined;
+          expect((yield* s.sendPost({ review: r.id, end: 1 }, T0 + 2)).kind).toBe("posted");
+          // Its thread never written to, and still resolved, as GitHub had it.
+          expect(gh.calls.filter((c) => c === "reply 1")).toEqual([]);
+          expect(gh.state.threads.find((t) => t.id === "T1")).toMatchObject({
+            resolved: true,
+            comments: [{ body: opener("The loop never ends"), ours: true }],
+          });
+          // Not its finding's thread: no old resolve answers it, and a finding sent back without a
+          // thread is held for a push (the gate's own rule: every one sent back has its thread).
+          const after = Option.getOrThrow(yield* (yield* Store.ReviewStore).review(r.id));
+          expect(after.findings.map((f) => [f.finding.id, f.threaded])).toEqual([
+            ["f1", false],
+            ["f2", true],
+          ]);
+          expect(yield* (yield* Store.ReviewStore).postsDue).toEqual([]);
+        }).pipe(Effect.provide(stores)),
+    );
+  }
+
+  it.effect(
+    "a thread not opened again beside another finding's open thread: that one still replied in, its finding's",
+    () =>
+      Effect.gen(function* () {
+        const held = judged("f4", "The cache is never cleared");
+        const r = yield* ended([back, held]);
+        const gh = github({
+          threads: [
+            ...whole().filter((t) => t.id === "T1"),
+            {
+              id: "T5",
+              resolved: false,
+              commentId: 5,
+              comments: [{ body: opener("The cache is never cleared"), ours: true }],
+            },
+          ],
+          errors: { "resolve T1 false": new GitHubNotFound({ what: "thread T1" }) },
+        });
+        expect(yield* (yield* sender(gh)).sendPost({ review: r.id, end: 1 }, T0 + 1)).toMatchObject(
+          { kind: "posted", skipped: ["reopen T1", "reply 1"] },
+        );
+        // Only the finding whose thread was not opened again goes without its reply.
+        expect(gh.calls.filter((c) => c.startsWith("reply"))).toEqual(["reply 5"]);
+        const after = Option.getOrThrow(yield* (yield* Store.ReviewStore).review(r.id));
+        expect(after.findings.map((f) => [f.finding.id, f.threaded])).toEqual([
+          ["f1", false],
+          ["f4", true],
+        ]);
+      }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect(
+    "a reply GitHub refuses in a thread opened again: skipped, the thread still its finding's",
+    () =>
+      Effect.gen(function* () {
+        const r = yield* ended([back, fresh]);
+        const gh = github({
+          threads: whole(),
+          errors: { "reply 1": new GitHubRefused({ reason: "422" }) },
+        });
+        expect(yield* (yield* sender(gh)).sendPost({ review: r.id, end: 1 }, T0 + 1)).toMatchObject(
+          {
+            kind: "posted",
+            skipped: ["reply 1"],
+          },
+        );
+        // Opened again, so of this review: only a thread not opened again is left without one.
+        const after = Option.getOrThrow(yield* (yield* Store.ReviewStore).review(r.id));
+        expect(after.findings.map((f) => [f.finding.id, f.threaded])).toEqual([
+          ["f1", true],
+          ["f2", true],
+        ]);
+      }).pipe(Effect.provide(stores)),
   );
 
   it.effect("a reply's not-found naming another PR: a failure, the post owed", () =>

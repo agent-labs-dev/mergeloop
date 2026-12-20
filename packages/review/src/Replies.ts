@@ -27,13 +27,23 @@
 // dropped. A limit stops the step there, its replies kept for the wake after it; any other
 // failure keeps that PR's for a later pass.
 import { type PrNumber, Review, Str } from "@mergeloop/core";
-import { GitHubNotFound, isLogin, type ReviewThread } from "@mergeloop/github";
-import type {
-  KeptReply,
-  Replied,
-  ReviewAnswers,
-  ReviewRecord,
-  ReviewStore,
+import {
+  type Counter,
+  GitHubNotFound,
+  isBudgetExceeded,
+  isLogin,
+  RequestCount,
+  type ReviewThread,
+  THREAD_PAGES,
+} from "@mergeloop/github";
+import {
+  FINDINGS_MAX,
+  type KeptReply,
+  MAX_REPLIES_PER_PR,
+  type Replied,
+  type ReviewAnswers,
+  type ReviewRecord,
+  type ReviewStore,
 } from "@mergeloop/store";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -41,6 +51,29 @@ import { limitOf, type PullNow, RETRY_AFTER_MS, said, type Told } from "./Worker
 
 /** The most PRs whose replies one pass takes. */
 export const REPLY_PRS_PER_PASS = 10;
+
+/**
+ * The most GitHub requests one PR's replies cost, each term bounded by a cap the code keeps:
+ * whether each of their people may write (three kinds that ask it, `MAX_REPLIES_PER_PR` each), and
+ * each who answered in a thread (one a finding, `FINDINGS_MAX`); its threads (`THREAD_PAGES`
+ * pages); the PR and its settings; its stack's listing; the App's login; a token; one comment.
+ * Not bounded by a constant: a stack layer's read, one each where the PR's own label is not
+ * there, and the transport's retries.
+ */
+export const REPLY_REQUESTS_PER_PR =
+  3 * MAX_REPLIES_PER_PR + FINDINGS_MAX + THREAD_PAGES + 2 + 1 + 1 + 1 + 1;
+
+/** Room past one PR's bound, for a few stack layers. */
+export const REPLY_REQUESTS_MARGIN = 19;
+
+/**
+ * The most GitHub requests the step sends in one wake, of the wake's own: the heaviest PR's, so
+ * one PR always has room, and the take after it its turn (`TAKE_RESERVE_REQUESTS`).
+ */
+export const REPLY_REQUESTS_PER_WAKE = REPLY_REQUESTS_PER_PR + REPLY_REQUESTS_MARGIN;
+
+/** The requests of a wake the step never spends: the take's and its run's. */
+export const TAKE_RESERVE_REQUESTS = 100;
 
 /** The longest note a thread's answer keeps, in characters: as the door keeps a review's. */
 export const ANSWER_NOTE_CHARS = 4_000;
@@ -51,6 +84,8 @@ export interface RepliesDeps {
   readonly replied: (limit: number) => Effect.Effect<ReadonlyArray<PrNumber>, unknown>;
   readonly replies: (pr: PrNumber) => Effect.Effect<ReadonlyArray<KeptReply>, unknown>;
   readonly clear: (taken: ReadonlyArray<KeptReply>) => Effect.Effect<number, unknown>;
+  /** Drops the replies kept too long (`Heard.expireReplies`). */
+  readonly expire: (now: number) => Effect.Effect<number, unknown>;
   readonly store: Pick<
     ReviewStore["Service"],
     "latestReview" | "answerReview" | "nudgeReview" | "releaseNudge"
@@ -100,6 +135,8 @@ export type ReplyOutcome =
   | { readonly kind: "unanswered"; readonly pr: PrNumber }
   /** Taken: the PR told, once for its review, how to answer it. */
   | { readonly kind: "nudged"; readonly pr: PrNumber }
+  /** Kept: the step's share of the wake's requests spent before it, for the next wake. */
+  | { readonly kind: "spent"; readonly pr: PrNumber }
   | { readonly kind: "limited"; readonly pr: PrNumber; readonly until: Option.Option<number> }
   /** Kept, for a pass at `next`. */
   | { readonly kind: "failed"; readonly pr: PrNumber; readonly next: number };
@@ -398,10 +435,40 @@ export const replies = (d: RepliesDeps) => {
   const onePr = (pr: PrNumber, kept: ReadonlyArray<KeptReply>, now: number) =>
     Effect.tap(decide(pr, kept, now), () => d.clear(kept));
 
+  /**
+   * The step's requests so far in the wake; whether it dropped the replies kept too long; the
+   * failed read of a PR past one PR's bound, which ends the step for the wake.
+   */
+  let spent = 0;
+  let expired = false;
+  let overran: ReplyOutcome | undefined;
+
   return (now: number): Effect.Effect<ReadonlyArray<ReplyOutcome>, unknown> =>
     Effect.gen(function* () {
+      // The replies kept too long dropped once a wake, and only where any is kept.
+      let prs = yield* d.replied(REPLY_PRS_PER_PASS);
+      if (!expired && prs.length > 0) {
+        expired = true;
+        if ((yield* d.expire(now)) > 0) prs = yield* d.replied(REPLY_PRS_PER_PASS);
+      }
+      const wake = yield* RequestCount;
       const out: Array<ReplyOutcome> = [];
-      for (const pr of yield* d.replied(REPLY_PRS_PER_PASS)) {
+      for (const pr of prs) {
+        // Its share of the wake's requests, never what the take keeps.
+        const room = Math.min(
+          REPLY_REQUESTS_PER_WAKE - spent,
+          wake.limit === undefined
+            ? Number.POSITIVE_INFINITY
+            : wake.limit - TAKE_RESERVE_REQUESTS - wake.count,
+        );
+        if (room <= 0) {
+          // After a PR past its bound, its minute stands: nothing sooner.
+          out.push(overran ?? { kind: "spent", pr });
+          break;
+        }
+        // Its whole share to itself: nothing spent before it in this step, this wake.
+        const whole = room === REPLY_REQUESTS_PER_WAKE;
+        const share: Counter = { count: wake.count, limit: wake.count + room };
         const r = yield* Effect.result(
           Effect.flatMap(d.replies(pr), (kept) =>
             onePr(pr, kept, now).pipe(
@@ -417,10 +484,27 @@ export const replies = (d: RepliesDeps) => {
               ),
             ),
           ),
-        );
+        ).pipe(Effect.provideService(RequestCount, share));
+        spent += share.count - wake.count;
+        wake.count = share.count;
         if (r._tag === "Success") {
           out.push(r.success);
           continue;
+        }
+        // Its share spent mid-PR: kept, for the next wake's share, and the pass goes on. With the
+        // whole share to itself, more than one PR's bound: a failed read, tried a minute on, and
+        // the step done for the wake.
+        if (isBudgetExceeded(r.failure)) {
+          if (!whole) {
+            out.push({ kind: "spent", pr });
+            break;
+          }
+          yield* Effect.logWarning(
+            "a PR's replies cost more than one PR's bound: tried again",
+          ).pipe(Effect.annotateLogs({ pr }));
+          overran = { kind: "failed", pr, next: now + RETRY_AFTER_MS };
+          out.push(overran);
+          break;
         }
         const limit = limitOf(r.failure);
         if (Option.isSome(limit)) {

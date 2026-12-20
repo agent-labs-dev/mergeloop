@@ -3,10 +3,12 @@
 import { describe, expect, it } from "@effect/vitest";
 import { type PrNumber, Review } from "@mergeloop/core";
 import {
+  GitHubBudgetExceeded,
   GitHubFailed,
   GitHubNotFound,
   GitHubRateLimited,
   isLogin,
+  RequestCount,
   type ReviewThread,
 } from "@mergeloop/github";
 import type { KeptReply, ReviewAnswers, ReviewRecord } from "@mergeloop/store";
@@ -16,12 +18,16 @@ import * as Option from "effect/Option";
 import {
   mentions,
   plain,
+  REPLY_REQUESTS_PER_PR,
+  REPLY_REQUESTS_PER_WAKE,
   type RepliesDeps,
   replies,
   type Standing,
+  TAKE_RESERVE_REQUESTS,
   threadAnswers,
 } from "../src/Replies.ts";
-import { RETRY_AFTER_MS } from "../src/Worker.ts";
+import { nextPass, PASS_GAP_MS, type PassAnswer } from "../src/Wake.ts";
+import { RETRY_AFTER_MS, type Told } from "../src/Worker.ts";
 import { finding } from "./support/world.ts";
 
 const PR = 7 as PrNumber;
@@ -90,15 +96,44 @@ const world = (o: {
   /** Whether the review was told how to answer already; whether the comment fails. */
   nudged?: boolean;
   commentFails?: Error;
+  /** Whether each writer check counts a request on the wake's counter, as GitHub's client does. */
+  counted?: boolean;
+  /** Whether each PR's people are others than every other PR's. */
+  perPr?: boolean;
   /** What the PR's own read fails with, if it fails. */
   pullFails?: Error;
   /** The reviews that stand on GitHub; unless given, each review of the PR kept, as kept. */
   standing?: ReadonlyArray<Standing>;
   /** When the review came to ask: none for never said; 0 unless given. */
   askedAt?: number | null;
+  /** Each PR's replies, where they differ by PR. */
+  repliesOf?: (pr: PrNumber) => ReadonlyArray<KeptReply>;
+  /** The requests a PR's reads cost on the wake's counter: its read, whether told, its threads. */
+  costs?: (pr: PrNumber) => {
+    readonly pull: number;
+    readonly told: number;
+    readonly threads: number;
+  };
+  /** How many replies the drop of those kept too long drops. */
+  expires?: number;
 }) => {
+  /** `n` requests on the wake's counter, as GitHub's client counts them. */
+  const spend = (n: number) =>
+    Effect.forEach(
+      Array.from({ length: n }),
+      () =>
+        RequestCount.use((c) => {
+          if (c.limit !== undefined && c.count >= c.limit)
+            return Effect.fail(new GitHubBudgetExceeded(c.limit));
+          c.count += 1;
+          return Effect.void;
+        }),
+      { discard: true },
+    );
+  const cost = (pr: PrNumber) => o.costs?.(pr) ?? { pull: 0, told: 0, threads: 0 };
   const seen: Array<string> = [];
   const comments: Array<string> = [];
+  const expired: Array<number> = [];
   const fencedAt: Array<number> = [];
   let nudged = o.nudged ?? false;
   const answers: Array<ReviewAnswers> = [];
@@ -115,8 +150,16 @@ const world = (o: {
         return pr === o.failOn
           ? Effect.fail(new GitHubFailed({ reason: "down" }))
           : Effect.succeed(
-              (o.replies ?? [kept("ann")]).map(
-                (k) => ({ ...k, fact: { ...k.fact, pr } }) as KeptReply,
+              (o.repliesOf?.(pr) ?? o.replies ?? [kept("ann")]).map(
+                (k) =>
+                  ({
+                    ...k,
+                    fact: {
+                      ...k.fact,
+                      pr,
+                      by: o.perPr === true ? `${k.fact.by}x${pr}` : k.fact.by,
+                    },
+                  }) as KeptReply,
               ),
             );
       }),
@@ -124,6 +167,11 @@ const world = (o: {
       Effect.sync(() => {
         cleared.push(taken);
         return taken.length;
+      }),
+    expire: (now) =>
+      Effect.sync(() => {
+        expired.push(now);
+        return o.expires ?? 0;
       }),
     store: {
       latestReview: () => Effect.succeed(Option.fromNullishOr(o.review)),
@@ -149,6 +197,7 @@ const world = (o: {
     pull: (pr) =>
       Effect.suspend(() => {
         seen.push(`pull ${pr}`);
+        const paid = spend(cost(pr).pull);
         const standing =
           o.standing ??
           (o.replies ?? []).flatMap((k) =>
@@ -164,29 +213,42 @@ const world = (o: {
           );
         return o.pullFails !== undefined
           ? Effect.fail(o.pullFails)
-          : Effect.succeed({
+          : Effect.as(paid, {
               now: {} as never,
               author: Option.fromNullishOr(o.author ?? "ada"),
               standing,
             });
       }),
-    told: () =>
-      Effect.sync(() => {
-        seen.push("told");
-        return (o.told ?? true) ? ({ requested: true } as never) : { requested: false };
-      }),
+    told: (pr) =>
+      Effect.andThen(
+        spend(cost(pr).told),
+        Effect.sync((): Told => {
+          seen.push("told");
+          return (o.told ?? true) ? ({ requested: true } as never) : { requested: false };
+        }),
+      ),
     threads: (pr) =>
       Effect.suspend(() => {
         seen.push(`threads ${pr}`);
         return o.threads instanceof Error
           ? Effect.fail(o.threads)
-          : Effect.succeed(o.threads ?? []);
+          : Effect.as(spend(cost(pr).threads), o.threads ?? []);
       }),
     canWrite: (login) =>
-      Effect.sync(() => {
-        seen.push(`canWrite ${login}`);
-        return (o.writers ?? ["ann", "bo"]).includes(login.toLowerCase());
-      }),
+      Effect.andThen(
+        o.counted === true
+          ? RequestCount.use((c) => {
+              if (c.limit !== undefined && c.count >= c.limit)
+                return Effect.fail(new GitHubBudgetExceeded(c.limit));
+              c.count += 1;
+              return Effect.void;
+            })
+          : Effect.void,
+        Effect.sync(() => {
+          seen.push(`canWrite ${login}`);
+          return (o.writers ?? ["ann", "bo"]).includes(login.toLowerCase());
+        }),
+      ),
     mention: Effect.succeed(MENTION),
     askedAt: () => Effect.succeed(o.askedAt === null ? Option.none() : Option.some(o.askedAt ?? 0)),
     comment: (_pr, body) =>
@@ -203,6 +265,7 @@ const world = (o: {
     answers,
     cleared,
     comments,
+    expired,
     fencedAt,
     nudged: () => nudged,
     run: replies(d)(NOW),
@@ -859,6 +922,288 @@ describe("a reply that does not answer the review: the PR told how, once for the
       // Read once: the PR and whether it is told.
       expect(w.seen.filter((s) => s === "told")).toEqual(["told"]);
     }),
+  );
+});
+
+describe("the step's share of the wake's requests", () => {
+  /** 50 people, none of whom may write, in each PR's threads. */
+  const strangers = Array.from({ length: 50 }, (_, i) => kept(`s${i}`));
+  const nine = Array.from({ length: 9 }, (_, i) => (i + 1) as PrNumber);
+  const answer = (out: PassAnswer["replies"]): PassAnswer => ({
+    due: [],
+    posts: [],
+    replies: out,
+    limited: undefined,
+    // The take found nothing: the replies alone say when.
+    ran: { kind: "none" },
+    own: undefined,
+  });
+  const under = <A, E>(run: Effect.Effect<A, E>, wake: { count: number; limit?: number }) =>
+    Effect.provideService(run, RequestCount, wake);
+
+  it.effect("spends 250 of a wake's 400 at most: the PR past it kept, the take's turn left", () =>
+    Effect.gen(function* () {
+      const w = world({
+        review: ONE_ASK,
+        replies: strangers,
+        prs: nine,
+        counted: true,
+        perPr: true,
+      });
+      const wake = { count: 0, limit: 400 };
+      const step = replies(w.d);
+      const out = yield* under(step(NOW), wake);
+      expect(out.map((r) => r.kind)).toEqual([
+        "dropped",
+        "dropped",
+        "dropped",
+        "dropped",
+        "dropped",
+        "spent",
+      ]);
+      expect(out.at(-1)).toEqual({ kind: "spent", pr: 6 });
+      expect([wake.count, w.cleared.length]).toEqual([250, 5]);
+      // A later pass of the same wake: its share spent, nothing more read of GitHub.
+      const seen = w.seen.length;
+      expect(yield* under(step(NOW), wake)).toEqual([{ kind: "spent", pr: 1 }]);
+      expect(w.seen.slice(seen).some((s) => s.startsWith("canWrite"))).toBe(false);
+    }),
+  );
+
+  it.effect("never spends the wake's last 100: what the earlier steps left, less the take's", () =>
+    Effect.gen(function* () {
+      const w = world({
+        review: ONE_ASK,
+        replies: strangers,
+        prs: nine,
+        counted: true,
+        perPr: true,
+      });
+      // The ends and posts before it spent 250.
+      const wake = { count: 250, limit: 400 };
+      const out = yield* under(w.run, wake);
+      expect(out).toEqual([
+        { kind: "dropped", pr: 1, why: "by no one who may write" },
+        { kind: "spent", pr: 2 },
+      ]);
+      expect(wake.count).toBe(300);
+    }),
+  );
+
+  it.effect("spent mid-PR: that PR's replies kept for the next wake, the pass not stopped", () =>
+    Effect.gen(function* () {
+      const w = world({
+        review: ONE_ASK,
+        replies: strangers,
+        prs: nine,
+        counted: true,
+        perPr: true,
+      });
+      const wake = { count: 280, limit: 400 };
+      expect(yield* under(w.run, wake)).toEqual([{ kind: "spent", pr: 1 }]);
+      expect([wake.count, w.cleared]).toEqual([300, []]);
+    }),
+  );
+
+  it.effect("the heaviest PR, 50 people of each kind a writer check reads, fits one share", () =>
+    Effect.gen(function* () {
+      // 50 approvals, 50 requests for changes and 50 thread replies, none by a writer: 150
+      // writer checks, the PR's read, and one comment.
+      const heaviest = [
+        ...Array.from({ length: 50 }, (_, i) => approval(`a${i}`)),
+        ...Array.from({ length: 50 }, (_, i) => changes(`c${i}`, "n")),
+        ...Array.from({ length: 50 }, (_, i) => kept(`t${i}`)),
+      ];
+      const w = world({
+        review: ONE_ASK,
+        replies: heaviest,
+        prs: nine,
+        counted: true,
+        perPr: true,
+        writers: [],
+      });
+      const wake = { count: 0, limit: 400 };
+      const out = yield* under(w.run, wake);
+      // The first PR taken whole: its 150 checks within the share; the next PR's not.
+      expect(out).toEqual([
+        { kind: "nudged", pr: 1 },
+        { kind: "spent", pr: 2 },
+      ]);
+      expect(wake.count).toBe(250);
+      expect(w.cleared.length).toBe(1);
+      // What the share leaves the take.
+      expect(wake.limit - wake.count).toBe(150);
+    }),
+  );
+
+  it.effect("a wake already past its reserve: nothing spent, nothing read", () =>
+    Effect.gen(function* () {
+      const w = world({
+        review: ONE_ASK,
+        replies: strangers,
+        prs: nine,
+        counted: true,
+        perPr: true,
+      });
+      const wake = { count: 300, limit: 400 };
+      expect(yield* under(w.run, wake)).toEqual([{ kind: "spent", pr: 1 }]);
+      expect([wake.count, w.seen]).toEqual([300, ["replied 10"]]);
+    }),
+  );
+
+  it.effect("drops the replies kept too long once a wake, and only where any is kept", () =>
+    Effect.gen(function* () {
+      const w = world({ review: ONE_ASK });
+      const step = replies(w.d);
+      yield* step(NOW);
+      yield* step(NOW + 1);
+      expect(w.expired).toEqual([NOW]);
+      // None kept: nothing dropped, the PRs read once.
+      const none = world({ review: ONE_ASK, prs: [] });
+      yield* replies(none.d)(NOW);
+      expect([none.expired, none.seen]).toEqual([[], ["replied 10"]]);
+      // Some dropped: which PRs read again; none dropped: not.
+      const dropping = world({ review: ONE_ASK, expires: 2 });
+      yield* replies(dropping.d)(NOW);
+      expect(dropping.seen.filter((s) => s.startsWith("replied"))).toEqual([
+        "replied 10",
+        "replied 10",
+      ]);
+      expect(w.seen.filter((s) => s.startsWith("replied"))).toEqual(["replied 10", "replied 10"]);
+    }),
+  );
+
+  it("the share covers one PR's bound by construction, and the take's reserve", () => {
+    // Three kinds of 50 people asked whether they may write, a finding's answerer each of 25,
+    // 50 pages of threads, the PR and its settings, its stack's listing, the App's login, a
+    // token, a comment.
+    expect(REPLY_REQUESTS_PER_PR).toBe(3 * 50 + 25 + 50 + 2 + 1 + 1 + 1 + 1);
+    expect(REPLY_REQUESTS_PER_WAKE).toBeGreaterThanOrEqual(REPLY_REQUESTS_PER_PR);
+    expect(REPLY_REQUESTS_PER_WAKE).toBe(250);
+    expect(REPLY_REQUESTS_PER_WAKE + TAKE_RESERVE_REQUESTS).toBeLessThanOrEqual(400);
+  });
+
+  it.effect(
+    "the heaviest PR's replies, its threads' 50 pages too, taken in one wake, and the next PR's",
+    () =>
+      Effect.gen(function* () {
+        const maint = (k: KeptReply) => k;
+        const heaviest = [
+          ...Array.from({ length: 50 }, (_, i) => approval(`a${i}`)),
+          ...Array.from({ length: 50 }, (_, i) => changes(`c${i}`, "n")),
+          ...Array.from({ length: 49 }, (_, i) => kept(`t${i}`)),
+          maint(kept("maint")),
+        ];
+        const w = world({
+          review: ONE_ASK,
+          prs: [PR, 8 as PrNumber],
+          repliesOf: (pr) => (pr === PR ? heaviest : [approval("maint")]),
+          writers: ["maint"],
+          counted: true,
+          costs: (pr) => ({ pull: 1, told: 1, threads: pr === PR ? 50 : 1 }),
+          threads: [thread("f1", { resolvedBy: "maint" })],
+          standing: [{ login: "maint", state: "APPROVED", commit: Option.some(HEAD_SHA) }],
+        });
+        const wake = { count: 0, limit: 400 };
+        expect(yield* under(w.run, wake)).toEqual([
+          { kind: "answered", pr: PR, status: "approved" },
+          { kind: "answered", pr: 8, status: "approved" },
+        ]);
+        // 150 writer checks, the PR, its settings, 50 pages; then the next PR's two reads.
+        expect(wake.count).toBe(150 + 2 + 50 + 2);
+      }),
+  );
+
+  it.effect(
+    "a PR past one PR's bound with the whole share to itself: a failed read a minute on, the step done for the wake",
+    () =>
+      Effect.gen(function* () {
+        const w = world({
+          review: ONE_ASK,
+          prs: [PR, 8 as PrNumber],
+          replies: [kept("maint")],
+          writers: ["maint"],
+          counted: true,
+          costs: (pr) => ({ pull: 1, told: 1, threads: pr === PR ? 300 : 1 }),
+        });
+        const wake = { count: 0, limit: 400 };
+        const step = replies(w.d);
+        const failed = { kind: "failed", pr: PR, next: NOW + RETRY_AFTER_MS } as const;
+        const out = yield* under(step(NOW), wake);
+        // No outcome, and no request, for the PR behind it this wake.
+        expect(out).toEqual([failed]);
+        expect([wake.count, w.cleared]).toEqual([250, []]);
+        expect(w.seen.filter((s) => s.endsWith(" 8"))).toEqual([]);
+        expect(nextPass(answer(out), Option.none(), NOW)).toEqual({
+          kind: "at",
+          at: NOW + RETRY_AFTER_MS,
+        });
+        // A later pass of the same wake, after the take's progress: its minute stands, nothing
+        // sooner, nothing read.
+        const seen = w.seen.length;
+        const later = yield* under(step(NOW + 1), wake);
+        expect(later).toEqual([failed]);
+        expect(w.seen.slice(seen)).toEqual(["replied 10"]);
+        expect(nextPass(answer(later), Option.none(), NOW + 1)).toEqual({
+          kind: "at",
+          at: NOW + RETRY_AFTER_MS,
+        });
+      }),
+  );
+
+  it.effect(
+    "a PR past one PR's bound alone: a later pass of the wake asks for nothing sooner",
+    () =>
+      Effect.gen(function* () {
+        const w = world({
+          review: ONE_ASK,
+          prs: [PR],
+          replies: [kept("maint")],
+          writers: ["maint"],
+          counted: true,
+          costs: () => ({ pull: 1, told: 1, threads: 300 }),
+        });
+        const wake = { count: 0, limit: 400 };
+        const step = replies(w.d);
+        const first = yield* under(step(NOW), wake);
+        const second = yield* under(step(NOW + 1_000), wake);
+        expect([first, second]).toEqual([
+          [{ kind: "failed", pr: PR, next: NOW + RETRY_AFTER_MS }],
+          [{ kind: "failed", pr: PR, next: NOW + RETRY_AFTER_MS }],
+        ]);
+        expect(nextPass(answer(second), Option.none(), NOW + 1_000)).toEqual({
+          kind: "at",
+          at: NOW + RETRY_AFTER_MS,
+        });
+      }),
+  );
+
+  it.effect(
+    "a PR past what is left of the share, not the whole of it: spent, for the next wake",
+    () =>
+      Effect.gen(function* () {
+        for (const count of [200, 51]) {
+          const w = world({
+            review: ONE_ASK,
+            prs: [PR],
+            replies: [kept("maint")],
+            writers: ["maint"],
+            counted: true,
+            costs: () => ({ pull: 1, told: 1, threads: 300 }),
+          });
+          // The wake's earlier steps spent `count`: 51 leaves one short of the whole share.
+          const wake = { count, limit: 400 };
+          const step = replies(w.d);
+          const out = yield* under(step(NOW), wake);
+          expect(out).toEqual([{ kind: "spent", pr: PR }]);
+          expect(nextPass(answer(out), Option.none(), NOW)).toEqual({
+            kind: "at",
+            at: NOW + PASS_GAP_MS,
+          });
+          // A later pass of the same wake: still spent, a gap on, never the minute.
+          expect(yield* under(step(NOW + 1), wake)).toEqual([{ kind: "spent", pr: PR }]);
+        }
+      }),
   );
 });
 

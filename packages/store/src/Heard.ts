@@ -36,6 +36,12 @@ export const MAX_FACTS = 1_000;
 /** How long a fact the queue has not taken is kept. */
 export const FACT_KEEP_MS = 30 * DAY_MS;
 
+/**
+ * How long a reply the review has not taken is kept: a day, so one whose reads keep failing is
+ * dropped by the review's own wake (`expireReplies`), no webhook needed.
+ */
+export const REPLY_KEEP_MS = DAY_MS;
+
 /** The most deliveries kept as applied. */
 export const MAX_DELIVERIES = 1_000;
 
@@ -210,6 +216,8 @@ export class Heard extends Context.Service<
     readonly replies: (pr: PrNumber) => Effect.Effect<ReadonlyArray<KeptReply>, StoreError>;
     /** The PRs with replies kept, the earliest heard first, at most `limit`. */
     readonly replied: (limit: number) => Effect.Effect<ReadonlyArray<PrNumber>, StoreError>;
+    /** Drops every reply heard `REPLY_KEEP_MS` before `now` or longer: how many it dropped. */
+    readonly expireReplies: (now: number) => Effect.Effect<number, StoreError>;
     /**
      * Drops each of `taken` that is still at the generation it was read at: a fact heard again
      * since stays, for the queue's next take. How many it dropped.
@@ -331,6 +339,16 @@ export class Heard extends Context.Service<
             ),
             Effect.map((rows) => rows.map((r) => r.pr as PrNumber)),
             wrap("read the PRs replied on"),
+          ),
+
+        expireReplies: (now) =>
+          naturals({ now }).pipe(
+            Effect.andThen(
+              sql`DELETE FROM heard_facts WHERE kind IN ${sql.in(REPLY_KINDS)}
+                AND heard_at <= ${now - REPLY_KEEP_MS} RETURNING gen`,
+            ),
+            Effect.map((rows) => rows.length),
+            wrap("drop the replies kept too long"),
           ),
 
         clear: (taken) =>

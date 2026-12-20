@@ -519,6 +519,27 @@ describe("a person's word on a PR, kept for the agent's review", () => {
     }).pipe(Effect.provide(Stores)),
   );
 
+  it.effect("drops the replies heard a day ago or longer, and no queue fact", () =>
+    Effect.gen(function* () {
+      const heard = yield* Heard;
+      yield* reviewed(5);
+      yield* heard.keep(
+        "d-1",
+        [pushed(5, "a"), thread(5, "ann"), approved(5, "cy", "c"), asked(5, "di", "c", "n")],
+        T0,
+      );
+      yield* heard.keep("d-2", [said(5, "bo")], T0 + 1);
+      // Just short of a day: none dropped.
+      expect(yield* heard.expireReplies(T0 + DAY - 1)).toBe(0);
+      // A day on: the first replies, of every kind, not the later one, nor the push.
+      expect(yield* heard.expireReplies(T0 + DAY)).toBe(3);
+      expect((yield* replies(5)).map((r) => r.fact)).toEqual([said(5, "bo")]);
+      expect((yield* facts).map((f) => f.fact)).toEqual([pushed(5, "a")]);
+      for (const now of [-1, 1.5])
+        expect((yield* Effect.exit(heard.expireReplies(now)))._tag, String(now)).toBe("Failure");
+    }).pipe(Effect.provide(Stores)),
+  );
+
   it.effect("reads the replies of a PR, and of no PR that is none", () =>
     Effect.gen(function* () {
       const heard = yield* Heard;

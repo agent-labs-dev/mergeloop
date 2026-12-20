@@ -484,7 +484,7 @@ export const migrations = {
   "13_review_post_tried": statements(...REVIEW_POST_TRIED_DDL),
   "14_review_backoff": statements(...REVIEW_BACKOFF_DDL),
   "15_stack_unsettled": statements(...STACK_UNSETTLED_DDL),
-  "16_review_post_begun": statements(...REVIEW_POST_BEGUN_DDL),
+  "17_review_post_begun": statements(...REVIEW_POST_BEGUN_DDL),
 };
 
 /**

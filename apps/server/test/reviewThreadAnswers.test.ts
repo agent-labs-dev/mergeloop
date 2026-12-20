@@ -10,7 +10,7 @@ import { describe, expect, it } from "@effect/vitest";
 import { type PrNumber, RepoConfig, RepoName } from "@mergeloop/core";
 import { GitHub, GitHubBudgetExceeded, GitHubRateLimited, RequestCount } from "@mergeloop/github";
 import { InstanceDefaults, RUST_DEFAULTS } from "@mergeloop/handlers";
-import { LEASE_MS, POST_RETRY_MS } from "@mergeloop/review";
+import { LEASE_MS, POST_RETRY_MS, REPLY_REQUESTS_PER_WAKE } from "@mergeloop/review";
 import { Sender } from "@mergeloop/sandbox";
 import * as Store from "@mergeloop/store";
 import { apiKeySecret, Scope, Vault } from "@mergeloop/vault";
@@ -487,6 +487,35 @@ describe("a review that asks a human, answered in its thread through the reposit
               REVIEW_REQUESTS_PER_ALARM,
             );
           }
+        }),
+      ),
+  );
+
+  it.effect(
+    "the replies' share of the minute spent: a reply kept, not read, and the alarm at the hold's end, not a second on",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const w = yield* worldWith({ review: "true" });
+          yield* askedAndPosted(w);
+          const now = yield* Clock.currentTimeMillis;
+          const hold = now + 40_000;
+          const heard = Context.get(w.context, Store.Heard);
+          yield* heard.setPace({ start: now, spent: REPLY_REQUESTS_PER_WAKE, hold, backoff: [] });
+          yield* Effect.orDie(w.obj.deliver(resolvedBy(PR, "maint", "d2")));
+          // Its wake reads nothing of the reply, and keeps it.
+          const held = yield* fire(w);
+          expect(held.reviewHttp).toEqual([]);
+          expect(yield* heardLeft(w)).toEqual([PR]);
+          // The review work due: the hold's end; started again, the alarm brought no sooner.
+          expect((yield* owed(w)).due).toEqual(Option.some(hold));
+          const pending = fixture.alarm ?? Number.POSITIVE_INFINITY;
+          expect(yield* w.obj.start(42, 0)).toBe("armed");
+          expect(fixture.alarm).toBe(Math.min(pending, hold));
+          expect(fixture.alarm).not.toBe((yield* Clock.currentTimeMillis) + ALARM_FLOOR_MS);
+          // At the hold's end, taken.
+          yield* until(w, () => w.scripted.seen.some((r) => r.includes("maint/permission")), 8);
+          expect(yield* heardLeft(w)).toEqual([]);
         }),
       ),
   );

@@ -37,6 +37,7 @@ export {
   sweep,
   sweepWith,
 } from "./redeliver.ts";
+export { MAX_NOTE_CHARS, type Reply, replyOf } from "./reply.ts";
 export { sign } from "./signature.ts";
 export { type Plan, plan, TABLE, type Target } from "./table.ts";
 export { WebhookSecret } from "./WebhookSecret.ts";

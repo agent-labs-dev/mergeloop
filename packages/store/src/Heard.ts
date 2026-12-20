@@ -1,5 +1,6 @@
 // What the repo's webhook deliveries left for its queue to take: the facts a delivery states of a
-// PR that the queue acts on (`pushed`, `labeled` of `@mergeloop/webhooks`' `QueueDoor`), and which
+// PR that the queue acts on (`pushed`, `labeled` of `@mergeloop/webhooks`' `QueueDoor`), a
+// person's word on a PR for the agent's review to take (`replied`: `REPLY_KINDS`), and which
 // deliveries were applied already. The change marks a delivery makes are `ReadCache`'s; a fork
 // PR's head when a label went on it is `RepoStore`'s `label_heads`, as in the Rust, where nothing
 // of these evicts it: the queue cannot read it back from GitHub.
@@ -12,6 +13,9 @@
 // delivery for a PR, kind and label replaces its fact under a new one, whatever it says, so a
 // label removed and put on again, or a head that went A, B, A, is a new fact. The queue reads
 // facts with their generations and `clear` drops a fact only at the generation it read.
+//
+// A reply is kept only for a PR the object has a review of, at most `MAX_REPLIES_PER_PR` of each
+// kind on a PR, so a PR's replies never make room on another, and is read by its PR.
 //
 // Bounded: at most `MAX_FACTS` facts of each kind, so one kind never makes room for another, and
 // `MAX_DELIVERIES` deliveries, the oldest dropped past that; a fact the queue has not taken in
@@ -48,8 +52,23 @@ export const MAX_DELIVERY_ID = 128;
 export const MAX_LABEL = 1_024;
 export const MAX_HEAD = 256;
 
+/** The longest note kept, in bytes: the door's 4,000 characters, at most 4 bytes each. */
+export const MAX_NOTE = 16_000;
+
+/** A person's word on a PR, for the agent's review: kinds of fact of their own. */
+export const REPLY_KINDS = ["approved", "changes_requested", "thread", "said"] as const;
+
+/** The kinds of fact the queue takes. */
+export const QUEUE_KINDS = ["pushed", "labeled"] as const;
+
 /** The kinds of fact, each kept within `MAX_FACTS` of its own. */
-export const KINDS = ["pushed", "labeled"] as const;
+export const KINDS = [...QUEUE_KINDS, ...REPLY_KINDS] as const;
+
+/**
+ * The most replies of one kind kept on one PR, the oldest of that PR's dropped past it: a few
+ * dozen people on a PR, and no PR's replies make room on another.
+ */
+export const MAX_REPLIES_PER_PR = 50;
 
 /** A fact a delivery stated of a PR. */
 export type Fact =
@@ -60,7 +79,28 @@ export type Fact =
    */
   | { readonly kind: "pushed"; readonly pr: PrNumber; readonly head: string }
   /** `label` went on open PR `pr`. */
-  | { readonly kind: "labeled"; readonly pr: PrNumber; readonly label: string };
+  | { readonly kind: "labeled"; readonly pr: PrNumber; readonly label: string }
+  | Replied;
+
+/**
+ * A person's word on PR `pr`, by `by`'s login: a review approving it, or asking for changes with
+ * `note`, of `commit`; a thread replied in, resolved or unresolved; or something said. One kept
+ * per PR, kind and person, the latest heard.
+ */
+export type Replied = { readonly pr: PrNumber; readonly by: string } & (
+  | { readonly kind: "approved"; readonly commit: string }
+  | { readonly kind: "changes_requested"; readonly commit: string; readonly note: string }
+  | { readonly kind: "thread" }
+  | { readonly kind: "said" }
+);
+
+/** A reply as kept: as `KeptFact`, its fact a reply. */
+export interface KeptReply {
+  readonly fact: Replied;
+  readonly gen: number;
+  readonly delivery: string;
+  readonly heardAt: number;
+}
 
 /** A fact as kept: its generation, the delivery that stated it, and when it was heard. */
 export interface KeptFact {
@@ -77,21 +117,52 @@ type Row = {
   kind: Fact["kind"];
   label: string;
   head: string;
+  note: string;
   delivery: string;
   heard_at: number;
 };
 
-const columns = (f: Fact) => ({
-  pr: f.pr,
-  kind: f.kind,
-  label: f.kind === "labeled" ? f.label : "",
-  head: f.kind === "pushed" ? f.head : "",
-});
+/** A fact's columns: a reply's person in `label`, its commit in `head`, its note in `note`. */
+const columns = (f: Fact) => {
+  switch (f.kind) {
+    case "pushed":
+      return { pr: f.pr, kind: f.kind, label: "", head: f.head, note: "" };
+    case "labeled":
+      return { pr: f.pr, kind: f.kind, label: f.label, head: "", note: "" };
+    case "approved":
+      return { pr: f.pr, kind: f.kind, label: f.by, head: f.commit, note: "" };
+    case "changes_requested":
+      return { pr: f.pr, kind: f.kind, label: f.by, head: f.commit, note: f.note };
+    case "thread":
+    case "said":
+      return { pr: f.pr, kind: f.kind, label: f.by, head: "", note: "" };
+  }
+};
 
-const factOf = (r: Row): Fact =>
-  r.kind === "pushed"
-    ? { kind: "pushed", pr: r.pr, head: r.head }
-    : { kind: "labeled", pr: r.pr, label: r.label };
+const factOf = (r: Row): Fact => {
+  switch (r.kind) {
+    case "pushed":
+      return { kind: "pushed", pr: r.pr, head: r.head };
+    case "labeled":
+      return { kind: "labeled", pr: r.pr, label: r.label };
+    case "approved":
+      return { kind: "approved", pr: r.pr, by: r.label, commit: r.head };
+    case "changes_requested":
+      return { kind: "changes_requested", pr: r.pr, by: r.label, commit: r.head, note: r.note };
+    case "thread":
+    case "said":
+      return { kind: r.kind, pr: r.pr, by: r.label };
+  }
+};
+
+const isReply = (f: Fact): f is Replied => f.kind !== "pushed" && f.kind !== "labeled";
+
+const kept = (r: Row): KeptFact => ({
+  fact: factOf(r),
+  gen: r.gen,
+  delivery: r.delivery,
+  heardAt: r.heard_at,
+});
 
 /** The delivery id a delivery is known by here: `""`, none, for one past `MAX_DELIVERY_ID`. */
 export const deliveryKey = (delivery: string): string =>
@@ -112,10 +183,17 @@ export class Heard extends Context.Service<
       now: number,
     ) => Effect.Effect<void, StoreError>;
     /**
-     * Every fact kept, in the order heard: what the queue takes. A `pushed` fact is a hint to
-     * check against the queue's own read of the PR (`Fact`).
+     * The queue's facts kept (`QUEUE_KINDS`), in the order heard: what the queue takes. A
+     * `pushed` fact is a hint to check against the queue's own read of the PR (`Fact`).
      */
     readonly facts: Effect.Effect<ReadonlyArray<KeptFact>, StoreError>;
+    /** Every fact kept, of every kind, in the order heard: for a view of what was heard. */
+    readonly all: Effect.Effect<ReadonlyArray<KeptFact>, StoreError>;
+    /**
+     * PR `pr`'s replies kept, in the order heard, at most `MAX_REPLIES_PER_PR` of each kind:
+     * what the agent's review of it takes, and drops by `clear` once it has acted on them.
+     */
+    readonly replies: (pr: PrNumber) => Effect.Effect<ReadonlyArray<KeptReply>, StoreError>;
     /**
      * Drops each of `taken` that is still at the generation it was read at: a fact heard again
      * since stays, for the queue's next take. How many it dropped.
@@ -128,10 +206,12 @@ export class Heard extends Context.Service<
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
 
-      const prune = (now: number) =>
+      // A reply's kinds are pruned only by a delivery that kept one, so where none is kept,
+      // nothing of them is touched.
+      const prune = (now: number, replied: ReadonlyArray<Replied["kind"]>) =>
         Effect.gen(function* () {
           yield* sql`DELETE FROM heard_facts WHERE heard_at < ${now - FACT_KEEP_MS}`;
-          for (const kind of KINDS) {
+          for (const kind of [...QUEUE_KINDS, ...replied]) {
             yield* sql`DELETE FROM heard_facts WHERE gen IN (SELECT gen FROM heard_facts
               WHERE kind = ${kind} ORDER BY gen DESC LIMIT -1 OFFSET ${MAX_FACTS})`;
           }
@@ -160,7 +240,9 @@ export class Heard extends Context.Service<
               yield* integers({ pr: c.pr }, 1);
               yield* capped("label", c.label, MAX_LABEL);
               yield* capped("head", c.head, MAX_HEAD);
+              yield* capped("note", c.note, MAX_NOTE);
             }
+            const replied: Array<Replied["kind"]> = [];
             const key = deliveryKey(delivery);
             yield* sql.withTransaction(
               Effect.gen(function* () {
@@ -170,29 +252,58 @@ export class Heard extends Context.Service<
                 }
                 for (const f of facts) {
                   const c = columns(f);
+                  // A reply is kept only for a PR with a review of any state here: only the
+                  // agent's review of it takes one, and a stranger's word on any other PR is
+                  // none of the object's to hold.
+                  if (isReply(f)) {
+                    const reviewed = yield* sql`SELECT 1 FROM reviews WHERE number = ${c.pr}
+                      LIMIT 1`;
+                    if (reviewed.length === 0) continue;
+                  }
                   // A new row, so a new generation: the one before it of its key goes.
                   yield* sql`DELETE FROM heard_facts
                     WHERE pr = ${c.pr} AND kind = ${c.kind} AND label = ${c.label}`;
-                  yield* sql`INSERT INTO heard_facts (pr, kind, label, head, delivery, heard_at)
+                  if (isReply(f)) {
+                    yield* sql`INSERT INTO heard_facts
+                      (pr, kind, label, head, note, delivery, heard_at)
+                      VALUES (${c.pr}, ${c.kind}, ${c.label}, ${c.head}, ${c.note}, ${key},
+                        ${now})`;
+                    yield* sql`DELETE FROM heard_facts WHERE gen IN (SELECT gen FROM heard_facts
+                      WHERE pr = ${c.pr} AND kind = ${c.kind}
+                      ORDER BY gen DESC LIMIT -1 OFFSET ${MAX_REPLIES_PER_PR})`;
+                    if (!replied.includes(f.kind)) replied.push(f.kind);
+                  } else {
+                    yield* sql`INSERT INTO heard_facts (pr, kind, label, head, delivery, heard_at)
                     VALUES (${c.pr}, ${c.kind}, ${c.label}, ${c.head}, ${key}, ${now})`;
+                  }
                 }
-                yield* prune(now);
+                yield* prune(now, replied);
               }),
             );
           }).pipe(wrap("keep what a delivery stated")),
 
-        facts: sql<Row>`SELECT gen, pr, kind, label, head, delivery, heard_at FROM heard_facts
-          ORDER BY gen`.pipe(
-          Effect.map((rows) =>
-            rows.map((r) => ({
-              fact: factOf(r),
-              gen: r.gen,
-              delivery: r.delivery,
-              heardAt: r.heard_at,
-            })),
-          ),
+        facts: sql<Row>`SELECT gen, pr, kind, label, head, note, delivery, heard_at
+          FROM heard_facts WHERE kind IN ${sql.in(QUEUE_KINDS)} ORDER BY gen`.pipe(
+          Effect.map((rows) => rows.map(kept)),
           wrap("read the facts heard"),
         ),
+
+        all: sql<Row>`SELECT gen, pr, kind, label, head, note, delivery, heard_at
+          FROM heard_facts ORDER BY gen`.pipe(
+          Effect.map((rows) => rows.map(kept)),
+          wrap("read everything heard"),
+        ),
+
+        replies: (pr) =>
+          integers({ pr }, 1).pipe(
+            Effect.andThen(
+              sql<Row>`SELECT gen, pr, kind, label, head, note, delivery, heard_at
+                FROM heard_facts WHERE pr = ${pr} AND kind IN ${sql.in(REPLY_KINDS)}
+                ORDER BY gen`,
+            ),
+            Effect.map((rows) => rows.map((r) => kept(r) as KeptReply)),
+            wrap("read the replies heard"),
+          ),
 
         clear: (taken) =>
           sql

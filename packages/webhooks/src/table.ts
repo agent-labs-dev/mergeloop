@@ -12,6 +12,7 @@ import { type Slot, str, u64 } from "./json.ts";
 import type { Payload } from "./payload.ts";
 import type { ForkLabeled, Labeled, Pushed, Unlabeled } from "./QueueDoor.ts";
 import type { Reread } from "./Rereads.ts";
+import { type Reply, replyOf } from "./reply.ts";
 
 /** The repository a delivery names, under the installation it names. */
 export interface Target {
@@ -31,6 +32,8 @@ export interface Plan {
     readonly forkLabeled: Option.Option<ForkLabeled>;
     readonly unlabeled: Option.Option<Unlabeled>;
     readonly labelChanged: ReadonlyArray<string>;
+    /** A person's word on a PR, for the agent's review to take (`replyOf`). */
+    readonly replied: Option.Option<Reply>;
   }>;
   /** What it asks to be read again from GitHub. */
   readonly rereads: ReadonlyArray<Reread>;
@@ -248,7 +251,7 @@ export const TABLE: { readonly [event: string]: Row } = {
   // The build lane's, and nothing the queue reads: not in this slice.
   issues: { noQueue: true },
   // Subscribed, and nothing the queue reads: they wake it, with nothing changed, as in the Rust.
-  // `pr_reply` hears these for the agent's review, which is not in this slice.
+  // What a person says in them is the agent's review's (`replyOf`), as `pr_reply` hears it.
   pull_request_review_comment: {},
   issue_comment: {},
 };
@@ -294,6 +297,7 @@ export const plan = (event: string | undefined, payload: Payload): Plan => {
       forkLabeled: opt(row.forkLabeled?.(payload)),
       unlabeled: opt(row.unlabeled?.(payload)),
       labelChanged: row.labelChanged?.(payload) ?? [],
+      replied: opt(replyOf(event, payload)),
     }),
     rereads,
   };

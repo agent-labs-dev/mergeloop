@@ -72,10 +72,10 @@ export const postDoneSaying =
     reviews: Pick<ReviewStore["Service"], "postDone">,
     repo: Pick<RepoStore["Service"], "transaction" | "record">,
   ) =>
-  (id: number, end: number, now: number, said: EndSaid | undefined, stale = false) =>
+  (id: number, end: number, now: number, said: EndSaid | undefined) =>
     repo.transaction(
       Effect.gen(function* () {
-        if (!(yield* reviews.postDone(id, end, now, stale))) return false;
+        if (!(yield* reviews.postDone(id, end, now))) return false;
         if (said !== undefined) yield* repo.record(said.pr, said.kind, said.message, now, said.key);
         return true;
       }),

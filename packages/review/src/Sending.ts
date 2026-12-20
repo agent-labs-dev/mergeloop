@@ -65,16 +65,12 @@ export interface PostSends extends PostReads {
     pr: ReviewRecord["number"],
     message: string,
   ) => Effect.Effect<unknown, unknown>;
-  /**
-   * The post owed for review `id`'s end `end` settled and, in the same commit, `said` recorded;
-   * its review left stale with it where `stale`.
-   */
+  /** The post owed for review `id`'s end `end` settled and, in the same commit, `said` recorded. */
   readonly settle: (
     id: number,
     end: number,
     now: number,
     said: EndSaid | undefined,
-    stale?: boolean,
   ) => Effect.Effect<boolean, unknown>;
 }
 
@@ -149,13 +145,7 @@ const named = (s: PostStep) =>
       : s.kind;
 
 export const sending = (deps: PostSends) => {
-  const settle = (
-    r: ReviewRecord,
-    end: number,
-    now: number,
-    line?: readonly [string, string],
-    stale = false,
-  ) =>
+  const settle = (r: ReviewRecord, end: number, now: number, line?: readonly [string, string]) =>
     deps.settle(
       r.id,
       end,
@@ -163,7 +153,6 @@ export const sending = (deps: PostSends) => {
       line === undefined
         ? undefined
         : { pr: r.number, kind: line[0], message: line[1], key: postKey(r.id, end) },
-      stale,
     );
 
   const short = (r: ReviewRecord) => r.headSha.slice(0, 7);
@@ -304,15 +293,12 @@ export const sending = (deps: PostSends) => {
       if (got.kind === "moved") return { kind: "not owed", review: got.review.id } as const;
       if (got.kind === "left") {
         const r = got.review;
-        // Its review left stale with it, as one whose PR left before it was concluded: back in the
-        // queue, its PR is reviewed afresh, never held on findings GitHub was never shown.
-        const took = yield* settle(
-          r,
-          due.end,
-          now,
-          ["review-post-dropped", unfinished(r, false, "its PR is no longer in the queue")],
-          true,
-        );
+        // Nothing is posted to a PR no longer in the queue: the post settled, said once, and its
+        // review left as it concluded.
+        const took = yield* settle(r, due.end, now, [
+          "review-post-dropped",
+          unfinished(r, false, "its PR is no longer in the queue"),
+        ]);
         return took
           ? ({ kind: "dropped", review: r.id } as const)
           : ({ kind: "not owed", review: r.id } as const);

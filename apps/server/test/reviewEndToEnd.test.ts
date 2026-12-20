@@ -835,7 +835,7 @@ describe("the review end to end, the switch flipped mid-flight", () => {
   );
 
   it.effect(
-    "on to off with a post owed: ejected; the post stays owed while off, and is dropped once back on, nothing sent to the ejected PR; labeled again, reviewed afresh",
+    "on to off with a post owed: ejected; the post stays owed while off, and is dropped once back on, nothing sent to the ejected PR",
     () =>
       Effect.scoped(
         Effect.gen(function* () {
@@ -861,27 +861,16 @@ describe("the review end to end, the switch flipped mid-flight", () => {
           expect(off.flatMap((f) => f.reviewHttp)).toEqual([]);
           expect(yield* owed(w)).toMatchObject({ posts: 1 });
           expect(yield* status(w)).toBe("changes");
-          // Back on: its PR no longer in the queue, the owed post is dropped, nothing written to
-          // it, and its review left stale.
+          // Back on: its PR no longer in the queue, the owed post is dropped, said once, and
+          // nothing is written to it.
           w.obj = yield* objectOf({ review: "true" });
           yield* w.obj.start(42, 0);
           const on = yield* until(w, () => false, 2);
           expect(on.flatMap((f) => f.reviewHttp)).not.toContain("POST /repos/o/r/pulls/7/reviews");
           expect(lines(on)).toEqual([]);
           expect(yield* owed(w)).toEqual(NOTHING_OWED);
-          expect(yield* status(w)).toBe("stale");
           const said = yield* Context.get(w.context, Store.RepoStore).events(Option.some(PR), 20);
           expect(said.filter((e) => e.kind === "review-post-dropped")).toHaveLength(1);
-          expect(yield* reviewRows(w)).toMatchObject({ reviews: 1, review_findings: 0 });
-          // Labeled again on the same head: reviewed afresh, a run of its own asked.
-          {
-            const pr = w.gh.state.pr(PR);
-            pr.labels = [...pr.labels.filter((l) => l !== "mergeloop:failed"), "mergeloop"];
-          }
-          yield* Effect.orDie(w.obj.deliver(labelled(PR, "d2")));
-          yield* until(w, () => w.runners.asked.length > 1, 4);
-          expect(w.runners.asked).toHaveLength(2);
-          expect(yield* status(w)).toBe("running");
         }),
       ),
   );

@@ -357,14 +357,12 @@ const sender = (
             store.markThreaded(id, ids, now),
           ),
       },
-      settle: (id, end, now, said, stale) =>
+      settle: (id, end, now, said) =>
         Effect.andThen(
           Effect.sync(() =>
             gh.calls.push(`settle ${id} ${end}${said === undefined ? "" : ` ${said.kind}`}`),
           ),
-          failing-- > 0
-            ? Effect.fail(new Error("the store is busy"))
-            : settle(id, end, now, said, stale),
+          failing-- > 0 ? Effect.fail(new Error("the store is busy")) : settle(id, end, now, said),
         ),
     });
   });
@@ -1507,13 +1505,14 @@ describe("the posts owed, in a pass", () => {
   );
 
   it.effect(
-    "a dropped post leaves its review stale: back in the queue, its PR is reviewed afresh",
+    "a dropped post leaves its review as it concluded: its status and findings kept, nothing owed",
     () =>
       Effect.gen(function* () {
         const r = yield* ended([of(7)], { pr: 7 as PrNumber, said: NOW - 30_000 });
         yield* (yield* posts(github({ queued: false })))(NOW);
         const back = Option.getOrThrow(yield* (yield* Store.ReviewStore).review(r.id));
-        expect(back.status).toBe("stale");
+        expect([back.status, back.findings.length]).toEqual(["changes", 1]);
+        expect(yield* (yield* Store.ReviewStore).postsDue).toEqual([]);
       }).pipe(Effect.provide(stores)),
   );
 

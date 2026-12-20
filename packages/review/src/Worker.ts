@@ -398,9 +398,20 @@ export const worker = (deps: WorkerDeps) => {
    * (`limitWait`), no attempt spent. Limited whether or not the claim was still its own: the
    * limit is the installation's, not the review's. A review waiting to start `HELD_FOR_MS` or
    * longer ends failed instead, saying so, under its claim, the limit still told; never while a
-   * run of it may be in flight (`mayRun`), whose delivery is its end.
+   * run of it may be in flight (`mayRun`), whose delivery is its end. Where the store fails, the
+   * review stays as it was, and the limit is still told.
    */
   const paused = (r: ReviewRecord, until: Option.Option<number>, now: number) =>
+    Effect.catch(pausing(r, until, now), (e) =>
+      Effect.as(
+        Effect.logWarning(
+          "a review's pause on a limit could not be kept: the limit still stops the pass",
+        ).pipe(Effect.annotateLogs({ review: r.id, why: said(e) })),
+        { kind: "limited", review: r, until } as const,
+      ),
+    );
+
+  const pausing = (r: ReviewRecord, until: Option.Option<number>, now: number) =>
     Effect.gen(function* () {
       const since = yield* store.waitingSince(r.id);
       const held = Option.isSome(since) && now - since.value >= HELD_FOR_MS;

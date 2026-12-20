@@ -44,7 +44,7 @@ it.effect("an author's retry during the author read before the first write sends
     const write = (name: string) => Effect.sync(() => void writes.push(name));
     const deps: PostSends = {
       repo: Option.getOrThrow(RepoName.parse("o/r")),
-      mention: "@mergeloop",
+      mention: Effect.succeed("@mergeloop"),
       store,
       // The author comes from the PR's read now: the retry lands during that read.
       pull: () =>

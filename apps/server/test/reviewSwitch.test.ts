@@ -218,6 +218,8 @@ const objectWith = <A>(
     readonly billing?: boolean;
     /** A dev stack's routes and its test's fakes. */
     readonly dev?: boolean;
+    /** The queue's switch, `true` unless given. */
+    readonly queue?: string;
   },
   use: (
     obj: Obj,
@@ -278,7 +280,7 @@ const objectWith = <A>(
       ConfigProvider.layer(
         ConfigProvider.fromEnv({
           env: {
-            MERGELOOP_QUEUE: "true",
+            MERGELOOP_QUEUE: env.queue ?? "true",
             MERGELOOP_PUBLIC_URL: "https://mergeloop.example.com",
             MERGELOOP_SECRET_KEY: KEY,
             ...(env.sandbox === undefined ? {} : { MERGELOOP_SANDBOX: env.sandbox }),
@@ -592,6 +594,35 @@ describe("arming the alarm for review work that appears outside it", () => {
     }),
   );
 
+  it.effect(
+    "an alarm pending sooner stands; a refused retry arms nothing; nor does a queue off",
+    () =>
+      Effect.gen(function* () {
+        yield* objectWith(ON, (obj, stores) =>
+          Effect.gen(function* () {
+            yield* TestClock.setTime(NOW);
+            yield* failedReview(Context.get(stores, Store.ReviewStore));
+            fixture.alarm = NOW + 500;
+            yield* obj.retryForAuthor(42, 7, HEAD, 5);
+            expect(fixture.alarm).toBe(NOW + 500);
+            // No review of that head: refused, nothing armed.
+            fixture.alarm = null;
+            expect(yield* obj.retryForAuthor(42, 7, "f".repeat(40), 5)).toBe(false);
+            expect(fixture.alarm).toBeNull();
+          }),
+        );
+        yield* objectWith({ ...ON, queue: "false" }, (obj, stores) =>
+          Effect.gen(function* () {
+            yield* TestClock.setTime(NOW);
+            yield* failedReview(Context.get(stores, Store.ReviewStore));
+            fixture.alarm = null;
+            yield* obj.retryForAuthor(42, 7, HEAD, 5);
+            expect(fixture.alarm).toBeNull();
+          }),
+        );
+      }),
+  );
+
   it.effect("never before GitHub's limit kept for the queue", () =>
     objectWith(ON, (obj, stores) =>
       Effect.gen(function* () {
@@ -711,9 +742,14 @@ describe("arming the alarm for review work that appears outside it", () => {
         yield* Effect.orDie(obj.deliver(Schema.encodeSync(DoorMessage)(QUIET)));
         fixture.answer = Effect.succeed({ next: Option.none(), limitedUntil: Option.none() });
         // The retry lands while the queue's steps run, the limit lifted.
+        // The clock then passes the time it armed before the handler ends: kept, as set while
+        // the alarm ran.
         fixture.afterRan = Effect.andThen(
-          repoStore.setMeta("rate_limit_until", "0"),
-          obj.retryForAuthor(42, 7, HEAD, 5),
+          Effect.andThen(
+            repoStore.setMeta("rate_limit_until", "0"),
+            obj.retryForAuthor(42, 7, HEAD, 5),
+          ),
+          TestClock.adjust(5_000),
         );
         fixture.alarm = null;
         yield* obj.alarm();

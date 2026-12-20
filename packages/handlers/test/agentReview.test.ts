@@ -659,26 +659,50 @@ describe("a retry of a review's given-up post", () => {
     }),
   );
 
-  it.effect("the PR closed, or in no lane: 400, no retry spent", () =>
+  /** Its author, another user, and an App's installation token. */
+  const CALLERS: ReadonlyArray<Record<string, string> | undefined> = [
+    undefined,
+    { cookie: "mp_session=bob" },
+    { authorization: "Bearer ghs_bot" },
+  ];
+
+  it.effect("the PR closed: 400 whoever asks, before its author is checked, nothing written", () =>
     Effect.gen(function* () {
-      const gh = new FakeGitHub({
-        pulls: [{ number: 7, head: "b", base: "main", title: "t", body: "", user: ADA }],
-      });
-      for (const p of gh.pulls) p.open = false;
-      const shut = yield* retryAs(world([sentBack(givenUp)], { repo: gh }));
-      expect([shut.status, shut.text, shut.retried]).toEqual([
-        400,
-        "The PR is closed: reopen it and queue it, then retry posting its review.",
-        [],
-      ]);
-      const reviews = [sentBack(givenUp)];
-      const out = yield* retryAs(world(reviews, { queued: [] }));
-      expect([out.status, out.text]).toEqual([
-        400,
-        "The PR is not in the queue: queue it again, then retry posting its review.",
-      ]);
-      expect([reviews[0]?.postEnded, reviews[0]?.attempts]).toEqual(["given_up", 0]);
+      for (const who of CALLERS) {
+        const gh = new FakeGitHub({
+          pulls: [{ number: 7, head: "b", base: "main", title: "t", body: "", user: ADA }],
+        });
+        for (const p of gh.pulls) p.open = false;
+        const reviews = [sentBack(givenUp)];
+        const shut = yield* retryAs(world(reviews, { repo: gh }), who);
+        expect([shut.status, shut.text, shut.retried], JSON.stringify(who)).toEqual([
+          400,
+          "The PR is closed: reopen it and queue it, then retry posting its review.",
+          [],
+        ]);
+        expect([reviews[0]?.postEnded, reviews[0]?.attempts]).toEqual(["given_up", 0]);
+      }
     }),
+  );
+
+  it.effect(
+    "an open PR in no lane, decided with the update after its author: another user or an App's token 403, its author 400, no retry spent",
+    () =>
+      Effect.gen(function* () {
+        for (const who of CALLERS.slice(1)) {
+          const reviews = [sentBack(givenUp)];
+          const r = yield* retryAs(world(reviews, { queued: [] }), who);
+          expect([r.status, r.retried], JSON.stringify(who)).toEqual([403, []]);
+          expect([reviews[0]?.postEnded, reviews[0]?.attempts]).toEqual(["given_up", 0]);
+        }
+        const reviews = [sentBack(givenUp)];
+        const out = yield* retryAs(world(reviews, { queued: [] }));
+        expect([out.status, out.text]).toEqual([
+          400,
+          "The PR is not in the queue: queue it again, then retry posting its review.",
+        ]);
+        expect([reviews[0]?.postEnded, reviews[0]?.attempts]).toEqual(["given_up", 0]);
+      }),
   );
 
   it.effect(

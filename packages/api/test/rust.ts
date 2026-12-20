@@ -213,7 +213,7 @@ export const INTENDED: Readonly<Record<string, { readonly rust: string; readonly
           "retry_agent_review",
           {
             rust: "Retry a failed automatic review of the current pull request head.",
-            ours: "Retry a failed automatic review of the current pull request head, or post again a review MergeLoop gave up posting, without running it, where the review is not one it can run again.",
+            ours: "Retry a failed automatic review of the current pull request head, or, for a review it cannot run again whose post MergeLoop gave up, post that review again without running it, while the pull request is open and queued.",
           },
         ],
       ]),

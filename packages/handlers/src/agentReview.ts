@@ -22,9 +22,10 @@
 // A review the agent cannot run again (one that sent findings back, asks, approved, or failed
 // refused or out of its time or turns), answered by no one, is retried by its post instead:
 // owed already, 400; dropped as its PR left the queue, 400; given up, owed again, never run: the
-// PR closed, 400; then the author, 403; then the PR in no lane, 400, no retry spent; then the
-// same `AUTHOR_REVIEW_RETRIES`, 409 past them. Differs from the Rust on purpose, which has no post
-// to owe again.
+// PR closed, 400; then the author, 403; then, with the update in the queue's object, the PR in no
+// lane, 400, no retry spent, and the same `AUTHOR_REVIEW_RETRIES`, 409 past them. What needs only
+// the review and the PR comes before the author; whether the PR is in a lane is read with the
+// update, after it. Differs from the Rust on purpose, which has no post to owe again.
 
 import { BadRequest, Conflict, Forbidden, NotFound } from "@mergeloop/api/errors";
 import { AgentReviewHandlers } from "@mergeloop/api/handlers";

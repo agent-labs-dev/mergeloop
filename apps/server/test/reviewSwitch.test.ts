@@ -1068,4 +1068,93 @@ describe("arming the alarm for review work that appears outside it", () => {
       }),
     ),
   );
+
+  it.effect("an alarm pending at the very time the work calls for is not set again", () =>
+    objectWith(ON, (obj, stores) =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(NOW);
+        yield* failedReview(Context.get(stores, Store.ReviewStore));
+        fixture.alarm = NOW + ALARM_FLOOR_MS;
+        fixture.sets = [];
+        expect(yield* obj.retryForAuthor(42, 7, HEAD, 5)).toBe(true);
+        expect([fixture.alarm, fixture.sets]).toEqual([NOW + ALARM_FLOOR_MS, []]);
+      }),
+    ),
+  );
+
+  it.effect(
+    "a handler whose first commit fails is no longer running: an overdue alarm outside it is not moved later",
+    () =>
+      objectWith(ON, (obj, stores) =>
+        Effect.gen(function* () {
+          const repoStore = Context.get(stores, Store.RepoStore);
+          yield* TestClock.setTime(NOW);
+          // The queue's commit sets the limit's time: the set fails, the handler with it.
+          yield* repoStore.setMeta("rate_limit_until", String(NOW + 60_000));
+          yield* Effect.orDie(obj.deliver(Schema.encodeSync(DoorMessage)(QUIET)));
+          fixture.answer = Effect.succeed({ next: Option.none(), limitedUntil: Option.none() });
+          fixture.alarm = NOW;
+          fixture.setFails = true;
+          const ran = yield* Effect.exit(obj.alarm());
+          fixture.setFails = false;
+          fixture.answer = undefined;
+          expect(ran._tag).toBe("Failure");
+          yield* failedReview(Context.get(stores, Store.ReviewStore));
+          fixture.alarm = NOW - 5_000;
+          fixture.sets = [];
+          expect(yield* obj.retryForAuthor(42, 7, HEAD, 5)).toBe(true);
+          expect([fixture.alarm, fixture.sets]).toEqual([NOW - 5_000, []]);
+        }),
+      ),
+  );
+
+  it.effect(
+    "a set that fails while the alarm runs does not count as set: the firing alarm's own time still gives way",
+    () =>
+      objectWith(ON, (obj, stores) =>
+        Effect.gen(function* () {
+          const repoStore = Context.get(stores, Store.RepoStore);
+          yield* TestClock.setTime(NOW);
+          yield* failedReview(Context.get(stores, Store.ReviewStore));
+          yield* repoStore.setMeta("rate_limit_until", String(NOW + 60_000));
+          yield* Effect.orDie(obj.deliver(Schema.encodeSync(DoorMessage)(QUIET)));
+          fixture.answer = Effect.succeed({ next: Option.none(), limitedUntil: Option.none() });
+          // A retry while the queue's steps run, its alarm's set failing: the retry not kept.
+          fixture.afterRan = Effect.gen(function* () {
+            fixture.setFails = true;
+            const retried = yield* Effect.exit(obj.retryForAuthor(42, 7, HEAD, 5));
+            fixture.setFails = false;
+            expect(retried._tag).toBe("Failure");
+          });
+          fixture.alarm = NOW;
+          yield* obj.alarm();
+          fixture.afterRan = undefined;
+          fixture.answer = undefined;
+          // The queue's commit sets its own time over the firing alarm's.
+          expect(fixture.alarm).toBe(NOW + 60_000);
+        }),
+      ),
+  );
+
+  it.effect(
+    "an alarm the queue's commit kept stands through the review's wake, though the clock passes it: a delivery's later retry does not move it",
+    () =>
+      objectWith(ON, (obj, stores) =>
+        Effect.gen(function* () {
+          const { named, deliveries } = yield* awaiting(obj, stores, false);
+          const failed = { kind: "failed", why: "the runner restarted" } as const;
+          fixture.answer = Effect.gen(function* () {
+            yield* TestClock.adjust(10_000);
+            yield* deliveries.reviewed(named, failed, HEAD, keptOf(failed, "main", null, []));
+            return { next: Option.none(), limitedUntil: Option.none() };
+          });
+          // A later alarm pending as the alarm runs: the queue's commit keeps it, setting nothing.
+          fixture.alarm = NOW + 5_000;
+          fixture.sets = [];
+          yield* obj.alarm();
+          fixture.answer = undefined;
+          expect([fixture.alarm, fixture.sets]).toEqual([NOW + 5_000, []]);
+        }),
+      ),
+  );
 });

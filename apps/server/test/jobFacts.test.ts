@@ -154,6 +154,8 @@ describe("the alarm held once one ran", () => {
     // Nothing set while it ran: a pending alarm at or before now is the one that fired.
     expect(heldAfter(LATER, 900, false, 1_000)).toBe(LATER);
     expect(heldAfter(LATER, 1_000, false, 1_000)).toBe(LATER);
+    // A millisecond after now: still to come, it stands.
+    expect(heldAfter(LATER, 1_001, false, 1_000)).toBe(1_001);
     expect(heldAfter(LATER, null, false, 1_000)).toBe(LATER);
     expect(heldAfter(LATER, 5_000, false, 1_000)).toBe(5_000);
     expect(heldAfter(null, 900, false, 1_000)).toBeNull();

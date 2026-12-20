@@ -285,6 +285,11 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
        * never by comparing times.
        */
       let setWhileRunning = false;
+      /**
+       * Whether the running alarm's own commit left an alarm standing, set or kept: one it kept
+       * stands though the clock passes it before the handler ends.
+       */
+      let armed = false;
       /** Whether the alarm's handler runs. */
       let running = false;
       const alarms = {
@@ -297,13 +302,13 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
           ),
         /**
          * The pending alarm as the platform reports it, and the one of it that stands
-         * (`livePending`), for whoever reads it, the handler running or not. `stands`: the
-         * handler's own commit left it.
+         * (`livePending`), for whoever reads it, the handler running or not: one set while it
+         * ran, or one its own commit left, stands however soon.
          */
-        pending: (now: number, stands = false) =>
+        pending: (now: number) =>
           Effect.map(queueStore.alarms.get, (at) => ({
             at,
-            live: livePending(at, running, setWhileRunning || stands, now),
+            live: livePending(at, running, setWhileRunning || armed, now),
           })),
       };
       const on = yield* queueSwitchAtRuntime;
@@ -656,11 +661,11 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
 
       /**
        * The review's wake after the queue's alarm `ran` and committed, where one is given: its
-       * own commit may only bring the alarm earlier (`armed`: the queue's commit left an alarm
-       * standing, live however soon), writes its failure count where it changed, and keeps a
-       * limit it met for the queue. Nothing in it fails the alarm: the queue's commit stands.
+       * own commit may only bring the alarm earlier than one that stands (`alarms.pending`),
+       * writes its failure count where it changed, and keeps a limit it met for the queue. Nothing
+       * in it fails the alarm: the queue's commit stands.
        */
-      const reviewStep = (ran: Ran, armed: boolean) =>
+      const reviewStep = (ran: Ran) =>
         Effect.gen(function* () {
           const woke = yield* runReviewWake(ran, {
             repoId: Effect.map(store.meta(REPO_ID), (id) => number(id)),
@@ -681,7 +686,7 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
                     yield* store.setMeta(META.rateLimitUntil, String(until));
                 }
                 // Only ever earlier: an alarm the queue's commit left, or one set since, stands.
-                const pending = yield* alarms.pending(now, armed);
+                const pending = yield* alarms.pending(now);
                 const at = keepEarlier(review.at, pending.live);
                 if (at !== null && at !== pending.at) yield* alarms.set(at);
                 return review.failing;
@@ -723,8 +728,10 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
       const alarm = Semaphore.withPermit(
         alarmLock,
         Effect.gen(function* () {
-          // As it begins, no alarm has been set since: one set from here on stands.
+          // As it begins, no alarm has been set, or left by its commit, since: one from here on
+          // stands.
           setWhileRunning = false;
+          armed = false;
           running = true;
           const exit = yield* Effect.exit(runAlarm);
           // What failed outside the steps: the workspace's records, read first, or a defect.
@@ -741,9 +748,6 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
                 detail: detail(exit.cause),
               };
           const now = yield* Clock.currentTimeMillis;
-          // Whether the queue's commit left an alarm standing, set or kept: the review's own may
-          // then only bring it earlier.
-          let armed = false;
           const failing = yield* store.transaction(
             Effect.gen(function* () {
               const was = Option.flatMap(yield* store.meta(FAILING), decodeFailing);
@@ -774,11 +778,9 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
           }
           // Then the review's wake, after the queue's own commit: whatever it does, that stands.
           yield* Option.match(liveWake, {
-            onNone: () => reviewStep(ran, armed),
+            onNone: () => reviewStep(ran),
             onSome: (wake) =>
-              reviewStep(ran, armed).pipe(
-                Effect.provideService(ReviewWake, { wake: Option.some(wake) }),
-              ),
+              reviewStep(ran).pipe(Effect.provideService(ReviewWake, { wake: Option.some(wake) })),
           });
           return ran;
         }).pipe(

@@ -177,6 +177,29 @@ describe("a PR's review threads", () => {
         Effect.flip(r.threadsMarked(repo(), 7, [MARK])),
       );
       expect((yield* again.effect)._tag).toBe("GitHubFailed");
+      // An empty page that says more follow, or more with no cursor: a failure.
+      const empty = withReviewing([page([], "c1")], (r) =>
+        Effect.flip(r.threadsMarked(repo(), 7, [MARK])),
+      );
+      expect((yield* empty.effect)._tag).toBe("GitHubFailed");
+      const uncursored = withReviewing(
+        [
+          ok({
+            data: {
+              repository: {
+                pullRequest: {
+                  reviewThreads: {
+                    pageInfo: { hasNextPage: true, endCursor: null },
+                    nodes: [ours("A1", 1)],
+                  },
+                },
+              },
+            },
+          }),
+        ],
+        (r) => Effect.flip(r.threadsMarked(repo(), 7, [MARK])),
+      );
+      expect((yield* uncursored.effect)._tag).toBe("GitHubFailed");
       // At most 50 pages.
       const endless = withReviewing(
         Array.from({ length: 50 }, (_, i) => page([ours(`P${i}`, i)], `c${i}`)),

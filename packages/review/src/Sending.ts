@@ -342,6 +342,12 @@ export const sending = (deps: PostSends) => {
       const unopened = new Set<string>();
       let onGitHub = placed !== undefined;
       for (const s of steps) {
+        // No reply goes into a thread not opened again: it stays no thread of this review's, and
+        // a replay plans its reopening again.
+        if (s.kind === "reply" && unopened.has(s.finding)) {
+          skipped.push(named(s));
+          continue;
+        }
         const out = yield* Effect.result(send(r, s, got));
         if (out._tag === "Success") {
           if (s.kind !== "review") {

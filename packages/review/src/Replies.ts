@@ -34,13 +34,16 @@ import {
   isLogin,
   RequestCount,
   type ReviewThread,
+  THREAD_PAGES,
 } from "@mergeloop/github";
-import type {
-  KeptReply,
-  Replied,
-  ReviewAnswers,
-  ReviewRecord,
-  ReviewStore,
+import {
+  FINDINGS_MAX,
+  type KeptReply,
+  MAX_REPLIES_PER_PR,
+  type Replied,
+  type ReviewAnswers,
+  type ReviewRecord,
+  type ReviewStore,
 } from "@mergeloop/store";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -50,11 +53,24 @@ import { limitOf, type PullNow, RETRY_AFTER_MS, said, type Told } from "./Worker
 export const REPLY_PRS_PER_PASS = 10;
 
 /**
- * The most GitHub requests the step sends in one wake, of the wake's own: about the heaviest PR's
- * replies (50 people of each kind asked whether they may write, its reads, its threads, a
- * comment), so one PR has room, and the take after it always has its turn.
+ * The most GitHub requests one PR's replies cost, each term bounded by a cap the code keeps:
+ * whether each of their people may write (three kinds that ask it, `MAX_REPLIES_PER_PR` each), and
+ * each who answered in a thread (one a finding, `FINDINGS_MAX`); its threads (`THREAD_PAGES`
+ * pages); the PR and its settings; its stack's listing; the App's login; a token; one comment.
+ * Not bounded by a constant: a stack layer's read, one each where the PR's own label is not
+ * there, and the transport's retries.
  */
-export const REPLY_REQUESTS_PER_WAKE = 200;
+export const REPLY_REQUESTS_PER_PR =
+  3 * MAX_REPLIES_PER_PR + FINDINGS_MAX + THREAD_PAGES + 2 + 1 + 1 + 1 + 1;
+
+/** Room past one PR's bound, for a few stack layers. */
+export const REPLY_REQUESTS_MARGIN = 19;
+
+/**
+ * The most GitHub requests the step sends in one wake, of the wake's own: the heaviest PR's, so
+ * one PR always has room, and the take after it its turn (`TAKE_RESERVE_REQUESTS`).
+ */
+export const REPLY_REQUESTS_PER_WAKE = REPLY_REQUESTS_PER_PR + REPLY_REQUESTS_MARGIN;
 
 /** The requests of a wake the step never spends: the take's and its run's. */
 export const TAKE_RESERVE_REQUESTS = 100;
@@ -425,13 +441,15 @@ export const replies = (d: RepliesDeps) => {
 
   return (now: number): Effect.Effect<ReadonlyArray<ReplyOutcome>, unknown> =>
     Effect.gen(function* () {
-      if (!expired) {
+      // The replies kept too long dropped once a wake, and only where any is kept.
+      let prs = yield* d.replied(REPLY_PRS_PER_PASS);
+      if (!expired && prs.length > 0) {
         expired = true;
-        yield* d.expire(now);
+        if ((yield* d.expire(now)) > 0) prs = yield* d.replied(REPLY_PRS_PER_PASS);
       }
       const wake = yield* RequestCount;
       const out: Array<ReplyOutcome> = [];
-      for (const pr of yield* d.replied(REPLY_PRS_PER_PASS)) {
+      for (const pr of prs) {
         // Its share of the wake's requests, never what the take keeps.
         const room = Math.min(
           REPLY_REQUESTS_PER_WAKE - spent,
@@ -443,6 +461,8 @@ export const replies = (d: RepliesDeps) => {
           out.push({ kind: "spent", pr });
           break;
         }
+        // Its whole share to itself: nothing spent before it in this step, this wake.
+        const whole = spent === 0 && room === REPLY_REQUESTS_PER_WAKE;
         const share: Counter = { count: wake.count, limit: wake.count + room };
         const r = yield* Effect.result(
           Effect.flatMap(d.replies(pr), (kept) =>
@@ -466,12 +486,13 @@ export const replies = (d: RepliesDeps) => {
           out.push(r.success);
           continue;
         }
-        // Its share spent mid-PR: kept, for the next wake's share, and the pass goes on.
-        if (isBudgetExceeded(r.failure)) {
+        // Its share spent mid-PR: kept, for the next wake's share, and the pass goes on. With the
+        // whole share to itself, more than one PR's bound: a failed read, tried again later.
+        if (isBudgetExceeded(r.failure) && !whole) {
           out.push({ kind: "spent", pr });
           break;
         }
-        const limit = limitOf(r.failure);
+        const limit = isBudgetExceeded(r.failure) ? Option.none() : limitOf(r.failure);
         if (Option.isSome(limit)) {
           out.push({ kind: "limited", pr, until: limit.value.until });
           break;

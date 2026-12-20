@@ -18,12 +18,15 @@ import * as Option from "effect/Option";
 import {
   mentions,
   plain,
+  REPLY_REQUESTS_PER_PR,
+  REPLY_REQUESTS_PER_WAKE,
   type RepliesDeps,
   replies,
   type Standing,
+  TAKE_RESERVE_REQUESTS,
   threadAnswers,
 } from "../src/Replies.ts";
-import { RETRY_AFTER_MS } from "../src/Worker.ts";
+import { RETRY_AFTER_MS, type Told } from "../src/Worker.ts";
 import { finding } from "./support/world.ts";
 
 const PR = 7 as PrNumber;
@@ -102,7 +105,31 @@ const world = (o: {
   standing?: ReadonlyArray<Standing>;
   /** When the review came to ask: none for never said; 0 unless given. */
   askedAt?: number | null;
+  /** Each PR's replies, where they differ by PR. */
+  repliesOf?: (pr: PrNumber) => ReadonlyArray<KeptReply>;
+  /** The requests a PR's reads cost on the wake's counter: its read, whether told, its threads. */
+  costs?: (pr: PrNumber) => {
+    readonly pull: number;
+    readonly told: number;
+    readonly threads: number;
+  };
+  /** How many replies the drop of those kept too long drops. */
+  expires?: number;
 }) => {
+  /** `n` requests on the wake's counter, as GitHub's client counts them. */
+  const spend = (n: number) =>
+    Effect.forEach(
+      Array.from({ length: n }),
+      () =>
+        RequestCount.use((c) => {
+          if (c.limit !== undefined && c.count >= c.limit)
+            return Effect.fail(new GitHubBudgetExceeded(c.limit));
+          c.count += 1;
+          return Effect.void;
+        }),
+      { discard: true },
+    );
+  const cost = (pr: PrNumber) => o.costs?.(pr) ?? { pull: 0, told: 0, threads: 0 };
   const seen: Array<string> = [];
   const comments: Array<string> = [];
   const expired: Array<number> = [];
@@ -122,7 +149,7 @@ const world = (o: {
         return pr === o.failOn
           ? Effect.fail(new GitHubFailed({ reason: "down" }))
           : Effect.succeed(
-              (o.replies ?? [kept("ann")]).map(
+              (o.repliesOf?.(pr) ?? o.replies ?? [kept("ann")]).map(
                 (k) =>
                   ({
                     ...k,
@@ -143,7 +170,7 @@ const world = (o: {
     expire: (now) =>
       Effect.sync(() => {
         expired.push(now);
-        return 0;
+        return o.expires ?? 0;
       }),
     store: {
       latestReview: () => Effect.succeed(Option.fromNullishOr(o.review)),
@@ -169,6 +196,7 @@ const world = (o: {
     pull: (pr) =>
       Effect.suspend(() => {
         seen.push(`pull ${pr}`);
+        const paid = spend(cost(pr).pull);
         const standing =
           o.standing ??
           (o.replies ?? []).flatMap((k) =>
@@ -184,23 +212,26 @@ const world = (o: {
           );
         return o.pullFails !== undefined
           ? Effect.fail(o.pullFails)
-          : Effect.succeed({
+          : Effect.as(paid, {
               now: {} as never,
               author: Option.fromNullishOr(o.author ?? "ada"),
               standing,
             });
       }),
-    told: () =>
-      Effect.sync(() => {
-        seen.push("told");
-        return (o.told ?? true) ? ({ requested: true } as never) : { requested: false };
-      }),
+    told: (pr) =>
+      Effect.andThen(
+        spend(cost(pr).told),
+        Effect.sync((): Told => {
+          seen.push("told");
+          return (o.told ?? true) ? ({ requested: true } as never) : { requested: false };
+        }),
+      ),
     threads: (pr) =>
       Effect.suspend(() => {
         seen.push(`threads ${pr}`);
         return o.threads instanceof Error
           ? Effect.fail(o.threads)
-          : Effect.succeed(o.threads ?? []);
+          : Effect.as(spend(cost(pr).threads), o.threads ?? []);
       }),
     canWrite: (login) =>
       Effect.andThen(
@@ -900,7 +931,7 @@ describe("the step's share of the wake's requests", () => {
   const under = <A, E>(run: Effect.Effect<A, E>, wake: { count: number; limit?: number }) =>
     Effect.provideService(run, RequestCount, wake);
 
-  it.effect("spends 200 of a wake's 400 at most: the PR past it kept, the take's turn left", () =>
+  it.effect("spends 250 of a wake's 400 at most: the PR past it kept, the take's turn left", () =>
     Effect.gen(function* () {
       const w = world({
         review: ONE_ASK,
@@ -912,9 +943,16 @@ describe("the step's share of the wake's requests", () => {
       const wake = { count: 0, limit: 400 };
       const step = replies(w.d);
       const out = yield* under(step(NOW), wake);
-      expect(out.map((r) => r.kind)).toEqual(["dropped", "dropped", "dropped", "dropped", "spent"]);
-      expect(out.at(-1)).toEqual({ kind: "spent", pr: 5 });
-      expect([wake.count, w.cleared.length]).toEqual([200, 4]);
+      expect(out.map((r) => r.kind)).toEqual([
+        "dropped",
+        "dropped",
+        "dropped",
+        "dropped",
+        "dropped",
+        "spent",
+      ]);
+      expect(out.at(-1)).toEqual({ kind: "spent", pr: 6 });
+      expect([wake.count, w.cleared.length]).toEqual([250, 5]);
       // A later pass of the same wake: its share spent, nothing more read of GitHub.
       const seen = w.seen.length;
       expect(yield* under(step(NOW), wake)).toEqual([{ kind: "spent", pr: 1 }]);
@@ -981,10 +1019,10 @@ describe("the step's share of the wake's requests", () => {
         { kind: "nudged", pr: 1 },
         { kind: "spent", pr: 2 },
       ]);
-      expect(wake.count).toBe(200);
+      expect(wake.count).toBe(250);
       expect(w.cleared.length).toBe(1);
-      // What the share leaves the take: half the wake.
-      expect(wake.limit - wake.count).toBe(200);
+      // What the share leaves the take.
+      expect(wake.limit - wake.count).toBe(150);
     }),
   );
 
@@ -1003,14 +1041,101 @@ describe("the step's share of the wake's requests", () => {
     }),
   );
 
-  it.effect("drops the replies kept too long once a wake, before it reads which PRs", () =>
+  it.effect("drops the replies kept too long once a wake, and only where any is kept", () =>
     Effect.gen(function* () {
       const w = world({ review: ONE_ASK });
       const step = replies(w.d);
       yield* step(NOW);
       yield* step(NOW + 1);
       expect(w.expired).toEqual([NOW]);
+      // None kept: nothing dropped, the PRs read once.
+      const none = world({ review: ONE_ASK, prs: [] });
+      yield* replies(none.d)(NOW);
+      expect([none.expired, none.seen]).toEqual([[], ["replied 10"]]);
+      // Some dropped: which PRs read again; none dropped: not.
+      const dropping = world({ review: ONE_ASK, expires: 2 });
+      yield* replies(dropping.d)(NOW);
+      expect(dropping.seen.filter((s) => s.startsWith("replied"))).toEqual([
+        "replied 10",
+        "replied 10",
+      ]);
+      expect(w.seen.filter((s) => s.startsWith("replied"))).toEqual(["replied 10", "replied 10"]);
     }),
+  );
+
+  it("the share covers one PR's bound by construction, and the take's reserve", () => {
+    // Three kinds of 50 people asked whether they may write, a finding's answerer each of 25,
+    // 50 pages of threads, the PR and its settings, its stack's listing, the App's login, a
+    // token, a comment.
+    expect(REPLY_REQUESTS_PER_PR).toBe(3 * 50 + 25 + 50 + 2 + 1 + 1 + 1 + 1);
+    expect(REPLY_REQUESTS_PER_WAKE).toBeGreaterThanOrEqual(REPLY_REQUESTS_PER_PR);
+    expect(REPLY_REQUESTS_PER_WAKE).toBe(250);
+    expect(REPLY_REQUESTS_PER_WAKE + TAKE_RESERVE_REQUESTS).toBeLessThanOrEqual(400);
+  });
+
+  it.effect(
+    "the heaviest PR's replies, its threads' 50 pages too, taken in one wake, and the next PR's",
+    () =>
+      Effect.gen(function* () {
+        const maint = (k: KeptReply) => k;
+        const heaviest = [
+          ...Array.from({ length: 50 }, (_, i) => approval(`a${i}`)),
+          ...Array.from({ length: 50 }, (_, i) => changes(`c${i}`, "n")),
+          ...Array.from({ length: 49 }, (_, i) => kept(`t${i}`)),
+          maint(kept("maint")),
+        ];
+        const w = world({
+          review: ONE_ASK,
+          prs: [PR, 8 as PrNumber],
+          repliesOf: (pr) => (pr === PR ? heaviest : [approval("maint")]),
+          writers: ["maint"],
+          counted: true,
+          costs: (pr) => ({ pull: 1, told: 1, threads: pr === PR ? 50 : 1 }),
+          threads: [thread("f1", { resolvedBy: "maint" })],
+          standing: [{ login: "maint", state: "APPROVED", commit: Option.some(HEAD_SHA) }],
+        });
+        const wake = { count: 0, limit: 400 };
+        expect(yield* under(w.run, wake)).toEqual([
+          { kind: "answered", pr: PR, status: "approved" },
+          { kind: "answered", pr: 8, status: "approved" },
+        ]);
+        // 150 writer checks, the PR, its settings, 50 pages; then the next PR's two reads.
+        expect(wake.count).toBe(150 + 2 + 50 + 2);
+      }),
+  );
+
+  it.effect(
+    "a PR past one PR's bound with the whole share to itself: a failed read, tried a minute on",
+    () =>
+      Effect.gen(function* () {
+        const w = world({
+          review: ONE_ASK,
+          prs: [PR, 8 as PrNumber],
+          replies: [kept("maint")],
+          writers: ["maint"],
+          counted: true,
+          costs: (pr) => ({ pull: 1, told: 1, threads: pr === PR ? 300 : 1 }),
+        });
+        const wake = { count: 0, limit: 400 };
+        expect(yield* under(w.run, wake)).toEqual([
+          { kind: "failed", pr: PR, next: NOW + RETRY_AFTER_MS },
+          { kind: "spent", pr: 8 },
+        ]);
+        expect([wake.count, w.cleared]).toEqual([250, []]);
+        // Not with the whole share to itself (the wake's earlier steps spent 200): its share spent,
+        // for the next wake.
+        const after = world({
+          review: ONE_ASK,
+          prs: [PR],
+          replies: [kept("maint")],
+          writers: ["maint"],
+          counted: true,
+          costs: () => ({ pull: 1, told: 1, threads: 300 }),
+        });
+        expect(yield* under(after.run, { count: 200, limit: 400 })).toEqual([
+          { kind: "spent", pr: PR },
+        ]);
+      }),
   );
 });
 

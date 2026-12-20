@@ -523,12 +523,16 @@ describe("a person's word on a PR, kept for the agent's review", () => {
     Effect.gen(function* () {
       const heard = yield* Heard;
       yield* reviewed(5);
-      yield* heard.keep("d-1", [pushed(5, "a"), thread(5, "ann")], T0);
+      yield* heard.keep(
+        "d-1",
+        [pushed(5, "a"), thread(5, "ann"), approved(5, "cy", "c"), asked(5, "di", "c", "n")],
+        T0,
+      );
       yield* heard.keep("d-2", [said(5, "bo")], T0 + 1);
       // Just short of a day: none dropped.
       expect(yield* heard.expireReplies(T0 + DAY - 1)).toBe(0);
-      // A day on: the first reply, not the second, nor the push.
-      expect(yield* heard.expireReplies(T0 + DAY)).toBe(1);
+      // A day on: the first replies, of every kind, not the later one, nor the push.
+      expect(yield* heard.expireReplies(T0 + DAY)).toBe(3);
       expect((yield* replies(5)).map((r) => r.fact)).toEqual([said(5, "bo")]);
       expect((yield* facts).map((f) => f.fact)).toEqual([pushed(5, "a")]);
       for (const now of [-1, 1.5])

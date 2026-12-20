@@ -198,7 +198,7 @@ const commentsOf = (t: unknown, key: "first" | "rest") => {
 };
 
 /** The most pages of a PR's review threads read: 5000 threads. */
-const THREAD_PAGES = 50;
+export const THREAD_PAGES = 50;
 
 /** One page of threads, read strictly: each with its comments, its opener first. */
 const threadsOf = (nodes: ReadonlyArray<unknown>) =>

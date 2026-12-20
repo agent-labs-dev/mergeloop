@@ -587,6 +587,34 @@ describe("when the repo's reviews fall due", () => {
       }).pipe(Effect.provide(Stores)),
   );
 
+  it.effect(
+    "the review work due: the reviews' and the ends', and a post owed at its next try, in one read",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* ReviewStore;
+        const RETRY = 60_000;
+        expect(yield* store.workDueAt(LEASE, RETRY)).toEqual(Option.none());
+        // A post owed, never tried: due now, where the reviews alone have nothing.
+        const id = yield* owed();
+        expect(yield* store.dueAt(LEASE)).toEqual(Option.none());
+        expect(yield* store.workDueAt(LEASE, RETRY)).toEqual(Option.some(0));
+        // Tried and left owed: a retry on at the soonest.
+        expect(yield* store.postTried(id, 1, T0 + 5)).toBe(true);
+        expect(yield* store.workDueAt(LEASE, RETRY)).toEqual(Option.some(T0 + 5 + RETRY));
+        // A running review whose lease runs out first: that.
+        yield* store.startReview(8 as PrNumber, "b".repeat(40), Option.none(), Option.none(), T0);
+        yield* store.claimReview(LEASE, T0 - LEASE + 10);
+        expect(yield* store.workDueAt(LEASE, RETRY)).toEqual(Option.some(T0 + 10));
+        // Each part found by its own index: the posts owed by their partial one.
+        const plan = (yield* exec(
+          `EXPLAIN QUERY PLAN SELECT coalesce(post_tried_at + 60000, 0) FROM reviews WHERE post_due = 1`,
+        )) as ReadonlyArray<{ detail: string }>;
+        expect(plan.map((p) => p.detail).join("\n")).toContain("reviews_post_due");
+        for (const call of [store.workDueAt(-1, RETRY), store.workDueAt(LEASE, -1)])
+          expect(yield* Effect.flip(call)).toBeInstanceOf(StoreError);
+      }).pipe(Effect.provide(Stores)),
+  );
+
   it.effect("an end a delivery handed on is due now, while its review is open", () =>
     Effect.gen(function* () {
       const store = yield* ReviewStore;

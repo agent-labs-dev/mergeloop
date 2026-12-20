@@ -143,35 +143,46 @@ export const keepEarlier = (at: number | null, pending: number | null): number |
   at === null ? pending : pending === null ? at : Math.min(at, pending);
 
 /**
- * The alarm to hold once one has run: `at`, or an earlier one pending. A pending alarm set while
- * it ran (`setWhileRunning`) stands, a wake-up due at once included; else one at or before now is
- * the running one's own, and only a later one stands.
+ * The pending alarm that stands, of `pending` as the platform reports it: the one rule every
+ * reader of the alarm keeps, never pushing one that stands later. While an alarm's handler runs
+ * (`running`), the platform reports the firing alarm's own time until a set: one at or before now
+ * is that, none, as the platform drops it when the handler ends, and only a later one, or one set
+ * while it ran (`setWhileRunning`) however soon, stands. Outside a handler an overdue alarm is
+ * pending still, and runs: it stands.
  */
+export const livePending = (
+  pending: number | null,
+  running: boolean,
+  setWhileRunning: boolean,
+  now: number,
+): number | null =>
+  pending !== null && (!running || pending > now || setWhileRunning) ? pending : null;
+
+/** The alarm to hold once one has run: `at`, or an earlier one pending that stands. */
 export const heldAfter = (
   at: number | null,
   pending: number | null,
   setWhileRunning: boolean,
   now: number,
-): number | null =>
-  keepEarlier(at, pending !== null && (pending > now || setWhileRunning) ? pending : null);
+): number | null => keepEarlier(at, livePending(pending, true, setWhileRunning, now));
 
 /** Whether `at` is to be set: only when it differs from the pending alarm. */
 export const setsAlarm = (at: number | null, pending: number | null): at is number =>
   at !== null && at !== pending;
 
 /**
- * The alarm a job's fact calls for: the queue's next wake-up, never at or before now, or a pending
- * alarm only while it is later than now (one at or before now may be the running alarm's own).
- * The queue's next being later means nothing runs before it, so an overdue alarm may give way.
+ * The alarm a job's fact calls for: the queue's next wake-up, never at or before now, or the
+ * pending alarm that stands (`live`, `livePending`) where it is sooner. Where the caller does not
+ * say which stands, a later one does.
  */
 export const alarmForFact = (
   on: boolean,
   next: Option.Option<number>,
   pending: number | null,
   now: number,
+  live: number | null = pending !== null && pending > now ? pending : null,
 ): number | null => {
   if (!on || Option.isNone(next)) return pending;
-  const live = pending !== null && pending > now ? pending : null;
   const wanted = Math.max(next.value, now + 1);
   return live === null ? wanted : Math.min(live, wanted);
 };
@@ -185,6 +196,10 @@ export const factWithAlarm = <E, R, E2, R2>(
   alarms: {
     readonly get: Effect.Effect<number | null, E2, R2>;
     readonly set: (at: number) => Effect.Effect<void, E2, R2>;
+    /** The pending alarm, and the one of it that stands, where the caller knows. */
+    readonly pending?: (
+      now: number,
+    ) => Effect.Effect<{ readonly at: number | null; readonly live: number | null }, E2, R2>;
   },
   o: {
     readonly fact: Effect.Effect<void, E, R>;
@@ -197,9 +212,12 @@ export const factWithAlarm = <E, R, E2, R2>(
       yield* o.fact;
       const next = yield* o.next;
       const now = yield* Clock.currentTimeMillis;
-      const pending = yield* alarms.get;
-      const at = alarmForFact(yield* o.on, next, pending, now);
-      if (setsAlarm(at, pending)) yield* alarms.set(at);
+      const pending =
+        alarms.pending === undefined
+          ? { at: yield* alarms.get, live: undefined }
+          : yield* alarms.pending(now);
+      const at = alarmForFact(yield* o.on, next, pending.at, now, pending.live);
+      if (setsAlarm(at, pending.at)) yield* alarms.set(at);
     }),
   );
 

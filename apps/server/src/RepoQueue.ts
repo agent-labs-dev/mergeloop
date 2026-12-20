@@ -22,7 +22,13 @@ import {
   type Sandbox,
 } from "@mergeloop/queue";
 import { memoryJobLock, type RunCounts } from "@mergeloop/requester";
-import { retryForAuthor, reviewAttemptsOf, reviewDeliveriesOf } from "@mergeloop/review";
+import {
+  LEASE_MS,
+  POST_RETRY_MS,
+  retryForAuthor,
+  reviewAttemptsOf,
+  reviewDeliveriesOf,
+} from "@mergeloop/review";
 import * as Store from "@mergeloop/store";
 import { type ProbeReport, probe } from "@mergeloop/store/probe";
 import { Vault, Scope as VaultScope } from "@mergeloop/vault";
@@ -46,6 +52,7 @@ import { devRoutesAtRuntime } from "./DevRoutes.ts";
 import { forwardedGitHub, forwardedSandbox, seamsFor } from "./DevSeams.ts";
 import { decode } from "./DevWire.ts";
 import {
+  ALARM_FLOOR_MS,
   alarmAfter,
   alarmForFact,
   detail,
@@ -55,8 +62,9 @@ import {
   type Failure,
   factWithAlarm,
   handOver,
-  heldAfter,
+  keepEarlier,
   lanesSaying,
+  livePending,
   queueSwitchAtRuntime,
   type Ran,
   ranAlarm,
@@ -278,8 +286,13 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
        * never by comparing times.
        */
       let setWhileRunning = false;
-      /** Whether the running alarm's commit left an alarm standing, set or kept: its commit's. */
+      /**
+       * Whether the running alarm's own commit left an alarm standing, set or kept: one it kept
+       * stands though the clock passes it before the handler ends.
+       */
       let armed = false;
+      /** Whether the alarm's handler runs. */
+      let running = false;
       const alarms = {
         ...queueStore.alarms,
         set: (at: number) =>
@@ -288,6 +301,16 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
               setWhileRunning = true;
             }),
           ),
+        /**
+         * The pending alarm as the platform reports it, and the one of it that stands
+         * (`livePending`), for whoever reads it, the handler running or not: one set while it
+         * ran, or one its own commit left, stands however soon.
+         */
+        pending: (now: number) =>
+          Effect.map(queueStore.alarms.get, (at) => ({
+            at,
+            live: livePending(at, running, setWhileRunning || armed, now),
+          })),
       };
       const on = yield* queueSwitchAtRuntime;
       const sandboxOn = yield* sandboxSwitchAtRuntime;
@@ -335,6 +358,26 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
         store.meta(DEV_QUEUE),
         (o) => on && !(Option.isSome(seams) && Option.contains(o, "off")),
       );
+      /**
+       * Where the deployment runs reviews (`reviewRunners`) and the queue runs, the alarm brought
+       * to the review work now due (`workDueAt`: a review, an end due, a post owed): only ever
+       * earlier than one pending, never before GitHub's limit kept for the queue, and through the
+       * setter that marks it set while an alarm runs, so one that runs keeps it. In the caller's
+       * transaction, with the write that made the work due.
+       */
+      const armForReviews = Effect.gen(function* () {
+        if (Option.isNone(reviewRunners) || !(yield* switchOn)) return;
+        const due = yield* Context.get(context, Store.ReviewStore).workDueAt(
+          LEASE_MS,
+          POST_RETRY_MS,
+        );
+        if (Option.isNone(due)) return;
+        const now = yield* Clock.currentTimeMillis;
+        const limit = finiteOrZero(yield* store.meta(META.rateLimitUntil));
+        const at = Math.max(due.value, limit, now + ALARM_FLOOR_MS);
+        const { live } = yield* alarms.pending(now);
+        if (live === null || at < live) yield* alarms.set(at);
+      });
       // What the queue's world reads besides the object: the workspace's stores on D1, the vault,
       // the deployment's repo defaults, and `fetch` for GitHub.
       const world = Layer.mergeAll(
@@ -421,8 +464,13 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
             // A review's runs recorded in the object's own store, and its deliveries taken there.
             reviews: {
               ...reviewAttemptsOf(Context.get(context, Store.ReviewStore)),
+              // A delivery made due, or put back to try again, arms the alarm in its own transaction,
+              // before the runner's ack.
               store: reviewDeliveriesOver(
-                reviewDeliveriesOf(Context.get(context, Store.ReviewStore)),
+                reviewDeliveriesOf(Context.get(context, Store.ReviewStore), {
+                  also: inActivation(armForReviews),
+                  inOne: (self) => inActivation(store.transaction(self)),
+                }),
               ),
             },
             stackWritten: (id, version, next) =>
@@ -618,11 +666,11 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
 
       /**
        * The review's wake after the queue's alarm `ran` and committed, where one is given: its
-       * own commit may only bring the alarm earlier (`armed`: the queue's commit left an alarm
-       * standing, live however soon), writes its failure count where it changed, and keeps a
-       * limit it met for the queue. Nothing in it fails the alarm: the queue's commit stands.
+       * own commit may only bring the alarm earlier than one that stands (`alarms.pending`),
+       * writes its failure count where it changed, and keeps a limit it met for the queue. Nothing
+       * in it fails the alarm: the queue's commit stands.
        */
-      const reviewStep = (ran: Ran, armed: boolean) =>
+      const reviewStep = (ran: Ran) =>
         Effect.gen(function* () {
           const woke = yield* runReviewWake(ran, {
             repoId: Effect.map(store.meta(REPO_ID), (id) => number(id)),
@@ -643,9 +691,9 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
                     yield* store.setMeta(META.rateLimitUntil, String(until));
                 }
                 // Only ever earlier: an alarm the queue's commit left, or one set since, stands.
-                const pending = yield* alarms.get;
-                const at = heldAfter(review.at, pending, setWhileRunning || armed, now);
-                if (at !== null && at !== pending) yield* alarms.set(at);
+                const pending = yield* alarms.pending(now);
+                const at = keepEarlier(review.at, pending.live);
+                if (at !== null && at !== pending.at) yield* alarms.set(at);
                 return review.failing;
               }),
             ),
@@ -718,9 +766,10 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
           const next = Exit.isSuccess(planned) ? Option.getOrNull(planned.value) : retried(after);
           yield* store.transaction(
             Effect.gen(function* () {
-              const pending = yield* alarms.get;
-              const at = heldAfter(next, pending, setWhileRunning || armed, after);
-              if (at !== null && at !== pending) yield* alarms.set(at);
+              // Only ever earlier than an alarm that stands (`alarms.pending`).
+              const pending = yield* alarms.pending(after);
+              const at = keepEarlier(next, pending.live);
+              if (at !== null && at !== pending.at) yield* alarms.set(at);
             }),
           );
         }).pipe(
@@ -744,8 +793,11 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
       const alarm = Semaphore.withPermit(
         alarmLock,
         Effect.gen(function* () {
-          // As it begins, no alarm has been set since: one set from here on stands.
+          // As it begins, no alarm has been set, or left by its commit, since: one from here on
+          // stands.
           setWhileRunning = false;
+          armed = false;
+          running = true;
           const exit = yield* Effect.exit(runAlarm);
           // What failed outside the steps: the workspace's records, read first, or a defect.
           const ran: Ran = Exit.isSuccess(exit)
@@ -761,8 +813,6 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
                 detail: detail(exit.cause),
               };
           const now = yield* Clock.currentTimeMillis;
-          // Whether the queue's commit left an alarm standing, set or kept (`armed`): the
-          // review's own, and the sweep's, may then only bring it earlier.
           const failing = yield* store.transaction(
             Effect.gen(function* () {
               const was = Option.flatMap(yield* store.meta(FAILING), decodeFailing);
@@ -771,9 +821,9 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
                 yield* store.setMeta(FAILING, JSON.stringify(next.failing.value));
               } else if (Option.isSome(was)) yield* store.setMeta(FAILING, "");
               // A pending alarm set while this one ran stands, however soon; any other is its own.
-              const pending = yield* alarms.get;
-              const at = heldAfter(next.at, pending, setWhileRunning, now);
-              if (at !== null && at !== pending) yield* alarms.set(at);
+              const pending = yield* alarms.pending(now);
+              const at = keepEarlier(next.at, pending.live);
+              if (at !== null && at !== pending.at) yield* alarms.set(at);
               armed = at !== null;
               return next.failing;
             }),
@@ -793,14 +843,21 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
           }
           // Then the review's wake, after the queue's own commit: whatever it does, that stands.
           yield* Option.match(liveWake, {
-            onNone: () => reviewStep(ran, armed),
+            onNone: () => reviewStep(ran),
             onSome: (wake) =>
-              reviewStep(ran, armed).pipe(
-                Effect.provideService(ReviewWake, { wake: Option.some(wake) }),
-              ),
+              reviewStep(ran).pipe(Effect.provideService(ReviewWake, { wake: Option.some(wake) })),
           });
           return ran;
-        }).pipe(Effect.tap(sweepStep), timed),
+        }).pipe(
+          // The sweep last, while the handler still runs: an arming meanwhile sees it running.
+          Effect.tap(sweepStep),
+          timed,
+          Effect.ensuring(
+            Effect.sync(() => {
+              running = false;
+            }),
+          ),
+        ),
       );
 
       const read = (key: string) =>
@@ -868,10 +925,10 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
                 (m) => handOver(queue, m),
                 Effect.gen(function* () {
                   const next = yield* queue.nextAlarm;
-                  const pending = yield* alarms.get;
                   const now = yield* Clock.currentTimeMillis;
-                  const at = alarmForFact(yield* switchOn, next, pending, now);
-                  if (setsAlarm(at, pending)) yield* alarms.set(at);
+                  const pending = yield* alarms.pending(now);
+                  const at = alarmForFact(yield* switchOn, next, pending.at, now, pending.live);
+                  if (setsAlarm(at, pending.at)) yield* alarms.set(at);
                 }),
               ),
             ),
@@ -896,7 +953,11 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
                       }
                       if (Option.isNone(held)) yield* store.setMeta(REPO_ID, String(repoId));
                       const pending = yield* alarms.get;
-                      if (pending !== null) return "armed" satisfies Started;
+                      // A later alarm brought to the review work due sooner.
+                      if (pending !== null) {
+                        yield* armForReviews;
+                        return "armed" satisfies Started;
+                      }
                       if (Option.isNone(yield* queue.nextAlarm)) yield* queue.wake;
                       const now = yield* Clock.currentTimeMillis;
                       yield* alarms.set(now + Math.max(0, delayMs));
@@ -962,7 +1023,13 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
           provideStore(store.transaction(objectReview(repoId, repo, pr, head))),
         /** Its author's retry of PR `pr`'s failed review of `head` (`objectRetryForAuthor`). */
         retryForAuthor: (repoId: number, pr: number, head: string, max: number) =>
-          provideStore(store.transaction(objectRetryForAuthor(repoId, pr, head, max))),
+          provideStore(
+            store.transaction(
+              Effect.tap(objectRetryForAuthor(repoId, pr, head, max), (will) =>
+                will ? armForReviews : Effect.void,
+              ),
+            ),
+          ),
         alarm: () => Effect.asVoid(alarm),
         // A dev stack's test drives the object by hand: each refused elsewhere.
         /** Turns this object's queue off, or its sandbox, for a test. */

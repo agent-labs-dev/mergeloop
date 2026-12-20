@@ -98,7 +98,37 @@ describe("posts owed across the begun-mark upgrade", () => {
           ),
           begun: () => Effect.succeed(true),
         };
-        const first = yield* sendDue(legacy, sends)(T0 + POST_OWED_MS - 10_000);
+        // Before the upgrade the store has none of the columns this change reads a review with:
+        // the review as main kept it, for the try main made.
+        const asMain: Store.ReviewRecord = {
+          id: r.id,
+          number: PR,
+          headSha: HEAD,
+          sinceHead: Option.none(),
+          diffId: Option.none(),
+          status: "failed",
+          claim: 0,
+          ends: 1,
+          error: Option.some("run failed"),
+          refused: false,
+          ranOut: Option.none(),
+          attempts: 0,
+          summary: "",
+          findings: [],
+          asked: [],
+          answers: new Map(),
+          answeredBy: Option.none(),
+          note: "",
+          questions: [],
+          waitedSecs: Option.none(),
+          createdAt: new Date(T0).toISOString(),
+          updatedAt: new Date(T0).toISOString(),
+        };
+        const mainSends = sending({
+          ...deps,
+          store: { ...store, review: () => Effect.succeed(Option.some(asMain)) },
+        });
+        const first = yield* sendDue(legacy, mainSends)(T0 + POST_OWED_MS - 10_000);
         expect(first[0]).toMatchObject({ kind: "limited", by });
         expect(yield* sql`SELECT post_due, post_tried_at FROM reviews WHERE id = ${r.id}`).toEqual([
           { post_due: 1, post_tried_at: null },

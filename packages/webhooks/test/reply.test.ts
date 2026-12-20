@@ -194,6 +194,18 @@ describe("a person's word on a PR, as a delivery brings it", () => {
     ).toBeUndefined();
   });
 
+  it("is the review's author's, not of whoever the delivery names as its sender", () => {
+    const r = review("approved", "", user("ann"));
+    expect(read("pull_request_review", { ...r, sender: user("bo") })).toMatchObject({ by: "ann" });
+  });
+
+  it("is none of an empty login, nor of PR 0, which the store would refuse", () => {
+    expect(read("pull_request_review_comment", reviewComment("x", user("")))).toBeUndefined();
+    expect(
+      read("pull_request_review_thread", { ...thread("resolved"), pull_request: { number: 0 } }),
+    ).toBeUndefined();
+  });
+
   it("goes to the repository's queue beside the delivery's marks, which are as before", () => {
     const p = readPayload(bytes(JSON.stringify(review("approved", ""))));
     if (p === undefined) throw new Error("not JSON");

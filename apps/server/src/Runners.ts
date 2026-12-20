@@ -1,10 +1,13 @@
-// The job runners as the Api's objects reach them, and the switch that lets them: the Sandbox's
+// The job runners as the Api's objects reach them, and the switches that let them: the Sandbox's
 // runners' object, bound to the Api's Worker outside dev only, as the Sandbox itself is deployed
-// (`sandboxUnlessDev`); and `MERGELOOP_SANDBOX`, which says whether the queues ask them for jobs.
+// (`sandboxUnlessDev`); `MERGELOOP_SANDBOX`, which says whether the queues ask them for jobs; and
+// `MERGELOOP_REVIEW`, which says whether the queues' agent reviews run on them too.
 //
-// The switch is bound by the plan as the queues' own is (`MERGELOOP_QUEUE`): on for exactly
-// `true`, off for anything else, unset too, and off in a dev stack, which has no Sandbox. It is off
-// unless the deployer sets it: with it off, the queues answer every job as not ported, as before.
+// The switches are bound by the plan as the queues' own is (`MERGELOOP_QUEUE`): on for exactly
+// `true`, off for anything else, unset too, and off in a dev stack, which has no Sandbox. Each is
+// off unless the deployer sets it: with the sandbox's off, the queues answer every job as not
+// ported, as before; with the review's off, or the sandbox's, the review gate refuses as not ported
+// and no repo's alarm wakes a review, as before.
 import * as Cloudflare from "@alchemy.run/cloudflare";
 import { JobRunnerObject } from "@mergeloop/sandbox/runner-object";
 import * as Alchemy from "alchemy";
@@ -25,6 +28,18 @@ export const sandboxSwitchForStack = (dev: boolean) =>
 
 /** Whether the queues ask the runners for jobs, read as the plan bound it: off but for `true`. */
 export const sandboxSwitchAtRuntime = exactlyTrue(SANDBOX_SWITCH);
+
+/** The Worker variable that lets the queues' agent reviews run on the runners. */
+export const REVIEW_SWITCH = "MERGELOOP_REVIEW";
+
+/** At plan, what the plan binds: what the deployer set, exactly `true` on; a dev stack's, off. */
+export const reviewSwitchForStack = (dev: boolean) =>
+  Effect.map(Config.option(Config.String(REVIEW_SWITCH)), (set) =>
+    !dev && Option.contains(set, "true") ? "true" : "false",
+  );
+
+/** Whether the queues' reviews run, read as the plan bound it: off but for `true`. */
+export const reviewSwitchAtRuntime = exactlyTrue(REVIEW_SWITCH);
 
 const stackIsDev = Effect.serviceOption(Alchemy.AlchemyContext).pipe(
   Effect.map((context) => Option.isSome(context) && context.value.dev),

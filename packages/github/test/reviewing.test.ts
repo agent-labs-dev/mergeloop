@@ -493,35 +493,55 @@ describe("what the post of a review reads", () => {
     }),
   );
 
-  it.effect("the bodies of the reviews this App's bot wrote, page by page", () =>
-    Effect.gen(function* () {
-      const review = (body: string | null, type: string, login: string) => ({
-        id: 1,
-        state: "COMMENTED",
-        body,
-        user: { type, login },
-      });
-      const full = Array.from({ length: 100 }, (_, n) => review(`a person's ${n}`, "User", "ada"));
-      const { effect, lines } = withReviewing(
-        [
-          ok([review("first", "Bot", "mergeloop[bot]"), ...full.slice(1)]),
-          APP,
-          ok([
-            review("another App's", "Bot", "other[bot]"),
-            review(null, "Bot", "MERGELOOP[bot]"),
-            review("by its slug alone", "Bot", "mergeloop"),
-          ]),
-        ],
-        (r) => r.ourReviews(repo(), 7),
-      );
-      // REST names the bot `<slug>[bot]`, in any case.
-      expect(yield* effect).toEqual(["first", ""]);
-      expect(lines()).toEqual([
-        "GET /repos/o/r/pulls/7/reviews?per_page=100&page=1",
-        "GET /app",
-        "GET /repos/o/r/pulls/7/reviews?per_page=100&page=2",
-      ]);
-    }),
+  it.effect(
+    "the bodies of the reviews this App's bot wrote, and who else reviewed, page by page",
+    () =>
+      Effect.gen(function* () {
+        const review = (
+          body: string | null,
+          type: string,
+          login: string,
+          extra: { commit_id?: string; state?: string } = {},
+        ) => ({
+          id: 1,
+          state: "COMMENTED",
+          commit_id: "c1",
+          body,
+          user: { type, login },
+          ...extra,
+        });
+        const full = Array.from({ length: 100 }, (_, n) =>
+          review(`a person's ${n}`, "User", "ada"),
+        );
+        const { effect, lines } = withReviewing(
+          [
+            ok([review("first", "Bot", "mergeloop[bot]"), ...full.slice(1)]),
+            APP,
+            ok([
+              review("another App's", "Bot", "other[bot]", { commit_id: "c2", state: "DISMISSED" }),
+              review(null, "Bot", "MERGELOOP[bot]"),
+              review("by its slug alone", "Bot", "mergeloop"),
+            ]),
+          ],
+          (r) => r.ourReviews(repo(), 7),
+        );
+        // REST names the bot `<slug>[bot]`, in any case.
+        const read = yield* effect;
+        expect(read.ours).toEqual(["first", ""]);
+        // Every other review, by whom, on which commit, in what state: a person's 99, another
+        // App's, a bot named by its slug alone.
+        expect(read.others).toHaveLength(101);
+        expect(read.others[0]).toEqual({ login: "ada", commitId: "c1", state: "COMMENTED" });
+        expect(read.others.slice(-2)).toEqual([
+          { login: "other[bot]", commitId: "c2", state: "DISMISSED" },
+          { login: "mergeloop", commitId: "c1", state: "COMMENTED" },
+        ]);
+        expect(lines()).toEqual([
+          "GET /repos/o/r/pulls/7/reviews?per_page=100&page=1",
+          "GET /app",
+          "GET /repos/o/r/pulls/7/reviews?per_page=100&page=2",
+        ]);
+      }),
   );
 
   it.effect("the PR's first file, or none", () =>

@@ -197,13 +197,19 @@ const objectStores = Store.layer.pipe(
   Layer.provideMerge(SqliteClient.layer({ filename: ":memory:" })),
 );
 
-const env = (w: World = {}, billing: BillingSetup = "off", sandbox?: Sandbox["Service"]) =>
+const env = (
+  w: World = {},
+  billing: BillingSetup = "off",
+  sandbox?: Sandbox["Service"],
+  reviews?: boolean,
+) =>
   queueEnv(held, {
     github: failingGitHub(held.installationId, "no call expected"),
     webhooks: false,
     billing,
     publicUrl: "https://mergeloop.test",
     ...(sandbox === undefined ? {} : { sandbox }),
+    ...(reviews === undefined ? {} : { reviews }),
   }).pipe(Layer.provide(around(w)), Layer.provideMerge(objectStores));
 
 /** A repo's settings, its review overrides as given. */
@@ -438,6 +444,27 @@ describe("the review gate", () => {
       }),
     );
   }
+
+  // The deployment's reviews, as the review's switch with the runners gives them: off, the review
+  // on is refused as not ported, as with no sandbox; on, the gate decides it, as with one.
+  it.effect("refusesTheReviewWhereTheDeploymentRunsNoneAndDecidesItWhereItRunsThem", () =>
+    Effect.gen(function* () {
+      for (const [reviews, isRefused] of [
+        [undefined, true],
+        [false, true],
+        [true, false],
+      ] as const) {
+        const r = yield* Effect.gen(function* () {
+          return yield* Effect.result(
+            (yield* ReviewGate)
+              .hold(repoWith(Option.some(true)), false, [[1 as never, "h", 0]], "main", NO_STEP, [])
+              .pipe(Effect.provideService(GitHub, failingGitHub(held.installationId, "none"))),
+          );
+        }).pipe(Effect.provide(env({}, "off", undefined, reviews)));
+        expect(refused(r), `${reviews}`).toBe(isRefused);
+      }
+    }),
+  );
 
   // With a sandbox, a repo with the review on is held for the review the gate starts, in the
   // object's own store once the step commits; it reads GitHub as the step does, each call the

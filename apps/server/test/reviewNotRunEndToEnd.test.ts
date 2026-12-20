@@ -350,6 +350,7 @@ const labelled = (number: PrNumber, delivery: string) =>
     forkLabeled: Option.none(),
     unlabeled: Option.none(),
     labelChanged: [],
+    replied: Option.none(),
   });
 
 type World = Effect.Success<ReturnType<typeof worldWith>>;

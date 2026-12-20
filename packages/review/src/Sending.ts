@@ -207,7 +207,8 @@ export const sending = (deps: PostSends) => {
       const input = { ...got.input, review: r };
       const steps = planPost(input);
       // Posted already, on an earlier pass whose answer was lost: where its comments went is read
-      // from what GitHub shows. Where that cannot be told, nothing is settled.
+      // from what GitHub shows. Where that cannot be told, nothing is settled. Seen by a thread
+      // of its own, the threads read have caught up: what it opened is marked from them alone.
       if (Option.contains(got.placed, "unknown"))
         return {
           kind: "left owed",

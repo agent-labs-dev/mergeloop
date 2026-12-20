@@ -70,12 +70,16 @@ export const ENDED: ReadonlySet<ReviewStatus.ReviewStatus> = new Set([
   "changes",
 ]);
 
-/** Where a posted review's comments went: threads on their lines, or its own body. */
-export type Placed = "lines" | "body" | "unknown";
+/**
+ * Where a posted review's comments went: on their lines, seen as a thread of its own (`threads`:
+ * the threads read have caught up) or read from its body alone (`lines`: they may lag); or into
+ * its own body (`body`).
+ */
+export type Placed = "threads" | "lines" | "body" | "unknown";
 
 /**
  * Where the comments of `mark`'s review went, where it is posted: none where it is not. A thread
- * MergeLoop started ending in `mark` went out with it, on its line. Else a review of MergeLoop's
+ * MergeLoop started ending in `mark` went out with it, on its line (`threads`). Else a review of MergeLoop's
  * ending in `mark`: the line before that mark is MergeLoop's own, `REVIEW_MARKS[0]` where its
  * comments went on their lines, `COMMENTS_IN_BODY` where they went into its body; any other is
  * `unknown`.
@@ -86,7 +90,7 @@ export const placedBy = (
   reviews: ReadonlyArray<string>,
 ): Option.Option<Placed> => {
   if (threads.some((t) => started(t) && endsInMark(t.comments[0]?.body ?? "", mark)))
-    return Option.some("lines");
+    return Option.some("threads");
   const body = reviews.find((b) => endsInMark(b, mark));
   if (body === undefined) return Option.none();
   const before = body.trimEnd().slice(0, -mark.length).trimEnd();

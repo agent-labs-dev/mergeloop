@@ -1516,6 +1516,60 @@ describe("a post replayed after GitHub took its review and the answer was lost",
     }).pipe(Effect.provide(stores)),
   );
 
+  it.effect(
+    "found by a thread of its own: marked from the threads read alone, a thread deleted meanwhile left unmarked",
+    () =>
+      Effect.gen(function* () {
+        const r = yield* ended([back, fresh]);
+        const gh = github({
+          threads: [
+            {
+              id: "T1",
+              resolved: false,
+              commentId: 1,
+              comments: [{ body: opener("The loop never ends"), ours: true }],
+            },
+          ],
+        });
+        // A maintainer deletes f1's thread as it is replied in.
+        const reply = gh.deps.reply;
+        gh.deps.reply = (pr, commentId, body) =>
+          commentId === 1
+            ? Effect.suspend(() => {
+                gh.calls.push("reply 1");
+                gh.state.threads.splice(0, 1);
+                return Effect.fail(new GitHubNotFound({ what: "comment 1" }));
+              })
+            : reply(pr, commentId, body);
+        // The read after sending fails once.
+        const threads = gh.deps.threads;
+        let reads = 0;
+        gh.deps.threads = (pr) =>
+          ++reads === 2
+            ? Effect.suspend(() => {
+                gh.calls.push("threads 7");
+                return Effect.fail(new GitHubFailed({ reason: "502" }));
+              })
+            : threads(pr);
+        const s = yield* sender(gh);
+        expect((yield* s.sendPost({ review: r.id, end: 1 }, T0 + 1)).kind).toBe("left owed");
+        expect(gh.state.threads.map((t) => t.id)).toEqual(["N101"]);
+        gh.calls.length = 0;
+        expect((yield* s.sendPost({ review: r.id, end: 1 }, T0 + 2)).kind).toBe("posted");
+        expect(gh.calls).toEqual([
+          ...READS,
+          "threads 7",
+          `markThreaded ${r.id} f2`,
+          `settle ${r.id} 1`,
+        ]);
+        const now = Option.getOrThrow(yield* (yield* Store.ReviewStore).review(r.id));
+        expect(now.findings.map((f) => [f.finding.id, f.threaded])).toEqual([
+          ["f1", false],
+          ["f2", true],
+        ]);
+      }).pipe(Effect.provide(stores)),
+  );
+
   it.effect("where its comments went cannot be told: owed still, nothing written", () =>
     Effect.gen(function* () {
       const r = yield* ended([fresh]);

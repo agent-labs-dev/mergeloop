@@ -130,8 +130,8 @@ describe("the post of the PR's newest review", () => {
           newest: true,
           firstFile: Option.some("src/a.rs"),
         },
-        // A thread its review opened: on its line.
-        placed: Option.some("lines"),
+        // A thread its review opened: on its line, the threads read caught up.
+        placed: Option.some("threads"),
         author: Option.some("ada"),
       });
     }).pipe(Effect.provide(stores)),
@@ -323,7 +323,7 @@ describe("where a posted review's comments went", () => {
   };
 
   it("on their lines: a thread it opened, or its body ending as planned", () => {
-    expect(placedBy(mark, [opened], [])).toEqual(Option.some("lines"));
+    expect(placedBy(mark, [opened], [])).toEqual(Option.some("threads"));
     expect(placedBy(mark, [], [`said${END}\n`])).toEqual(Option.some("lines"));
   });
 

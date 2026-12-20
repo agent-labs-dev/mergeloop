@@ -21,6 +21,7 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import { budgetOf } from "../src/Decide.ts";
+import { endKey } from "../src/Keys.ts";
 import {
   ATTEMPTS,
   earlierOf,
@@ -254,6 +255,11 @@ describe("the worker's take of a review", () => {
         NOT_STARTED,
       ]);
       expect(yield* saidOn).toEqual([`${PR} review-failed pull failed`]);
+      // Said under its own end's key, which a post owed for it reads its time from.
+      expect(yield* exec("SELECT effect_key FROM events")).toEqual([
+        { effect_key: endKey(r.id, 1) },
+      ]);
+      expect(done.ends).toBe(1);
     }).pipe(Effect.provide(stores)),
   );
 

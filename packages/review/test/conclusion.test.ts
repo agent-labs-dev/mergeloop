@@ -991,7 +991,7 @@ describe("a pass of the worker", () => {
         { kind: "superseded", review: 91 },
         { kind: "given up", review: 92, why: "the PR is gone" },
         { kind: "not owed", review: 93 },
-        { kind: "left owed", review: 94, why: "502", next: T0 + 60_000 },
+        { kind: "left owed", review: 94, why: "502", onGitHub: false, next: T0 + 60_000 },
         { kind: "waiting", review: 95, until: T0 + 9 },
         { kind: "failed", review: 96, why: "the store is busy", next: T0 + 60_000 },
       ];

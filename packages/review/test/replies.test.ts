@@ -1193,12 +1193,15 @@ describe("the step's share of the wake's requests", () => {
           });
           // The wake's earlier steps spent `count`: 51 leaves one short of the whole share.
           const wake = { count, limit: 400 };
-          const out = yield* under(replies(w.d)(NOW), wake);
+          const step = replies(w.d);
+          const out = yield* under(step(NOW), wake);
           expect(out).toEqual([{ kind: "spent", pr: PR }]);
           expect(nextPass(answer(out), Option.none(), NOW)).toEqual({
             kind: "at",
             at: NOW + PASS_GAP_MS,
           });
+          // A later pass of the same wake: still spent, a gap on, never the minute.
+          expect(yield* under(step(NOW + 1), wake)).toEqual([{ kind: "spent", pr: PR }]);
         }
       }),
   );

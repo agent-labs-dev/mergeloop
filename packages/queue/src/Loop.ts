@@ -202,7 +202,7 @@ import * as Schema from "effect/Schema";
 import * as Flakes from "./Flakes.ts";
 import { RERUN_POLL, RERUN_STARTS_WITHIN } from "./Flakes.ts";
 import { META, metaNumber } from "./Meta.ts";
-import { type Beside, PREP_KEY, type Queued, type RerunTick } from "./Prep.ts";
+import { askedOf, type Beside, PREP_KEY, type Queued, type RerunTick } from "./Prep.ts";
 import {
   decodeJob,
   decodeMerge,
@@ -478,17 +478,14 @@ const unitRef = (u: Unit): UnitRef => ({
  * is behind for it, as a unit of its own on the stack's trunk. So no PR is both in a unit and
  * behind, whichever of its stack and the stacks' listings the read has older.
  *
- * A unit is known by its number alone, in the lanes and everywhere after: GitHub numbers a stack
- * among the repo's PRs and issues (`Lane.Candidate`), so no PR has a stack's number. That is
- * checked here: a stack numbered as a PR of the read, labelled or a layer of a stack, fails the
- * read (`QueueFailed`), and nothing of the repo is acted on this tick.
+ * A stack is read once, though a PR of its number is a unit too: `readRepo` fails such a read.
  */
 const units = (
   repo: RepoName,
   labeled: ReadonlyArray<PullRequest.PullRequest>,
 ): Effect.Effect<
   { readonly all: Array<Unit>; readonly behind: Array<Unit> },
-  GitHubError | QueueFailed,
+  GitHubError,
   GitHub
 > =>
   Effect.gen(function* () {
@@ -508,15 +505,6 @@ const units = (
       if (layers.length === 0) continue;
       out.push({ number: stack.number, base: stack.baseRefName, layers, stacked: true });
     }
-    const prs = new Set([
-      ...labeled.map((pr) => pr.number),
-      ...out.flatMap((u) => u.layers.map((l) => l.number)),
-    ]);
-    const clash = out.find((u) => u.stacked && prs.has(u.number));
-    if (clash !== undefined)
-      return yield* new QueueFailed({
-        reason: `stack #${clash.number} has the number of a PR this read has: MergeLoop assumes GitHub numbers a stack among the repo's PRs and issues, and acts on none of the repo's PRs while that does not hold`,
-      });
     const behind = labeled.flatMap((pr): Array<Unit> => {
       if (Option.isNone(pr.stack)) return [];
       const listed = out.some((u) => u.layers.some((l) => l.number === pr.number));
@@ -890,6 +878,51 @@ const encodeEnding = Schema.encodeSync(EndingJson);
 const decodeEnding = Schema.decodeUnknownSync(EndingJson);
 
 /**
+ * A unit is known by its number alone, in the lanes, the rows beside them and everywhere after.
+ * That holds while no PR has a stack's number: MergeLoop assumes GitHub numbers a stack among the
+ * repo's PRs and issues, as it has every stack seen on a repo so far, which GitHub does not
+ * promise. So the read fails (`QueueFailed`) when a number it holds as a stack's is one it holds
+ * as a PR's, this tick or from an earlier one, and no unit is acted on as the other.
+ */
+const oneKindEach = (
+  snap: {
+    readonly labeled: ReadonlyArray<PullRequest.PullRequest>;
+    readonly failed: ReadonlyArray<PullRequest.PullRequest>;
+  },
+  merged: ReadonlyArray<number>,
+  all: ReadonlyArray<Unit>,
+  lanes: ReadonlyArray<readonly [string, Lane.Lane]>,
+): Effect.Effect<void, QueueFailed | StoreError, QueueStore> =>
+  Effect.gen(function* () {
+    const entries = lanes.flatMap(([, lane]) => lane.entries);
+    const rows = (yield* (yield* QueueStore).jobsUnder(PREP_KEY)).flatMap((row) => {
+      // A row whose record does not say which it is for is of neither kind.
+      const asked = askedOf(row.spec);
+      return typeof asked?.stacked === "boolean" ? [{ pr: row.pr, asked }] : [];
+    });
+    // A stack's: a stacked unit of this read; a lane's entry with layers; a stacked row's own.
+    const stacks = [
+      ...all.filter((u) => u.stacked).map((u) => u.number),
+      ...entries.filter((e) => e.layers.length > 0).map((e) => e.number),
+      ...rows.filter((r) => r.asked.stacked).map((r) => r.pr),
+    ];
+    // A PR's: GitHub's PRs of the read, the merges remembered, and every unit's, entry's or row's.
+    const prs = new Set<number>([
+      ...snap.labeled.map((pr) => pr.number),
+      ...snap.failed.map((pr) => pr.number),
+      ...merged,
+      ...all.flatMap((u) => u.layers.map((l) => l.number)),
+      ...entries.flatMap(Lane.prs),
+      ...rows.flatMap((r) => (r.asked.stacked ? r.asked.layers : [r.pr, ...r.asked.layers])),
+    ]);
+    const clash = stacks.find((n) => prs.has(n));
+    if (clash !== undefined)
+      return yield* new QueueFailed({
+        reason: `stack #${clash} has the number of a PR: MergeLoop assumes GitHub numbers a stack among the repo's PRs and issues, and acts on none of the repo's PRs while that does not hold`,
+      });
+  });
+
+/**
  * Rust's `read_repo`. `None` while the config file does not parse: the queue is paused. GitHub's
  * labels, read fresh, say who is in the queue: every open PR with the trigger label, whatever else
  * it carries, but one seen merged within `MERGED_FOR`, which a lagging read may still show open:
@@ -964,6 +997,7 @@ export const readRepo = (
     // A stack whose read still lists a layer seen merged waits for the read to catch up: one queued
     // keeps its entry as it was.
     const { all, behind } = yield* units(repo, labeled);
+    yield* oneKindEach(snap, merged, all, lanes);
     // So are getting ready's marks: kept while their PR, or stack, is queued, whatever their age;
     // one of a PR no longer queued goes a day after it was set.
     const queued = new Set<number>([...shown, ...all.map((u) => u.number)]);

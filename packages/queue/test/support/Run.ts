@@ -822,9 +822,9 @@ export class Run {
 
   /**
    * What holds by construction after every step, checked as the driver runs: a PR is in one lane
-   * at most; a lane's job runs on one of its lane's entries. An entry is known by its number alone:
-   * no PR has a stack's number, as GitHub numbers stacks among PRs and issues, the queue's read
-   * checks, and this fake refuses (`addStack`).
+   * at most; a lane's job runs on one of its lane's entries. An entry is known by its number alone,
+   * as no PR has a stack's number here: the queue's read fails when one does, and this fake builds
+   * none (`State.numbered`) but for the tests of that check.
    */
   invariants() {
     return Effect.gen(function* () {

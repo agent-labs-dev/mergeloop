@@ -130,9 +130,9 @@ export const layerSummary = (number: PrNumber, pr: PrSummary): LayerSummary => (
 /** A labeled pull request, or a stack with a labeled layer, as GitHub shows it now. */
 export interface Candidate {
   /**
-   * The PR's number, or the stack's: GitHub numbers stacks among PRs and issues, so no PR has a
-   * stack's number. The queue's read checks that, where it builds its units, and fails the repo's
-   * read when it does not hold.
+   * The PR's number, or the stack's. MergeLoop assumes no PR has a stack's number, as GitHub has
+   * numbered every stack seen so far among the repo's PRs and issues, which it does not promise. The
+   * queue's read checks it against every number it holds (`readRepo`), and fails when it does not.
    */
   readonly number: PrNumber;
   readonly priority: boolean;

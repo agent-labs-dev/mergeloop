@@ -181,9 +181,9 @@ describe("the agent's give-up on a head", () => {
             priority: false,
             hold: Option.none(),
             summary: Lane.emptyPrSummary,
-            layers: [1 as PrNumber],
+            layers: [],
             pin: Option.none(),
-            labeled: [1 as PrNumber],
+            labeled: [],
           },
         ]);
         const lane = Lane.setGaveUp(synced, 1 as PrNumber, [head], 0, ["ci"]);

@@ -1,5 +1,6 @@
-import { expect, it } from "@effect/vitest";
-import type { StepFailed } from "@mergeloop/queue";
+import { describe, expect, it } from "@effect/vitest";
+import { GettingReady, type StepFailed } from "@mergeloop/queue";
+import { QueueStore, RepoStore } from "@mergeloop/store";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -8,8 +9,15 @@ import { TestClock } from "effect/testing";
 import { Fake, type State } from "./support/FakeGitHub.ts";
 import { Run } from "./support/Run.ts";
 
-// GitHub numbers a stack among the repo's PRs and issues, so the fake refuses a stack numbered as
-// a PR. This test lets it, for the queue's own check: such a read fails, and writes nothing.
+/** The reason a tick failed with, if it failed. */
+const reasonOf = (failed: Result.Result<unknown, unknown>) => {
+  const error = Result.isFailure(failed) ? (failed.failure as StepFailed).failure : undefined;
+  return error !== undefined && "reason" in error ? String(error.reason) : "";
+};
+
+// The queue assumes GitHub numbers a stack among the repo's PRs and issues, and the fake refuses a
+// stack numbered as a PR. These tests let it, for the queue's own check: such a read fails, and
+// writes nothing.
 it.effect("a stack numbered as a PR of the read fails the read, and the next goes on", () => {
   const run = Run.new(
     new Fake((s) => {
@@ -94,3 +102,227 @@ it.effect("a stack numbered as a PR fails the read however the read has the PR",
     }
   }),
 );
+
+/** Billing told of each queueing, as the PR and its count. */
+const told = (run: Run) => {
+  const queued: Array<readonly [number, string]> = [];
+  run.billing = {
+    gate: () => Effect.succeedNone,
+    queued: (_, __, key) => Effect.sync(() => void queued.push([key.pr, key.enqueue])),
+    jobStarted: () => Effect.void,
+    jobRefused: () => Effect.void,
+    jobEnded: () => Effect.void,
+  };
+  return queued;
+};
+
+/** The next tick fails naming stack #20; the lanes and the rows beside them stay as they were. */
+const failsOn20 = (run: Run, queued: ReadonlyArray<unknown>) =>
+  Effect.gen(function* () {
+    const store = yield* RepoStore;
+    const rows = Effect.flatMap(QueueStore, (q) => q.jobsUnder(GettingReady.PREP_KEY));
+    const [lanes, before, told] = [yield* store.lanes, yield* rows, queued.length];
+    yield* TestClock.adjust(Duration.minutes(1));
+    expect(reasonOf(yield* run.tryTick())).toContain("stack #20 ");
+    expect(yield* store.lanes).toEqual(lanes);
+    expect(yield* rows).toEqual(before);
+    expect(queued).toHaveLength(told);
+  });
+
+describe("a number the queue holds as a PR's, from this tick or an earlier one, read as a stack's", () => {
+  it.effect("a lone PR's entry, unlabelled as a stack of its number is labelled", () => {
+    const run = Run.new(
+      new Fake((s) => {
+        s.addPr(20);
+        s.pr(20).reviewDecision = Option.some("REVIEW_REQUIRED");
+        s.addPr(21);
+        s.pr(21).reviewDecision = Option.some("REVIEW_REQUIRED");
+      }),
+    );
+    const queued = told(run);
+    return Effect.provide(
+      Effect.gen(function* () {
+        yield* run.tick();
+        expect(yield* run.laneInto("main")).toEqual(Option.some([20, 21]));
+        const s = run.gh.state;
+        s.stackNumbersOfPrs = true;
+        s.pr(20).labels = [];
+        s.addStack(20, [15, 16], [15, 16]);
+        s.pr(15).reviewDecision = Option.some("REVIEW_REQUIRED");
+        yield* failsOn20(run, queued);
+      }),
+      run.layer,
+    );
+  });
+
+  it.effect("a lone PR's entry on another trunk, unlabelled as a stack of its number is", () => {
+    const run = Run.new(
+      new Fake((s) => {
+        s.config = Option.some("version: 1\nbranches: [release]\n");
+        s.addBranch("release");
+        s.addPr(20);
+        s.pr(20).baseRefName = "release";
+        s.pr(20).reviewDecision = Option.some("REVIEW_REQUIRED");
+      }),
+    );
+    const queued = told(run);
+    return Effect.provide(
+      Effect.gen(function* () {
+        yield* run.tick();
+        expect(yield* run.laneInto("release")).toEqual(Option.some([20]));
+        const s = run.gh.state;
+        s.stackNumbersOfPrs = true;
+        s.pr(20).labels = [];
+        s.addStack(20, [15], [15]);
+        s.pr(15).reviewDecision = Option.some("REVIEW_REQUIRED");
+        yield* failsOn20(run, queued);
+      }),
+      run.layer,
+    );
+  });
+
+  it.effect("a PR merged, which a lagging snapshot still shows labelled", () => {
+    const run = Run.new(new Fake((s) => s.addPr(20)));
+    const queued = told(run);
+    return Effect.provide(
+      Effect.gen(function* () {
+        yield* run.drain();
+        expect(run.merged()).toEqual([20]);
+        const s = run.gh.state;
+        s.stackNumbersOfPrs = true;
+        s.pr(20).state = "OPEN";
+        s.addStack(20, [15], [15]);
+        s.pr(15).reviewDecision = Option.some("REVIEW_REQUIRED");
+        yield* failsOn20(run, queued);
+      }),
+      run.layer,
+    );
+  });
+
+  it.effect("a PR merged, which the snapshot no longer shows", () => {
+    const run = Run.new(new Fake((s) => s.addPr(20)));
+    const queued = told(run);
+    return Effect.provide(
+      Effect.gen(function* () {
+        yield* run.drain();
+        expect(run.merged()).toEqual([20]);
+        const s = run.gh.state;
+        s.stackNumbersOfPrs = true;
+        s.addStack(20, [15], [15]);
+        s.pr(15).reviewDecision = Option.some("REVIEW_REQUIRED");
+        yield* failsOn20(run, queued);
+      }),
+      run.layer,
+    );
+  });
+
+  it.effect("a PR in the read's failed list", () => {
+    const run = Run.new(
+      new Fake((s) => {
+        s.stackNumbersOfPrs = true;
+        s.addPr(20);
+        s.pr(20).labels = ["mergeloop:failed"];
+        s.addStack(20, [15], [15]);
+        s.pr(15).reviewDecision = Option.some("REVIEW_REQUIRED");
+      }),
+    );
+    const queued = told(run);
+    return Effect.provide(failsOn20(run, queued), run.layer);
+  });
+
+  it.effect(
+    "a lone PR's row beside the lane, unlabelled as a stack of its number is labelled",
+    () => {
+      const run = Run.new(
+        new Fake((s) => {
+          s.required = ["ci"];
+          s.addPr(20);
+          s.checksOn.set(s.head(20), new Map([["ci", "Failed"]]));
+        }),
+      ).jobsBesideTheLane(true);
+      // Its run never ends, nor takes its stop: its row stays.
+      run.rebase.lost = true;
+      run.rebase.stopsRefused = 100;
+      const queued = told(run);
+      return Effect.provide(
+        Effect.gen(function* () {
+          yield* run.tick();
+          const s = run.gh.state;
+          s.pr(20).labels = [];
+          // Its entry leaves; its row stays while its run is asked to stop.
+          yield* TestClock.adjust(Duration.minutes(1));
+          yield* run.tick();
+          expect(yield* run.laneInto("main")).toEqual(Option.some([]));
+          expect(
+            yield* Effect.flatMap(QueueStore, (q) => q.jobsUnder(GettingReady.PREP_KEY)),
+          ).toHaveLength(1);
+          s.stackNumbersOfPrs = true;
+          s.addStack(20, [15], [15]);
+          s.checksOn.set(s.head(15), new Map([["ci", "Passed"]]));
+          yield* failsOn20(run, queued);
+        }),
+        run.layer,
+      );
+    },
+  );
+});
+
+describe("a number the queue holds as a stack's, from an earlier tick, read as a PR's", () => {
+  it.effect("a stack's entry, its layers unlabelled as a lone PR of its number is labelled", () => {
+    const run = Run.new(
+      new Fake((s) => {
+        s.addStack(20, [15, 16], [15, 16]);
+        s.pr(15).reviewDecision = Option.some("REVIEW_REQUIRED");
+      }),
+    );
+    const queued = told(run);
+    return Effect.provide(
+      Effect.gen(function* () {
+        yield* run.tick();
+        expect(yield* run.laneInto("main")).toEqual(Option.some([20]));
+        const s = run.gh.state;
+        s.stackNumbersOfPrs = true;
+        s.pr(15).labels = [];
+        s.pr(16).labels = [];
+        s.addPr(20);
+        s.pr(20).reviewDecision = Option.some("REVIEW_REQUIRED");
+        yield* failsOn20(run, queued);
+      }),
+      run.layer,
+    );
+  });
+
+  it.effect(
+    "a stack's row beside the lane, its layers unlabelled as a lone PR of its number is",
+    () => {
+      const run = Run.new(
+        new Fake((s) => {
+          s.required = ["ci"];
+          s.addStack(20, [15], [15]);
+          s.checksOn.set(s.head(15), new Map([["ci", "Failed"]]));
+        }),
+      ).jobsBesideTheLane(true);
+      // Its run never ends, nor takes its stop: its row stays.
+      run.rebase.lost = true;
+      run.rebase.stopsRefused = 100;
+      const queued = told(run);
+      return Effect.provide(
+        Effect.gen(function* () {
+          yield* run.tick();
+          const s = run.gh.state;
+          s.pr(15).labels = [];
+          yield* TestClock.adjust(Duration.minutes(1));
+          yield* run.tick();
+          expect(yield* run.laneInto("main")).toEqual(Option.some([]));
+          expect(
+            yield* Effect.flatMap(QueueStore, (q) => q.jobsUnder(GettingReady.PREP_KEY)),
+          ).toHaveLength(1);
+          s.stackNumbersOfPrs = true;
+          s.addPr(20);
+          yield* failsOn20(run, queued);
+        }),
+        run.layer,
+      );
+    },
+  );
+});

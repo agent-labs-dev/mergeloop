@@ -44,7 +44,6 @@ const review = (state: string, viewerDidAuthor: boolean): PullRequest.ReviewNode
   state,
   author: Option.none(),
   viewerDidAuthor,
-  commit: Option.none(),
 });
 
 describe("pullRequest", () => {
@@ -132,10 +131,10 @@ describe("pullRequest", () => {
             state: "APPROVED",
             author: Option.some({ login: "ann", avatarUrl: "a", typename: "" }),
             viewerDidAuthor: false,
-            commit: Option.none(),
           },
           review("CHANGES_REQUESTED", false),
         ],
+        standingReviews: [],
         // The team asked, `{}`, is gone by now.
         requestedReviewers: [{ login: "bob", avatarUrl: "b", typename: "" }],
         checks: Option.some("PENDING"),

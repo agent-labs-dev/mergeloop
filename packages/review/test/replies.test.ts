@@ -61,7 +61,7 @@ const kept = (
   by: string,
   kind: KeptReply["fact"]["kind"] = "thread",
   pr = PR,
-  o: { commit?: string; note?: string } = {},
+  o: { commit?: string; note?: string; heardAt?: number } = {},
 ): KeptReply =>
   ({
     fact: {
@@ -75,7 +75,7 @@ const kept = (
     },
     gen: 1,
     delivery: "d",
-    heardAt: 0,
+    heardAt: o.heardAt ?? 0,
   }) as KeptReply;
 
 /** The step over a world: what it read and wrote, in order. */
@@ -1176,6 +1176,81 @@ describe("what a review of the PR, and the PR told how, are held to", () => {
     Effect.gen(function* () {
       const w = world({ review: ONE_ASK, replies: [] });
       expect(yield* w.run).toEqual([{ kind: "dropped", pr: PR, why: "no thread replied in" }]);
+    }),
+  );
+});
+
+describe("each reply held to its own standing and its own time", () => {
+  const at = (k: KeptReply, heardAt: number): KeptReply => ({ ...k, heardAt });
+  const stands = (login: string, state: string, commit = HEAD_SHA) => ({
+    login,
+    state,
+    commit: Option.some(commit),
+  });
+
+  it.effect("its author's login matched in any case, either way round", () =>
+    Effect.gen(function* () {
+      const w = world({
+        review: FAILED,
+        replies: [approval("BO")],
+        writers: ["bo"],
+        standing: [stands("bo", "APPROVED")],
+      });
+      expect(yield* w.run).toEqual([{ kind: "answered", pr: PR, status: "approved" }]);
+    }),
+  );
+
+  it.effect("a request for changes no longer standing answers nothing", () =>
+    Effect.gen(function* () {
+      const w = world({ review: ONE_ASK, replies: [changes("bo", "fix")], standing: [] });
+      expect(yield* w.run).toEqual([{ kind: "dropped", pr: PR, why: "no longer stands" }]);
+      expect(w.answers).toEqual([]);
+    }),
+  );
+
+  it.effect("its commit matched exactly: another case does not stand", () =>
+    Effect.gen(function* () {
+      const w = world({
+        review: FAILED,
+        replies: [approval("bo")],
+        standing: [stands("bo", "APPROVED", HEAD_SHA.toUpperCase())],
+      });
+      expect(yield* w.run).toEqual([{ kind: "dropped", pr: PR, why: "no longer stands" }]);
+    }),
+  );
+
+  it.effect("one heard before the review asked is left out alone; one heard after it counts", () =>
+    Effect.gen(function* () {
+      // The older approval left out, the newer word told how.
+      const older = world({
+        review: ONE_ASK,
+        replies: [at(approval("bo"), 4), at(kept("cy", "said"), 5)],
+        askedAt: 5,
+      });
+      expect(yield* older.run).toEqual([{ kind: "nudged", pr: PR }]);
+      expect(older.answers).toEqual([]);
+      // An older word does not leave out the newer approval.
+      const newer = world({
+        review: ONE_ASK,
+        replies: [at(kept("cy", "said"), 4), at(approval("bo"), 5)],
+        askedAt: 5,
+      });
+      expect(yield* newer.run).toEqual([{ kind: "answered", pr: PR, status: "approved" }]);
+      // A millisecond before it asked is before.
+      const edge = world({ review: ONE_ASK, replies: [at(approval("bo"), 4)], askedAt: 5 });
+      expect(yield* edge.run).toEqual([{ kind: "dropped", pr: PR, why: "heard before it asked" }]);
+    }),
+  );
+
+  it.effect("a review of the PR that no longer stands leaves the threads' outcome", () =>
+    Effect.gen(function* () {
+      const w = world({
+        review: ONE_ASK,
+        replies: [approval("bo"), kept("bo")],
+        standing: [],
+        threads: [thread("f1")],
+      });
+      expect(yield* w.run).toEqual([{ kind: "unanswered", pr: PR }]);
     }),
   );
 });

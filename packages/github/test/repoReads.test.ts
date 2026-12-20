@@ -157,6 +157,41 @@ describe("repo reads", () => {
     }),
   );
 
+  it.effect("theSinglePrReadAsksEachWritersStandingReviewWithItsCommit", () =>
+    Effect.gen(function* () {
+      const standing = `"standingReviews":{"nodes":[${[
+        '{"state":"APPROVED","author":{"login":"ann"},"commit":{"oid":"c1"}}',
+        '{"state":"CHANGES_REQUESTED","author":null,"commit":{"oid":"c2"}}',
+        '{"state":"CHANGES_REQUESTED","author":{"login":"bo"},"commit":null}',
+      ].join(",")}]}`;
+      const body = UNREVIEWED.replace(
+        '"latestOpinionatedReviews":{"nodes":[]}',
+        `"latestOpinionatedReviews":{"nodes":[]},${standing}`,
+      );
+      const { effect, calls } = withGitHub([[200, "", body]], (gh) =>
+        gh.pullRequest(repo(), 11186),
+      );
+      const pr = yield* effect;
+      expect(pr.details.standingReviews).toEqual([
+        { login: "ann", state: "APPROVED", commit: Option.some("c1") },
+        { login: "bo", state: "CHANGES_REQUESTED", commit: Option.none() },
+      ]);
+      // A standing review with no state is no answer of GitHub's this read takes.
+      const stateless = UNREVIEWED.replace(
+        '"latestOpinionatedReviews":{"nodes":[]}',
+        '"latestOpinionatedReviews":{"nodes":[]},"standingReviews":{"nodes":[{"author":{"login":"ann"}}]}',
+      );
+      const bad = withGitHub([[200, "", stateless]], (gh) =>
+        Effect.flip(gh.pullRequest(repo(), 11186)),
+      );
+      expect((yield* bad.effect)._tag).toBe("GitHubFailed");
+      // Asked of writers, the last 20, on this read.
+      expect(JSON.parse(calls[0]?.body ?? "{}").query).toContain(
+        "standingReviews: latestOpinionatedReviews(last: 20, writersOnly: true) { nodes { state author { login } commit { oid } } }",
+      );
+    }),
+  );
+
   it.effect("theDefaultBranchCodeOwnersDoNotHoldAPrIntoAnotherBranch", () =>
     Effect.gen(function* () {
       const intoRelease = UNREVIEWED.replace('"baseRefName":"main"', '"baseRefName":"release"');
@@ -189,7 +224,7 @@ describe("repo reads", () => {
       author: { __typename: "Bot", login: "mergeloop", avatarUrl: "m" },
       latestOpinionatedReviews: {
         nodes: [
-          { state: "APPROVED", author: { login: "ann", avatarUrl: "a" }, commit: { oid: "c1" } },
+          { state: "APPROVED", author: { login: "ann", avatarUrl: "a" } },
           { state: "CHANGES_REQUESTED", author: null },
         ],
       },
@@ -211,11 +246,8 @@ describe("repo reads", () => {
       { reviewer: { login: "ann", avatarUrl: "a", bot: false }, state: "APPROVED" },
     ]);
     expect(s.requested).toEqual([{ login: "bob", avatarUrl: "b", bot: false }]);
-    // Each standing review's commit, where read.
-    expect(pr.details.latestOpinionatedReviews.map((r) => r.commit)).toEqual([
-      Option.some("c1"),
-      Option.none(),
-    ]);
+    // Not asked by this read: no standing reviews.
+    expect(pr.details.standingReviews).toEqual([]);
     expect(s.checks).toEqual(Option.some("PENDING"));
     expect(s.fixes).toBe(1);
   });

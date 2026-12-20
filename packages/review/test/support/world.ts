@@ -78,11 +78,11 @@ export const prNode = (
   deletions: 2,
   changedFiles: 2,
   author: { __typename: "User", login: authorLogin, avatarUrl: "" },
-  latestOpinionatedReviews: {
+  latestOpinionatedReviews: { nodes: [] },
+  standingReviews: {
     nodes: opinions.map((o) => ({
       state: o.state,
-      viewerDidAuthor: false,
-      author: { login: o.login, avatarUrl: "" },
+      author: { login: o.login },
       commit: { oid: o.commit },
     })),
   },

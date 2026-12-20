@@ -118,11 +118,7 @@ export const reads = (r: ReadsOf) => {
       return {
         now,
         author: Option.map(pr.details.author, (a) => a.login),
-        standing: pr.details.latestOpinionatedReviews.flatMap((r) =>
-          Option.isSome(r.author)
-            ? [{ login: r.author.value.login, state: r.state, commit: r.commit }]
-            : [],
-        ),
+        standing: pr.details.standingReviews,
       };
     });
 

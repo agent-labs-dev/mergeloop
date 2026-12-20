@@ -28,7 +28,14 @@ export interface ReviewNode {
   readonly author: Option.Option<Actor>;
   /** Whoever read the PR wrote it: read as the App, MergeLoop's own review. */
   readonly viewerDidAuthor: boolean;
-  /** The commit it is of; `None` where the read did not ask. */
+}
+
+/** A writer's standing review of a PR: their latest that approves or asks for changes. */
+export interface StandingReview {
+  readonly login: string;
+  /** `APPROVED` or `CHANGES_REQUESTED`. */
+  readonly state: string;
+  /** The commit it is of; none where GitHub said none. */
   readonly commit: Option.Option<string>;
 }
 
@@ -44,6 +51,11 @@ export interface PrDetails {
   readonly changedFiles: number;
   readonly author: Option.Option<Actor>;
   readonly latestOpinionatedReviews: ReadonlyArray<ReviewNode>;
+  /**
+   * Each writer's latest review that approves or asks for changes, the last 20, with its commit
+   * (`STANDING_REVIEWS`): empty where the read did not ask, as every read but the single PR's.
+   */
+  readonly standingReviews: ReadonlyArray<StandingReview>;
   /**
    * The users asked to review. The Rust keeps GraphQL's nodes and drops a team, which comes back
    * as `{}`, when it reads them; here they are dropped before.
@@ -62,6 +74,7 @@ export const emptyPrDetails: PrDetails = {
   changedFiles: 0,
   author: Option.none(),
   latestOpinionatedReviews: [],
+  standingReviews: [],
   requestedReviewers: [],
   checks: Option.none(),
 };

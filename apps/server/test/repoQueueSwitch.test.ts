@@ -1103,6 +1103,73 @@ describe("the review's wake in a repository's alarm", () => {
     }),
   );
 
+  /** A logger that throws on each line `throws` says of, and keeps every other line. */
+  const throwing = (logs: Array<string>, throws: (line: string) => boolean) =>
+    Logger.layer([
+      Logger.make((l) => {
+        const line = Logger.formatLogFmt.log(l);
+        if (throws(line)) throw new Error("the logger failed");
+        logs.push(line);
+      }),
+    ]);
+
+  it.effect(
+    "a line of the review's step that throws fails nothing: the step is said given up",
+    () =>
+      Effect.gen(function* () {
+        const logs: Array<string> = [];
+        const r = yield* alarmed((alarm) =>
+          given(() => Effect.fail(new Error("busy")))(alarm).pipe(
+            Effect.provide(throwing(logs, (l) => l.includes("a repo's review wake failed"))),
+          ),
+        );
+        // The queue's commit stands, the review's too, and the alarm did not fail.
+        expect(r.at).toBe(60_000);
+        expect(JSON.parse(r.after[REVIEW_FAILING] ?? "").count).toBe(1);
+        const given_ = logs.filter((l) => l.includes("a repo's review wake could not be kept"));
+        expect(given_).toHaveLength(1);
+        expect(given_[0]).toContain("level=WARN");
+      }),
+  );
+
+  it.effect("a logger that throws on every line of the review's step fails no alarm", () =>
+    Effect.gen(function* () {
+      const logs: Array<string> = [];
+      const r = yield* alarmed((alarm) =>
+        given(() => Effect.fail(new Error("busy")))(alarm).pipe(
+          Effect.provide(throwing(logs, (l) => l.includes("a repo's review wake"))),
+        ),
+      );
+      expect(r.at).toBe(60_000);
+      expect(JSON.parse(r.after[REVIEW_FAILING] ?? "").count).toBe(1);
+    }),
+  );
+
+  it.effect(
+    "the firing alarm's own pending, and the queue wanting none: the review's time, short or slow",
+    () =>
+      Effect.gen(function* () {
+        // The alarm that fires is pending at its own time, as it fires.
+        const firing = Effect.sync(() => {
+          fixture.alarm = 1_000;
+        });
+        const short = yield* alarmed(
+          (alarm) => given(() => Effect.succeed(Option.some(30_000)))(alarm),
+          firing,
+          "0",
+          false,
+        );
+        expect([short.at, short.sets]).toEqual([30_000, [30_000]]);
+        const slow = yield* alarmed(
+          slowWake(70_000, 150_000, () => Effect.void),
+          firing,
+          "0",
+          false,
+        );
+        expect([slow.at, slow.sets]).toEqual([150_000, [150_000]]);
+      }),
+  );
+
   it.effect("its own commit failing leaves the queue's as it set it", () =>
     Effect.gen(function* () {
       const logs: Array<string> = [];
@@ -1130,7 +1197,9 @@ describe("the review's wake in a repository's alarm", () => {
       expect(r.at).toBe(60_000);
       // The review's, rolled back whole: its count as it was.
       expect(JSON.parse(r.after[REVIEW_FAILING] ?? "")).toEqual({ since: 1, count: 2 });
-      expect(logs.filter((l) => l.includes("could not keep its alarm"))).toHaveLength(1);
+      const kept = logs.filter((l) => l.includes("could not keep its alarm"));
+      expect(kept).toHaveLength(1);
+      expect(kept[0]).toContain("repoId=42");
     }),
   );
 

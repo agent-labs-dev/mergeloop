@@ -10,6 +10,7 @@ import * as Exit from "effect/Exit";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Statement from "effect/sql/Statement";
+import { Heard } from "../src/Heard.ts";
 import { RepoStore } from "../src/RepoStore.ts";
 import { type ReviewAnswers, type ReviewDone, ReviewStore } from "../src/ReviewStore.ts";
 import { concludeSaying, finishReviewSaying, postDoneSaying } from "../src/reviewEnd.ts";
@@ -613,6 +614,24 @@ describe("when the repo's reviews fall due", () => {
         for (const call of [store.workDueAt(-1, RETRY), store.workDueAt(LEASE, -1)])
           expect(yield* Effect.flip(call)).toBeInstanceOf(StoreError);
       }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("a person's reply kept and not yet taken is review work due now, of any PR", () =>
+    Effect.gen(function* () {
+      const store = yield* ReviewStore;
+      const heard = yield* Heard;
+      const RETRY = 60_000;
+      yield* store.startReview(8 as PrNumber, "b".repeat(40), Option.none(), Option.none(), T0);
+      yield* store.claimReview(LEASE, T0);
+      expect(yield* store.workDueAt(LEASE, RETRY)).toEqual(Option.some(T0 + LEASE));
+      yield* exec("UPDATE reviews SET status = 'asks' WHERE number = 8");
+      yield* heard.keep("d", [{ kind: "thread", pr: 8 as PrNumber, by: "ann" }], T0);
+      expect(yield* store.workDueAt(LEASE, RETRY)).toEqual(Option.some(0));
+      // The queue's facts are not the review's work; once taken, the reply is none either.
+      yield* heard.clear(yield* heard.replies(8 as PrNumber));
+      yield* heard.keep("e", [{ kind: "pushed", pr: 8 as PrNumber, head: "c" }], T0);
+      expect(yield* store.workDueAt(LEASE, RETRY)).toEqual(Option.none());
+    }).pipe(Effect.provide(Stores)),
   );
 
   it.effect("an end a delivery handed on is due now, while its review is open", () =>

@@ -14,7 +14,7 @@
 // label removed and put on again, or a head that went A, B, A, is a new fact. The queue reads
 // facts with their generations and `clear` drops a fact only at the generation it read.
 //
-// A reply is kept only for a PR the object has a review of, at most `MAX_REPLIES_PER_PR` of each
+// A reply is kept only for a PR whose latest review may be answered, at most `MAX_REPLIES_PER_PR` of each
 // kind on a PR, so a PR's replies never make room on another, and is read by its PR.
 //
 // Bounded: at most `MAX_FACTS` facts of each kind, so one kind never makes room for another, and
@@ -57,6 +57,13 @@ export const MAX_NOTE = 16_000;
 
 /** A person's word on a PR, for the agent's review: kinds of fact of their own. */
 export const REPLY_KINDS = ["approved", "changes_requested", "thread", "said"] as const;
+
+/**
+ * The states of a PR's latest review a reply is kept for, as the Rust's `heard` acts: one that
+ * waits on a human (`asks`, `failed`), or that sent findings back (`changes`). Every other is
+ * running, answered or ended for good, and a reply to it is dropped as it comes.
+ */
+export const ANSWERABLE: ReadonlyArray<string> = ["asks", "failed", "changes"];
 
 /** The kinds of fact the queue takes. */
 export const QUEUE_KINDS = ["pushed", "labeled"] as const;
@@ -194,6 +201,8 @@ export class Heard extends Context.Service<
      * what the agent's review of it takes, and drops by `clear` once it has acted on them.
      */
     readonly replies: (pr: PrNumber) => Effect.Effect<ReadonlyArray<KeptReply>, StoreError>;
+    /** The PRs with replies kept, the earliest heard first, at most `limit`. */
+    readonly replied: (limit: number) => Effect.Effect<ReadonlyArray<PrNumber>, StoreError>;
     /**
      * Drops each of `taken` that is still at the generation it was read at: a fact heard again
      * since stays, for the queue's next take. How many it dropped.
@@ -252,13 +261,13 @@ export class Heard extends Context.Service<
                 }
                 for (const f of facts) {
                   const c = columns(f);
-                  // A reply is kept only for a PR with a review of any state here: only the
-                  // agent's review of it takes one, and a stranger's word on any other PR is
-                  // none of the object's to hold.
+                  // A reply is kept only for a PR whose latest review may still be answered
+                  // (`ANSWERABLE`): only the agent's review takes one, and a word on any other
+                  // PR, as one long reviewed, is none of the object's to hold.
                   if (isReply(f)) {
-                    const reviewed = yield* sql`SELECT 1 FROM reviews WHERE number = ${c.pr}
-                      LIMIT 1`;
-                    if (reviewed.length === 0) continue;
+                    const [latest] = yield* sql<{ status: string }>`SELECT status FROM reviews
+                      WHERE number = ${c.pr} ORDER BY id DESC LIMIT 1`;
+                    if (latest === undefined || !ANSWERABLE.includes(latest.status)) continue;
                   }
                   // A new row, so a new generation: the one before it of its key goes.
                   yield* sql`DELETE FROM heard_facts
@@ -303,6 +312,16 @@ export class Heard extends Context.Service<
             ),
             Effect.map((rows) => rows.map((r) => kept(r) as KeptReply)),
             wrap("read the replies heard"),
+          ),
+
+        replied: (limit) =>
+          integers({ limit }, 1).pipe(
+            Effect.andThen(
+              sql<{ pr: number }>`SELECT pr FROM heard_facts WHERE kind IN ${sql.in(REPLY_KINDS)}
+                GROUP BY pr ORDER BY min(gen) LIMIT ${limit}`,
+            ),
+            Effect.map((rows) => rows.map((r) => r.pr as PrNumber)),
+            wrap("read the PRs replied on"),
           ),
 
         clear: (taken) =>

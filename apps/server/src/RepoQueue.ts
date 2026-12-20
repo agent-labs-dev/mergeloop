@@ -689,8 +689,9 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
       /**
        * The sweep of the stack runs that owe something (`runStackSweep`), after the queue's
        * commit and the review's wake: with none owed, one indexed read and no more. Held while
-       * GitHub's limit the queue keeps is ahead, asking nothing; a read before it that fails is
-       * tried again a minute on. Its next time may only bring the alarm earlier. Nothing in it
+       * GitHub's limit the queue keeps is ahead, asking nothing. One that fails is tried again
+       * from a minute on, doubling with each in a row to half an hour, an error from the third
+       * (`SWEEP_FAILING`). Its next time may only bring the alarm earlier. Nothing in it
        * fails the alarm or changes what the queue ran. With the runners unbound (dev), none is
        * swept.
        */
@@ -711,7 +712,7 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
           const wait = retryWait(
             Option.match(was, { onNone: () => 1, onSome: (f) => f.count + 1 }),
           );
-          const failures = { count: 0 };
+          const failures: { count: number; detail?: string } = { count: 0 };
           let held = false;
           const planned = yield* Effect.exit(
             Effect.gen(function* () {
@@ -762,7 +763,7 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
                 ...f,
                 detail: Exit.isFailure(planned)
                   ? detail(planned.cause)
-                  : `${failures.count} failed`,
+                  : `${failures.count} failed, the last: ${failures.detail ?? ""}`,
               }),
             );
           }

@@ -250,7 +250,9 @@ describe("an alarm's sweep of the stack runs owing", () => {
   );
 
   it("waits a minute after a first failure, doubling with each in a row, up to half an hour", () => {
-    expect([1, 2, 3, 6, 40].map(retryWait)).toEqual([
+    expect([-1, 0, 1, 2, 3, 6, 40].map(retryWait)).toEqual([
+      RETRY_FIRST_MS,
+      RETRY_FIRST_MS,
       RETRY_FIRST_MS,
       2 * RETRY_FIRST_MS,
       4 * RETRY_FIRST_MS,
@@ -295,6 +297,19 @@ describe("an alarm's sweep of the stack runs owing", () => {
         built,
       );
       expect(built.count).toBe(1);
+    }),
+  );
+
+  it.effect("leaves the runs past its bound due a minute on, whatever it waits for a failure", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(NOW);
+      const next = yield* runStackSweep(
+        ids(SWEEP_RUNS + 1),
+        NOW,
+        allDue(() => Effect.succeed({ next: undefined, ran: true })),
+        4 * RETRY_FIRST_MS,
+      );
+      expect(next).toEqual(Option.some(NOW + RETRY_FIRST_MS));
     }),
   );
 

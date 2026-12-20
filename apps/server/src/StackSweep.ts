@@ -86,13 +86,15 @@ export const runStackSweep = <R>(
   owing: ReadonlyArray<string>,
   now: number,
   of: Effect.Effect<Sweeper, unknown, R>,
-  /** How long a run it could not sweep waits. */
+  /** How long a run waits that failed, or that a pass cut short did not reach. */
   wait: number = RETRY_FIRST_MS,
-  /** Counted up for each read or sweep that failed, and for a pass cut short. */
-  failures: { count: number } = { count: 0 },
+  /** Counted up for each read or sweep that failed, and for a pass cut short: the last's cause. */
+  failures: { count: number; detail?: string } = { count: 0 },
 ): Effect.Effect<Option.Option<number>, never, R> =>
   Effect.gen(function* () {
     const answered = new Map<string, number | undefined>();
+    /** The due runs past the alarm's bound: healthy, due a minute on, whatever failed. */
+    const capped = new Set<string>();
     const pass = Effect.gen(function* () {
       const sweeper = yield* of;
       const due: Array<readonly [string, number]> = [];
@@ -100,6 +102,7 @@ export const runStackSweep = <R>(
         const at = yield* Effect.exit(sweeper.dueAt(id, now));
         if (Exit.isFailure(at)) {
           failures.count++;
+          failures.detail = detail(at.cause);
           yield* failed(id, at.cause);
         } else if (at.value === undefined || at.value > now) answered.set(id, at.value);
         else due.push([id, at.value]);
@@ -108,10 +111,14 @@ export const runStackSweep = <R>(
       due.sort((a, b) => a[1] - b[1]);
       let swept = 0;
       for (const [id] of due) {
-        if (swept >= SWEEP_RUNS) return;
+        if (swept >= SWEEP_RUNS) {
+          capped.add(id);
+          continue;
+        }
         const s = yield* Effect.exit(sweeper.sweepDue(id, now));
         if (Exit.isFailure(s)) {
           failures.count++;
+          failures.detail = detail(s.cause);
           yield* failed(id, s.cause);
           continue;
         }
@@ -123,7 +130,10 @@ export const runStackSweep = <R>(
       Effect.timeoutOrElse({ duration: SWEEP_WALL_MS, orElse: () => Effect.die(SLOW) }),
     );
     const exit = yield* Effect.exit(pass);
-    if (Exit.isFailure(exit)) failures.count++;
+    if (Exit.isFailure(exit)) {
+      failures.count++;
+      failures.detail = detail(exit.cause);
+    }
     if (Exit.isFailure(exit))
       yield* Effect.logWarning("a repo's stack sweep stopped short").pipe(
         Effect.annotateLogs({ detail: detail(exit.cause) }),
@@ -131,7 +141,9 @@ export const runStackSweep = <R>(
     // From the clock as the pass ends: a time before it would be an alarm the platform runs at once.
     const done = Math.max(now, yield* Clock.currentTimeMillis);
     const times = owing.flatMap((id) => {
-      const next = answered.has(id) ? answered.get(id) : done + wait;
+      const next = answered.has(id)
+        ? answered.get(id)
+        : done + (capped.has(id) ? RETRY_FIRST_MS : wait);
       return next === undefined ? [] : [next];
     });
     return times.length === 0

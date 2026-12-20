@@ -45,7 +45,7 @@ import { HEAD, rebaseJob, TRUNK_SHA } from "../../../packages/requester/test/sup
 import { RETRY_FIRST_MS } from "../src/Hosted.ts";
 import type { AppNow } from "../src/QueueEnv.ts";
 import { ReviewWake } from "../src/ReviewAlarm.ts";
-import { SWEEP_FAILING, SWEEP_WALL_MS } from "../src/StackSweep.ts";
+import { SWEEP_FAILING, SWEEP_RUNS, SWEEP_WALL_MS } from "../src/StackSweep.ts";
 
 const fixture = vi.hoisted(() => ({
   construct: undefined as unknown,
@@ -79,6 +79,8 @@ const fixture = vi.hoisted(() => ({
   liveGone: false,
   /** Whether the sweep's count of failures cannot be read. */
   failingUnreadable: false,
+  /** Each write of the sweep's count of failures, in order. */
+  failingWrites: [] as Array<string>,
 }));
 
 vi.mock("@alchemy.run/cloudflare", async (original) => {
@@ -295,6 +297,13 @@ const objectWith = <A>(
                   ? Effect.die(new Error("the row is unreadable"))
                   : store.meta(key),
               ),
+            setMeta: (key: string, value: string) =>
+              Effect.andThen(
+                Effect.sync(() => {
+                  if (key === SWEEP_FAILING) fixture.failingWrites.push(value);
+                }),
+                store.setMeta(key, value),
+              ),
           },
           alarms: {
             get: Effect.sync(() => fixture.alarm),
@@ -398,6 +407,7 @@ const reset = () => {
     liveReads: Number.POSITIVE_INFINITY,
     liveGone: false,
     failingUnreadable: false,
+    failingWrites: [],
   });
 };
 
@@ -813,20 +823,27 @@ describe("the alarm's sweep of a stack's run", () => {
             fixture.unsettledDies = true;
             const waits: Array<number> = [];
             let at = 1_000;
-            for (let i = 0; i < 3; i++) {
+            for (let i = 0; i < 4; i++) {
               yield* alarmAt(obj, at);
               waits.push((fixture.alarm ?? 0) - at);
               at = fixture.alarm ?? 0;
             }
-            expect(waits).toEqual([RETRY_FIRST_MS, 2 * RETRY_FIRST_MS, 4 * RETRY_FIRST_MS]);
+            expect(waits).toEqual([1, 2, 4, 8].map((n) => n * RETRY_FIRST_MS));
             expect(JSON.parse((yield* meta)[SWEEP_FAILING] ?? "")).toEqual({
               since: 1_000,
-              count: 3,
+              count: 4,
             });
             const said = logs.filter((l) => l.includes("stack sweep"));
-            expect(said.map((l) => l.includes("level=ERROR"))).toEqual([false, false, true]);
-            expect(said[2]).toContain("keeps failing");
+            expect(said.map((l) => l.includes("level=ERROR"))).toEqual([false, false, true, true]);
+            for (const line of said.slice(0, 2)) {
+              expect(line).toContain("a repo's stack sweep failed");
+              expect(line).not.toContain("keeps failing");
+            }
+            for (const line of said.slice(2)) expect(line).toContain("keeps failing");
             expect(said[2]).toContain("repoId=42");
+            expect(said[2]).toContain("since=1000");
+            expect(said[2]).toContain("count=3");
+            expect(said[2]).toContain('detail="the read died"');
             // The read answers again: the sweep runs, and its count goes.
             fixture.unsettledDies = false;
             yield* alarmAt(obj, at);
@@ -840,14 +857,28 @@ describe("the alarm's sweep of a stack's run", () => {
     Effect.gen(function* () {
       reset();
       fixture.sweepDue = () => Effect.fail(new Error("the runner's store is busy"));
+      const logs: Array<string> = [];
+      const logged = Logger.layer([Logger.make((l) => void logs.push(Logger.formatLogFmt.log(l)))]);
       yield* objectWith({}, seed(false, DUE), (obj) =>
         Effect.gen(function* () {
-          yield* obj.alarm();
+          // Each sweep of the run fails: the waits double, as for a read that fails.
+          const waits: Array<number> = [];
+          let at = 1_000;
+          for (let i = 0; i < 3; i++) {
+            yield* alarmAt(obj, at);
+            waits.push((fixture.alarm ?? 0) - at);
+            at = fixture.alarm ?? 0;
+          }
+          expect(waits).toEqual([1, 2, 4].map((n) => n * RETRY_FIRST_MS));
           expect(JSON.parse((yield* meta)[SWEEP_FAILING] ?? "")).toEqual({
             since: 1_000,
-            count: 1,
+            count: 3,
           });
-        }),
+          // The error line says what failed in the pass.
+          const line = logs.find((l) => l.includes("keeps failing")) ?? "";
+          expect(line).toContain("1 failed");
+          expect(line).toContain("the runner's store is busy");
+        }).pipe(Effect.provide(logged)),
       );
     }),
   );
@@ -866,6 +897,98 @@ describe("the alarm's sweep of a stack's run", () => {
     }),
   );
 
+  it.effect("writes no count of failures on a sweep that runs, with none before", () =>
+    Effect.gen(function* () {
+      reset();
+      yield* objectWith({}, seed(false, DUE), (obj) =>
+        Effect.gen(function* () {
+          yield* obj.alarm();
+          expect(fixture.calls).toContain("status");
+          expect(fixture.failingWrites).toEqual([]);
+        }),
+      );
+    }),
+  );
+
+  it.effect("repairs a count of failures that cannot be read as one, and counts on from it", () =>
+    Effect.gen(function* () {
+      reset();
+      yield* objectWith({}, seed(false, DUE), (obj) =>
+        Effect.gen(function* () {
+          const store = (fixture.store as { store: Store.RepoStore["Service"] }).store;
+          yield* store.setMeta(SWEEP_FAILING, "{}");
+          fixture.unsettledDies = true;
+          const waits: Array<number> = [];
+          let at = 1_000;
+          for (let i = 0; i < 2; i++) {
+            yield* alarmAt(obj, at);
+            waits.push((fixture.alarm ?? 0) - at);
+            at = fixture.alarm ?? 0;
+          }
+          expect(waits).toEqual([RETRY_FIRST_MS, 2 * RETRY_FIRST_MS]);
+          expect(JSON.parse((yield* meta)[SWEEP_FAILING] ?? "")).toEqual({
+            since: 1_000,
+            count: 2,
+          });
+        }),
+      );
+    }),
+  );
+
+  /** `n` runs owing, each due, their jobs closed, in the object's store. */
+  const seedMany =
+    (n: number) =>
+    (s: {
+      readonly store: Store.QueueStore["Service"];
+      readonly repo: Store.RepoStore["Service"];
+    }) =>
+      Effect.forEach(
+        Array.from({ length: n }, (_, i) => `R/main/${i + 1}/1/0`),
+        (id) =>
+          Effect.gen(function* () {
+            yield* s.store.addJob({
+              id,
+              trunk: "main",
+              pr: 1,
+              spec: { ...JOB, id },
+              startedAt: 0,
+              deadline: 9e12,
+            });
+            yield* s.store.finishJob(
+              id,
+              { kind: "error", reason: "cancelled", agentUnavailable: null },
+              1,
+            );
+            const record = { ...begun([1], [HEAD], TRUNK_SHA, false), ...DUE, version: 1 };
+            yield* s.repo.transaction(
+              s.store.writeStackRecord(id, 0, { version: 1, settled: false, record }),
+            );
+          }),
+        { discard: true },
+      );
+
+  for (const [what, failing] of [
+    ["all healthy, after earlier failures", false],
+    ["one failing among them", true],
+  ] as const)
+    it.effect(`leaves the runs past its bound due a minute on, ${what}`, () =>
+      Effect.gen(function* () {
+        reset();
+        fixture.sweepDue = (id) =>
+          failing && id === "R/main/1/1/0"
+            ? Effect.fail(new Error("the runner's store is busy"))
+            : Effect.succeed({ next: undefined, ran: true });
+        yield* objectWith({}, seedMany(SWEEP_RUNS + 6), (obj) =>
+          Effect.gen(function* () {
+            const store = (fixture.store as { store: Store.RepoStore["Service"] }).store;
+            yield* store.setMeta(SWEEP_FAILING, JSON.stringify({ since: 1, count: 5 }));
+            yield* obj.alarm();
+            expect(fixture.alarm).toBe(1_000 + RETRY_FIRST_MS);
+          }),
+        );
+      }),
+    );
+
   it.effect("keeps its count of failures as it was while the limit holds it", () =>
     Effect.gen(function* () {
       reset();
@@ -874,8 +997,19 @@ describe("the alarm's sweep of a stack's run", () => {
           const store = (fixture.store as { store: Store.RepoStore["Service"] }).store;
           yield* store.setMeta(SWEEP_FAILING, JSON.stringify({ since: 1, count: 2 }));
           yield* store.setMeta("rate_limit_until", "600000");
-          yield* obj.alarm();
+          fixture.failingWrites = [];
+          const logs: Array<string> = [];
+          yield* obj
+            .alarm()
+            .pipe(
+              Effect.provide(
+                Logger.layer([Logger.make((l) => void logs.push(Logger.formatLogFmt.log(l)))]),
+              ),
+            );
           expect(JSON.parse((yield* meta)[SWEEP_FAILING] ?? "")).toEqual({ since: 1, count: 2 });
+          // Neither written again nor said to fail.
+          expect(fixture.failingWrites).toEqual([]);
+          expect(logs.filter((l) => l.includes("stack sweep"))).toEqual([]);
         }),
       );
     }),

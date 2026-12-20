@@ -97,12 +97,20 @@ const deliveryOf = (
  * again, it is a replay, taken and changing nothing; one never awaited is not awaited. `log` is
  * every step, in order, the store's, the spend's and the take-back's.
  */
-const world = (o: { readonly isPrivate?: boolean; readonly takeBackFails?: number } = {}) => {
+const world = (
+  o: {
+    readonly isPrivate?: boolean;
+    readonly takeBackFails?: number;
+    readonly spentFails?: number;
+    readonly noNodeId?: boolean;
+  } = {},
+) => {
   const log: Array<string> = [];
   const awaited = new Set<number>();
   const concluded = new Set<number>();
   const spent: Array<Spent> = [];
   let fails = o.takeBackFails ?? 0;
+  let spentFails = o.spentFails ?? 0;
   let privacyRead = 0;
   const reviewed: ReviewStore["reviewed"] = (n) =>
     Effect.sync(() => {
@@ -129,12 +137,23 @@ const world = (o: { readonly isPrivate?: boolean; readonly takeBackFails?: numbe
     },
     history: {
       spent: (s) =>
-        Effect.sync(() => {
-          spent.push(s);
-          log.push(`spent ${s.jobKey}`);
-        }),
+        Effect.suspend(() => {
+          if (spentFails > 0) {
+            spentFails -= 1;
+            return Effect.fail("the history is down");
+          }
+          return Effect.void;
+        }).pipe(
+          Effect.andThen(
+            Effect.sync(() => {
+              spent.push(s);
+              log.push(`spent ${s.jobKey}`);
+            }),
+          ),
+        ),
     },
-    repoNodeId: Effect.succeed(NODE),
+    repoNodeId:
+      o.noNodeId === true ? Effect.fail("the node id cannot be read") : Effect.succeed(NODE),
     isPrivate: Effect.sync(() => {
       privacyRead += 1;
       return o.isPrivate ?? false;
@@ -189,6 +208,40 @@ describe("a review's run the provider would not run", () => {
           `spent ${key(1)}`,
           `taken back ${key(1)} not run`,
         ]);
+      }),
+  );
+
+  it.effect(
+    "its spend not written: the take fails, nothing taken back; told again, the spend written and taken back",
+    () =>
+      Effect.gen(function* () {
+        const w = world({ spentFails: 1 });
+        w.await(1);
+        expect(Exit.isFailure(yield* Effect.exit(w.delivered(deliveryOf(1))))).toBe(true);
+        expect(w.log).toEqual(["concluded 1"]);
+        expect(yield* w.delivered(deliveryOf(1))).toBe("ack");
+        expect(w.log).toEqual([
+          "concluded 1",
+          "replayed 1",
+          `spent ${key(1)}`,
+          `taken back ${key(1)} not run`,
+        ]);
+      }),
+  );
+
+  it.effect(
+    "a run that ran with no record of the proxy's: nothing to write, its repository's node id not read",
+    () =>
+      Effect.gen(function* () {
+        const w = world({ noNodeId: true });
+        w.await(1);
+        expect(yield* w.delivered(deliveryOf(1, "reviewed", null))).toBe("ack");
+        expect(w.log).toEqual(["concluded 1"]);
+        // One with a record to write needs it: unread, the take fails.
+        w.await(2);
+        expect(
+          Exit.isFailure(yield* Effect.exit(w.delivered(deliveryOf(2, "reviewed", SPENT)))),
+        ).toBe(true);
       }),
   );
 

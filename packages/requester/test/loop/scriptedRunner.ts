@@ -822,6 +822,11 @@ const through = (run: Run) => {
                 adapter.sandbox.stop?.(id) ?? Effect.succeed(true),
               ),
         ),
+      // The script's own, as the script answers it; else the adapter's, on what the runner says.
+      stoppable: (id: string) =>
+        bypassed.has(id)
+          ? run.rebase.stoppable(id)
+          : (adapter.sandbox.stoppable?.(id) ?? Effect.succeed(true)),
       waitsMs: adapter.sandbox.waitsMs,
     },
   };

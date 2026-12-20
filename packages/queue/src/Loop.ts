@@ -3533,14 +3533,15 @@ const retire = (
     return "finished" as const;
   });
 
+const HEAD_MOVED: JobResult = { kind: "event", event: { kind: "HeadMoved" } };
+
 /**
  * The PR was pushed past the heads its job ran on, as the Rust's `Outdated` ends a job: what the
- * job did is for heads gone, and the unit starts over, rebasing the new ones in its place.
+ * job did is for heads gone, and the unit starts over, rebasing the new ones in its place. As the
+ * Rust's, nothing is recorded of it: the rebase that follows is.
  */
 const pushedAsItRan = (c: Ctx): Effect.Effect<StepResult, LoopError, LoopEnv> =>
   Effect.gen(function* () {
-    const prs = c.run.unit.layers.map((l) => l.number);
-    recordAll(c.p, prs, "head-moved", "the PR branch was pushed to as its job ran");
     c.run = { ...c.run, heads: yield* branchHeads(c.repo, c.run.unit.layers) };
     return yield* step(c, Option.none(), { kind: "HeadMoved" });
   });
@@ -3611,10 +3612,7 @@ export const laneStep = (
         if (p.now >= record.deadline) {
           // By its deadline the sandbox has ended a job asked to stop: the unit starts over.
           if (w.stopping !== undefined) {
-            yield* p.endJob(w.id, {
-              kind: "event",
-              event: { kind: "HeadMoved" },
-            } satisfies JobResult);
+            yield* p.endJob(w.id, HEAD_MOVED);
             return yield* pushedAsItRan(c);
           }
           return yield* new JobFailed({
@@ -3634,6 +3632,12 @@ export const laneStep = (
               sandbox.stop === undefined
                 ? yield* Effect.as(sandbox.cancel(w.id), true)
                 : yield* sandbox.stop(w.id);
+            // A stack's run, stopped, tells the queue nothing, and moved no branch: it starts over
+            // at once. One PR's job tells its end, its result or its deadline then ending it.
+            if (taken && spec.stacked) {
+              yield* p.endJob(w.id, HEAD_MOVED);
+              return yield* pushedAsItRan(c);
+            }
             const next = taken
               ? record.deadline
               : Math.min(record.deadline, p.now + ms(CHECKS_POLL));

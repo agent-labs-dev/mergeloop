@@ -696,11 +696,11 @@ describe("a review's run the provider would not run, billing on", () => {
             review: f.reviewCalls + f.reviewHttp.length,
             statements: f.statements,
           }));
-          // As on `main` before this change, measured by the same test against it.
+          // Measured; the posting alarm reads whether its PR is still queued and marks its try begun.
           expect(per).toEqual([
             { at: 1, queue: 0, review: 0, statements: 41 },
             { at: 10_000, queue: 7, review: 6, statements: 111 },
-            { at: 11_000, queue: 0, review: 9, statements: 42 },
+            { at: 11_000, queue: 0, review: 10, statements: 46 },
             { at: 70_000, queue: 22, review: 0, statements: 187 },
             { at: 85_000, queue: 5, review: 0, statements: 42 },
             { at: 100_000, queue: 5, review: 0, statements: 42 },

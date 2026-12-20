@@ -1398,11 +1398,15 @@ describe("the posts owed, in a pass", () => {
     failSettles = 0,
     failTried = false,
     over?: Store.ReviewStore["Service"],
-    /** Its mark failing in the store; settled by another pass just before it; each mark asked. */
+    /**
+     * Its mark failing in the store; settled by another pass just before it; each mark asked;
+     * `only`, these for that review alone.
+     */
     mark: {
       readonly fails?: boolean;
       readonly settledFirst?: number;
       readonly asked?: Array<number>;
+      readonly only?: number;
     } = {},
   ) =>
     Effect.gen(function* () {
@@ -1422,6 +1426,8 @@ describe("the posts owed, in a pass", () => {
           begun: (due) =>
             Effect.gen(function* () {
               mark.asked?.push(due.review);
+              if (mark.only !== undefined && mark.only !== due.review)
+                return yield* store.postBegun(due.review, due.end);
               if (mark.fails === true) return yield* Effect.fail(new Error("the store is full"));
               if (mark.settledFirst !== undefined)
                 yield* store.postDone(due.review, due.end, mark.settledFirst);
@@ -1551,15 +1557,69 @@ describe("the posts owed, in a pass", () => {
           said: NOW - POST_OWED_MS - 60 * 60_000,
         });
         const gh = github({});
-        const out = yield* (yield* posts(gh, 1))(NOW);
+        const logs: Array<string> = [];
+        const logged = Logger.layer([
+          Logger.make((l) => void logs.push(Logger.formatLogFmt.log(l))),
+        ]);
+        const out = yield* (yield* posts(gh, 1))(NOW).pipe(Effect.provide(logged));
         expect(out).toEqual([
           { kind: "failed", review: late.id, why: expect.any(String), next: NOW + MIN },
         ]);
+        // Said in the log, naming the post.
+        expect(logs).toHaveLength(1);
+        expect(logs[0]).toContain("a review's post could not be given up: it stays owed");
+        expect(logs[0]).toContain(`review=${late.id}`);
+        expect(logs[0]).toContain("end=1");
         expect(gh.calls.filter((c) => !c.startsWith("settle"))).toEqual([]);
         expect((yield* (yield* Store.ReviewStore).postsDue).map((p) => p.review)).toEqual([
           late.id,
         ]);
       }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect(
+    "one post given up untried, or whose mark fails, or whose mark is answered not kept: the next post in the pass is still sent",
+    () =>
+      Effect.gen(function* () {
+        for (const first of [
+          "untried past its bound",
+          "its mark failing",
+          "its mark not kept",
+        ] as const)
+          yield* Effect.gen(function* () {
+            const a = yield* ended([of(7)], {
+              pr: 7 as PrNumber,
+              said:
+                first === "untried past its bound"
+                  ? NOW - POST_OWED_MS - 60 * 60_000
+                  : NOW - 30_000,
+            });
+            const b = yield* ended([of(8)], { pr: 8 as PrNumber, said: NOW - 20_000 });
+            const gh = github({});
+            const mark =
+              first === "its mark failing"
+                ? { fails: true, only: a.id }
+                : first === "its mark not kept"
+                  ? { settledFirst: NOW - 1, only: a.id }
+                  : {};
+            const out = yield* (yield* posts(gh, 0, false, undefined, mark))(NOW);
+            expect(
+              out.map((o) => [o.review, o.kind]),
+              first,
+            ).toEqual([
+              [
+                a.id,
+                first === "untried past its bound"
+                  ? "given up"
+                  : first === "its mark failing"
+                    ? "failed"
+                    : "not owed",
+              ],
+              [b.id, "posted"],
+            ]);
+            expect(gh.calls.filter((c) => c.endsWith(" 8")).length, first).toBeGreaterThan(0);
+          }).pipe(Effect.provide(stores));
+      }),
   );
 
   it.effect(

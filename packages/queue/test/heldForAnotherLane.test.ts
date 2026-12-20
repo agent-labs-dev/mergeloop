@@ -372,28 +372,4 @@ describe("held for another lane, only a stack's own entry", () => {
       run.layer,
     );
   });
-
-  it.effect("a stack matches no entry of no layers: a lone PR's entry of its number leaves", () => {
-    const run = Run.new(
-      new Fake((s) => {
-        releaseToo(s);
-        s.addStack(pr(20), [pr(5), pr(6)], [pr(5), pr(6)]);
-        // The lone PR the entry of no layers was, its label off.
-        s.addPr(pr(20));
-        s.pr(pr(20)).labels = [];
-      }),
-    );
-    return Effect.provide(
-      Effect.gen(function* () {
-        yield* seeded({ main: laneOf(20, []), release: laneOf(5, []) });
-        yield* run.tick();
-        expect(yield* run.lane()).not.toContainEqual([
-          20,
-          'Held(OtherQueue { trunk: "release", number: 5 })',
-        ]);
-        expect(yield* heldThere(run, 6)).toEqual([]);
-      }),
-      run.layer,
-    );
-  });
 });

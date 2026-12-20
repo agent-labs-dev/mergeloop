@@ -82,7 +82,7 @@ const DIFFER = new Map([
   ],
   ["is dropped by its id, its run asked to stop: a stack given a layer above", THE_SCRIPTS_NOT_YET],
   [
-    "is dropped by its id, its run asked to stop: a PR alone stacked as a stack of its number",
+    "is dropped by its id, its run asked to stop: a PR alone made the one layer of a stack",
     THE_SCRIPTS_NOT_YET,
   ],
   [

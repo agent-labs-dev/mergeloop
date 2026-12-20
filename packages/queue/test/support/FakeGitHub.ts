@@ -149,6 +149,24 @@ export class State {
   repoLabels: Array<string> = [];
   /** Each stack's PRs, bottom to top. */
   stacks = new Map<PrNumber, Array<PrNumber>>();
+  /**
+   * New: lets a stack have a PR's number, which the queue assumes GitHub never gives one, for the
+   * tests of the queue's check of that alone. Otherwise the fake refuses such a stack (`numbered`).
+   */
+  stackNumbersOfPrs = false;
+
+  /**
+   * Refuses a stack numbered as a PR, however a test made it: in `addPr` and `addStack`, and in each
+   * snapshot and stack listing, for a stack or PR written straight into the maps.
+   */
+  numbered(): void {
+    if (this.stackNumbersOfPrs) return;
+    for (const [stack, layers] of this.stacks)
+      if (this.prs.has(stack) || layers.includes(stack))
+        throw new Error(
+          `stack #${stack} has a PR's number: the queue assumes GitHub never gives one`,
+        );
+  }
   /** How many PR reads fail next, as in a GitHub outage. */
   outage = 0;
   /** Heads with a workflow run that has yet to finish, and no Actions check run. */
@@ -287,6 +305,7 @@ export class State {
       viewerDidAuthor: false,
       details: PullRequest.emptyPrDetails,
     });
+    this.numbered();
     this.timeLabels(this.pr(number), before);
   }
 
@@ -315,6 +334,7 @@ export class State {
       base = pr.headRefName;
     }
     this.stacks.set(number, [...layers]);
+    this.numbered();
   }
 
   /**
@@ -993,6 +1013,7 @@ export class Fake {
       configFile: () => ok(() => ({ at: "current" as const, text: s.config })),
       snapshot: (_, labels) =>
         Effect.suspend(() => {
+          s.numbered();
           if (s.failingSnapshots > 0) {
             s.failingSnapshots -= 1;
             return fail("GraphQL: API rate limit already exceeded");
@@ -1069,6 +1090,7 @@ export class Fake {
         Effect.suspend((): Effect.Effect<Array<PrNumber>, GitHubError> => {
           const layers = s.stacks.get(stack);
           if (layers === undefined) return notFound(`stack ${stack}`);
+          s.numbered();
           const stale = s.staleStacks.get(stack);
           if (stale !== undefined) {
             stale[1] -= 1;

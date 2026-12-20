@@ -34,13 +34,13 @@ it.effect("queuedPrStackedWithMarkedPrIsNotFalselyDequeuedByPendingFilter", () =
     Effect.gen(function* () {
       refuseOnce = true;
       yield* run.tryTick();
-      run.gh.state.stacks.set(2 as never, [1 as never, 2 as never]);
-      run.gh.state.pr(1).stack = Option.some({ number: 2 as never, baseRefName: "main" });
-      run.gh.state.pr(2).stack = Option.some({ number: 2 as never, baseRefName: "main" });
+      run.gh.state.stacks.set(20 as never, [1 as never, 2 as never]);
+      run.gh.state.pr(1).stack = Option.some({ number: 20 as never, baseRefName: "main" });
+      run.gh.state.pr(2).stack = Option.some({ number: 20 as never, baseRefName: "main" });
       refuseOnce = true;
       yield* TestClock.adjust(Duration.minutes(1));
       yield* run.tryTick();
-      expect((yield* run.exits()).filter(([n]) => n === 2)).toEqual([]);
+      expect((yield* run.exits()).filter(([n]) => n === 2 || n === 20)).toEqual([]);
     }),
     run.layer,
   );

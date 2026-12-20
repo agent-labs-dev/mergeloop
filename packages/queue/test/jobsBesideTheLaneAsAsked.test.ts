@@ -105,14 +105,14 @@ const changes: ReadonlyArray<Change> = [
     unit: 10,
   },
   {
-    what: "a PR alone stacked as a stack of its number",
+    what: "a PR alone made the one layer of a stack",
     world: (s) => {
       s.addPr(n(1));
       failingOn(s, 1);
     },
     change: (s) => {
-      s.pr(n(1)).stack = Option.some({ number: n(1), baseRefName: "main" });
-      s.stacks.set(n(1), [n(1)]);
+      s.pr(n(1)).stack = Option.some({ number: n(20), baseRefName: "main" });
+      s.stacks.set(n(20), [n(1)]);
     },
     unit: 1,
   },

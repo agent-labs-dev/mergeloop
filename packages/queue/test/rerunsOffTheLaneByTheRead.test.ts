@@ -602,30 +602,6 @@ const tenLeaveAs11Stacks = (s: State, lag: number) => {
   s.staleStacks.set(pr(100), [[pr(12)], lag]);
 };
 
-/** PR 1's `ci` failed; PR 2 on its own; stack 20 of PR 3 alone, held by its review. */
-const oneTwoAndStack20 = (s: State, two: "Pending" | "Passed") => {
-  failedOn1(s);
-  s.addPr(pr(2));
-  s.checksOn.set(s.head(pr(2)), new Map([["ci", two]]));
-  if (two === "Passed") s.pr(pr(2)).reviewDecision = Option.some("REVIEW_REQUIRED");
-  s.addStack(pr(20), [pr(3)], [pr(3)]);
-  s.pr(pr(3)).reviewDecision = Option.some("REVIEW_REQUIRED");
-  s.checksOn.set(s.head(pr(3)), new Map([["ci", "Passed"]]));
-};
-
-/**
- * PR 2 made stack 1, the number of PR 1; PR 1 stacked onto PR 3, stack 20's listing showing it
- * `lag` reads later.
- */
-const stack1As1Stacks = (s: State, lag: number) => {
-  s.pr(pr(2)).stack = Option.some({ number: pr(1), baseRefName: "main" });
-  s.stacks.set(pr(1), [pr(2)]);
-  s.pr(pr(1)).baseRefName = s.pr(pr(3)).headRefName;
-  s.pr(pr(1)).stack = Option.some({ number: pr(20), baseRefName: "main" });
-  s.stacks.set(pr(20), [pr(3), pr(1)]);
-  s.staleStacks.set(pr(20), [[pr(3)], lag]);
-};
-
 describe("a rerun beside the lane, its stack's listing behind it, an entry of its number in the lane", () => {
   it.effect("its own entry still in the lane, its ask failed: asks nothing", () => {
     const run = Run.new(
@@ -698,55 +674,6 @@ describe("a rerun beside the lane, its stack's listing behind it, an entry of it
           expect((yield* run.flakes()).filter((f) => f.kind === "refused")).toEqual([]);
           run.gh.state.pr(pr(12)).reviewDecision = Option.some("APPROVED");
           for (let i = 0; i < 4; i++) yield* stepBy(run, "10 seconds");
-          expect(run.rebase.fixes).toEqual([]);
-        }),
-        run.layer,
-      );
-    },
-  );
-
-  it.effect("a stack of its number held for its checks, its ask failed: asks nothing", () => {
-    const run = Run.new(
-      new Fake((s) => {
-        oneTwoAndStack20(s, "Pending");
-        s.failNext = ["rerunFailedJobs"];
-      }),
-    ).jobsBesideTheLane(true);
-    return Effect.provide(
-      Effect.gen(function* () {
-        yield* run.tick();
-        expect(asks(run)).toHaveLength(1);
-        expect((yield* rerunRows)[0]?.id.endsWith("/failed")).toBe(true);
-        stack1As1Stacks(run.gh.state, 1);
-        run.gh.state.pr(pr(1)).isDraft = true;
-        yield* stepBy(run, "10 seconds");
-        expect(asks(run)).toHaveLength(1);
-        expect((yield* rerunRows)[0]?.id.endsWith("/failed")).toBe(true);
-      }),
-      run.layer,
-    );
-  });
-
-  it.effect(
-    "a stack of its number in the lane at its deadline, answered: dropped silently, no fix",
-    () => {
-      const run = Run.new(
-        new Fake((s) => {
-          oneTwoAndStack20(s, "Passed");
-          s.rerunNeverStarts = true;
-        }),
-      ).jobsBesideTheLane(true);
-      return Effect.provide(
-        Effect.gen(function* () {
-          yield* run.tick();
-          expect(asks(run)).toHaveLength(1);
-          expect((yield* rerunRows)[0]?.id.endsWith("/answered")).toBe(true);
-          stack1As1Stacks(run.gh.state, 10);
-          yield* stepBy(run, "2 minutes");
-          expect(Option.getOrThrow(yield* run.laneInto("main"))).toContain(1);
-          expect(yield* rerunRows).toEqual([]);
-          expect(yield* run.kinds(pr(1))).not.toContain("rerun-failed");
-          expect((yield* run.flakes()).filter((f) => f.kind === "refused")).toEqual([]);
           expect(run.rebase.fixes).toEqual([]);
         }),
         run.layer,
@@ -922,12 +849,6 @@ describe("the read's units taken in, left and behind", () => {
           oneOver2In10Beside20,
           tenLeftAs1ReadsIn20,
           { 1: [0, 1, 0], 2: [0, 1, 0], 3: [1, 0, 0] },
-        ],
-        [
-          "a stack numbered as the PR, the PR behind",
-          (s) => oneTwoAndStack20(s, "Pending"),
-          (s) => stack1As1Stacks(s, 5),
-          { 1: [0, 0, 1], 2: [1, 0, 0], 3: [1, 0, 0] },
         ],
         [
           // Taken in and left at once: a left stack's listing newer than the PR's own read.

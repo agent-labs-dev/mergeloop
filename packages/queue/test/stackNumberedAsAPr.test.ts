@@ -326,3 +326,21 @@ describe("a number the queue holds as a stack's, from an earlier tick, read as a
     },
   );
 });
+
+describe("the fake", () => {
+  it.effect("refuses a stack numbered as a PR, however a test makes one", () =>
+    Effect.gen(function* () {
+      expect(() => new Fake((s) => s.addStack(20, [15, 20], [15, 20]))).toThrow("stack #20 ");
+      const thenAPr = (s: State) => {
+        s.addStack(20, [15], [15]);
+        s.addPr(20);
+      };
+      expect(() => new Fake(thenAPr)).toThrow("stack #20 ");
+      // Written straight into the map: refused at the next snapshot.
+      const run = Run.new(new Fake((s) => s.addPr(20)));
+      run.gh.state.stacks.set(20, [15]);
+      const exit = yield* Effect.exit(Effect.provide(run.tick(), run.layer));
+      expect(String(exit)).toContain("stack #20 has a PR's number");
+    }),
+  );
+});

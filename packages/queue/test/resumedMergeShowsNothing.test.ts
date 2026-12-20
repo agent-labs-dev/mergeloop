@@ -63,7 +63,7 @@ describe("a resumed merge that ends without GitHub asked shows GitHub nothing", 
   // A gate files a write for the stack's lower layer, then refuses its top: the resumed merge is
   // refused, and the step shows GitHub nothing of either layer.
   it.effect("showsGitHubNothingWhenAResumedMergeIsRefusedWithNotPorted", () => {
-    const run = Run.new(new Fake((s) => s.addStack(2, [1, 2], [1, 2])));
+    const run = Run.new(new Fake((s) => s.addStack(20, [1, 2], [1, 2])));
     const shown: Array<number> = [];
     run.review = {
       hold: (_settings, _stacked, heads, _trunk, step) =>
@@ -85,7 +85,7 @@ describe("a resumed merge that ends without GitHub asked shows GitHub nothing", 
         const store = yield* RepoStore;
         const [synced] = Lane.sync(Lane.emptyLane, [
           {
-            number: 2 as PrNumber,
+            number: 20 as PrNumber,
             priority: false,
             hold: Option.none(),
             summary: Lane.emptyPrSummary,
@@ -100,9 +100,9 @@ describe("a resumed merge that ends without GitHub asked shows GitHub nothing", 
               yield* store.record(1 as PrNumber, "enqueued", "added to the queue", 0);
               yield* store.record(2 as PrNumber, "enqueued", "added to the queue", 0);
               yield* store.saveLane("main", {
-                ...Lane.activate(synced, 2 as PrNumber),
+                ...Lane.activate(synced, 20 as PrNumber),
                 merging: Option.some({
-                  number: 2 as PrNumber,
+                  number: 20 as PrNumber,
                   prs: [1 as PrNumber, 2 as PrNumber],
                   top: 2 as PrNumber,
                   head: "pr-2-v0",

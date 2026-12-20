@@ -189,7 +189,7 @@ describe("a rerun's PR in two left stacks no lane holds, a lane changing in an e
     s.stacks.set(pr(10), [pr(3), pr(1), pr(4)]);
   };
 
-  it.effect("main taking in a new PR numbered as one stack: worked once, out of its lane", () => {
+  it.effect("main taking in a new PR: worked once, out of its lane", () => {
     const run = Run.new(
       new Fake((s) => {
         releaseToo(s);
@@ -206,16 +206,16 @@ describe("a rerun's PR in two left stacks no lane holds, a lane changing in an e
         expect(yield* rerunRows).toEqual(["/answered"]);
         const s = run.gh.state;
         inTwoLeftStacks(s);
-        s.addPr(pr(10));
-        s.pr(pr(10)).isDraft = true;
+        s.addPr(pr(12));
+        s.pr(pr(12)).isDraft = true;
         // Each pass that works the row reads its checks once: this read fails once.
         s.failNext = ["checks"];
         yield* later(run, "2 minutes");
-        expect(Option.getOrThrow(yield* run.laneInto("main"))).toEqual([10]);
+        expect(Option.getOrThrow(yield* run.laneInto("main"))).toEqual([12]);
         expect(s.failNext).toEqual([]);
         expect(yield* rerunRows).toEqual([]);
-        // Main's lane holds an entry numbered 10, PR 10's, which does not have PR 1: no lane holds
-        // PR 1, so its row is dropped silently, once, after every pass.
+        // Main's lane holds PR 12's entry, which does not have PR 1: no lane holds PR 1, so its row
+        // is dropped silently, once, after every pass.
         expect(yield* refusedOn(run, 1)).toEqual({ said: [], noted: 0 });
       }),
       run.layer,
@@ -227,9 +227,9 @@ describe("a rerun's PR in two left stacks no lane holds, a lane changing in an e
       new Fake((s) => {
         releaseToo(s);
         s.rerunNeverStarts = true;
-        s.addPr(pr(10));
-        s.pr(pr(10)).reviewDecision = Option.some("REVIEW_REQUIRED");
-        s.checksOn.set(s.head(pr(10)), new Map([["ci", "Passed"]]));
+        s.addPr(pr(12));
+        s.pr(pr(12)).reviewDecision = Option.some("REVIEW_REQUIRED");
+        s.checksOn.set(s.head(pr(12)), new Map([["ci", "Passed"]]));
         s.addPr(pr(1));
         s.pr(pr(1)).baseRefName = "release";
         s.checksOn.set(s.head(pr(1)), new Map([["ci", "Failed"]]));
@@ -239,10 +239,10 @@ describe("a rerun's PR in two left stacks no lane holds, a lane changing in an e
       Effect.gen(function* () {
         const s = run.gh.state;
         yield* run.tick();
-        expect(Option.getOrThrow(yield* run.laneInto("main"))).toEqual([10]);
+        expect(Option.getOrThrow(yield* run.laneInto("main"))).toEqual([12]);
         expect(yield* rerunRows).toEqual(["/answered"]);
-        // PR 10's merge cut half way, its run gone: main's next sync finishes it.
-        s.pr(pr(10)).reviewDecision = Option.some("APPROVED");
+        // PR 12's merge cut half way, its run gone: main's next sync finishes it.
+        s.pr(pr(12)).reviewDecision = Option.some("APPROVED");
         s.mergeHangs = Option.some("merged");
         expect(yield* run.tick()).toBe("cut");
         yield* seed((yield* QueueStore).deleteRun("main"));

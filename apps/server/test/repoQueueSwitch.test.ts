@@ -77,6 +77,8 @@ const fixture = vi.hoisted(() => ({
   sets: [] as Array<number>,
   /** Where it says so of a time, setting the alarm at it fails. */
   setFails: undefined as ((at: number) => boolean) | undefined,
+  /** Where it says so of a key, reading it from `meta` dies. */
+  metaDies: undefined as ((key: string) => boolean) | undefined,
   starts: [] as Array<boolean | undefined>,
 }));
 
@@ -197,7 +199,14 @@ const objectWith = <A>(
           Layer.provideMerge(SqliteClient.layer({ filename: ":memory:" })),
         ),
       );
-      const store = Context.get(context, Store.RepoStore);
+      const stored = Context.get(context, Store.RepoStore);
+      const store: Store.RepoStore["Service"] = {
+        ...stored,
+        meta: (key) =>
+          fixture.metaDies?.(key) === true
+            ? Effect.die(new Error("the read died"))
+            : stored.meta(key),
+      };
       if (o.repo !== false) yield* store.setMeta("door.repo_id", "42");
       fixture.starts = [];
       fixture.sets = [];
@@ -1066,6 +1075,30 @@ describe("the review's wake in a repository's alarm", () => {
         for (const stored of ["not a number", "Infinity", "1e300"])
           expect((yield* met(90_000, stored)).after.rate_limit_until, stored).toBe("90000");
       }),
+  );
+
+  it.effect("the repo's id unreadable for its log line fails nothing", () =>
+    Effect.gen(function* () {
+      const logs: Array<string> = [];
+      const logged = Logger.layer([Logger.make((l) => void logs.push(Logger.formatLogFmt.log(l)))]);
+      const r = yield* alarmed((alarm) =>
+        given(() =>
+          // Once the wake has read it, the repo's id read dies.
+          Effect.andThen(
+            Effect.sync(() => {
+              fixture.metaDies = (key) => key === "door.repo_id";
+            }),
+            Effect.fail(new Error("busy")),
+          ),
+        )(alarm).pipe(Effect.provide(logged)),
+      );
+      fixture.metaDies = undefined;
+      expect(r.at).toBe(60_000);
+      expect(JSON.parse(r.after[REVIEW_FAILING] ?? "").count).toBe(1);
+      const line = logs.find((l) => l.includes("a repo's review wake failed")) ?? "";
+      expect(line).not.toContain("repoId=42");
+      expect(line).toContain("count=1");
+    }),
   );
 
   it.effect("its own commit failing leaves the queue's as it set it", () =>

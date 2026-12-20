@@ -236,7 +236,7 @@ const runnerOf = () => ({
 
 /** The object, over a fresh store `seeded` first, at 1 000 on the test's clock. */
 const objectWith = <A>(
-  o: { readonly sandbox?: string; readonly runners?: boolean },
+  o: { readonly sandbox?: string; readonly runners?: boolean; readonly queue?: string },
   seeded: (s: {
     readonly store: Store.QueueStore["Service"];
     readonly repo: Store.RepoStore["Service"];
@@ -294,7 +294,7 @@ const objectWith = <A>(
       ConfigProvider.layer(
         ConfigProvider.fromEnv({
           env: {
-            MERGELOOP_QUEUE: "true",
+            MERGELOOP_QUEUE: o.queue ?? "true",
             MERGELOOP_PUBLIC_URL: "https://mergeloop.example.com",
             MERGELOOP_SECRET_KEY: "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
             MERGELOOP_SANDBOX: o.sandbox ?? "true",
@@ -613,6 +613,23 @@ describe("the alarm's sweep of a stack's run", () => {
             expect(asked).toEqual(expected);
           }),
         );
+    }),
+  );
+
+  it.effect("sweeps nothing where the queue's alarm did not run: its switch off", () =>
+    Effect.gen(function* () {
+      reset();
+      const due = { ...STOP, swept: { count: 0, at: -SWEEP_FIRST_MS } };
+      yield* objectWith({ queue: "false" }, seed(false, due), (obj) =>
+        Effect.gen(function* () {
+          yield* obj.alarm();
+          expect([fixture.calls, fixture.sets, (yield* record)?.swept]).toEqual([
+            [],
+            [],
+            due.swept,
+          ]);
+        }),
+      );
     }),
   );
 

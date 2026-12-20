@@ -7,11 +7,14 @@ import * as SqliteClient from "@effect/sql-sqlite-node/SqliteClient";
 import { describe, expect, it } from "@effect/vitest";
 import { type PrNumber, RepoName, Review } from "@mergeloop/core";
 import {
+  COMMENTS_IN_BODY,
   type CommentedThread,
   GitHubFailed,
   GitHubNotFound,
   GitHubRateLimited,
   GitHubRefused,
+  type ThreadComment,
+  withComments,
 } from "@mergeloop/github";
 import * as Store from "@mergeloop/store";
 import * as DateTime from "effect/DateTime";
@@ -132,6 +135,7 @@ const github = (o: {
             trunk: "main",
             private: false,
             changedFiles: 1,
+            author: Option.some("Ada"),
           }),
         ),
       pullHead: (pr: PrNumber) => call(`pull head ${pr}`, () => Effect.succeed(o.head ?? A)),
@@ -149,7 +153,6 @@ const github = (o: {
         call(`first file ${pr}`, () =>
           Effect.succeed(o.noFiles === true ? Option.none() : Option.some("src/a.rs")),
         ),
-      author: (pr: PrNumber) => call(`author ${pr}`, () => Effect.succeed("Ada")),
       reviewLines: (
         _pr: PrNumber,
         head: string,
@@ -161,7 +164,12 @@ const github = (o: {
           `review ${head.slice(0, 7)} ${verdict} ${comments.length}`,
           () =>
             Effect.sync(() => {
-              state.reviews.push(body);
+              // As `reviewLines` sends it: in the body, the comments in it.
+              state.reviews.push(
+                o.went === "body"
+                  ? withComments(body, comments as ReadonlyArray<ThreadComment>)
+                  : body,
+              );
               if (o.went !== "body")
                 for (const c of comments) {
                   nextComment++;
@@ -329,7 +337,6 @@ const WRITES = [
   "review aaaaaaa REQUEST_CHANGES 1",
   "reply 9",
   "resolve T9 true",
-  "author 7",
   "request 7 mona,octo/team",
 ];
 
@@ -472,7 +479,6 @@ describe("the post of the PR's newest review", () => {
           // Asking for reviews again sets who is asked: nothing new on GitHub.
           expect(gh.calls).toEqual([
             ...READS,
-            "author 7",
             "request 7 mona,octo/team",
             "threads 7",
             `markThreaded ${r.id} f1,f2`,
@@ -948,7 +954,6 @@ describe("whom a post asks for their review", () => {
           ...READS,
           "review aaaaaaa COMMENT 1",
           "dismiss 7",
-          "author 7",
           `request 7 ${first.join(",")}`,
           ...first.map((l) => `request 7 ${l}`),
           `request 7 ${[...many.slice(REVIEWERS_PER_REQUEST), "octo/ada"].join(",")}`,
@@ -978,7 +983,6 @@ describe("whom a post asks for their review", () => {
         ...READS,
         "review aaaaaaa COMMENT 1",
         "dismiss 7",
-        "author 7",
         "request 7 mona",
         "threads 7",
         `markThreaded ${r.id} f3`,
@@ -1007,7 +1011,6 @@ describe("whom a post asks for their review", () => {
         ...READS,
         "review aaaaaaa COMMENT 1",
         "dismiss 7",
-        "author 7",
         "request 7 mona,u3",
         "request 7 mona",
       ]);
@@ -1034,7 +1037,7 @@ describe("whom a post asks for their review", () => {
         "posted",
       );
       expect(Option.getOrThrow(yield* store.review(r.id)).answeredBy).toEqual(Option.some("mona"));
-      expect(gh.calls.includes("author 7")).toBe(false);
+      expect(gh.calls.some((c) => c.startsWith("request"))).toBe(false);
       expect(gh.calls).toEqual([
         ...READS,
         "review aaaaaaa COMMENT 1",
@@ -1043,6 +1046,81 @@ describe("whom a post asks for their review", () => {
         `markThreaded ${r.id} f3`,
         `settle ${r.id} 1`,
       ]);
+    }).pipe(Effect.provide(stores)),
+  );
+});
+
+describe("a post replayed after GitHub took its review and the answer was lost", () => {
+  /** Review `f2`'s post, cut as GitHub takes its review; then replayed. */
+  const replay = (o: { went?: "lines" | "body"; lagging?: boolean }) =>
+    Effect.gen(function* () {
+      const r = yield* ended([fresh]);
+      const gh = github({ went: o.went, lagging: o.lagging });
+      const s = yield* sender(gh);
+      gh.cut.at = 1;
+      gh.cut.taken = true;
+      expect((yield* s.sendPost({ review: r.id, end: 1 }, T0 + 1)).kind).toBe("left owed");
+      expect(gh.cut.changed).toBe(true);
+      gh.cut.at = undefined;
+      gh.calls.length = 0;
+      const out = yield* s.sendPost({ review: r.id, end: 1 }, T0 + 2);
+      const now = Option.getOrThrow(yield* (yield* Store.ReviewStore).review(r.id));
+      return { r, gh, out, threaded: now.findings.map((f) => f.threaded) };
+    });
+
+  it.effect(
+    "its comments on their lines, its threads not yet shown: marked from where they went",
+    () =>
+      Effect.gen(function* () {
+        const { r, gh, out, threaded } = yield* replay({ lagging: true });
+        expect(out.kind).toBe("posted");
+        expect(gh.calls).toEqual([
+          ...READS,
+          "threads 7",
+          `markThreaded ${r.id} f2`,
+          `settle ${r.id} 1`,
+        ]);
+        expect(gh.state.reviews).toHaveLength(1);
+        expect(threaded).toEqual([true]);
+      }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect("its comments put in its body: nothing marked", () =>
+    Effect.gen(function* () {
+      const { r, gh, out, threaded } = yield* replay({ went: "body" });
+      expect(out.kind).toBe("posted");
+      expect(gh.state.reviews[0]).toContain(COMMENTS_IN_BODY);
+      expect(gh.calls).toEqual([...READS, "threads 7", `settle ${r.id} 1`]);
+      expect(threaded).toEqual([false]);
+    }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect("its threads shown: marked from the read, once", () =>
+    Effect.gen(function* () {
+      const { r, gh, out, threaded } = yield* replay({});
+      expect(out.kind).toBe("posted");
+      expect(gh.calls).toEqual([
+        ...READS,
+        "threads 7",
+        `markThreaded ${r.id} f2`,
+        `settle ${r.id} 1`,
+      ]);
+      expect(threaded).toEqual([true]);
+    }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect("where its comments went cannot be told: owed still, nothing written", () =>
+    Effect.gen(function* () {
+      const r = yield* ended([fresh]);
+      const gh = github({});
+      gh.state.reviews.push(`a review edited since\n${postMark(r.id, 1)}`);
+      expect(yield* (yield* sender(gh)).sendPost({ review: r.id, end: 1 }, T0 + 1)).toEqual({
+        kind: "left owed",
+        review: r.id,
+        why: "where the posted review's comments went cannot be told",
+      });
+      expect(gh.calls).toEqual(READS);
+      expect(yield* (yield* Store.ReviewStore).postsDue).toEqual([{ review: r.id, end: 1 }]);
     }).pipe(Effect.provide(stores)),
   );
 });

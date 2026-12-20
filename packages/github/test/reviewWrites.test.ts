@@ -11,6 +11,7 @@ import { Tokens } from "../src/auth/Tokens.ts";
 import { isRefused } from "../src/errors.ts";
 import {
   COMMENT_CHARS,
+  COMMENTS_IN_BODY,
   fitBefore,
   fitComment,
   marksOf,
@@ -103,6 +104,9 @@ describe("a comment GitHub takes", () => {
 
   it("aReviewBodysMarksStayAtItsEndAfterTheCommentsItHolds", () => {
     const MARKS = "\n\n<!-- mergeloop-review -->\n<!-- mergeloop-post 12:2 -->";
+    // In the body that holds its comments, the mark saying so goes just before the last mark.
+    const HELD = `\n\n<!-- mergeloop-review -->\n${COMMENTS_IN_BODY}\n<!-- mergeloop-post 12:2 -->`;
+    expect(COMMENTS_IN_BODY).toBe("<!-- mergeloop-comments-in-body -->");
     expect(marksOf(`**MergeLoop's review**${MARKS}`)).toBe(MARKS);
     expect(marksOf("**MergeLoop's review**")).toBe("");
     // A comment mid-body is not a mark; nor one left open.
@@ -115,22 +119,26 @@ describe("a comment GitHub takes", () => {
       line("b.rs", 2, "x".repeat(COMMENT_CHARS)),
     ]);
     expect(all).toBe(
-      `**MergeLoop's review**\n\n**\`a.rs:1\`**\na finding\n\n**\`b.rs:2\`**\nToo long to show here with the rest: the PR's review in MergeLoop shows it whole, with its test to download.${MARKS}`,
+      `**MergeLoop's review**\n\n**\`a.rs:1\`**\na finding\n\n**\`b.rs:2\`**\nToo long to show here with the rest: the PR's review in MergeLoop shows it whole, with its test to download.${HELD}`,
     );
     // A comment that fits only where the marks would be: pointed at, the marks whole after it.
     const fills = (n: number) => line("c.rs", 3, "z".repeat(n));
     const head = "**MergeLoop's review**\n\n**`c.rs:3`**\n";
-    const over = COMMENT_CHARS - [...head].length - [...MARKS].length + 1;
+    const over = COMMENT_CHARS - [...head].length - [...HELD].length + 1;
     expect(withComments(`**MergeLoop's review**${MARKS}`, [fills(over)])).toBe(
-      `**MergeLoop's review**\n\n**\`c.rs:3\`**\nToo long to show here with the rest: the PR's review in MergeLoop shows it whole, with its test to download.${MARKS}`,
+      `**MergeLoop's review**\n\n**\`c.rs:3\`**\nToo long to show here with the rest: the PR's review in MergeLoop shows it whole, with its test to download.${HELD}`,
     );
     expect(withComments(`**MergeLoop's review**${MARKS}`, [fills(over - 1)])).toBe(
-      `${head}${"z".repeat(over - 1)}${MARKS}`,
+      `${head}${"z".repeat(over - 1)}${HELD}`,
     );
     // A body too long with them: it is cut, its marks kept.
     const cut = withComments(`${"y".repeat(COMMENT_CHARS)}${MARKS}`, [line("a.rs", 1, "a")]);
     expect([...cut].length).toBe(COMMENT_CHARS);
-    expect(cut.endsWith(`too long for GitHub)${MARKS}`)).toBe(true);
+    expect(cut.endsWith(`too long for GitHub)${HELD}`)).toBe(true);
+    // A body with no marks: nothing added.
+    expect(withComments("**MergeLoop's review**", [line("a.rs", 1, "a")])).toBe(
+      "**MergeLoop's review**\n\n**`a.rs:1`**\na",
+    );
   });
 
   it("aReviewBodyHoldsWholeCommentsWhileTheyFitAndPointsAtTheRest", () => {

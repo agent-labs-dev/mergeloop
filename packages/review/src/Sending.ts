@@ -30,8 +30,6 @@ export const REVIEWERS_PER_REQUEST = 15;
 
 export interface PostSends extends PostReads {
   readonly store: Pick<ReviewStore["Service"], "review" | "reviewAtHead" | "markThreaded">;
-  /** The PR's author's login: never asked for a review. */
-  readonly author: (pr: ReviewRecord["number"]) => Effect.Effect<string, unknown>;
   readonly reviewLines: (
     pr: ReviewRecord["number"],
     head: string,
@@ -127,10 +125,10 @@ export const sending = (deps: PostSends) => {
   };
 
   /** Asks `asked` for their review, less the PR's author; the ones GitHub refuses, skipped. */
-  const ask = (r: ReviewRecord, asked: ReadonlyArray<string>) =>
+  const ask = (r: ReviewRecord, asked: ReadonlyArray<string>, author: Option.Option<string>) =>
     Effect.gen(function* () {
-      const author = (yield* deps.author(r.number)).toLowerCase();
-      const who = asked.filter((l) => l.includes("/") || l.toLowerCase() !== author);
+      const by = Option.map(author, (a) => a.toLowerCase());
+      const who = asked.filter((l) => l.includes("/") || !Option.contains(by, l.toLowerCase()));
       const refused: Array<string> = [];
       for (let at = 0; at < who.length; at += REVIEWERS_PER_REQUEST) {
         const some = who.slice(at, at + REVIEWERS_PER_REQUEST);
@@ -154,7 +152,7 @@ export const sending = (deps: PostSends) => {
     });
 
   /** Sends step `s` of the post of `r`: whether it went as lines, for a review; whom GitHub refused. */
-  const send = (r: ReviewRecord, s: PostStep) => {
+  const send = (r: ReviewRecord, s: PostStep, author: Option.Option<string>) => {
     switch (s.kind) {
       case "reopen":
         return Effect.as(deps.resolve(s.thread, false), []);
@@ -171,7 +169,7 @@ export const sending = (deps: PostSends) => {
       case "dismiss":
         return Effect.as(deps.dismiss(r.number, s.message), []);
       case "request":
-        return Effect.map(ask(r, s.asked), (refused) => refused.map((l) => `request ${l}`));
+        return Effect.map(ask(r, s.asked, author), (refused) => refused.map((l) => `request ${l}`));
     }
   };
 
@@ -203,10 +201,18 @@ export const sending = (deps: PostSends) => {
       const r = still.value;
       const input = { ...got.input, review: r };
       const steps = planPost(input);
+      // Posted already, on an earlier pass whose answer was lost: where its comments went is read
+      // from what GitHub shows. Where that cannot be told, nothing is settled.
+      if (Option.contains(got.placed, "unknown"))
+        return {
+          kind: "left owed",
+          review: r.id,
+          why: "where the posted review's comments went cannot be told",
+        } as const;
       const skipped: Array<string> = [];
-      let lines = false;
+      let lines = Option.contains(got.placed, "lines");
       for (const s of steps) {
-        const out = yield* Effect.result(send(r, s));
+        const out = yield* Effect.result(send(r, s, got.author));
         if (out._tag === "Success") {
           if (s.kind === "review") lines = out.success.length > 0;
           else skipped.push(...out.success);

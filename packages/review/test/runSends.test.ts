@@ -29,6 +29,7 @@ import { reads } from "../src/Reads.ts";
 import { mentionOf, type RunOf, sends } from "../src/Run.ts";
 
 const PR = 7 as PrNumber;
+const ok = (body: unknown): Scripted => [200, "", JSON.stringify(body)];
 const limited: Scripted = [
   403,
   "x-ratelimit-remaining: 0\r\nx-ratelimit-reset: 9007199254740991\r\n",
@@ -163,6 +164,62 @@ describe("a reply, a thread resolved, reviewers asked, a review dismissed", () =
       const listing = over([[200, "", "[]"]]);
       yield* listing.run((s) => s.dismiss(PR, "gone"));
       expect(listing.lines()).toEqual(["GET /repos/o/r/pulls/7/reviews?per_page=100&page=1"]);
+    }),
+  );
+});
+
+describe("what each send asks of GitHub", () => {
+  const done: Scripted = [200, "", "{}"];
+  it.effect("each on the PR, the thread or the comment it is given, as it is given", () =>
+    Effect.gen(function* () {
+      const reply = over([done]);
+      yield* reply.run((s) => s.reply(PR, 5, "hi"));
+      expect(reply.lines()).toEqual(["POST /repos/o/r/pulls/7/comments/5/replies"]);
+      for (const resolved of [true, false]) {
+        const resolve = over([ok({ data: {} })]);
+        yield* resolve.run((s) => s.resolve("T1", resolved));
+        const body = JSON.parse(resolve.calls[0]?.body ?? "{}");
+        expect(body.variables).toEqual({ id: "T1" });
+        expect(
+          body.query.includes(resolved ? "resolveReviewThread" : "unresolveReviewThread"),
+        ).toBe(true);
+        expect(body.query.includes("unresolveReviewThread")).toBe(!resolved);
+      }
+      const request = over([done]);
+      yield* request.run((s) => s.request(PR, ["ada", "org/team"]));
+      expect(request.lines()).toEqual(["POST /repos/o/r/pulls/7/requested_reviewers"]);
+      expect(JSON.parse(request.calls[0]?.body ?? "{}")).toEqual({
+        reviewers: ["ada"],
+        team_reviewers: ["team"],
+      });
+      // MergeLoop's own request for changes, by its review mark: dismissed.
+      const dismiss = over([
+        ok([
+          {
+            id: 3,
+            state: "CHANGES_REQUESTED",
+            body: "sent back <!-- mergeloop-review -->",
+            user: { login: "mergeloop[bot]", type: "Bot" },
+          },
+        ]),
+        ok({ slug: "mergeloop" }),
+        done,
+      ]);
+      yield* dismiss.run((s) => s.dismiss(PR, "superseded"));
+      expect(dismiss.lines()).toEqual([
+        "GET /repos/o/r/pulls/7/reviews?per_page=100&page=1",
+        "GET /app",
+        "PUT /repos/o/r/pulls/7/reviews/3/dismissals",
+      ]);
+      const review = over([done]);
+      expect(
+        yield* review.run((s) => s.reviewLines(PR, "abc", "REQUEST_CHANGES", "body", [COMMENT])),
+      ).toBe("lines");
+      expect(JSON.parse(review.calls[0]?.body ?? "{}")).toMatchObject({
+        commit_id: "abc",
+        event: "REQUEST_CHANGES",
+        body: "body",
+      });
     }),
   );
 });

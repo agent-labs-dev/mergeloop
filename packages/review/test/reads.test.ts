@@ -247,6 +247,16 @@ describe("whether the PR is told to merge", () => {
         });
         const fallen = yield* broken.r.told(1 as PrNumber, NOW);
         expect(fallen.requested && fallen.settings).toEqual(defaultSettings("ship"));
+        // The repo's own review settings, over the workspace's.
+        const strict = world([pr(1)], {
+          config: {
+            at: "current",
+            text: Option.some("version: 1\nreview:\n  require_resolved: false\n"),
+          },
+        });
+        const bars = yield* strict.r.told(1 as PrNumber, NOW);
+        expect(bars.requested && bars.bars.require_resolved).toBe(false);
+        expect(ReviewSettings.DEFAULT_SETTINGS.require_resolved).toBe(true);
       }),
   );
 });
@@ -313,7 +323,7 @@ describe("whom a review asks", () => {
             },
           }),
         ],
-        { owners: "*.ts @ada @Bo ops@example.com\nlib/ @org/team @bo\n" },
+        { owners: "*.ts @ada @Bo ops@example.com\nlib/ @org/team @bo\n*.md @writer\n" },
       );
       const asked = yield* w.r.asked(1 as PrNumber, NOW, [
         finding("f1", "a.ts", true, ["lib/x.js"]),

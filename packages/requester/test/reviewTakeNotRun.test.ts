@@ -55,6 +55,9 @@ const ask = (attempt: number): ReviewAsk => ({
   files: 9,
 });
 
+/** The proxy's record of a run whose model answered. */
+const SPENT: Metered.Summary = { ...REFUSED, amount: 0.4, refusals: 0, responses: 3 };
+
 const TOLD = [{ kind: "agent-unavailable", message: "the provider refused" }];
 
 const named = (attempt: number): Named => ({ kind: "review", pr: PR, review: 12, attempt });
@@ -221,26 +224,53 @@ describe("a review's run the provider would not run", () => {
     }),
   );
 
-  it.effect("a run that ran and failed, or ran out of time, is not taken back", () =>
-    Effect.gen(function* () {
-      for (const how of ["failed", "timed out", "reviewed"] as const) {
-        const w = world();
-        w.await(1);
-        expect(yield* w.delivered(deliveryOf(1, how)), how).toBe("ack");
-        expect(w.log, how).toEqual(["concluded 1"]);
-        // Nothing read for it: a run that ran costs what it cost before.
-        expect(w.privacyRead(), how).toBe(0);
-      }
-    }),
+  it.effect(
+    "a run that ran, failed or ran out of time: its spend written, nothing taken back",
+    () =>
+      Effect.gen(function* () {
+        for (const how of ["failed", "timed out", "reviewed"] as const) {
+          const w = world();
+          w.await(1);
+          expect(yield* w.delivered(deliveryOf(1, how, SPENT)), how).toBe("ack");
+          expect(w.log, how).toEqual(["concluded 1", `spent ${key(1)}`]);
+          expect(
+            w.spent.map((s) => [s.task, s.metered.amount]),
+            how,
+          ).toEqual([["review", 0.4]]);
+          // Its privacy not read: nothing of it is taken back.
+          expect(w.privacyRead(), how).toBe(0);
+        }
+      }),
   );
 
-  it.effect("a private repo's: nothing written, nothing taken back", () =>
+  it.effect(
+    "a private repo's: its spend written, as a queue job's is; its take-back counts nothing",
+    () =>
+      Effect.gen(function* () {
+        for (const how of ["not run", "reviewed"] as const) {
+          const w = world({ isPrivate: true });
+          w.await(1);
+          expect(yield* w.delivered(deliveryOf(1, how)), how).toBe("ack");
+          expect(w.log, how).toEqual(
+            how === "not run"
+              ? ["concluded 1", `spent ${key(1)}`, `taken back ${key(1)} not run private`]
+              : ["concluded 1", `spent ${key(1)}`],
+          );
+        }
+      }),
+  );
+
+  it.effect("each attempt's spend its own, under its own key and attempt", () =>
     Effect.gen(function* () {
-      const w = world({ isPrivate: true });
+      const w = world();
       w.await(1);
-      expect(yield* w.delivered(deliveryOf(1))).toBe("ack");
-      expect(w.log).toEqual(["concluded 1"]);
-      expect(w.privacyRead()).toBe(1);
+      w.await(2);
+      yield* w.delivered(deliveryOf(1, "reviewed", SPENT));
+      yield* w.delivered(deliveryOf(2, "reviewed", SPENT));
+      expect(w.spent.map((s) => [s.jobKey, s.attempt])).toEqual([
+        [key(1), 1],
+        [key(2), 1],
+      ]);
     }),
   );
 

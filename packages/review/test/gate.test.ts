@@ -462,7 +462,12 @@ describe("the review gate", () => {
         yield* reviewed(1, "h1", "approved");
         yield* dropped(1, "h1");
         const sql = yield* SqlClient.SqlClient;
-        yield* sql.unsafe("UPDATE reviews SET post_round = ?", [Store.MAX_POST_ROUNDS]);
+        // One round below it: owed again, its last.
+        yield* sql.unsafe("UPDATE reviews SET post_round = ?", [Store.MAX_POST_ROUNDS - 1]);
+        expect((yield* hold([[1, "h1", 0]])).writes).toBe(1);
+        expect(yield* owedAgain()).toEqual([{ number: 1, round: Store.MAX_POST_ROUNDS, at: NOW }]);
+        // At it: nothing issued.
+        yield* sql.unsafe("UPDATE reviews SET post_due = 0, post_ended = 'dropped'");
         expect((yield* hold([[1, "h1", 0]])).writes).toBe(0);
         expect(yield* owedAgain()).toEqual([]);
       }),

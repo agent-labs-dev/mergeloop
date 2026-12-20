@@ -261,7 +261,7 @@ export const make = (d: AgentReviewDeps) => {
           // Differs from the Rust on purpose, which has no post to owe again.
           const runsAgain =
             review.status === "failed" && !review.refused && at.value.ranOut === null;
-          if (!runsAgain && review.head_sha === head && review.answered_by === null) {
+          if (!runsAgain && review.answered_by === null) {
             const post = at.value.postState;
             // Whether a retry can help comes first: it is the same answer whoever asks.
             if (post === "owed")

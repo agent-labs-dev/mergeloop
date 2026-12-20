@@ -162,8 +162,13 @@ vi.mock("../src/QueueEnv.ts", async (original) => {
         };
       }),
     // No external step runs: this test observes what the queue is given.
-    queueEnv: (_held: unknown, given: { readonly port?: unknown; readonly billing: unknown }) => {
+    queueEnv: (
+      _held: unknown,
+      given: { readonly port?: (runs: unknown) => unknown; readonly billing: unknown },
+    ) => {
       fixture.given.push({ port: given.port !== undefined, billing: given.billing });
+      // The port built as the queue's world builds it: what it may start recorded.
+      given.port?.({ counted: () => Effect.void, takenBack: () => Effect.void });
       // What the test asks to happen while the alarm runs, and whether its run then fails.
       const during = fixture.during;
       const afterRan = fixture.afterRan;
@@ -330,6 +335,7 @@ describe("the switch, as a repository's alarm reads it", () => {
       expect((yield* alarmWith({ sandbox: "true", runners: true })).map((g) => g.port)).toEqual([
         true,
       ]);
+      expect(fixture.starts).toEqual([true]);
     }),
   );
 
@@ -341,8 +347,10 @@ describe("the switch, as a repository's alarm reads it", () => {
           { sandbox: "false", runners: true },
           { runners: true },
           { sandbox: "TRUE", runners: true },
-        ])
+        ]) {
           expect((yield* alarmWith(o)).map((g) => g.port)).toEqual([true]);
+          expect(fixture.starts).toEqual([false]);
+        }
       }),
   );
 

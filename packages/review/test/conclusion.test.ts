@@ -25,6 +25,7 @@ import {
   UNREADABLE,
   unconcluded,
 } from "../src/Conclusion.ts";
+import { heldLine } from "../src/Decide.ts";
 import { type DeliveredEnd, keptOf } from "../src/Deliveries.ts";
 import type { PostOutcome } from "../src/Sending.ts";
 import { nextPass, type PassAnswer } from "../src/Wake.ts";
@@ -1122,9 +1123,11 @@ describe("the worker's own end, concluded under its claim", () => {
         );
         expect(why).toBe(HELD);
         expect(at.reads).toEqual(["pull"]);
+        // Its PR refused for good: still so, so an author's retry stays refused as it was.
         expect(yield* seen(a.id)).toMatchObject({
           status: "failed",
           error: why,
+          refused: true,
           asked: [],
           post: 1,
           activity: [`review-failed: ${why}`],
@@ -1601,7 +1604,7 @@ describe("a give-up after a day, and the limit it was given up on", () => {
           status: "failed",
         });
         const why =
-          "This PR is too large Its review could not be concluded: GitHub could not be read for 24 hours. The last failure: 502 Bad Gateway";
+          "This PR is too large. Its review could not be concluded: GitHub could not be read for 24 hours. The last failure: 502 Bad Gateway";
         expect(yield* seen(r.id)).toMatchObject({
           status: "failed",
           error: why,
@@ -1611,6 +1614,28 @@ describe("a give-up after a day, and the limit it was given up on", () => {
           activity: [`review-failed: ${why}`],
         });
       }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect("the worker's own end, its reads failing at exactly the day: ended, not waiting", () =>
+    Effect.gen(function* () {
+      const store = yield* Store.ReviewStore;
+      const w = yield* world();
+      w.fails.set("told", new Error("502 Bad Gateway"));
+      const r = Option.getOrThrow(
+        yield* Effect.flatMap(store.startReview(PR, HEAD, Option.none(), Option.none(), T0), () =>
+          store.claimReview(LEASE, T0),
+        ),
+      );
+      expect((yield* w.c.concludeOwn(r, refusedEnd, T0 + HELD_FOR_MS)).kind).toBe("concluded");
+      // A reason with no stop of its own gets one; one with its own keeps it, no second.
+      expect(
+        (yield* seen(r.id)).error?.startsWith("This PR is too large. Its review could not"),
+      ).toBe(true);
+      for (const reason of ["Too large.", "Too large!", "Too large?"])
+        expect(heldLine({ ran: false, by: "reads", hours: 24, reason })).toMatch(
+          /^Too large[.!?] Its review could not/,
+        );
+    }).pipe(Effect.provide(stores)),
   );
 
   it.effect("an end due given up keeps its review open to its author's retry", () =>

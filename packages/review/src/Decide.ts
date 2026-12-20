@@ -234,7 +234,7 @@ export const heldLine = (o: {
   readonly last?: string;
   readonly reason?: string;
 }): string =>
-  `${o.reason === undefined ? "" : `${o.reason} `}${
+  `${o.reason === undefined ? "" : `${/[.!?]$/.test(o.reason) ? o.reason : `${o.reason}.`} `}${
     o.ran
       ? "The run finished, but its review could not be concluded"
       : o.reason === undefined

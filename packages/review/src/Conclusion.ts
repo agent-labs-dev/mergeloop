@@ -80,7 +80,8 @@ export const UNREADABLE = "The run's result could not be read.";
 
 /**
  * How long an end due is tried: past it, its next failed or limited try is its last. The same
- * day as a review's wait to start (`HELD_FOR_MS`): no wait on GitHub's limits is longer.
+ * day as a review's wait to start (`HELD_FOR_MS`), and as a post's (`POST_OWED_MS`): no wait on
+ * GitHub's limits is longer.
  */
 export const END_DUE_MS = HELD_FOR_MS;
 /** The wait after an end due's first failed try; each later one doubles the one before. */

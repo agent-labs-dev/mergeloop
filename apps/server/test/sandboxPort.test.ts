@@ -10,10 +10,13 @@ import {
   FIRST,
   memoryJobLock,
   NO_MERGE_RETRY,
+  REQUESTER_TAG,
   ReviewRequests,
   RunnerUnavailable,
   rebaseRequest,
   requesterIdOf,
+  runKeyOf,
+  type StackRecord,
   StartUnanswered,
 } from "@mergeloop/requester";
 import {
@@ -624,12 +627,23 @@ describe("the runners' sandbox", () => {
     }),
   );
 
-  it.effect("answers a stacked job not ported, asking nothing, with the switch on", () =>
+  it.effect("answers the jobs it cannot run not ported, asking nothing, counting nothing", () =>
     Effect.gen(function* () {
-      // Starts on, as with the switch on: the stack's records are there, and still not used.
       const t = portWith();
-      const e = yield* Effect.flip(t.port.sandbox.start({ ...rebaseJob(), stacked: true }));
-      expect(e._tag).toBe("NotPorted");
+      const job = rebaseJob();
+      const [one] = job.layers;
+      if (one === undefined) throw new Error("no layer");
+      const fork = { ...one, isCrossRepository: true };
+      const two = { ...one, number: 2 as never, headRefName: "other" };
+      for (const [what, cannot] of [
+        ["a stack with no layer", { ...job, stacked: true, layers: [] }],
+        ["a stack with a fork's PR", { ...job, stacked: true, layers: [one, fork] }],
+        ["a job on other than one PR", { ...job, layers: [one, two] }],
+        ["a job on a PR from a fork", { ...job, layers: [fork] }],
+      ] as const) {
+        const e = yield* Effect.flip(t.port.sandbox.start(cannot as never));
+        expect([e._tag, "where" in e ? e.where : ""], what).toEqual(["NotPorted", what]);
+      }
       expect([t.counted, t.keys]).toEqual([[], []]);
     }),
   );
@@ -1449,5 +1463,213 @@ describe("a rebase's end whose next step is a merge of the trunk in", () => {
       expect(t.told).toContain("start");
       expect(t.finished).toEqual([]);
     }),
+  );
+});
+
+describe("a stack's run, over the object's port", () => {
+  const ID = "R/main/10/1/0";
+  const layer = (n: number) => ({
+    number: n as never,
+    headRefName: `pr-${n}`,
+    headRefOid: "a".repeat(40),
+    isCrossRepository: false,
+  });
+  /** Stack 10 of `layers`, on `main`, each behind it: its run asks its bottom layer first. */
+  const stackJob = (layers: ReadonlyArray<number> = [1, 2]) =>
+    ({
+      ...rebaseJob(),
+      id: ID,
+      number: 10 as never,
+      stacked: true,
+      layers: layers.map(layer),
+    }) as ReturnType<typeof rebaseJob>;
+  /** The requester's name for layer `pr`'s job of the stack's run. */
+  const whoOf = (pr: number) => ({
+    requesterTag: REQUESTER_TAG,
+    installationId: PLACE.installationId,
+    repoId: PLACE.repoId,
+    requesterId: requesterIdOf(ID, FIRST, pr),
+  });
+
+  /**
+   * A port over runners in memory and the object's own store, the stack's job recorded there, its
+   * records written as the queue's door writes them: what it counted and what the queue was told.
+   */
+  const stackOver = (
+    job: ReturnType<typeof rebaseJob>,
+    o: Parameters<typeof runnersInMemory>[0] = {},
+  ) =>
+    Effect.gen(function* () {
+      const store = yield* Store.QueueStore;
+      const repo = yield* Store.RepoStore;
+      const r = runnersInMemory(o);
+      const finished: Array<string> = [];
+      const counted: Array<string> = [];
+      const port = portOf({
+        place: PLACE,
+        repo: REPO,
+        runners: r.namespace,
+        github: githubOf(true),
+        gitData: {} as GitData["Service"],
+        repoNodeId: Effect.succeed("R"),
+        events: () => Effect.void,
+        queueStore: store,
+        projection: { apply: () => Effect.succeed({ written: 1, refused: [] }) } as never,
+        hasKey: () => Effect.succeed(true),
+        onPlan: () => Effect.succeed(false),
+        runs: {
+          counted: (run) => Effect.sync(() => void counted.push(run)),
+          takenBack: (run, _p, why) => Effect.sync(() => void counted.push(`back ${run} ${why}`)),
+        },
+        finished: (id, result) =>
+          Effect.andThen(
+            Effect.sync(() => void finished.push(`${id} ${result.kind}`)),
+            Effect.asVoid(store.finishJob(id, result, 1)),
+          ),
+        extended: () => Effect.void,
+        asked: (id, requesterId) => Effect.asVoid(store.markAsked(id, requesterId)),
+        stackWritten: (id, version, next) =>
+          repo.transaction(store.writeStackRecord(id, version, next)),
+        reviews: noReviewWorker,
+        lock: memoryJobLock(),
+      });
+      yield* store.addJob({
+        id: job.id,
+        trunk: "main",
+        pr: 10,
+        spec: job,
+        startedAt: 0,
+        deadline: 9,
+      });
+      /** The runner of layer `pr`'s job, if it was asked. */
+      const runnerOf = (pr: number) => Effect.map(Job.keyOf(whoOf(pr)), (key) => r.real.get(key));
+      /** The stack's record as the store keeps it. */
+      const record = Effect.map(
+        store.stackRecord(ID),
+        (x) => Option.getOrUndefined(x) as StackRecord | undefined,
+      );
+      return { port, store, r, finished, counted, runnerOf, record };
+    });
+
+  it.effect(
+    "begins: its record in the object's store, its bottom layer asked by its own name, counted once",
+    () =>
+      Effect.gen(function* () {
+        const t = yield* stackOver(stackJob());
+        expect(yield* t.port.sandbox.start(stackJob())).toBeUndefined();
+        const r = yield* t.record;
+        expect([r?.phase, r?.inFlight?.layer, r?.layers]).toEqual(["running", 1, [1, 2]]);
+        expect(yield* t.store.unsettledStacks).toEqual([ID]);
+        // Layer 1's job, held by its runner; layer 2's not asked yet.
+        expect((yield* (yield* t.runnerOf(1))?.status ?? Effect.succeed(undefined))?.attempt).toBe(
+          1,
+        );
+        expect(yield* t.runnerOf(2)).toBeUndefined();
+        expect(t.counted).toEqual([runKeyOf(ID, requesterIdOf(ID, FIRST, 1))]);
+        // Nothing of a lone PR's: no ask recorded on the job's row, nothing told the queue.
+        const [row] = yield* t.store.jobsOfPr(10);
+        expect([Option.getOrUndefined(row?.asked ?? Option.none()), t.finished]).toEqual([
+          undefined,
+          [],
+        ]);
+      }).pipe(Effect.provide(jobStores)),
+  );
+
+  it.effect(
+    "started again, attaches to the run it holds: nothing asked again, nothing counted",
+    () =>
+      Effect.gen(function* () {
+        const t = yield* stackOver(stackJob());
+        expect(yield* t.port.sandbox.start(stackJob())).toBeUndefined();
+        const before = yield* t.record;
+        expect(yield* t.port.sandbox.start(stackJob())).toBeUndefined();
+        expect(yield* t.record).toEqual(before);
+        expect((yield* (yield* t.runnerOf(1))?.status ?? Effect.succeed(undefined))?.attempt).toBe(
+          1,
+        );
+        expect(t.counted).toHaveLength(1);
+      }).pipe(Effect.provide(jobStores)),
+  );
+
+  it.effect("its start's answer lost: not yet, its count kept; asked again, attached to it", () =>
+    Effect.gen(function* () {
+      const t = yield* stackOver(stackJob(), { answersLost: { n: 1 } });
+      expect((yield* Effect.flip(t.port.sandbox.start(stackJob())))._tag).toBe("SandboxNotYet");
+      // Asked, its answer lost: the record still asks it, and the count stands.
+      expect((yield* t.record)?.inFlight?.layer).toBe(1);
+      expect(t.counted.filter((c) => c.startsWith("back"))).toEqual([]);
+      expect(yield* t.port.sandbox.start(stackJob())).toBeUndefined();
+      expect((yield* (yield* t.runnerOf(1))?.status ?? Effect.succeed(undefined))?.attempt).toBe(1);
+      expect(new Set(t.counted)).toEqual(new Set([runKeyOf(ID, requesterIdOf(ID, FIRST, 1))]));
+    }).pipe(Effect.provide(jobStores)),
+  );
+
+  it.effect(
+    "refused for now by the runner: fails for the queue to retry, its count taken back",
+    () =>
+      Effect.gen(function* () {
+        const refuses = { reason: "AtCapacity" as "AtCapacity" | undefined };
+        const t = yield* stackOver(stackJob(), { refuses });
+        const e = yield* Effect.flip(t.port.sandbox.start(stackJob()));
+        expect([e._tag, "reason" in e ? e.reason : ""]).toEqual([
+          "SandboxError",
+          "the sandbox is at capacity",
+        ]);
+        const run = runKeyOf(ID, requesterIdOf(ID, FIRST, 1));
+        expect(t.counted).toEqual([run, `back ${run} refused`]);
+        // Still owed its ask: the queue's next start asks it, and the runner holds it.
+        expect(yield* t.store.unsettledStacks).toEqual([ID]);
+        refuses.reason = undefined;
+        expect(yield* t.port.sandbox.start(stackJob())).toBeUndefined();
+        expect((yield* (yield* t.runnerOf(1))?.status ?? Effect.succeed(undefined))?.attempt).toBe(
+          1,
+        );
+      }).pipe(Effect.provide(jobStores)),
+  );
+
+  it.effect(
+    "its layer's end comes back through the notice: the queue told once, the run settled",
+    () =>
+      Effect.gen(function* () {
+        const job = stackJob([1]);
+        const t = yield* stackOver(job);
+        expect(yield* t.port.sandbox.start(job)).toBeUndefined();
+        const runner = yield* t.runnerOf(1);
+        const held = yield* runner?.status ?? Effect.succeed(undefined);
+        if (runner === undefined || held === undefined)
+          throw new Error("the layer's runner holds no job");
+        // Cancelled, the runner ends the layer's job and tells its end.
+        yield* runner.cancel(held.digest);
+        yield* runner.settled;
+        const text = Sender.encode({ who: whoOf(1), attempt: held.attempt });
+        expect(yield* noticeOver(t.port)(text)).toBe("acked");
+        expect(t.finished).toEqual([`${ID} error`]);
+        const [row] = yield* t.store.jobsOfPr(10);
+        expect(Option.isSome(row?.result ?? Option.none())).toBe(true);
+        expect([(yield* t.record)?.phase, yield* t.store.unsettledStacks]).toEqual(["done", []]);
+        // Told again: nothing taken twice.
+        expect(yield* noticeOver(t.port)(text)).toBe("acked");
+        expect(t.finished).toHaveLength(1);
+      }).pipe(Effect.provide(jobStores)),
+  );
+
+  it.effect(
+    "stopped by the queue: its layer asked to stop, the run settled once the runner says so",
+    () =>
+      Effect.gen(function* () {
+        const t = yield* stackOver(stackJob());
+        expect(yield* t.port.sandbox.start(stackJob())).toBeUndefined();
+        const runner = yield* t.runnerOf(1);
+        if (runner === undefined) throw new Error("the layer's runner holds no job");
+        yield* t.port.sandbox.stop?.(ID) ?? Effect.void;
+        yield* runner.settled;
+        const now = yield* runner.status;
+        expect(
+          now === undefined || ["Notifying", "Delivered", "Undeliverable"].includes(now.state),
+        ).toBe(true);
+        expect(yield* t.port.sandbox.stop?.(ID) ?? Effect.succeed(false)).toBe(true);
+        expect(yield* t.store.unsettledStacks).toEqual([]);
+        expect(t.finished).toEqual([]);
+      }).pipe(Effect.provide(jobStores)),
   );
 });

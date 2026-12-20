@@ -11,15 +11,14 @@
 //   per key; a run's spend into the workspace database's runs (`Projection`), where billing reads
 //   it; a queue job by what its request names, from the object's own store; its result and its
 //   extension through the queue's door, as a delivery's facts are handed over.
-// - One PR's jobs alone. A stack's run, and so a stacked job, waits for the store its records keep
-//   beside the job's row: until then it is answered not ported, as every job was before.
+// - A stack's run (`stackRun.ts`): its records in the object's own store, beside the job's row
+//   (`stackRecordsOf`), written through the queue's door; each layer's job asked of the runners and
+//   its delivery taken as one PR's are, by the layer's own requester id.
 import type { Provider, Spend } from "@mergeloop/core";
 import type { GitData, GitHub } from "@mergeloop/github";
 import type { JobEvent } from "@mergeloop/protocol";
 import {
-  type BillingUnavailable,
   type JobResult,
-  NotPorted,
   type Sandbox,
   SandboxError,
   type SandboxJob,
@@ -277,7 +276,7 @@ export interface PortDeps {
   readonly starts?: boolean;
 }
 
-/** The adapter over the runners, and the queue's `Sandbox` over it: one PR's jobs alone. */
+/** The adapter over the runners, and the queue's `Sandbox` over it: one PR's jobs and a stack's. */
 export const portOf = (deps: PortDeps) => {
   const starts = deps.starts ?? true;
   const front = frontOver(deps.runners, starts);
@@ -309,18 +308,7 @@ export const portOf = (deps: PortDeps) => {
     }),
     runs,
   });
-  const sandbox: Sandbox["Service"] = {
-    ...adapter.sandbox,
-    start: (
-      job: SandboxJob,
-    ): Effect.Effect<
-      JobResult | undefined,
-      SandboxError | SandboxNotYet | NotPorted | BillingUnavailable
-    > =>
-      job.stacked
-        ? Effect.fail(new NotPorted({ feature: "sandbox", where: "a stack's run" }))
-        : adapter.sandbox.start(job),
-  };
+  const sandbox: Sandbox["Service"] = adapter.sandbox;
   // The review's own requester over the same runners, kept by the same rules: its runs counted
   // as the queue's, none started where the switch is off. Nothing starts a review here yet.
   const reviewFront = frontOver(deps.runners, starts, ReviewRequests.REVIEW_TAG);

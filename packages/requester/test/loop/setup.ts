@@ -50,7 +50,78 @@ const THE_SCRIPTS_RESULT = "through the adapter, a job's result is the runner's,
 const THE_SCRIPTS_STOP =
   "through the adapter, a stop is taken only once the runner says the job stopped, which a lost job never does";
 
+/**
+ * The script's job publishing at its end, and ending as its stop is taken: these tests of a push
+ * while the lane's job runs need both, which the queue's own sandbox models. The runner here
+ * publishes the script's work as the job starts; through the adapter, what may be stopped is the
+ * runner's state, which the adapter's own tests hold (`adapter.test.ts`, `stackRun.test.ts`).
+ */
+const THE_SCRIPTS_PUBLISH_AT_END =
+  "the script's publish at a job's end and its stop that ends it are the queue's sandbox's";
+
 const DIFFER = new Map([
+  ["aPushToldStopsARunningJobAndFreesItsSlot", THE_SCRIPTS_PUBLISH_AT_END],
+  ["aWebhookForAHeadGithubDoesNotShowLeavesTheJobRunning", THE_SCRIPTS_PUBLISH_AT_END],
+  ["aTickThatSeesAPushedHeadStopsTheJobOnTheOldOne", THE_SCRIPTS_PUBLISH_AT_END],
+  ["aWebhookBeforeGithubShowsThePushStopsTheJobOnALaterTick", THE_SCRIPTS_PUBLISH_AT_END],
+  [
+    "to one layer of a stack stops the stack's run, which starts over at once",
+    THE_SCRIPTS_PUBLISH_AT_END,
+  ],
+  ["told twice stops it once", THE_SCRIPTS_PUBLISH_AT_END],
+  [
+    "a fix that published while its stop is asked is kept, the unit not started over",
+    THE_SCRIPTS_PUBLISH_AT_END,
+  ],
+  [
+    "on a sandbox that says nothing of what may be stopped stops nothing: it runs to its end",
+    THE_SCRIPTS_PUBLISH_AT_END,
+  ],
+  ["a stack's result told as its stop is taken stands, and is taken", THE_SCRIPTS_PUBLISH_AT_END],
+  [
+    "at its deadline while stopping, a result that came as it read stands, and is taken",
+    THE_SCRIPTS_PUBLISH_AT_END,
+  ],
+  [
+    "a failure on the old head while its stop is asked starts the unit over, not ejected",
+    THE_SCRIPTS_PUBLISH_AT_END,
+  ],
+  [
+    "a result that published while its stop is asked is kept, the unit not started over",
+    THE_SCRIPTS_PUBLISH_AT_END,
+  ],
+  [
+    "the stop's own end, come while the stop is still asked, starts the unit over",
+    THE_SCRIPTS_PUBLISH_AT_END,
+  ],
+  [
+    "its PR closed, its branch deleted, as its stop is taken: it leaves as closed, at once",
+    THE_SCRIPTS_PUBLISH_AT_END,
+  ],
+  [
+    "whose stopped job's end never comes starts over at its deadline, not failed",
+    THE_SCRIPTS_PUBLISH_AT_END,
+  ],
+  [
+    "told of a push its branch no longer shows, pushed back, leaves it running",
+    THE_SCRIPTS_PUBLISH_AT_END,
+  ],
+  ["told of the head it runs on leaves it running", THE_SCRIPTS_PUBLISH_AT_END],
+  [
+    "as it ends: its result first, its publish refused, the unit starts over unstopped",
+    THE_SCRIPTS_PUBLISH_AT_END,
+  ],
+  ["to a PR behind it in the lane stops nothing", THE_SCRIPTS_PUBLISH_AT_END],
+  [
+    "whose stop the sandbox refuses is asked again each poll until it takes it",
+    THE_SCRIPTS_PUBLISH_AT_END,
+  ],
+  [
+    "the object restarting between the push and its stop: decided again, stopped once",
+    THE_SCRIPTS_PUBLISH_AT_END,
+  ],
+  ["keeps the stopped run's count, as the Rust's: nothing taken back", THE_SCRIPTS_PUBLISH_AT_END],
+
   ["a job not yet taken waits while the gate holds, and is not asked again", THE_SCRIPTS_NOT_YET],
   [
     "a PR the sync ejected has its not-yet-taken job dropped, and nothing started",

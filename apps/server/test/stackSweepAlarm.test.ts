@@ -683,6 +683,33 @@ describe("the alarm's sweep of a stack's run", () => {
     }),
   );
 
+  it.effect("keeps a wake-up set while it ran, though the review ran past it", () =>
+    Effect.gen(function* () {
+      reset();
+      yield* objectWith({}, seed(false, DUE), (obj) =>
+        Effect.gen(function* () {
+          const began = yield* Deferred.make<void>();
+          // A delivery as the review wakes: its wake-up set while the alarm ran, soon.
+          const slow = Effect.gen(function* () {
+            yield* Effect.orDie(obj.deliver(Schema.encodeSync(DoorMessage)(QUIET)));
+            yield* Deferred.succeed(began, undefined);
+            yield* Effect.sleep(70_000);
+            return { next: Option.none(), limitedUntil: Option.none() };
+          });
+          const fiber = yield* Effect.forkChild(
+            obj.alarm().pipe(Effect.provideService(ReviewWake, { wake: Option.some(() => slow) })),
+          );
+          yield* Deferred.await(began);
+          const set = fixture.alarm;
+          yield* TestClock.adjust(70_000);
+          yield* Fiber.join(fiber);
+          expect(set ?? Number.MAX_SAFE_INTEGER).toBeLessThan(70_000);
+          expect(fixture.alarm).toBe(set);
+        }),
+      );
+    }),
+  );
+
   it.effect("is held while GitHub's limit the queue keeps is ahead: nothing asked, no sooner", () =>
     Effect.gen(function* () {
       reset();
@@ -718,8 +745,8 @@ describe("the alarm's sweep of a stack's run", () => {
         yield* objectWith({}, seed(false, DUE), (obj) =>
           Effect.gen(function* () {
             failing();
-            yield* obj.alarm();
-            expect([fixture.alarm, fixture.calls]).toEqual([1_000 + RETRY_FIRST_MS, []]);
+            yield* alarmAt(obj, 7_000);
+            expect([fixture.alarm, fixture.calls]).toEqual([7_000 + RETRY_FIRST_MS, []]);
             fixture.unsettledDies = false;
             expect(yield* unsettled).toEqual([ID]);
           }),

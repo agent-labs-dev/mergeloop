@@ -12,6 +12,7 @@ import * as Option from "effect/Option";
 import { TestClock } from "effect/testing";
 import { ALARM_FLOOR_MS, RETRY_FIRST_MS } from "../src/Hosted.ts";
 import {
+  heldUntil,
   runStackSweep,
   SWEEP_GITHUB_REQUESTS,
   SWEEP_RUNS,
@@ -164,6 +165,33 @@ describe("an alarm's sweep of the stack runs owing", () => {
       expect(failing).toEqual(Option.some(NOW + RETRY_FIRST_MS));
     }),
   );
+
+  it.effect("retries a run whose due time could not be read, sweeping the rest", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(NOW);
+      const [first, second] = ids(2);
+      const swept: Array<string> = [];
+      const next = yield* runStackSweep(
+        ids(2),
+        NOW,
+        Effect.succeed({
+          dueAt: (id) =>
+            id === first ? Effect.fail(new Error("the record is unreadable")) : Effect.succeed(NOW),
+          sweepDue: (id) =>
+            Effect.sync(() => {
+              swept.push(id);
+              return { next: undefined, ran: true };
+            }),
+        }),
+      );
+      expect([swept, next]).toEqual([[second], Option.some(NOW + RETRY_FIRST_MS)]);
+    }),
+  );
+
+  it("holds the sweep until the limit lifts, and never sooner than the floor", () => {
+    expect(heldUntil(NOW + 600_000, NOW)).toBe(NOW + 600_000);
+    expect(heldUntil(NOW + 10, NOW)).toBe(NOW + ALARM_FLOOR_MS);
+  });
 
   it.effect("sends its GitHub requests on a counter of its own, bounded", () =>
     Effect.gen(function* () {

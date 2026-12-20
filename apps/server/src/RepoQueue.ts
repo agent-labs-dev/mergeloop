@@ -271,7 +271,7 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
        * never by comparing times.
        */
       let setWhileRunning = false;
-      /** Whether the running alarm's commit left an alarm standing, set or kept. */
+      /** Whether the running alarm's commit left an alarm standing, set or kept: its commit's. */
       let armed = false;
       const alarms = {
         ...queueStore.alarms,
@@ -704,7 +704,6 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
         Effect.gen(function* () {
           // As it begins, no alarm has been set since: one set from here on stands.
           setWhileRunning = false;
-          armed = false;
           const exit = yield* Effect.exit(runAlarm);
           // What failed outside the steps: the workspace's records, read first, or a defect.
           const ran: Ran = Exit.isSuccess(exit)

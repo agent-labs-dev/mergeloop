@@ -129,11 +129,85 @@ describe("a PR's review threads", () => {
           "first: comments(first: 1) { nodes { databaseId body author { __typename login } } }",
         );
         expect(JSON.parse(calls[0]?.body ?? "{}")).toMatchObject({
-          query: expect.stringContaining("reviewThreads(first: 100)"),
+          query: expect.stringContaining("reviewThreads(first: 100, after: $after)"),
           variables: { owner: "o", name: "r", number: 7 },
         });
         expect(THREADS).toContain("last: comments(last: 1)");
       }),
+  );
+
+  it.effect("are read past the first hundred, a page at a time, to the last", () =>
+    Effect.gen(function* () {
+      const page = (nodes: ReadonlyArray<unknown>, endCursor: string | null) =>
+        ok({
+          data: {
+            repository: {
+              pullRequest: {
+                reviewThreads: {
+                  pageInfo: { hasNextPage: endCursor !== null, endCursor },
+                  nodes,
+                },
+              },
+            },
+          },
+        });
+      const ours = (id: string, n: number) =>
+        thread(id, [comment(n, `${MARK}t${n} -->`)], [comment(n, `${MARK}t${n} -->`)]);
+      const { effect, calls } = withReviewing(
+        [
+          page([ours("A1", 1), ours("A2", 2)], "c1"),
+          page([ours("B1", 3)], null),
+          ok({ slug: "mergeloop" }),
+        ],
+        (r) => r.threadsMarked(repo(), 7, [MARK]),
+      );
+      expect((yield* effect).map((t) => t.id)).toEqual(["A1", "A2", "B1"]);
+      expect(calls.map((c) => `${c.method} ${c.path}`)).toEqual([
+        "POST /graphql",
+        "POST /graphql",
+        "GET /app",
+      ]);
+      expect(calls.map((c) => (c.body ? JSON.parse(c.body).variables?.after : "none"))).toEqual([
+        null,
+        "c1",
+        "none",
+      ]);
+      // A cursor that comes again, or a next page with none: a failure, never a short answer.
+      const again = withReviewing([page([ours("A1", 1)], "c1"), page([ours("B1", 3)], "c1")], (r) =>
+        Effect.flip(r.threadsMarked(repo(), 7, [MARK])),
+      );
+      expect((yield* again.effect)._tag).toBe("GitHubFailed");
+      // An empty page that says more follow, or more with no cursor: a failure.
+      const empty = withReviewing([page([], "c1")], (r) =>
+        Effect.flip(r.threadsMarked(repo(), 7, [MARK])),
+      );
+      expect((yield* empty.effect)._tag).toBe("GitHubFailed");
+      const uncursored = withReviewing(
+        [
+          ok({
+            data: {
+              repository: {
+                pullRequest: {
+                  reviewThreads: {
+                    pageInfo: { hasNextPage: true, endCursor: null },
+                    nodes: [ours("A1", 1)],
+                  },
+                },
+              },
+            },
+          }),
+        ],
+        (r) => Effect.flip(r.threadsMarked(repo(), 7, [MARK])),
+      );
+      expect((yield* uncursored.effect)._tag).toBe("GitHubFailed");
+      // At most 50 pages.
+      const endless = withReviewing(
+        Array.from({ length: 50 }, (_, i) => page([ours(`P${i}`, i)], `c${i}`)),
+        (r) => Effect.flip(r.threadsMarked(repo(), 7, [MARK])),
+      );
+      expect(yield* endless.effect).toMatchObject({ _tag: "GitHubFailed" });
+      expect(endless.calls).toHaveLength(50);
+    }),
   );
 
   it.effect("name a reply's writer only where a person wrote it, whatever login a bot bears", () =>

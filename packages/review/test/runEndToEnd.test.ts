@@ -33,7 +33,10 @@ import { openedMark, postMark } from "../src/Post.ts";
 import { type RunOf, reviewRun } from "../src/Run.ts";
 import { POST_RETRY_MS } from "../src/Sending.ts";
 import { wake } from "../src/Wake.ts";
-import { LEASE_MS } from "../src/Worker.ts";
+import { LEASE_MS, RETRY_AFTER_MS } from "../src/Worker.ts";
+
+const DAY = 86_400_000;
+
 import { finding, HEAD, makeWorld, OLD_HEAD, OURS, PR, THREAD } from "./support/world.ts";
 
 const stores = Store.layer.pipe(Layer.provideMerge(SqliteClient.layer({ filename: ":memory:" })));
@@ -72,7 +75,7 @@ const makeRun = (
         place: { installationId: 1, repoId: 2, publicUrl: "https://example.com" },
         store,
         repoStore,
-        heard,
+        heard: { ...heard, expire: heard.expireReplies },
         start: (ask) =>
           Effect.gen(function* () {
             o.started?.push(`start ${ask.repo} ${ask.pr} ${ask.attempt}`);
@@ -756,6 +759,33 @@ describe("a review of the PR answers only as it stands on GitHub", () => {
           { kind: "answered", pr: PR, status: "approved" },
         ]);
         expect(Option.getOrUndefined((yield* latest()).answeredBy)).toBe("maint");
+      }).pipe(Effect.provide(stores)),
+  );
+});
+
+describe("a reply whose comment GitHub refuses for good", () => {
+  it.effect(
+    "is tried at each wake until a day on, when the wake drops it: nothing more asked of GitHub",
+    () =>
+      Effect.gen(function* () {
+        const refused = new Set(["POST /repos/o/r/issues/7/comments"]);
+        const world = makeWorld({ writers: ["maint"], fail403On: refused });
+        const { store, run } = yield* delivered(world, { kind: "failed", why: "the run failed" });
+        yield* wake(run, store);
+        const heard = yield* Store.Heard;
+        yield* heard.keep("d1", [{ kind: "said", pr: PR, by: "cy" }], 2_000);
+        // Refused: the PR is not told, the reply kept, tried again a minute on.
+        expect((yield* run(2_000)).replies).toEqual([
+          { kind: "failed", pr: PR, next: 2_000 + RETRY_AFTER_MS },
+        ]);
+        expect(yield* heard.replied(10)).toEqual([PR]);
+        expect(world.issueComments).toEqual([]);
+        // A wake a day on: dropped before anything is read of the PR.
+        const later = yield* makeRun(world);
+        const seen = world.seen.length;
+        expect((yield* later(2_000 + DAY)).replies).toEqual([]);
+        expect(yield* heard.replied(10)).toEqual([]);
+        expect(world.seen.slice(seen).some((s) => s.includes("/issues/7/comments"))).toBe(false);
       }).pipe(Effect.provide(stores)),
   );
 });

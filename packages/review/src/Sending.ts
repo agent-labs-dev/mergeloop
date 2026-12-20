@@ -400,8 +400,16 @@ export const sending = (deps: PostSends) => {
             ? (listed as ReadonlyArray<string>)
             : opening(input);
       const skipped: Array<string> = [];
+      // A finding whose earlier thread GitHub would not open again has no thread of this review.
+      const unopened = new Set<string>();
       let onGitHub = placed !== undefined;
       for (const s of steps) {
+        // No reply goes into a thread not opened again: it stays no thread of this review's, and
+        // a replay plans its reopening again.
+        if (s.kind === "reply" && unopened.has(s.finding)) {
+          skipped.push(named(s));
+          continue;
+        }
         const out = yield* Effect.result(send(r, s, got));
         if (out._tag === "Success") {
           if (s.kind !== "review") {
@@ -428,6 +436,7 @@ export const sending = (deps: PostSends) => {
             Effect.annotateLogs({ review: r.id, step: named(s), why: said(e) }),
           );
           skipped.push(named(s));
+          if (s.kind === "reopen") unopened.add(s.finding);
           continue;
         }
         return yield* failed(r, due, e, now, onGitHub);
@@ -436,10 +445,11 @@ export const sending = (deps: PostSends) => {
       // its review opened, which a lagging read may not show yet.
       const after = yield* Effect.result(deps.threads(r.number));
       if (after._tag === "Failure") return yield* failed(r, due, after.failure, now, onGitHub);
-      const threaded = new Set([
-        ...threadedAmong(held(asPosted(r).findings), after.success),
-        ...opened,
-      ]);
+      const threaded = new Set(
+        [...threadedAmong(held(asPosted(r).findings), after.success), ...opened].filter(
+          (id) => !unopened.has(id),
+        ),
+      );
       if (threaded.size > 0) yield* deps.store.markThreaded(r.id, [...threaded], now);
       yield* settle(r, due, now);
       return { kind: "posted", review: r.id, skipped } as const;

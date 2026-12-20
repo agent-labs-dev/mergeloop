@@ -124,6 +124,10 @@ type Obj = {
 };
 
 const REPO = Option.getOrThrow(RepoName.parse("o/r"));
+
+/** Whether a call ran on the review's side: under its wake's counter, or a share of it. */
+const reviewSide = (limit: number | undefined): boolean =>
+  limit !== undefined && limit <= REVIEW_REQUESTS_PER_ALARM;
 const PR = 7 as PrNumber;
 const TRUNK = "c".repeat(40);
 const NEW_HEAD = "d".repeat(40);
@@ -176,7 +180,8 @@ const worldWith = (env: { readonly review?: string }) =>
                     for (const [n, pr] of gh.state.prs)
                       if (n === PR)
                         pr.unresolvedThreads = scripted.threads.filter((t) => !t.isResolved).length;
-                    const review = c.limit === REVIEW_REQUESTS_PER_ALARM;
+                    // The review's side: its wake's counter, or the share of it its replies run under.
+                    const review = reviewSide(c.limit);
                     if (review && now < fixture.reviewLimitedUntil)
                       return Effect.fail(
                         new GitHubRateLimited({
@@ -362,8 +367,8 @@ const fire = (w: World) =>
       next: fixture.alarm,
       writes: w.gh.log.slice(marks[0]),
       reviewHttp: w.scripted.seen.slice(marks[1]),
-      queueCalls: calls.filter(([limit]) => limit !== REVIEW_REQUESTS_PER_ALARM).length,
-      reviewCalls: calls.filter(([limit]) => limit === REVIEW_REQUESTS_PER_ALARM).length,
+      queueCalls: calls.filter(([limit]) => !reviewSide(limit)).length,
+      reviewCalls: calls.filter(([limit]) => reviewSide(limit)).length,
       statements,
       asked: w.runners.asked.length - (marks[3] ?? 0),
     };

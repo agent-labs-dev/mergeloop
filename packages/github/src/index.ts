@@ -50,6 +50,7 @@ export {
 } from "./installations/Installations.ts";
 export * as PullRequest from "./pullRequest.ts";
 export { Reads } from "./Reads.ts";
+/** The most pages of a PR's review threads read. */
 export {
   CODEOWNERS,
   COMMENT_CHARS,
@@ -62,6 +63,7 @@ export {
   Reviewing,
   type ReviewsRead,
   type ReviewThread,
+  THREAD_PAGES,
   type ThreadComment,
   type Verdict,
   withComments,

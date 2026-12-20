@@ -28,6 +28,7 @@ import * as ConfigProvider from "effect/ConfigProvider";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
@@ -621,6 +622,29 @@ describe("a review's run the provider would not run, billing on", () => {
   );
 
   it.effect(
+    "its repository's visibility not known: its notice fails and its count stands; known again, taken back",
+    () =>
+      inSetting(
+        PUBLIC,
+        Effect.gen(function* () {
+          const w = yield* worldWith(PUBLIC);
+          yield* Effect.orDie(w.obj.deliver(labelled(PR, "d1")));
+          yield* until(w, () => w.runners.asked.length > 0);
+          const sql = Context.get(
+            w.workspace as Context.Context<SqlClient.SqlClient>,
+            SqlClient.SqlClient,
+          );
+          yield* sql.unsafe("UPDATE repos SET private = NULL WHERE repo_id = 42");
+          expect(Exit.isFailure(yield* Effect.exit(notRun(w, 0)))).toBe(true);
+          expect(yield* fairUse(w)).toEqual({ job: 1, pr: 1 });
+          yield* sql.unsafe("UPDATE repos SET private = 0 WHERE repo_id = 42");
+          expect(yield* notRun(w, 0)).toBe("acked");
+          expect(yield* fairUse(w)).toEqual({ pr: 1 });
+        }),
+      ),
+  );
+
+  it.effect(
     "the runner's word alone takes nothing back: the proxy's record shows the model answered",
     () =>
       inSetting(
@@ -663,7 +687,7 @@ describe("a review's run the provider would not run, billing on", () => {
     ),
   );
 
-  it.effect("a private repo's: nothing counted, nothing recorded, the review goes on", () => {
+  it.effect("a private repo's: nothing counted, its spend recorded, the review goes on", () => {
     const PRIVATE = { review: "true", billing: true, private: true } as const;
     return inSetting(
       PRIVATE,

@@ -1364,6 +1364,27 @@ describe("a drop leaves nothing of the dropped review open", () => {
   );
 
   it.effect(
+    "its runs concluded are its own: another review's run still awaited stays awaited",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* ReviewStore;
+        const id = yield* concludedFully();
+        const other = yield* store.startReview(
+          8 as PrNumber,
+          HEAD,
+          Option.none(),
+          Option.none(),
+          T0 + 2,
+        );
+        const c = Option.getOrThrow(yield* store.claimReview(LEASE, T0 + 2));
+        expect(c.id).toBe(other.id);
+        yield* store.attemptAwaited({ review: other.id, kind: "review", attempt: c.claim }, T0 + 2);
+        expect(yield* store.postDone(id, 2, T0 + 9, true)).toBe(true);
+        expect((yield* store.attemptsAwaiting(other.id)).length).toBe(1);
+      }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect(
     "a revival is of its own PR: another PR's stale review of the same head stays stale",
     () =>
       Effect.gen(function* () {

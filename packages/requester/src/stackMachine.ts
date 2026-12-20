@@ -116,7 +116,32 @@ export interface StackRecord {
   readonly stop: Stop | null;
   readonly refs: { readonly owed: ReadonlyArray<OwedRef>; readonly gone: ReadonlyArray<string> };
   readonly outcome: StackOutcome | null;
+  /**
+   * Each layer's request asked of the runner whose count stands and whose run may not be held, as
+   * one PR's job row keeps its ask (`asked`): recorded before it is sent, forgotten once its count
+   * was taken back, or once the run is over and the runner holds it, or not. None: a record from
+   * before it was kept.
+   */
+  readonly asks?: ReadonlyArray<Ask>;
 }
+
+/** A layer's request asked of the runner, its count standing, and whose repo is private. */
+export interface Ask {
+  readonly requesterId: string;
+  readonly private: boolean;
+}
+
+/** `ask` recorded, before it is sent: once only. */
+export const askRecorded = (r: StackRecord, ask: Ask): StackRecord | undefined =>
+  (r.asks ?? []).some((a) => a.requesterId === ask.requesterId)
+    ? undefined
+    : next(r, { asks: [...(r.asks ?? []), ask] });
+
+/** The ask of `requesterId` forgotten: its count taken back, or its run held. */
+export const askSettled = (r: StackRecord, requesterId: string): StackRecord | undefined =>
+  (r.asks ?? []).some((a) => a.requesterId === requesterId)
+    ? next(r, { asks: (r.asks ?? []).filter((a) => a.requesterId !== requesterId) })
+    : undefined;
 
 export const begun = (
   layers: ReadonlyArray<number>,
@@ -383,6 +408,8 @@ export interface Owed {
     | { readonly kind: "next" }
     | { readonly kind: "tell"; readonly outcome: StackOutcome }
     | { readonly kind: "wait" };
+  /** The asks to settle with the runner and the plan, once the run is over. */
+  readonly asks: ReadonlyArray<Ask>;
 }
 
 export const owed = (r: StackRecord): Owed => {
@@ -399,7 +426,8 @@ export const owed = (r: StackRecord): Owed => {
         : r.phase === "ending" && r.outcome !== null
           ? { kind: "tell", outcome: r.outcome }
           : { kind: "wait" };
-  return { make, gone: r.refs.gone, action };
+  const over = r.phase === "done" || r.phase === "cancelled";
+  return { make, gone: r.refs.gone, action, asks: over ? (r.asks ?? []) : [] };
 };
 
 /** Whether the run owes nothing more: done or cancelled, no stop owed, no ref owed. */
@@ -407,7 +435,8 @@ export const settled = (r: StackRecord): boolean =>
   (r.phase === "done" || r.phase === "cancelled") &&
   r.stop === null &&
   r.refs.owed.length === 0 &&
-  r.refs.gone.length === 0;
+  r.refs.gone.length === 0 &&
+  (r.asks ?? []).length === 0;
 
 /** The variant a stack's rebase of a layer is first asked as; a merge's retry is `again`'s. */
 export const LAYER_VARIANT: Variant = FIRST;

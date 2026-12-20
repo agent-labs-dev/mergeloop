@@ -60,6 +60,8 @@ import {
   again,
   asked,
   asking,
+  askRecorded,
+  askSettled,
   begun,
   cancelled,
   concluded,
@@ -208,6 +210,13 @@ export const make = (deps: StackDeps) => {
       return t;
     });
 
+  /** The runner's name for the layer's request of `requesterId`, of this repository. */
+  const jobOfAsk = (requesterId: string): Front.JobOf => ({
+    installationId: place.installationId,
+    repoId: place.repoId,
+    requesterId,
+  });
+
   /** Whether the runner says the layer `s` names no longer runs, after asking it to stop. */
   const stopOf = (id: string, s: Stop) =>
     Effect.gen(function* () {
@@ -238,6 +247,22 @@ export const make = (deps: StackDeps) => {
             refused.add(ref);
             yield* Effect.logWarning(`a restack ref is still owed gone: ${ref}`);
           }
+        }
+        // The run over: each ask the runner never held has its count taken back, as one PR's at
+        // its job's end (`adapter.ts`, `unheldTakenBack`); one it held, that ran, keeps it. One the
+        // runner cannot say of, or whose take-back fails, stays owed, for the run's next step.
+        for (const ask of o.asks) {
+          const now = yield* Effect.result(runner.status(jobOfAsk(ask.requesterId)));
+          if (now._tag === "Failure") continue;
+          if (now.success === undefined) {
+            const run = runKeyOf(id, ask.requesterId);
+            const back = yield* Effect.result(deps.runs.takenBack(run, ask.private, "not held"));
+            if (back._tag === "Failure") {
+              yield* Effect.logWarning(`a stack layer's count is still owed back: ${run}`);
+              continue;
+            }
+          }
+          r = yield* write(id, r, askSettled(r, ask.requesterId));
         }
         const a = o.action;
         switch (a.kind) {
@@ -275,12 +300,28 @@ export const make = (deps: StackDeps) => {
             // Each layer's run counted as it is asked, as the Rust's `counted` around each of its
             // sandbox calls: one already asked, asked again, counts nothing more. Refused for
             // now, or not yet taken: the step fails, and the next asks again.
+            // Recorded before it is sent, as one PR's ask on its job's row: its count is taken back
+            // once the run is over if the runner never held it.
+            const ask = { requesterId: request.requesterId, private: job.private ?? false };
+            const recorded = (requesterId: string | undefined) =>
+              Effect.gen(function* () {
+                const now = yield* records.read(id);
+                if (now === undefined) return;
+                yield* write(
+                  id,
+                  now,
+                  requesterId === undefined
+                    ? askSettled(now, ask.requesterId)
+                    : askRecorded(now, ask),
+                );
+              });
             const refused = yield* askCounted(
               runner,
               deps.runs,
               id,
               job.private ?? false,
               request,
+              recorded,
             ).pipe(
               Effect.as(null),
               Effect.catchIf(
@@ -288,6 +329,8 @@ export const make = (deps: StackDeps) => {
                 (e) => Effect.succeed(e.reason),
               ),
             );
+            // As the ask left it.
+            r = (yield* records.read(id)) ?? r;
             // Refused for good: asked again, it is refused again. The run ends, saying why.
             if (refused !== null) {
               yield* write(id, r, stopped(r, f.layer, refused));

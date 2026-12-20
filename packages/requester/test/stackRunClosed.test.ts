@@ -43,8 +43,9 @@ describe("a step for a job the queue has closed becomes the cancel", () => {
     Effect.gen(function* () {
       const w = world();
       yield* w.run.begin(stack());
-      // Layer 1's step dies once its taking is written, before ref 1 is made.
-      w.killWhen((what) => what === "write v4");
+      // Layer 1's step dies once its taking is written, before ref 1 is made: after its asking,
+      // its ask recorded, and its ask answered.
+      w.killWhen((what) => what === "write v5");
       expect(Exit.isFailure(yield* Effect.exit(w.deliver(1, out(C1))))).toBe(true);
       close(w);
       yield* w.run.sweep(ID);

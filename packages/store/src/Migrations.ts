@@ -451,6 +451,14 @@ const REVIEW_BACKOFF_DDL = [
   "ALTER TABLE reviews ADD COLUMN waiting_since INTEGER CHECK (waiting_since IS NULL OR waiting_since >= 0)",
 ];
 
+/**
+ * The runs of stacks not settled, read whole by the sweep: by a partial index, not a scan of every
+ * record kept.
+ */
+export const STACK_UNSETTLED_DDL = [
+  "CREATE INDEX IF NOT EXISTS stack_records_unsettled ON stack_records (id) WHERE settled = 0",
+];
+
 /** By `<id>_<name>`, as `Migrator.fromRecord` reads them: no files, so a Durable Object can run them. */
 export const migrations = {
   "1_repo_store": statements(...REPO_STORE_DDL),
@@ -467,6 +475,7 @@ export const migrations = {
   "12_review_ends": statements(...REVIEW_ENDS_DDL),
   "13_review_post_tried": statements(...REVIEW_POST_TRIED_DDL),
   "14_review_backoff": statements(...REVIEW_BACKOFF_DDL),
+  "15_stack_unsettled": statements(...STACK_UNSETTLED_DDL),
 };
 
 /**

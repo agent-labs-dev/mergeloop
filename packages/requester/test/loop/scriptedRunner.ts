@@ -550,13 +550,15 @@ const through = (run: Run) => {
       s.skippedOn.set(sha, ["ci"]);
     }
   };
+  /** The stacks' runs as the adapter keeps them: what a test reads of what is still owed. */
+  const stackRecords = memoryStackRecords();
   const adapter = make({
     place: PLACE,
     repo: REPO,
     // GitHub's node id of the repo, which the queue's job ids begin with, as in production.
     repoNodeId: Effect.sync(() => s.repoNodeId),
     lock: memoryJobLock(),
-    stacks: memoryStackRecords(),
+    stacks: stackRecords,
     // Each run reported to the test's billing, as the server binds the requester's.
     runs: {
       counted: (key, isPrivate) =>
@@ -728,6 +730,7 @@ const through = (run: Run) => {
   return {
     control,
     stackGitHub: { moves: stackMoves, refs: restackRefs },
+    stackRecords,
     told,
     asked,
     held,
@@ -886,3 +889,6 @@ export const scriptedJobs: Jobs = {
       for (const [id, result] of t.told.splice(0)) yield* run.entry(queue.jobFinished(id, result));
     }).pipe(Effect.orDie),
 };
+
+/** The stacks' runs in `run`, as its adapter keeps them. */
+export const stackRecordsIn = (run: Run) => of(run).stackRecords;

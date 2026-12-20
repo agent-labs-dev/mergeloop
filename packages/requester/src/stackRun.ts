@@ -629,5 +629,9 @@ export const make = (deps: StackDeps) => {
       }),
     );
 
-  return { begin, delivered, started, cancel, stop, sweep };
+  /** Whether the run of queue job `id` has yet to move a branch: every one moves at its end. */
+  const stoppable = (id: string): Effect.Effect<boolean, unknown> =>
+    Effect.map(records.read(id), (r) => r?.phase === "running");
+
+  return { begin, delivered, started, cancel, stop, sweep, stoppable };
 };

@@ -99,6 +99,13 @@ export class Scripted {
 
   /** The ids asked to stop, in order, each time asked: the job's result still comes. */
   readonly cancelled: Array<string> = [];
+  /**
+   * A stop it takes ends the job's run at once, as a runner's: the job's result is the stop's
+   * error, not the script's. Only of a job not past its publish (`stoppable`).
+   */
+  stopEnds = false;
+  /** The jobs whose script moved a branch: past their publish, as a runner would be. */
+  readonly published = new Set<string>();
 
   /** The ids started, each once: a replayed start attaches to the job. */
   readonly started: Array<string> = [];
@@ -152,8 +159,12 @@ export class Scripted {
       if (self.started.includes(job.id)) return undefined;
       self.started.push(job.id);
       const now = yield* Clock.currentTimeMillis;
+      const before = job.layers.map((l) => self.gh.state.head(l.number)).join();
       const scripted =
         self.custom === undefined ? { result: self.run(job) } : self.custom(job, self.gh);
+      // The script moves a branch as the job starts, which a runner does as it publishes, last.
+      if (job.layers.map((l) => self.gh.state.head(l.number)).join() !== before)
+        self.published.add(job.id);
       if (self.atOnce) return scripted.result;
       if (self.lost) return undefined;
       const after = Duration.toMillis(scripted.after ?? self.delay);
@@ -168,7 +179,37 @@ export class Scripted {
   }
 
   cancel(id: string): Effect.Effect<void> {
-    return Effect.sync(() => void this.cancelled.push(id));
+    return Effect.andThen(
+      Effect.sync(() => void this.cancelled.push(id)),
+      this.stopped(id),
+    );
+  }
+
+  /** Whether job `id` started and has yet to publish or end: one a stop ends with nothing pushed. */
+  stoppable(id: string): Effect.Effect<boolean> {
+    return Effect.sync(
+      () =>
+        this.started.includes(id) &&
+        !this.published.has(id) &&
+        (this.lost || this.completions.some((c) => c.id === id)),
+    );
+  }
+
+  /** With `stopEnds`, job `id`'s run ended by its stop: its result the stop's error, now. */
+  private stopped(id: string): Effect.Effect<void> {
+    const self = this;
+    return Effect.gen(function* () {
+      if (!self.stopEnds || !(yield* self.stoppable(id))) return;
+      const now = yield* Clock.currentTimeMillis;
+      const was = self.completions.find((c) => c.id === id);
+      self.completions = self.completions.filter((c) => c.id !== id);
+      self.completions.push({
+        id,
+        at: now,
+        result: { kind: "error", reason: "the job was stopped", agentUnavailable: null },
+        private: was?.private ?? false,
+      });
+    });
   }
 
   /** How many stops the sandbox does not take, as one whose call failed. */
@@ -176,11 +217,15 @@ export class Scripted {
 
   /** Asks job `id` to stop, as `cancel`: whether the sandbox took the ask. */
   stop(id: string): Effect.Effect<boolean> {
-    return Effect.sync(() => {
-      this.cancelled.push(id);
-      if (this.stopsRefused === 0) return true;
-      this.stopsRefused -= 1;
-      return false;
+    const self = this;
+    return Effect.gen(function* () {
+      self.cancelled.push(id);
+      if (self.stopsRefused > 0) {
+        self.stopsRefused -= 1;
+        return false;
+      }
+      yield* self.stopped(id);
+      return true;
     });
   }
 

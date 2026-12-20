@@ -431,6 +431,11 @@ export class Run {
           : through.stop === undefined
             ? {}
             : { stop: through.stop }),
+        ...(through === undefined
+          ? { stoppable: (id: string) => this.rebase.stoppable(id) }
+          : through.stoppable === undefined
+            ? {}
+            : { stoppable: through.stoppable }),
         ...((through?.waitsMs ?? this.rebase.waitsMs) === undefined
           ? {}
           : { waitsMs: through?.waitsMs ?? this.rebase.waitsMs }),

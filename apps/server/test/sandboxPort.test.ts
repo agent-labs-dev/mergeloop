@@ -1978,3 +1978,108 @@ describe("a stack's run over the object's port, its layers to their end", () => 
     }).pipe(Effect.provide(jobStores)),
   );
 });
+
+describe("a late notice of a layer of a stack's run that settled", () => {
+  const ID = "R/main/10/1/0";
+  const stack = {
+    ...rebaseJob(),
+    id: ID,
+    number: 10 as never,
+    stacked: true,
+    layers: [1, 2].map((n) => ({
+      number: n as never,
+      headRefName: `pr-${n}`,
+      headRefOid: "a".repeat(40),
+      isCrossRepository: false,
+    })),
+  } as ReturnType<typeof rebaseJob>;
+  // Layer 1's attempt, as its runner delivers it.
+  const told = delivered(
+    { ...rebaseOf(rebaseJob()), requesterId: requesterIdOf(ID, FIRST, 1) },
+    output(),
+  );
+  const text = Sender.encode({ who: told.who, attempt: told.attempt });
+  /** The run as it settled: told, every ref gone. */
+  const done = {
+    ...begun([1, 2], ["a".repeat(40), "a".repeat(40)], TRUNK_SHA, true),
+    phase: "done",
+  };
+
+  /** A port over the object's store, whose runner tells layer 1's attempt: what it acked, and told. */
+  const over = Effect.gen(function* () {
+    const store = yield* Store.QueueStore;
+    const repo = yield* Store.RepoStore;
+    const asked: Array<string> = [];
+    const finished: Array<string> = [];
+    const runners = {
+      getByName: () => ({
+        result: (attempt: number) =>
+          Effect.sync(() => {
+            asked.push(`result ${attempt}`);
+            return { _tag: "Delivered", delivered: told };
+          }),
+        ack: (attempt: number) => Effect.sync(() => void asked.push(`ack ${attempt}`)),
+        status: () =>
+          Effect.succeed({ attempt: told.attempt, digest: told.digest, state: "Notifying" }),
+        start: () => Effect.die("not asked here"),
+        cancel: () => Effect.void,
+      }),
+    } as unknown as RunnerNamespace;
+    const port = portOf({
+      place: PLACE,
+      repo: REPO,
+      runners,
+      github: githubOf(false),
+      gitData: {} as GitData["Service"],
+      repoNodeId: Effect.succeed("R"),
+      events: () => Effect.void,
+      queueStore: store,
+      projection: { apply: () => Effect.succeed({ written: 1, refused: [] }) } as never,
+      hasKey: () => Effect.succeed(true),
+      onPlan: () => Effect.succeed(false),
+      runs: { counted: () => Effect.void, takenBack: () => Effect.void },
+      finished: (id) => Effect.sync(() => void finished.push(id)),
+      extended: () => Effect.void,
+      asked: () => Effect.void,
+      stackWritten: (id, version, next) =>
+        repo.transaction(store.writeStackRecord(id, version, next)),
+      reviews: noReviewWorker,
+      lock: memoryJobLock(),
+    });
+    yield* store.addJob({ id: ID, trunk: "main", pr: 10, spec: stack, startedAt: 0, deadline: 9 });
+    yield* store.writeStackRecord(ID, 0, { version: 1, settled: true, record: done });
+    return { store, notice: noticeOver(port), asked, finished };
+  });
+
+  it.effect("its job pruned, its record gone with it: acked, nothing taken", () =>
+    Effect.gen(function* () {
+      const t = yield* over;
+      yield* t.store.finishJob(ID, { kind: "event", event: { kind: "HeadMoved" } }, 1);
+      expect(yield* t.store.pruneJobs(2)).toBe(1);
+      expect(yield* t.store.stackRecord(ID)).toEqual(Option.none());
+      expect(yield* t.notice(text)).toBe("acked");
+      expect([t.asked, t.finished]).toEqual([["result 1", "ack 1"], []]);
+    }).pipe(Effect.provide(jobStores)),
+  );
+
+  it.effect("its job ended, not yet pruned: its record kept, acked, nothing taken", () =>
+    Effect.gen(function* () {
+      const t = yield* over;
+      yield* t.store.finishJob(ID, { kind: "event", event: { kind: "HeadMoved" } }, 1);
+      expect(yield* t.store.pruneJobs(1)).toBe(0);
+      expect(yield* t.notice(text)).toBe("acked");
+      expect([t.asked, t.finished]).toEqual([["result 1", "ack 1"], []]);
+      expect(Option.isSome(yield* t.store.stackRecord(ID))).toBe(true);
+    }).pipe(Effect.provide(jobStores)),
+  );
+
+  it.effect("its job still open: its record kept, acked, nothing taken", () =>
+    Effect.gen(function* () {
+      const t = yield* over;
+      expect(yield* t.store.pruneJobs(Number.MAX_SAFE_INTEGER)).toBe(0);
+      expect(yield* t.notice(text)).toBe("acked");
+      expect([t.asked, t.finished]).toEqual([["result 1", "ack 1"], []]);
+      expect(Option.isSome(yield* t.store.stackRecord(ID))).toBe(true);
+    }).pipe(Effect.provide(jobStores)),
+  );
+});

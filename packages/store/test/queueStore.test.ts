@@ -3,6 +3,7 @@ import { describe, expect, it } from "@effect/vitest";
 import { Lane } from "@mergeloop/core";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
+import * as Statement from "effect/sql/Statement";
 import {
   type FlakeKind,
   FORK_FAILURES,
@@ -167,6 +168,69 @@ describe("QueueStore", () => {
       expect(yield* q.writeStackRecord("j", 2, at(3, true))).toBe(true);
       expect(yield* q.unsettledStacks).toEqual(["k"]);
       expect(yield* q.stackRecord("j")).toEqual(Option.some({ version: 3, phase: "done" }));
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("reads the stack runs not settled through their partial index, as its query runs", () =>
+    Effect.gen(function* () {
+      const q = yield* QueueStore;
+      // The statement as the store ran it, its parameters too.
+      const ran: Array<readonly [string, ReadonlyArray<unknown>]> = [];
+      yield* q.unsettledStacks.pipe(
+        Effect.provideService(Statement.CurrentTransformer, (self) =>
+          Effect.sync(() => {
+            ran.push(self.compile());
+            return self;
+          }),
+        ),
+      );
+      expect(ran).toHaveLength(1);
+      const [text, params] = ran[0] ?? ["", []];
+      const plan = (yield* exec(
+        `EXPLAIN QUERY PLAN ${text}`,
+        ...(params as ReadonlyArray<number>),
+      )) as ReadonlyArray<{ detail: string }>;
+      const detail = plan.map((p) => p.detail).join("\n");
+      expect(detail).toContain("USING COVERING INDEX stack_records_unsettled");
+      expect(detail).not.toContain("TEMP B-TREE");
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("forgets a settled stack's run with its job's row, and keeps one not settled", () =>
+    Effect.gen(function* () {
+      const q = yield* QueueStore;
+      const job = (id: string, trunk = "main") =>
+        q.addJob({ id, trunk, pr: 10, spec: {}, startedAt: T0, deadline: T0 + 100 });
+      const record = (id: string, settled: boolean) =>
+        q.writeStackRecord(id, 0, { version: 1, settled, record: { id } });
+      // Settled, its job finished before the bound: both go.
+      yield* job("old");
+      yield* q.finishJob("old", { kind: "error" }, T0 + 1);
+      yield* record("old", true);
+      // Settled, its job finished since: both stay, for a late notice to find.
+      yield* job("late");
+      yield* q.finishJob("late", { kind: "error" }, T0 + 50);
+      yield* record("late", true);
+      // Settled, its job still open: it stays.
+      yield* job("open");
+      yield* record("open", true);
+      // Settled, its job's row forgotten before, as a job beside the lanes is: it goes.
+      yield* record("dropped", true);
+      // Not settled, its job pruned: it stays, owed, for the sweep.
+      yield* job("owing");
+      yield* q.finishJob("owing", { kind: "error" }, T0 + 1);
+      yield* record("owing", false);
+      // A job beside the lanes is never pruned: its run stays with it.
+      yield* job("beside", PREP_JOBS);
+      yield* q.finishJob("beside", { kind: "error" }, T0 + 1);
+      yield* record("beside", true);
+      expect(yield* q.pruneJobs(T0 + 10)).toBe(2);
+      const kept = (yield* exec("SELECT id FROM stack_records ORDER BY id")) as ReadonlyArray<{
+        id: string;
+      }>;
+      expect(kept.map((r) => r.id)).toEqual(["beside", "late", "open", "owing"]);
+      expect(yield* q.stackRecord("old")).toEqual(Option.none());
+      expect(yield* q.unsettledStacks).toEqual(["owing"]);
     }).pipe(Effect.provide(Stores)),
   );
 

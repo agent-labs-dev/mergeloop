@@ -281,7 +281,8 @@ export class QueueStore extends Context.Service<
     readonly unsettledStacks: Effect.Effect<ReadonlyArray<string>, StoreError>;
     /**
      * Deletes the jobs that finished before `before`: how many. Never one beside the lanes
-     * (`PREP_JOBS`): finished, its result is still to be taken, which forgets its row.
+     * (`PREP_JOBS`): finished, its result is still to be taken, which forgets its row. A stack's
+     * run settled goes with its job's row, this one or one forgotten before; one not settled stays.
      */
     readonly pruneJobs: (before: number) => Effect.Effect<number, StoreError>;
 
@@ -602,11 +603,15 @@ export class QueueStore extends Context.Service<
             return rows.length === 1;
           }).pipe(wrap("extend job")),
         pruneJobs: (before) =>
-          sql<{ id: string }>`DELETE FROM jobs
-            WHERE finished_at < ${before} AND trunk != ${PREP_JOBS} RETURNING id`.pipe(
-            Effect.map((rows) => rows.length),
-            wrap("prune jobs"),
-          ),
+          Effect.gen(function* () {
+            const rows = yield* sql<{ id: string }>`DELETE FROM jobs
+              WHERE finished_at < ${before} AND trunk != ${PREP_JOBS} RETURNING id`;
+            // A settled stack run goes with its job's row: pruned now, or dropped before. One not
+            // settled is kept, for the sweep.
+            yield* sql`DELETE FROM stack_records
+              WHERE settled = 1 AND id NOT IN (SELECT id FROM jobs)`;
+            return rows.length;
+          }).pipe(wrap("prune jobs")),
 
         prepMarks: sql<{
           pr: number;

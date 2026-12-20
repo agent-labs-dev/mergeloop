@@ -11,12 +11,19 @@
 // it. Concluded, or not awaited (dropped, as the queue's rule drops one: `dropped`), it is acked; a
 // store that fails fails the take, nothing is acked, and the runner tells it again.
 //
+// A run whose agent the provider would not run has its fair-use count taken back once the store
+// has taken its delivery, as a queue job's is (`adapter.ts`): its spend written first from the
+// proxy's record, which billing judges by. A take-back that fails leaves the delivery unacked; told
+// again, the store finds its attempt concluded and changes nothing, and the take-back is made again.
+//
 // The store's side is the review worker's: its contract is here, its take on the port.
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import { type Consumer, consumer, dropped } from "./consumer.ts";
 import { type Delivered, ownedBy, type RunnerPort, type Taken, type Who } from "./contract.ts";
-import type { Place } from "./request.ts";
+import type { History, RunCounts } from "./queueJob.ts";
+import { type Place, runKeyOf } from "./request.ts";
+import { notRun } from "./result.ts";
 import {
   type AnswerEnded,
   answerEnded,
@@ -26,6 +33,7 @@ import {
   type ReviewEnded,
   reviewDeliveryOf,
   reviewEnded,
+  reviewIdOf,
 } from "./review.ts";
 
 /** What the store made of a delivered attempt: it concluded it, or it records no such attempt. */
@@ -65,6 +73,14 @@ export interface ReviewTakeDeps {
   /** The review's front, built with `REVIEW_TAG`. */
   readonly runner: RunnerPort;
   readonly store: ReviewStore;
+  /** Its runs' counts, as the start counted them (`askCounted`). */
+  readonly runs: RunCounts;
+  /** Where a run's spend is written, for billing to judge a take-back by. */
+  readonly history: Pick<History, "spent">;
+  /** The repository's node id, a run's key's first part. */
+  readonly repoNodeId: Effect.Effect<string, unknown>;
+  /** Whether the repository is private, read only for a run not run. */
+  readonly isPrivate: Effect.Effect<boolean, unknown>;
 }
 
 /** The review requester's take: whether a job is its own, and what it makes of a delivery. */
@@ -74,6 +90,24 @@ export const reviewTake = (deps: ReviewTakeDeps) => {
   /** Whether `who` can be a job the review asked for: its tag, place, and an id it makes. */
   const started = (who: Who): boolean =>
     ownedBy(REVIEW_TAG, place, who) && fromReviewId(who.requesterId) !== undefined;
+  /** Run `named`'s count taken back, its spend written first; a private repo's counts nothing. */
+  const takeBack = (named: Named, d: Delivered) =>
+    Effect.gen(function* () {
+      const isPrivate = yield* deps.isPrivate;
+      if (isPrivate) return;
+      const run = runKeyOf(yield* deps.repoNodeId, reviewIdOf(named));
+      if (d.metered !== null)
+        yield* deps.history.spent({
+          jobKey: run,
+          attempt: d.attempt,
+          pr: named.pr,
+          task: "review",
+          effort: d.request.settings.effort,
+          metered: d.metered,
+          events: d.ran?.events ?? [],
+        });
+      yield* deps.runs.takenBack(run, isPrivate, "not run");
+    });
   const delivered = (d: Delivered): Effect.Effect<Taken, unknown> =>
     Effect.gen(function* () {
       const named = Option.getOrUndefined(reviewDeliveryOf(place, d));
@@ -85,6 +119,7 @@ export const reviewTake = (deps: ReviewTakeDeps) => {
           : yield* store.answered(named, answerEnded(d), d);
       if (made === "not awaited")
         return yield* dropped(d, "no attempt of its review is awaited by that name: nothing kept");
+      if (notRun(d)) yield* takeBack(named, d);
       return "ack" as const;
     });
   return { started, delivered };

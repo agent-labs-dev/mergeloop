@@ -142,7 +142,12 @@ export const sending = (deps: PostSends) => {
           const one = some.length === 1 ? all : yield* Effect.result(deps.request(r.number, [l]));
           if (one._tag === "Failure" && !isRefused(one.failure))
             return yield* Effect.fail(one.failure);
-          if (one._tag === "Failure") refused.push(l);
+          if (one._tag === "Failure") {
+            yield* Effect.logWarning("a step of a review's post is skipped").pipe(
+              Effect.annotateLogs({ review: r.id, step: `request ${l}`, why: said(one.failure) }),
+            );
+            refused.push(l);
+          }
         }
       }
       return refused;
@@ -182,19 +187,22 @@ export const sending = (deps: PostSends) => {
       const got = read.success;
       if (got.kind === "missing") return { kind: "not owed", review: due.review } as const;
       if (got.kind === "moved") return { kind: "not owed", review: got.review.id } as const;
-      const r = got.review;
       if (got.kind === "superseded") {
+        const r = got.review;
         yield* settle(r, due.end, now, [
           "review-post-superseded",
           `the review of \`${short(r)}\` was not posted: a newer head's review took its place`,
         ]);
         return { kind: "superseded", review: r.id } as const;
       }
-      const steps = planPost(got.input);
-      // An author's retry may have landed during the reads.
-      const still = yield* deps.store.review(r.id);
-      if (!Option.exists(still, (s) => s.ends === due.end && ENDED.has(s.status)))
-        return { kind: "not owed", review: r.id } as const;
+      // An author's retry may have landed during the reads, or a person's answer: what is sent is
+      // the review as it is now.
+      const still = yield* deps.store.review(got.review.id);
+      if (Option.isNone(still) || still.value.ends !== due.end || !ENDED.has(still.value.status))
+        return { kind: "not owed", review: got.review.id } as const;
+      const r = still.value;
+      const input = { ...got.input, review: r };
+      const steps = planPost(input);
       const skipped: Array<string> = [];
       let lines = false;
       for (const s of steps) {
@@ -225,7 +233,7 @@ export const sending = (deps: PostSends) => {
       if (after._tag === "Failure") return yield* failed(r, due.end, after.failure, now);
       const threaded = new Set([
         ...threadedAmong(held(r.findings), after.success),
-        ...(lines ? opening(got.input) : []),
+        ...(lines ? opening(input) : []),
       ]);
       if (threaded.size > 0) yield* deps.store.markThreaded(r.id, [...threaded], now);
       yield* settle(r, due.end, now);

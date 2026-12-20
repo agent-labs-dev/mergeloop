@@ -5,7 +5,7 @@
 import * as SqliteClient from "@effect/sql-sqlite-node/SqliteClient";
 import { describe, expect, it } from "@effect/vitest";
 import { type PrNumber, RepoName } from "@mergeloop/core";
-import type { CommentedThread } from "@mergeloop/github";
+import { type CommentedThread, GitHubNotFound } from "@mergeloop/github";
 import * as Store from "@mergeloop/store";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -28,7 +28,7 @@ const B = "b".repeat(40);
 const world = (o: {
   head: string;
   fork?: boolean;
-  ref?: string;
+  ref?: string | GitHubNotFound;
   threads?: ReadonlyArray<CommentedThread>;
   reviews?: ReadonlyArray<string>;
 }) =>
@@ -53,7 +53,10 @@ const world = (o: {
           private: false,
           changedFiles: 1,
         }),
-      pullHead: (pr) => read(`pull head ${pr}`, o.ref ?? o.head),
+      pullHead: (pr) =>
+        Effect.flatMap(read(`pull head ${pr}`, o.ref ?? o.head), (ref) =>
+          typeof ref === "string" ? Effect.succeed(ref) : Effect.fail(ref),
+        ),
       threads: (pr) => read(`threads ${pr}`, o.threads ?? []),
       ourReviews: (pr) => read(`reviews ${pr}`, o.reviews ?? []),
       firstFile: (pr) => read(`first file ${pr}`, Option.some("src/a.rs")),
@@ -230,6 +233,38 @@ describe("a fork's PR", () => {
         "reviews 7",
         "first file 7",
       ]);
+    }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect("its pull ref gone: the head GitHub gave for the PR; the PR gone: a failure", () =>
+    Effect.gen(function* () {
+      const r = yield* ended(A);
+      const gone = yield* world({
+        head: A,
+        fork: true,
+        ref: new GitHubNotFound({ what: "ref pull/7/head" }),
+      });
+      expect((yield* gone.read({ review: r.id, end: 1 })).kind).toBe("ready");
+      expect(gone.reads).toEqual([
+        "pull 7",
+        "pull head 7",
+        "threads 7",
+        "reviews 7",
+        "first file 7",
+      ]);
+      const moved = yield* world({
+        head: B,
+        fork: true,
+        ref: new GitHubNotFound({ what: "ref pull/7/head" }),
+      });
+      expect((yield* moved.read({ review: r.id, end: 1 })).kind).toBe("superseded");
+      const prGone = yield* world({
+        head: A,
+        fork: true,
+        ref: new GitHubNotFound({ what: "pull 7", pr: 7 }),
+      });
+      const failed = yield* Effect.flip(prGone.read({ review: r.id, end: 1 }));
+      expect(failed instanceof GitHubNotFound && failed.pr).toBe(7);
     }).pipe(Effect.provide(stores)),
   );
 

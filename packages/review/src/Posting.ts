@@ -7,7 +7,8 @@
 //
 // Newest: the review GitHub's head of the PR has in the store now (`reviewAtHead`, the newest
 // review of that very head) is this one. A fork's head is read from the PR's pull ref, as the
-// queue reads it when it starts a fork's review: GraphQL's lags it. So a newer head pushed before its review exists makes
+// queue reads it when it starts a fork's review: GraphQL's lags it. Where GitHub no longer has
+// that ref, the head it gave for the PR is read instead. So a newer head pushed before its review exists makes
 // this one not the newest, and a force-push back to this review's head makes it the newest again,
 // whatever reviews of other heads came between.
 //
@@ -15,7 +16,7 @@
 // MergeLoop's bot ends in its mark, or a thread MergeLoop started does: the threads a review opens
 // go out with it, so a lag of the reviews' read behind the threads' never posts it twice.
 import type { PrNumber, RepoName, ReviewStatus } from "@mergeloop/core";
-import type { CommentedThread } from "@mergeloop/github";
+import { type CommentedThread, GitHubNotFound } from "@mergeloop/github";
 import type { PostDue, ReviewRecord, ReviewStore } from "@mergeloop/store";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -80,7 +81,14 @@ export const readPost =
       const r = found.value;
       if (r.ends !== due.end || !ENDED.has(r.status)) return { kind: "moved", review: r } as const;
       const pull = yield* deps.pull(r.number);
-      const head = pull.fork ? yield* deps.pullHead(r.number) : pull.head;
+      // A fork's pull ref GitHub no longer has: the head it gave for the PR.
+      const head = pull.fork
+        ? yield* Effect.catch(deps.pullHead(r.number), (e) =>
+            e instanceof GitHubNotFound && e.pr === undefined
+              ? Effect.succeed(pull.head)
+              : Effect.fail(e),
+          )
+        : pull.head;
       const atHead = yield* deps.store.reviewAtHead(r.number, head);
       if (!Option.exists(atHead, (h) => h.id === r.id))
         return { kind: "superseded", review: r } as const;

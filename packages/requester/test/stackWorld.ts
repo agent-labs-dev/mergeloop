@@ -247,7 +247,7 @@ export const world = (o: Options = {}) => {
   };
   const runsCounted: Array<[string, number]> = [];
   const takenBack: Array<[string, string]> = [];
-  const counts = { down: false, backDown: false };
+  const counts = { down: false, backDown: false, backTried: 0 };
   /** Whether each count and take-back was told of a private repo. */
   const privately: Array<[string, boolean]> = [];
   const end = ending(endDeps);
@@ -266,14 +266,15 @@ export const world = (o: Options = {}) => {
               }),
         ),
       takenBack: (run, isPrivate, why) =>
-        Effect.suspend(() =>
-          counts.backDown
+        Effect.suspend(() => {
+          counts.backTried += 1;
+          return counts.backDown
             ? Effect.fail(new Unavailable({ reason: "the plan's store is down" }))
             : Effect.sync(() => {
                 takenBack.push([run, why]);
                 privately.push(["takenBack", isPrivate]);
-              }),
-        ),
+              });
+        }),
     },
     runner: front,
     github: {

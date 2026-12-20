@@ -17,6 +17,7 @@ import {
 import { defaultSettings } from "@mergeloop/queue";
 import * as Store from "@mergeloop/store";
 import * as Effect from "effect/Effect";
+import type { HttpClient } from "effect/http";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
@@ -112,7 +113,7 @@ const named = (c: Call): string => {
 
 const stores = Store.layer.pipe(Layer.provideMerge(SqliteClient.layer({ filename: ":memory:" })));
 
-const sharedLayers = (http: Layer.Layer<any>) => {
+const sharedLayers = (http: Layer.Layer<HttpClient.HttpClient>) => {
   const app = appLayer(http);
   const tokens = Tokens.layerFixed(1, INSTALLATION_TOKEN);
   return Layer.mergeAll(
@@ -529,7 +530,7 @@ describe("a review, end to end", () => {
         expect(review?.event).toBe("COMMENT");
         expect(review?.commit_id).toBe(HEAD);
         expect(
-          (review?.comments as ReadonlyArray<{ path: string; line: number }>).map((c) => [
+          ((review?.comments ?? []) as ReadonlyArray<{ path: string; line: number }>).map((c) => [
             c.path,
             c.line,
           ]),

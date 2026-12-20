@@ -290,6 +290,15 @@ describe("where a review went, and a write GitHub refuses", () => {
         Effect.flip(r.requestReviewers(repo(), 7, ["alice"])),
       );
       expect((yield* gone.effect)._tag).toBe("GitHubNotFound");
+      // Retried, as it sets who is asked: never said to have been sent once.
+      const down = withReviewing(
+        Array.from({ length: 5 }, () => [502, "", "{}"] as Scripted),
+        (r) => Effect.flip(r.requestReviewers(repo(), 7, ["alice"])),
+      );
+      const failed = yield* passingTime(down.effect);
+      expect(failed._tag).toBe("Success");
+      if (failed._tag === "Success")
+        expect(failed.value).toMatchObject({ reason: expect.not.stringContaining("sent once") });
     }),
   );
 });

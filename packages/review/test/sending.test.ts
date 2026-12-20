@@ -73,6 +73,7 @@ const github = (o: {
   errors?: Record<string, unknown>;
   lagging?: boolean;
   went?: "lines" | "body";
+  noFiles?: boolean;
 }) => {
   const state = {
     threads: o.threads ?? [],
@@ -121,7 +122,10 @@ const github = (o: {
           return before;
         }),
       ourReviews: (pr: PrNumber) => call(`reviews ${pr}`, () => [...state.reviews]),
-      firstFile: (pr: PrNumber) => call(`first file ${pr}`, () => Option.some("src/a.rs")),
+      firstFile: (pr: PrNumber) =>
+        call(`first file ${pr}`, () =>
+          o.noFiles === true ? Option.none() : Option.some("src/a.rs"),
+        ),
       author: (pr: PrNumber) => call(`author ${pr}`, () => "Ada"),
       reviewLines: (
         _pr: PrNumber,
@@ -396,6 +400,86 @@ describe("the post of the PR's newest review", () => {
           `markThreaded ${r.id} f1`,
         ]);
       }).pipe(Effect.provide(stores)),
+  );
+});
+
+describe("the findings a post marks threaded", () => {
+  it.effect("none: nothing marked", () =>
+    Effect.gen(function* () {
+      const r = yield* ended([], { status: "approved" });
+      const gh = github({ threads: whole().slice(1) });
+      expect((yield* (yield* sender(gh)).sendPost({ review: r.id, end: 1 }, T0 + 1)).kind).toBe(
+        "posted",
+      );
+      expect(gh.calls).toEqual([
+        ...READS,
+        "reply 9",
+        "resolve T9 true",
+        "dismiss 7",
+        "threads 7",
+        `settle ${r.id} 1`,
+      ]);
+    }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect("a finding about the whole PR, in the review's body: not threaded", () =>
+    Effect.gen(function* () {
+      const about = judged("f4", "The PR as a whole", { file: null });
+      const r = yield* ended([fresh, about]);
+      const gh = github({ noFiles: true });
+      expect((yield* (yield* sender(gh)).sendPost({ review: r.id, end: 1 }, T0 + 1)).kind).toBe(
+        "posted",
+      );
+      expect(gh.calls.filter((c) => c.startsWith("markThreaded"))).toEqual([
+        `markThreaded ${r.id} f2`,
+      ]);
+    }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect("a thread gone while it is sent: its finding not threaded", () =>
+    Effect.gen(function* () {
+      const r = yield* ended([back, fresh]);
+      const gh = github({ threads: whole(), lagging: false });
+      const reply = gh.deps.reply;
+      gh.deps.reply = (pr, commentId, body) =>
+        commentId === 1
+          ? Effect.suspend(() => {
+              gh.calls.push("reply 1");
+              gh.state.threads.splice(
+                gh.state.threads.findIndex((t) => t.id === "T1"),
+                1,
+              );
+              return Effect.fail(new GitHubNotFound({ what: "comment 1" }));
+            })
+          : reply(pr, commentId, body);
+      const out = yield* (yield* sender(gh)).sendPost({ review: r.id, end: 1 }, T0 + 1);
+      expect(out).toEqual({ kind: "posted", review: r.id, skipped: ["reply 1"] });
+      expect(gh.calls.filter((c) => c.startsWith("markThreaded"))).toEqual([
+        `markThreaded ${r.id} f2`,
+      ]);
+    }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect("the threads read again failing: the post owed, its writes found on the replay", () =>
+    Effect.gen(function* () {
+      const r = yield* ended([back, fresh]);
+      const gh = github({ threads: whole() });
+      const threads = gh.deps.threads;
+      let reads = 0;
+      gh.deps.threads = (pr) =>
+        ++reads === 2
+          ? Effect.suspend(() => {
+              gh.calls.push("threads 7");
+              return Effect.fail(new GitHubFailed({ reason: "502" }));
+            })
+          : threads(pr);
+      const s = yield* sender(gh);
+      expect((yield* s.sendPost({ review: r.id, end: 1 }, T0 + 1)).kind).toBe("left owed");
+      expect(gh.calls.at(-1)).toBe("threads 7");
+      expect(yield* (yield* Store.ReviewStore).postsDue).toEqual([{ review: r.id, end: 1 }]);
+      expect((yield* s.sendPost({ review: r.id, end: 1 }, T0 + 2)).kind).toBe("posted");
+      expect(gh.state.reviews).toHaveLength(1);
+    }).pipe(Effect.provide(stores)),
   );
 });
 

@@ -89,10 +89,23 @@ const ownersOf = (
 
 /** The review's reads of GitHub, for the repo `r` names. */
 export const reads = (r: ReadsOf) => {
+  /**
+   * Each PR's last read, kept for the reads after it: the worker and the conclusion read a PR
+   * (`pull`) before whether it is told to merge (`told`) or whom it asks (`asked`), which read its
+   * labels, author and reviewers from that same read, as the Rust's did. One not read yet is read.
+   */
+  const lastRead = new Map<PrNumber, PullRequest.PullRequest>();
+  const pullRequest = (n: PrNumber) =>
+    Effect.suspend(() => {
+      const kept = lastRead.get(n);
+      return kept === undefined ? r.github.pullRequest(r.repo, n) : Effect.succeed(kept);
+    });
+
   /** A PR, as GitHub has it now, and the review's view of it. */
   const read = (n: PrNumber) =>
     Effect.gen(function* () {
       const pr = yield* r.github.pullRequest(r.repo, n);
+      lastRead.set(n, pr);
       return { pr, now: pullNowOf(pr, yield* r.isPrivate) };
     });
 
@@ -109,13 +122,13 @@ export const reads = (r: ReadsOf) => {
   /**
    * Whether the PR is told to merge and, where it is, the repo's settings and the review's bars:
    * the settings first, then whether it is open, labeled through its stack, and in a lane, then
-   * the workspace's review settings with the repo's over them. The PR is read again for its
-   * labels, as it is now.
+   * the workspace's review settings with the repo's over them. Its labels are those of its last
+   * read.
    */
   const told = (n: PrNumber, _now: PullNow): Effect.Effect<Told, unknown> =>
     Effect.gen(function* () {
       const settings = yield* settingsOf(r);
-      const pr = yield* r.github.pullRequest(r.repo, n);
+      const pr = yield* pullRequest(n);
       const requested = mergeRequested(
         PullRequest.isOpen(pr),
         yield* labeledForQueue(r, pr, RepoConfig.labels(settings).trigger),
@@ -144,7 +157,7 @@ export const reads = (r: ReadsOf) => {
    * else the PR's requested reviewers; never its author, nor anyone twice. */
   const asked = (n: PrNumber, _now: PullNow, findings: ReadonlyArray<Review.Judged>) =>
     Effect.gen(function* () {
-      const pr = yield* r.github.pullRequest(r.repo, n);
+      const pr = yield* pullRequest(n);
       const owners = yield* r.reviewing.codeOwners(r.repo);
       let logins = Option.match(owners, { onNone: () => [], onSome: (o) => ownersOf(o, findings) });
       if (logins.length === 0) logins = pr.details.requestedReviewers.map((a) => a.login);

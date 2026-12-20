@@ -159,6 +159,21 @@ describe("the PR as the review reads it", () => {
   );
 });
 
+describe("one read of a PR for the reads after it", () => {
+  it.effect("told and asked read the labels, author and reviewers of the PR's last read", () =>
+    Effect.gen(function* () {
+      const w = world([pr(1)]);
+      const now = yield* w.r.pull(1 as PrNumber);
+      yield* w.r.told(1 as PrNumber, now);
+      yield* w.r.asked(1 as PrNumber, now, []);
+      expect(w.calls.filter((c) => c === "pull 1")).toEqual(["pull 1"]);
+      // A later read of it is GitHub's again.
+      yield* w.r.pull(1 as PrNumber);
+      expect(w.calls.filter((c) => c === "pull 1")).toEqual(["pull 1", "pull 1"]);
+    }),
+  );
+});
+
 describe("whether the PR is told to merge", () => {
   const NOW = {
     head: "h1",

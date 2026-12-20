@@ -77,6 +77,8 @@ const fixture = vi.hoisted(() => ({
   liveReads: Number.POSITIVE_INFINITY,
   /** Whether the reads past `liveReads` find no repository, rather than fail. */
   liveGone: false,
+  /** Whether the sweep's count of failures cannot be read. */
+  failingUnreadable: false,
 }));
 
 vi.mock("@alchemy.run/cloudflare", async (original) => {
@@ -284,7 +286,16 @@ const objectWith = <A>(
         runners: o.runners === false ? undefined : runnerOf(),
         store: {
           context,
-          store,
+          store: {
+            ...store,
+            // The sweep's count of failures unreadable, where a test says so.
+            meta: (key: string) =>
+              Effect.suspend(() =>
+                fixture.failingUnreadable && key === SWEEP_FAILING
+                  ? Effect.die(new Error("the row is unreadable"))
+                  : store.meta(key),
+              ),
+          },
           alarms: {
             get: Effect.sync(() => fixture.alarm),
             set: (at: number) =>
@@ -386,6 +397,7 @@ const reset = () => {
     unsettledDies: false,
     liveReads: Number.POSITIVE_INFINITY,
     liveGone: false,
+    failingUnreadable: false,
   });
 };
 
@@ -822,6 +834,36 @@ describe("the alarm's sweep of a stack's run", () => {
           }).pipe(Effect.provide(logged)),
         );
       }),
+  );
+
+  it.effect("counts a sweep a failure where one of its runs failed, though the pass ran", () =>
+    Effect.gen(function* () {
+      reset();
+      fixture.sweepDue = () => Effect.fail(new Error("the runner's store is busy"));
+      yield* objectWith({}, seed(false, DUE), (obj) =>
+        Effect.gen(function* () {
+          yield* obj.alarm();
+          expect(JSON.parse((yield* meta)[SWEEP_FAILING] ?? "")).toEqual({
+            since: 1_000,
+            count: 1,
+          });
+        }),
+      );
+    }),
+  );
+
+  it.effect("sweeps, and retries a minute on, though its count of failures cannot be read", () =>
+    Effect.gen(function* () {
+      reset();
+      fixture.failingUnreadable = true;
+      fixture.sweepDue = () => Effect.fail(new Error("the runner's store is busy"));
+      yield* objectWith({}, seed(false, DUE), (obj) =>
+        Effect.gen(function* () {
+          yield* obj.alarm();
+          expect(fixture.alarm).toBe(1_000 + RETRY_FIRST_MS);
+        }),
+      );
+    }),
   );
 
   it.effect("keeps its count of failures as it was while the limit holds it", () =>

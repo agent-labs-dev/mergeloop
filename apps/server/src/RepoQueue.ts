@@ -117,6 +117,7 @@ import {
   retryWait,
   runStackSweep,
   SWEEP_FAILING,
+  type SweepFailing,
 } from "./StackSweep.ts";
 
 export { nextAlarm, TICK_AFTER_MS } from "./QueueStore.ts";
@@ -702,9 +703,9 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
           if (Exit.isSuccess(owing) && owing.value.length === 0) return;
           const repoId = yield* repoIdLogged;
           // Its failures in a row so far: a read of them that fails is taken as none.
-          const was = yield* Effect.orElseSucceed(
+          const was = yield* Effect.catchCause(
             Effect.map(store.meta(SWEEP_FAILING), (row) => Option.flatMap(row, decodeSweepFailing)),
-            () => Option.none(),
+            () => Effect.succeed(Option.none<SweepFailing>()),
           );
           // What this one waits if it fails too: a minute, doubled with each in a row.
           const wait = retryWait(

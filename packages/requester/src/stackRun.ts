@@ -97,13 +97,15 @@ import {
 /**
  * Where a stack's runs are kept, by their queue job's id, beside its row in the repo's object.
  *
- * - **Forgetting:** a settled record is forgotten with its queue job's row (a day after the job
- *   finished). One that is not settled is kept past the row, and swept, until it settles or
- *   `SWEEPS_MAX` sweeps have failed; then it is logged loudly and forgotten. Whenever a record is
- *   forgotten, each ref its run could ever have made (`restackRefsOf`) is deleted once more by
- *   name: an object that restarts loses its lock, and a request already on its way to GitHub may
- *   land after the replay deleted the ref. A layer's job started late the same way runs no longer
- *   than the runner's own ceiling (`Runner.JOB_CEILING_MS`).
+ * - **Forgetting:** a settled record is forgotten with its queue job's row, a day after the job
+ *   finished, or once that row is gone, as the queue prunes its jobs; a failed run's delivery once the
+ *   queue is told, or the run cancelled, as only the telling reads it. One that is not settled is
+ *   kept past the row, for the sweep, until it settles or `SWEEPS_MAX` sweeps have failed; then it
+ *   is logged loudly and forgotten. A record the sweep forgets has each ref its run could ever have
+ *   made (`restackRefsOf`) deleted once more by name: an object that restarts loses its lock, and a
+ *   request already on its way to GitHub may land after the replay deleted the ref. One pruned
+ *   settled has not: the prune is the store's, which reaches no GitHub. A layer's job started late
+ *   the same way runs no longer than the runner's own ceiling (`Runner.JOB_CEILING_MS`).
  * - **`ended`** runs under the run's lock: it must not call back into the run. It may be called
  *   twice for one outcome, so the step that moves the branches reads branches already at the new
  *   commits as done, not as moved by someone else.

@@ -36,6 +36,7 @@ import {
   BUDGET_HELD_POST,
   LIMITS_HELD_POST,
   nextTry,
+  OWED_PAST_BOUND,
   POST_OWED_MS,
   POST_RETRY_MS,
   type PostOutcome,
@@ -126,6 +127,8 @@ const github = (o: {
   author?: Option.Option<string>;
   /** Those already asked for a review on the PR, as its read shows them. */
   requested?: ReadonlyArray<string>;
+  /** Whether the PR is still told to merge: open, labeled, in a lane. So unless said. */
+  queued?: boolean;
   /** Those who reviewed the PR's head, as its reviews' read lists them. */
   reviewedBy?: ReadonlyArray<string>;
   /** Other reviews on the PR, as given. */
@@ -189,6 +192,16 @@ const github = (o: {
     cut,
     writes: () => writes,
     deps: {
+      told: () =>
+        Effect.succeed(
+          o.queued === false
+            ? ({ requested: false } as const)
+            : ({
+                requested: true,
+                settings: defaultSettings(),
+                bars: ReviewSettings.DEFAULT_SETTINGS,
+              } as const),
+        ),
       pull: (pr: PrNumber) =>
         call(`pull ${pr}`, () =>
           Effect.succeed({
@@ -1415,6 +1428,75 @@ describe("the posts owed, in a pass", () => {
   const READ = (pr: number) => [`pull ${pr}`, `threads ${pr}`, `reviews ${pr}`, `first file ${pr}`];
 
   it.effect(
+    "a PR no longer told to merge, closed, unlabeled or in no lane: nothing sent, its post settled, said once",
+    () =>
+      Effect.gen(function* () {
+        for (const status of ["changes", "asks", "approved", "failed"] as const)
+          yield* Effect.gen(function* () {
+            const r = yield* ended([of(7)], { pr: 7 as PrNumber, said: NOW - 30_000, status });
+            const gh = github({ queued: false });
+            expect(yield* (yield* posts(gh))(NOW), status).toEqual([
+              { kind: "dropped", review: r.id },
+            ]);
+            // Read the PR, then settled: no write to GitHub.
+            expect(gh.calls, status).toEqual(["pull 7", `settle ${r.id} 1 review-post-dropped`]);
+            expect(yield* (yield* Store.ReviewStore).postsDue, status).toEqual([]);
+            expect((yield* activity).at(-1), status).toEqual({
+              kind: "review-post-dropped",
+              message: `the post of the review of \`aaaaaaa\` was not finished (its PR is no longer in the queue)`,
+              key: postKey(r.id, 1),
+            });
+            // Not owed again: a later pass sends nothing.
+            expect(yield* (yield* posts(gh))(NOW + MIN), status).toEqual([]);
+          }).pipe(Effect.provide(stores));
+      }),
+  );
+
+  it.effect(
+    "owed past its bound and never tried: given up without a request; at its bound, its one try is made",
+    () =>
+      Effect.gen(function* () {
+        const late = yield* ended([of(7)], {
+          pr: 7 as PrNumber,
+          said: NOW - POST_OWED_MS - 60 * 60_000,
+        });
+        const gh = github({});
+        expect(yield* (yield* posts(gh))(NOW)).toEqual([
+          { kind: "given up", review: late.id, why: OWED_PAST_BOUND },
+        ]);
+        expect(gh.calls).toEqual([`settle ${late.id} 1 review-post-given-up`]);
+        expect((yield* activity).at(-1)?.message).toBe(
+          `the post of the review of \`aaaaaaa\` was not finished (${OWED_PAST_BOUND})`,
+        );
+        expect(OWED_PAST_BOUND).toBe("it was owed past 24 hours, never tried");
+        // At its very bound, never tried: tried, and sent.
+        const at = yield* ended([of(8)], { pr: 8 as PrNumber, said: NOW - POST_OWED_MS });
+        const later = github({});
+        expect(yield* (yield* posts(later))(NOW)).toEqual([
+          { kind: "posted", review: at.id, skipped: [] },
+        ]);
+      }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect(
+    "unlike the Rust on purpose: a post GitHub failed is kept owed and tried again, here within its day",
+    () =>
+      Effect.gen(function* () {
+        const r = yield* ended([of(7)], { pr: 7 as PrNumber, said: NOW - 30_000 });
+        const errors: Record<string, unknown> = {
+          "threads 7": new GitHubFailed({ reason: "502 Bad Gateway" }),
+        };
+        const gh = github({ errors });
+        expect((yield* (yield* posts(gh))(NOW))[0]?.kind).toBe("left owed");
+        delete errors["threads 7"];
+        // Tried at its next try, as the Rust, which posts once and only logs a failure, does not.
+        expect(yield* (yield* posts(gh))(NOW + MIN)).toEqual([
+          { kind: "posted", review: r.id, skipped: [] },
+        ]);
+      }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect(
     "sends those with a time owed first, longest first, ties by review; then those with none, by review",
     () =>
       Effect.gen(function* () {
@@ -1743,9 +1825,14 @@ describe("the posts owed, in a pass", () => {
               (yield* activity).map((e) => e.kind),
               fails,
             ).not.toContain("review-post-given-up");
+            // Kept as tried past its bound: its next try a minute on, not at once.
+            const spared = NOW + POST_OWED_MS - 1;
+            expect(yield* (yield* posts(gh))(NOW + POST_OWED_MS), fails).toEqual([
+              { kind: "waiting", review: r.id, until: spared + POST_RETRY_MS },
+            ]);
             // Twice its day: given up, the budget's line, whatever was spent before it.
             yield* spentBy(399);
-            expect(yield* (yield* posts(gh))(NOW + POST_OWED_MS), fails).toEqual([
+            expect(yield* (yield* posts(gh))(spared + POST_RETRY_MS), fails).toEqual([
               { kind: "given up", review: r.id, why: BUDGET_HELD_POST, limited: Option.none() },
             ]);
           }).pipe(Effect.provide(stores));
@@ -1774,6 +1861,8 @@ describe("the posts owed, in a pass", () => {
     () =>
       Effect.gen(function* () {
         const first = yield* ended([of(7)], { pr: 7 as PrNumber, said: NOW - POST_OWED_MS - 10 });
+        // Tried before its bound, its last try at the bound: past it, still tried.
+        yield* (yield* Store.ReviewStore).postTried(first.id, 1, NOW - 40);
         const second = yield* ended([of(8)], { pr: 8 as PrNumber, said: NOW - POST_OWED_MS });
         const gh = github({ errors: { "threads 8": new GitHubBudgetExceeded(400) } });
         expect(yield* (yield* posts(gh))(NOW)).toEqual([

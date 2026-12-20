@@ -63,8 +63,9 @@ const over = (responses: ReadonlyArray<Scripted>) => {
       hasKey: () => Effect.succeed(false),
       onPlan: () => Effect.succeed(false),
       store: {} as Store.ReviewStore["Service"],
+      botLogin: Effect.succeed("mergeloop[bot]"),
     } as unknown as RunOf;
-    return sends(i, reads(i), "@mergeloop");
+    return sends(i, reads(i));
   });
   return {
     calls,

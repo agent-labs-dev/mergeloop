@@ -313,7 +313,7 @@ describe("a review, end to end", () => {
       expect(limit.seen).toEqual(["graphql pull"]);
       expect(Option.getOrThrow(yield* store.review(r.id)).status).toBe("running");
       // Its end still due, the store's state as the delivery left it.
-      expect((yield* store.endsDue).map((e) => e.review)).toEqual([r.id]);
+      expect((yield* store.endsDue(10_000)).map((e) => e.review)).toEqual([r.id]);
       void run;
     }).pipe(Effect.provide(stores)),
   );

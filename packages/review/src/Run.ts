@@ -37,9 +37,9 @@ export interface RunOf extends ReadsOf {
 export const mentionOf = (botLogin: string): string => `@${botLogin.replace(/\[bot\]$/, "")}`;
 
 /** What the posts write on GitHub, over the client's own writes, and settle in the store. */
-export const sends = (i: RunOf, read: ReturnType<typeof reads>, mention: string): PostSends => ({
+export const sends = (i: RunOf, read: ReturnType<typeof reads>): PostSends => ({
   ...read.posts,
-  mention,
+  mention: Effect.map(i.botLogin, mentionOf),
   store: i.store,
   reviewLines: (pr, head, verdict, body, comments) =>
     i.reviewing.reviewLines(i.repo, pr, head, verdict, body, comments),
@@ -56,7 +56,6 @@ export const reviewRun =
   (now: number): Effect.Effect<PassAnswer, unknown> =>
     Effect.gen(function* () {
       const read = reads(i);
-      const mention = mentionOf(yield* i.botLogin);
       const w = worker({
         place: i.place,
         repo: i.repo.toString(),
@@ -77,6 +76,6 @@ export const reviewRun =
         asked: read.asked,
         concluded: concluded(i.store, i.repoStore),
       });
-      const posts = sendDue(postPass(i.store, i.repoStore), sending(sends(i, read, mention)));
+      const posts = sendDue(postPass(i.store, i.repoStore), sending(sends(i, read)));
       return yield* pass(w, c, posts)(now);
     });

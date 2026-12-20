@@ -265,6 +265,37 @@ describe("a number the queue holds as a PR's, from this tick or an earlier one, 
       );
     },
   );
+  it.effect(
+    "a layer of a stack's row beside the lane, unlabelled as a stack of its number is",
+    () => {
+      const run = Run.new(
+        new Fake((s) => {
+          s.required = ["ci"];
+          s.addStack(30, [20], [20]);
+          s.checksOn.set(s.head(20), new Map([["ci", "Failed"]]));
+        }),
+      ).jobsBesideTheLane(true);
+      // Its run never ends, nor takes its stop: its row stays.
+      run.rebase.lost = true;
+      run.rebase.stopsRefused = 100;
+      const queued = told(run);
+      return Effect.provide(
+        Effect.gen(function* () {
+          yield* run.tick();
+          const s = run.gh.state;
+          s.pr(20).labels = [];
+          yield* TestClock.adjust(Duration.minutes(1));
+          yield* run.tick();
+          expect(yield* run.laneInto("main")).toEqual(Option.some([]));
+          s.stackNumbersOfPrs = true;
+          s.addStack(20, [15], [15]);
+          s.checksOn.set(s.head(15), new Map([["ci", "Passed"]]));
+          yield* failsOn20(run, queued);
+        }),
+        run.layer,
+      );
+    },
+  );
 });
 
 describe("a number the queue holds as a stack's, from an earlier tick, read as a PR's", () => {

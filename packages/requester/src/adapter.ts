@@ -328,6 +328,10 @@ export const make = (deps: Deps) => {
         return yield* new NotPorted({ feature: "sandbox", where: "a job on a PR from a fork" });
       // What its row says it was asked before, if anything: a start sent, its answer maybe lost.
       const earlier = yield* earlierOf(job.id).pipe(Effect.mapError(transient("the job's record")));
+      // Switched off, a job never asked is not started, and no runner need be asked of it: its row
+      // records an ask before it is sent.
+      if (deps.starts === false && earlier === undefined)
+        return yield* new NotPorted({ feature: OFF, where: SWITCHED_OFF });
       // A runner that cannot say whether it holds a job it was asked may hold it: not yet, the same
       // job, until its deadline, never a second job beside the first. One never asked is the
       // runner not reached, as any start's.

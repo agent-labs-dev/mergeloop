@@ -30,7 +30,7 @@ import {
   type Spent,
 } from "../src/adapter.ts";
 import { consumer, dispatch } from "../src/consumer.ts";
-import type { Delivered } from "../src/contract.ts";
+import { type Delivered, OFF } from "../src/contract.ts";
 import { memoryJobLock } from "../src/jobLock.ts";
 import { FIRST, names, type Place, requesterIdOf, runKeyOf } from "../src/request.ts";
 import { RETITLED } from "../src/result.ts";
@@ -148,6 +148,10 @@ const world = (
     extendFails?: number;
     /** The job's deadline as the queue's record has it, if not its wait from its start. */
     deadline?: number;
+    /** Whether a job may start: the deployment's sandbox switched on, by default. */
+    starts?: boolean;
+    /** A stack's run's record cannot be read. */
+    stackReadFails?: boolean;
   } = {},
 ) => {
   const log: Array<string> = [];
@@ -189,7 +193,13 @@ const world = (
     // The repo's node id: the first part of each queue job's id (`ID`).
     repoNodeId: Effect.succeed("R"),
     lock: memoryJobLock(),
-    stacks: memoryStackRecords(),
+    ...(o.starts === undefined ? {} : { starts: o.starts }),
+    stacks: (() => {
+      const stacks = memoryStackRecords();
+      return o.stackReadFails === true
+        ? { ...stacks, read: () => Effect.fail(new Error("the object's store is down")) }
+        : stacks;
+    })(),
     runner: {
       ...runner.port,
       // A merge's start, on its way to the runner.
@@ -1874,5 +1884,31 @@ describe("a delivery that finds its merge taken", () => {
     expect(w.log.filter((l) => l.startsWith("extended"))).toEqual([
       `extended ${ID} ${STARTED_AT + 2 * JOB_WAIT_MS}`,
     ]);
+  });
+});
+
+describe("the sandbox switched off", () => {
+  it("still makes one PR's re-check commit, which asks no runner", async () => {
+    const w = world({ starts: false });
+    expect(await w.open(recheckJob())).toEqual({
+      kind: "event",
+      event: { kind: "Fixed", head: RECHECK_COMMIT },
+    });
+    expect(w.runner.calls).toEqual([]);
+  });
+
+  it("refuses one PR's job never asked as switched off, asking no runner, though it is down", async () => {
+    const w = world({ starts: false });
+    w.runner.down = true;
+    const exit = await w.start(rebaseJob());
+    expect(JSON.stringify(exit)).toContain(OFF);
+    expect(w.runner.calls).toEqual([]);
+  });
+
+  it("answers a stack's start whose record cannot be read as for now, not as switched off", async () => {
+    const w = world({ starts: false, stackReadFails: true });
+    const exit = await w.start({ ...rebaseJob(), stacked: true });
+    expect(JSON.stringify(exit)).toContain("SandboxError");
+    expect(JSON.stringify(exit)).not.toContain(OFF);
   });
 });

@@ -633,6 +633,86 @@ describe("a stack's fix beside the lane", () => {
 });
 
 describe("a fix or a re-check of a stack's layer, the sandbox switched off", () => {
+  it.effect(
+    "makes no ref for a layer about to be asked, though it was noted, and ends the run",
+    () =>
+      Effect.gen(function* () {
+        // The bottom up to date, kept: the next layer's ref noted, and the step dies as it is made.
+        const w = world(ON_TRUNK);
+        w.killWhen((what) => what.startsWith("create"));
+        yield* Effect.exit(begin(w, stack()));
+        const creates = w.log.filter((l) => l.startsWith("create")).length;
+        expect(creates).toBe(1);
+        w.switched(false);
+        yield* Effect.exit(w.run.begin(stack()));
+        expect(w.log.filter((l) => l.startsWith("create"))).toHaveLength(creates);
+        expect(w.runner.calls.filter((c) => c.startsWith("start"))).toEqual([]);
+        expect(JSON.stringify(w.finished[0])).toContain(SWITCHED_OFF);
+        expect([w.restacks(), yield* w.owing]).toEqual([[], []]);
+      }),
+  );
+
+  it.effect("asks the refs made by earlier layers to go as it ends at a later one", () =>
+    Effect.gen(function* () {
+      const w = world();
+      yield* begin(w, stack());
+      yield* w.deliver(1, out(C1));
+      expect(w.restacks()).toEqual([ref(1)]);
+      w.switched(false);
+      yield* w.deliver(2, out(C2));
+      expect(w.log.filter((l) => l === `create ${ref(2)}`)).toEqual([]);
+      expect(w.log.filter((l) => l.startsWith("delete"))).toEqual([`delete ${ref(1)}`]);
+      expect([w.restacks(), yield* w.owing]).toEqual([[], []]);
+    }),
+  );
+
+  it.effect(
+    "finishes a stack whose last layer delivers while switched off: its branches move",
+    () =>
+      Effect.gen(function* () {
+        const w = world();
+        yield* begin(w, stack());
+        yield* w.deliver(1, out(C1));
+        yield* w.deliver(2, out(C2));
+        w.switched(false);
+        yield* w.deliver(3, out(C3));
+        expect(branches(w)).toEqual([C1, C2, C3]);
+        expect(told(w)).toEqual([{ kind: "Rebased", head: C3, base: TRUNK_SHA }]);
+      }),
+  );
+
+  it.effect(
+    "stops a layer the runner holds whose answer was lost, and keeps the stop until it stopped",
+    () =>
+      Effect.gen(function* () {
+        const w = world();
+        w.runner.answersLost = true;
+        yield* Effect.exit(begin(w, stack()));
+        w.runner.answersLost = false;
+        expect(w.records.get(ID)?.inFlight?.asked).toBe(false);
+        w.switched(false);
+        yield* Effect.exit(w.run.begin(stack()));
+        expect(w.runner.calls).toContain(`cancel ${rid(1)}`);
+        expect(w.records.get(ID)?.stop).toMatchObject({ layer: 1 });
+        w.runner.delivery(rid(1), failure("Cancelled"));
+        yield* w.run.sweep(ID);
+        expect([w.records.get(ID)?.stop, yield* w.owing]).toEqual([null, []]);
+      }),
+  );
+
+  it.effect("ends a layer whose replay ran out of time: no merge of its base noted or asked", () =>
+    Effect.gen(function* () {
+      const w = world();
+      yield* begin(w, stack());
+      w.switched(false);
+      yield* w.deliver(1, failure("DeadlineExceeded", "the rebase ran out of time"));
+      expect(w.recorded.filter((k) => k.endsWith(":again"))).toEqual([]);
+      expect(w.runner.calls.filter((c) => c.includes("merge"))).toEqual([]);
+      expect(w.finished).toHaveLength(1);
+      expect([w.restacks(), yield* w.owing]).toEqual([[], []]);
+    }),
+  );
+
   it.effect("makes no re-check commit, nor any ref, and ends the run saying why", () =>
     Effect.gen(function* () {
       const w = world();

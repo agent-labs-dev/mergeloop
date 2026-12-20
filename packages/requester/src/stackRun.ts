@@ -277,6 +277,14 @@ export const make = (deps: StackDeps) => {
           r = yield* write(id, r, refusedAt(r, left, SWITCHED_OFF));
           continue;
         }
+        // A layer about to be asked, its ref perhaps not yet made: not asked, its ref not made;
+        // the run ends, the layer's stop asked, as the runner may hold an ask whose answer was lost.
+        if (deps.starts === false && o.action.kind === "ask" && job !== undefined) {
+          if (left !== o.action.inFlight.index)
+            return yield* Effect.die(new StackDefect("the record asks another layer"));
+          r = yield* write(id, r, stopped(r, o.action.inFlight.layer, SWITCHED_OFF));
+          continue;
+        }
         for (const m of o.make) {
           yield* refs.createRef(repo, m.ref, m.sha);
           r = yield* write(id, r, made(r, m.ref));
@@ -338,12 +346,6 @@ export const make = (deps: StackDeps) => {
             const at = nextLayer(job, r.heads, r.progress, r.trunkSha);
             if (at === undefined || at.index !== f.index)
               return yield* Effect.die(new StackDefect("the record asks another layer"));
-            // The sandbox switched off: no layer is asked, so the run ends here as a failed one,
-            // its stop and refs settled and the queue told why.
-            if (deps.starts === false) {
-              yield* write(id, r, stopped(r, f.layer, SWITCHED_OFF));
-              continue;
-            }
             const mayMerge = mayMergeAt(r.mayMerge, r.progress);
             const request = fixing(r)
               ? fixRequest(place, job as FixJob, f.onPlan)
@@ -653,9 +655,9 @@ export const make = (deps: StackDeps) => {
             };
           }
           // A replay that may merge ran out of time: the same layer is asked again as a merge of
-          // its base, as one PR's rebase is (`nextOf`).
+          // its base, as one PR's rebase is (`nextOf`). Switched off, it is not: the layer failed.
           const retry = created === null ? nextOf(d, named.variant, spec.trunk) : undefined;
-          if (retry?.kind === "again") {
+          if (retry?.kind === "again" && deps.starts !== false) {
             const at = nextLayer(spec, r.heads, r.progress, r.trunkSha) as LayerAt;
             const f = r.inFlight as InFlight;
             const mayMerge = mayMergeAt(r.mayMerge, r.progress);

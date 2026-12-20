@@ -46,7 +46,7 @@ const pr = (n: number, o: Partial<PullRequest.PullRequest> = {}): PullRequest.Pu
   ...o,
 });
 
-const actor = (login: string) => ({ login, bot: false });
+const actor = (login: string): PullRequest.Actor => ({ login, avatarUrl: "", typename: "User" });
 
 /** A repo whose GitHub answers `prs` and what `o` says, each call logged. */
 const world = (

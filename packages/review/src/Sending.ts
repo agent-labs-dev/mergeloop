@@ -22,7 +22,14 @@ import {
   type ThreadComment,
   type Verdict,
 } from "@mergeloop/github";
-import type { EndSaid, PostDue, ReviewRecord, ReviewStore } from "@mergeloop/store";
+import {
+  type EndSaid,
+  MAX_POST_ROUNDS,
+  type PostDue,
+  type PostEnded,
+  type ReviewRecord,
+  type ReviewStore,
+} from "@mergeloop/store";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import { limitOf } from "./Conclusion.ts";
@@ -71,6 +78,7 @@ export interface PostSends extends PostReads {
     end: number,
     now: number,
     said: EndSaid | undefined,
+    ended?: PostEnded,
   ) => Effect.Effect<boolean, unknown>;
 }
 
@@ -144,15 +152,34 @@ const named = (s: PostStep) =>
       ? `${s.kind} ${s.commentId}`
       : s.kind;
 
+/** A post owed, as its settling names it: its end, and its round. */
+type Owed = Pick<PostDue, "end" | "round">;
+
 export const sending = (deps: PostSends) => {
-  const settle = (r: ReviewRecord, end: number, now: number, line?: readonly [string, string]) =>
+  /**
+   * The post owed settled, its line under its end's and round's key, and, where it did not go out,
+   * how it ended (`ended`), for the gate to read.
+   */
+  const settle = (
+    r: ReviewRecord,
+    owed: Owed,
+    now: number,
+    line?: readonly [string, string],
+    ended?: PostEnded,
+  ) =>
     deps.settle(
       r.id,
-      end,
+      owed.end,
       now,
       line === undefined
         ? undefined
-        : { pr: r.number, kind: line[0], message: line[1], key: postKey(r.id, end) },
+        : {
+            pr: r.number,
+            kind: line[0],
+            message: line[1],
+            key: postKey(r.id, owed.end, owed.round ?? 0),
+          },
+      ended,
     );
 
   const short = (r: ReviewRecord) => r.headSha.slice(0, 7);
@@ -167,10 +194,27 @@ export const sending = (deps: PostSends) => {
       ? `the review of \`${short(r)}\` was posted; what followed it was not finished (${why})`
       : `the post of the review of \`${short(r)}\` was not finished (${why})`;
 
-  /** Given up for `why`, `onGitHub` where its review is known on GitHub: settled, saying so. */
-  const giveUp = (r: ReviewRecord, end: number, now: number, why: string, onGitHub: boolean) =>
+  /**
+   * Given up for `why`, `onGitHub` where its review is known on GitHub: settled, saying so. Kept
+   * as given up (`unposted`) only where no try of it ever began, so nothing of it can be on GitHub;
+   * a try that began may have written some of it, whatever its last try could tell.
+   */
+  const giveUp = (
+    r: ReviewRecord,
+    owed: Owed,
+    now: number,
+    why: string,
+    onGitHub: boolean,
+    unposted = false,
+  ) =>
     Effect.map(
-      settle(r, end, now, ["review-post-given-up", unfinished(r, onGitHub, why)]),
+      settle(
+        r,
+        owed,
+        now,
+        ["review-post-given-up", unfinished(r, onGitHub, why)],
+        unposted ? "given_up" : undefined,
+      ),
       // As the store took it: one it no longer owed is not given up.
       (took): GivenUp =>
         took ? { kind: "given up", review: r.id, why } : { kind: "not owed", review: r.id },
@@ -180,7 +224,7 @@ export const sending = (deps: PostSends) => {
    * What GitHub's failure `e` comes to for the post of `r`'s end `end`, `onGitHub` where this try
    * knows its review is on GitHub.
    */
-  const failed = (r: ReviewRecord, end: number, e: unknown, now: number, onGitHub: boolean) => {
+  const failed = (r: ReviewRecord, owed: Owed, e: unknown, now: number, onGitHub: boolean) => {
     const limit = limitOf(e);
     if (Option.isSome(limit))
       return Effect.succeed<Sent>({
@@ -191,7 +235,7 @@ export const sending = (deps: PostSends) => {
         onGitHub,
       });
     if (e instanceof GitHubNotFound && e.pr === r.number)
-      return giveUp(r, end, now, "the PR is gone", onGitHub);
+      return giveUp(r, owed, now, "the PR is gone", onGitHub);
     return Effect.succeed<Sent>({ kind: "left owed", review: r.id, why: said(e), onGitHub });
   };
 
@@ -286,19 +330,23 @@ export const sending = (deps: PostSends) => {
           } as const;
         const r = yield* deps.store.review(due.review);
         if (Option.isNone(r)) return yield* Effect.fail(read.failure);
-        return yield* failed(r.value, due.end, read.failure, now, false);
+        return yield* failed(r.value, due, read.failure, now, false);
       }
       const got = read.success;
       if (got.kind === "missing") return { kind: "not owed", review: due.review } as const;
       if (got.kind === "moved") return { kind: "not owed", review: got.review.id } as const;
       if (got.kind === "left") {
         const r = got.review;
-        // Nothing is posted to a PR no longer in the queue: the post settled, said once, and its
-        // review left as it concluded.
-        const took = yield* settle(r, due.end, now, [
-          "review-post-dropped",
-          unfinished(r, false, "its PR is no longer in the queue"),
-        ]);
+        // Nothing is posted to a PR no longer in the queue: the post settled, said once, its
+        // review left as it concluded, and the post owed again once the PR is back on this head;
+        // at its last round, given up.
+        const took = yield* settle(
+          r,
+          due,
+          now,
+          ["review-post-dropped", unfinished(r, false, "its PR is no longer in the queue")],
+          (due.round ?? 0) >= MAX_POST_ROUNDS ? "given_up" : "dropped",
+        );
         return took
           ? ({ kind: "dropped", review: r.id } as const)
           : ({ kind: "not owed", review: r.id } as const);
@@ -306,7 +354,7 @@ export const sending = (deps: PostSends) => {
       if (got.kind === "superseded") {
         const r = got.review;
         // Decided before any read of what was posted: nothing is known posted.
-        const took = yield* settle(r, due.end, now, [
+        const took = yield* settle(r, due, now, [
           "review-post-superseded",
           unfinished(r, false, "a newer head's review took its place"),
         ]);
@@ -371,9 +419,9 @@ export const sending = (deps: PostSends) => {
         }
         const e = out.failure;
         if (Option.isSome(limitOf(e)) || (e instanceof GitHubNotFound && e.pr === r.number))
-          return yield* failed(r, due.end, e, now, onGitHub);
+          return yield* failed(r, due, e, now, onGitHub);
         if (s.kind === "review" && isRefused(e))
-          return yield* giveUp(r, due.end, now, "GitHub refused the review", onGitHub);
+          return yield* giveUp(r, due, now, "GitHub refused the review", onGitHub);
         // As the Rust: a dismissal that fails is said, and the post goes on.
         if (s.kind === "dismiss" || never(s, e)) {
           yield* Effect.logWarning("a step of a review's post is skipped").pipe(
@@ -382,15 +430,15 @@ export const sending = (deps: PostSends) => {
           skipped.push(named(s));
           continue;
         }
-        return yield* failed(r, due.end, e, now, onGitHub);
+        return yield* failed(r, due, e, now, onGitHub);
       }
       // The threads it opened, read again; and, where GitHub took them on their lines, the ones
       // its review opened, which a lagging read may not show yet.
       const after = yield* Effect.result(deps.threads(r.number));
-      if (after._tag === "Failure") return yield* failed(r, due.end, after.failure, now, onGitHub);
+      if (after._tag === "Failure") return yield* failed(r, due, after.failure, now, onGitHub);
       const threaded = new Set([...threadedAmong(held(r.findings), after.success), ...opened]);
       if (threaded.size > 0) yield* deps.store.markThreaded(r.id, [...threaded], now);
-      yield* settle(r, due.end, now);
+      yield* settle(r, due, now);
       return { kind: "posted", review: r.id, skipped } as const;
     });
 
@@ -400,15 +448,16 @@ export const sending = (deps: PostSends) => {
    * review still has that end and the store takes it; else not owed.
    */
   const abandon = (
-    due: Pick<PostDue, "review" | "end">,
+    due: Pick<PostDue, "review" | "end" | "round">,
     now: number,
     onGitHub: boolean,
     why = `${POST_OWED_MS / 3_600_000} hours passed`,
+    unposted = false,
   ) =>
     Effect.flatMap(deps.store.review(due.review), (r) => {
       return Option.isNone(r) || r.value.ends !== due.end
         ? Effect.succeed<GivenUp>({ kind: "not owed", review: due.review })
-        : giveUp(r.value, due.end, now, why, onGitHub);
+        : giveUp(r.value, due, now, why, onGitHub, unposted);
     });
 
   return { sendPost, abandon };
@@ -520,7 +569,7 @@ export const sendDue =
         // the bound, its one try is made.
         const begun = due.begun === true || due.triedAt !== undefined;
         if (!begun && now - owedFrom > POST_OWED_MS) {
-          const gave = yield* Effect.result(s.abandon(due, now, false, OWED_PAST_BOUND));
+          const gave = yield* Effect.result(s.abandon(due, now, false, OWED_PAST_BOUND, true));
           if (gave._tag === "Success") out.push(gave.success);
           else {
             yield* Effect.logWarning("a review's post could not be given up: it stays owed").pipe(

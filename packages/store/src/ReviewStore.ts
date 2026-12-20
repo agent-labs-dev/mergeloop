@@ -76,7 +76,18 @@ export interface ReviewRecord {
   /** RFC 3339. */
   readonly createdAt: string;
   readonly updatedAt: string;
+  /**
+   * How its last post owed ended where it did not go out: `dropped`, its PR no longer in the
+   * queue, owed again once the PR is back on this head; `given_up`, never posted. Absent otherwise.
+   */
+  readonly postEnded?: PostEnded;
 }
+
+/** How a post owed ended where it did not go out. */
+export type PostEnded = "dropped" | "given_up";
+
+/** How many times a review's post may be owed again after a drop: the next drop gives it up. */
+export const MAX_POST_ROUNDS = 5;
 
 /** The findings the agent asks a human about. */
 export const asks = (review: ReviewRecord): ReadonlyArray<Review.Judged> =>
@@ -130,6 +141,7 @@ type Row = {
   updated_at: number;
   asked_at: number | null;
   answered_at: number | null;
+  post_ended: string | null;
   /** The review's questions, as a JSON array of `QuestionRow`s. */
   questions: string;
   /** One finding of the review, on each row the join gives it; NULL for a review without. */
@@ -155,7 +167,7 @@ type QuestionRow = typeof QuestionRow.Type;
  */
 const COLUMNS = `id, number, head_sha, since_head, diff_id, status, claim, ends, error, refused, ran_out,
   attempts, summary, asked, answers, answered_by, note, created_at, updated_at,
-  asked_at, answered_at,
+  asked_at, answered_at, post_ended,
   (SELECT json_group_array(json_object('position', q.position, 'id', q.id,
       'finding', q.finding, 'question', q.question, 'asked_by', q.asked_by,
       'answer', q.answer, 'error', q.error))
@@ -276,6 +288,9 @@ const record = (rows: readonly [Row, ...Array<Row>]): Effect.Effect<ReviewRecord
       waitedSecs: waited(row),
       createdAt: iso(row.created_at),
       updatedAt: iso(row.updated_at),
+      ...(row.post_ended === "dropped" || row.post_ended === "given_up"
+        ? { postEnded: row.post_ended }
+        : {}),
     };
   });
 
@@ -370,6 +385,10 @@ export interface PostDue {
   readonly triedAt?: number;
   /** A try of it was begun (`postBegun`): absent where none ever was. */
   readonly begun?: true;
+  /** How many times it was owed again after a drop: absent where never. */
+  readonly round?: number;
+  /** When it was last owed again: what its bound is reckoned from. Absent where never. */
+  readonly owedAt?: number;
 }
 
 /** An end due, as the conclusion lists them: its review, its attempt, and what it brought. */
@@ -569,7 +588,19 @@ export class ReviewStore extends Context.Service<
      * for that end: a post owed for a later end of the review stays owed. A question claimed,
      * answered or released, which moves the review's claim, moves no end. Whether it was owed.
      */
-    readonly postDone: (id: number, end: number, now: number) => Effect.Effect<boolean, StoreError>;
+    readonly postDone: (
+      id: number,
+      end: number,
+      now: number,
+      /** How it ended where it did not go out: kept for the gate to read. */
+      ended?: PostEnded,
+    ) => Effect.Effect<boolean, StoreError>;
+    /**
+     * Review `id`'s post, dropped as its PR left the queue, owed again: its PR is back on the head.
+     * Only a concluded review's, only while nothing is owed, and only below `MAX_POST_ROUNDS`
+     * rounds. Its bound is reckoned from `now`. Whether it was owed again.
+     */
+    readonly reowePost: (id: number, now: number) => Effect.Effect<boolean, StoreError>;
     /**
      * A try of the post owed for review `id`'s end `end` begun: marked before it sends anything.
      * Only for that end, while it is owed. Whether it was owed.
@@ -810,7 +841,9 @@ export class ReviewStore extends Context.Service<
               if (Option.isNone(edited)) return Option.none<ReviewStatus.ReviewStatus>();
               const [findings, status] = edited.value;
               yield* writeFindings(id, findings);
-              yield* sql`UPDATE reviews SET status = ${status}, updated_at = ${now}
+              // Approved, its post no longer how it ended: nothing of it holds the PR.
+              yield* sql`UPDATE reviews SET status = ${status}, updated_at = ${now},
+                  post_ended = CASE WHEN ${status} = 'approved' THEN NULL ELSE post_ended END
                 WHERE id = ${id}`;
               yield* carryBackOutcomes(id, Review.newlySettled(before, findings), now);
               return Option.some(status);
@@ -879,7 +912,8 @@ export class ReviewStore extends Context.Service<
                 refused = ${bit(done.refused)}, ran_out = ${ranOut},
                 claimed_at = NULL, retry_at = NULL, updated_at = ${now},
                 asked_at = CASE WHEN ${done.status} IN ('asks', 'failed') THEN ${now} END,
-                post_due = ${bit(owed)}, ends = ends + 1
+                post_due = ${bit(owed)}, ends = ends + 1,
+                post_ended = NULL, post_owed_at = NULL, post_round = 0
               WHERE id = ${id} AND ${holds}
               RETURNING id`,
           );
@@ -1028,7 +1062,7 @@ export class ReviewStore extends Context.Service<
                 SET status = 'pending', error = NULL, author_attempts = author_attempts + 1,
                     claimed_at = NULL, retry_at = NULL, updated_at = ${now}, post_due = 0,
                     waiting_since = ${now},
-                    post_tried_at = NULL
+                    post_tried_at = NULL, post_ended = NULL, post_owed_at = NULL, post_round = 0
                 WHERE id = ${id} AND head_sha = ${head} AND status = 'failed' AND refused = 0
                   AND ran_out IS NULL AND author_attempts < ${maxAttempts}
                 RETURNING id`,
@@ -1103,8 +1137,11 @@ export class ReviewStore extends Context.Service<
           ends: number;
           post_tried_at: number | null;
           post_begun: number | null;
+          post_round: number;
+          post_owed_at: number | null;
         }>`
-          SELECT id, ends, post_tried_at, post_begun FROM reviews WHERE post_due = 1 ORDER BY id`.pipe(
+          SELECT id, ends, post_tried_at, post_begun, post_round, post_owed_at FROM reviews
+            WHERE post_due = 1 ORDER BY id`.pipe(
           Effect.map((rows) =>
             rows.map(
               (row): PostDue => ({
@@ -1112,22 +1149,39 @@ export class ReviewStore extends Context.Service<
                 end: row.ends,
                 ...(row.post_tried_at === null ? {} : { triedAt: row.post_tried_at }),
                 ...(row.post_begun === row.ends ? { begun: true as const } : {}),
+                ...(row.post_round === 0 ? {} : { round: row.post_round }),
+                ...(row.post_owed_at === null ? {} : { owedAt: row.post_owed_at }),
               }),
             ),
           ),
           wrap("list the posts owed"),
         ),
 
-        postDone: (id, end, now) =>
+        postDone: (id, end, now, ended) =>
           Effect.gen(function* () {
             yield* naturals({ id, now });
             yield* integers({ end }, 1);
             return one(
-              yield* sql`UPDATE reviews SET post_due = 0, post_tried_at = NULL, updated_at = ${now}
+              yield* sql`UPDATE reviews SET post_due = 0, post_tried_at = NULL, updated_at = ${now},
+                  post_ended = ${ended ?? null}
                 WHERE id = ${id} AND ends = ${end} AND post_due = 1
                 RETURNING id`,
             );
           }).pipe(wrap("settle a post owed")),
+
+        reowePost: (id, now) =>
+          Effect.gen(function* () {
+            yield* naturals({ id, now });
+            return one(
+              yield* sql`UPDATE reviews SET post_due = 1, post_ended = NULL, post_begun = NULL,
+                  post_tried_at = NULL, post_owed_at = ${now}, post_round = post_round + 1,
+                  updated_at = ${now}
+                WHERE id = ${id} AND post_due = 0 AND post_ended = 'dropped'
+                  AND status IN ('approved', 'changes', 'asks', 'failed')
+                  AND post_round < ${MAX_POST_ROUNDS}
+                RETURNING id`,
+            );
+          }).pipe(wrap("owe a dropped post again")),
 
         postBegun: (id, end) =>
           Effect.gen(function* () {
@@ -1523,7 +1577,9 @@ export class ReviewStore extends Context.Service<
                 );
                 yield* sql`UPDATE reviews SET status = ${a.status}, answers = ${answers},
                     answered_by = ${a.by}, note = ${a.note}, answered_at = ${now},
-                    updated_at = ${now}
+                    updated_at = ${now},
+                    post_ended = CASE WHEN ${a.status} = 'approved' AND post_ended = 'given_up'
+                      THEN NULL ELSE post_ended END
                   WHERE id = ${id}`;
                 yield* writeFindings(id, findings);
                 yield* carryBackOutcomes(id, Review.newlySettled(before, findings), now);

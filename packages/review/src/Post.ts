@@ -87,6 +87,7 @@ export interface PostInput {
     | "findings"
     | "asked"
     | "answeredBy"
+    | "status"
   >;
   /** The end the post is owed for, as `postsDue` lists it. */
   readonly end: number;
@@ -207,7 +208,9 @@ export const planPost = (i: PostInput): ReadonlyArray<PostStep> => {
   const wrote = (t: PostThread) => t.comments.some((c) => c.ours && endsInMark(c.body, mark));
   const short = r.headSha.slice(0, 7);
   const judged = Option.isNone(r.error);
-  const holding = held(r.findings);
+  // A person's answer that approved it settles every finding: nothing of it holds the PR, though
+  // its findings still say what was asked or sent back.
+  const holding = Option.isSome(r.answeredBy) && r.status === "approved" ? [] : held(r.findings);
   const steps: Array<PostStep> = [];
   const comments: Array<ThreadComment> = [];
   const folded: Array<{ readonly whole: string; readonly title: string }> = [];

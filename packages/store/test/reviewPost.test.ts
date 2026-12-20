@@ -11,7 +11,12 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Statement from "effect/sql/Statement";
 import { RepoStore } from "../src/RepoStore.ts";
-import { type ReviewAnswers, type ReviewDone, ReviewStore } from "../src/ReviewStore.ts";
+import {
+  MAX_POST_ROUNDS,
+  type ReviewAnswers,
+  type ReviewDone,
+  ReviewStore,
+} from "../src/ReviewStore.ts";
 import { concludeSaying, finishReviewSaying, postDoneSaying } from "../src/reviewEnd.ts";
 import { StoreError } from "../src/StoreError.ts";
 import { exec, Stores, T0 } from "./support.ts";
@@ -1038,6 +1043,165 @@ describe("the repo's due time is one a pass acts on", () => {
       yield* store.attemptDelivered(at, HEAD, "{}", { kind: "conclude" }, T0 + 1);
       expect(Option.getOrThrow(yield* store.review(r.id)).status).toBe("pending");
       expect(yield* store.endTried(r.id, c.claim, 60_000, T0 + 60_000)).toBe(true);
+    }).pipe(Effect.provide(Stores)),
+  );
+});
+
+describe("a post owed again", () => {
+  const MAX = MAX_POST_ROUNDS;
+  /** How the review's post ended, its round, and when it was last owed, as its row keeps them. */
+  const postOf = (id: number) =>
+    exec("SELECT post_ended, post_round, post_owed_at FROM reviews WHERE id = ?", id);
+
+  it.effect(
+    "dropped: kept as dropped; owed again only while nothing is owed, its round and time listed with it",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* ReviewStore;
+        const id = yield* owed(PR, HEAD, ending("changes"));
+        // Tried and begun before it was dropped: owed again untried and unbegun.
+        expect(yield* store.postTried(id, 1, T0 + 2)).toBe(true);
+        expect(yield* store.postBegun(id, 1)).toBe(true);
+        expect(yield* store.postDone(id, 1, T0 + 3, "dropped")).toBe(true);
+        expect(Option.getOrThrow(yield* store.review(id)).postEnded).toBe("dropped");
+        expect(yield* store.reowePost(id, T0 + 4)).toBe(true);
+        expect(yield* store.postsDue).toEqual([{ review: id, end: 1, round: 1, owedAt: T0 + 4 }]);
+        expect(Option.getOrThrow(yield* store.review(id)).postEnded).toBeUndefined();
+        // Owed already: not owed again.
+        expect(yield* store.reowePost(id, T0 + 5)).toBe(false);
+        // Posted: nothing to owe again.
+        expect(yield* store.postDone(id, 1, T0 + 6)).toBe(true);
+        expect(yield* store.reowePost(id, T0 + 7)).toBe(false);
+        expect(yield* postOf(id)).toEqual([
+          { post_ended: null, post_round: 1, post_owed_at: T0 + 4 },
+        ]);
+      }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("owed again at most a few rounds: past the last, not owed again", () =>
+    Effect.gen(function* () {
+      const store = yield* ReviewStore;
+      const id = yield* owed();
+      for (let round = 1; round <= MAX; round++) {
+        expect(yield* store.postDone(id, 1, T0 + round, "dropped"), `${round}`).toBe(true);
+        expect(yield* store.reowePost(id, T0 + round), `${round}`).toBe(true);
+      }
+      expect(yield* store.postDone(id, 1, T0 + 9, "dropped")).toBe(true);
+      expect(yield* store.reowePost(id, T0 + 10)).toBe(false);
+      expect(yield* postOf(id)).toEqual([
+        { post_ended: "dropped", post_round: MAX, post_owed_at: T0 + MAX },
+      ]);
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect(
+    "never owed again where it was given up, or of its own review alone, or of one not concluded",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* ReviewStore;
+        const a = yield* owed();
+        const b = yield* owed(8 as PrNumber);
+        expect(yield* store.postDone(a, 1, T0 + 2, "given_up")).toBe(true);
+        expect(yield* store.postDone(b, 1, T0 + 2, "dropped")).toBe(true);
+        expect(yield* store.reowePost(a, T0 + 3)).toBe(false);
+        // A review not concluded, whatever its row says of a post: not owed again.
+        const c = yield* store.startReview(
+          9 as PrNumber,
+          HEAD,
+          Option.none(),
+          Option.none(),
+          T0 + 3,
+        );
+        yield* exec("UPDATE reviews SET post_ended = 'dropped' WHERE id = ?", c.id);
+        expect(yield* store.reowePost(c.id, T0 + 4)).toBe(false);
+        // The one dropped, owed again: the others as they were.
+        expect(yield* store.reowePost(b, T0 + 5)).toBe(true);
+        expect((yield* store.postsDue).map((p) => p.review)).toEqual([b]);
+        expect(yield* postOf(a)).toEqual([
+          { post_ended: "given_up", post_round: 0, post_owed_at: null },
+        ]);
+      }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect(
+    "how it ended, its round and its time cleared as the review moves on: a retry and its end, an approval",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* ReviewStore;
+        const set = (id: number, ended: string) =>
+          exec(
+            "UPDATE reviews SET post_ended = ?, post_round = 3, post_owed_at = ? WHERE id = ?",
+            ended,
+            T0,
+            id,
+          );
+        // The author's retry, then its new end.
+        const id = yield* owed();
+        expect(yield* store.postDone(id, 1, T0 + 2)).toBe(true);
+        yield* set(id, "given_up");
+        expect(yield* store.retryAuthorReview(id, HEAD, 5, T0 + 3)).toBe(true);
+        expect(yield* postOf(id)).toEqual([
+          { post_ended: null, post_round: 0, post_owed_at: null },
+        ]);
+        const c = Option.getOrThrow(yield* store.claimReview(LEASE, T0 + 4));
+        yield* set(id, "dropped");
+        expect(
+          yield* store.concludeReview(
+            c.id,
+            { kind: "claim", claim: c.claim },
+            { kind: "done", done: ending("failed"), settles: [] },
+            T0 + 5,
+          ),
+        ).toBe(true);
+        expect(yield* postOf(id)).toEqual([
+          { post_ended: null, post_round: 0, post_owed_at: null },
+        ]);
+        // Approved as its findings were withdrawn: how its post ended no longer holds.
+        const w = yield* owed(8 as PrNumber, HEAD, ending("changes"));
+        expect(yield* store.postDone(w, 1, T0 + 2, "dropped")).toBe(true);
+        expect(yield* store.withdrawFinding(w, "f1", "wrong", T0 + 3)).toEqual(
+          Option.some("approved"),
+        );
+        expect((yield* postOf(w))[0]).toMatchObject({ post_ended: null });
+      }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect(
+    "a person's answer that approves: a post given up no longer so; one dropped still owed again",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* ReviewStore;
+        const answer = (status: "approved" | "changes") =>
+          ({ answers: new Map(), by: "mona", note: "", status }) as unknown as ReviewAnswers;
+        const given = yield* owed(PR, HEAD, ending("asks"));
+        expect(yield* store.postDone(given, 1, T0 + 2, "given_up")).toBe(true);
+        expect(yield* store.answerReview(given, answer("approved"), T0 + 3)).toBe(true);
+        expect((yield* postOf(given))[0]).toMatchObject({ post_ended: null });
+        const kept = yield* owed(8 as PrNumber, HEAD, ending("asks"));
+        expect(yield* store.postDone(kept, 1, T0 + 2, "given_up")).toBe(true);
+        expect(yield* store.answerReview(kept, answer("changes"), T0 + 3)).toBe(true);
+        expect((yield* postOf(kept))[0]).toMatchObject({ post_ended: "given_up" });
+        const dropped = yield* owed(9 as PrNumber, HEAD, ending("asks"));
+        expect(yield* store.postDone(dropped, 1, T0 + 2, "dropped")).toBe(true);
+        expect(yield* store.answerReview(dropped, answer("approved"), T0 + 3)).toBe(true);
+        expect(yield* store.reowePost(dropped, T0 + 4)).toBe(true);
+      }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("its columns refuse an end of no kind, and a round or a time below none", () =>
+    Effect.gen(function* () {
+      const id = yield* owed();
+      for (const [column, value] of [
+        ["post_ended", "lost"],
+        ["post_round", -1],
+        ["post_owed_at", -1],
+      ] as const)
+        expect(
+          Exit.isFailure(
+            yield* Effect.exit(exec(`UPDATE reviews SET ${column} = ? WHERE id = ?`, value, id)),
+          ),
+          column,
+        ).toBe(true);
     }).pipe(Effect.provide(Stores)),
   );
 });

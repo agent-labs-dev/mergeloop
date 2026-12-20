@@ -93,6 +93,7 @@ const input = (
       findings: findings ?? [],
       asked: [],
       answeredBy: Option.none(),
+      status: "changes",
       ...review,
     },
     end: 2,
@@ -416,6 +417,19 @@ describe("the post of a review that asks, or that approves", () => {
       },
       dismiss,
     ]);
+  });
+
+  it("approved by a person's answer: opens nothing for what it found, and asks no one", () => {
+    // Its findings still say what was asked or sent back; the answer settled them.
+    const back = judged("f2", "The loop never ends", { sent_back: true });
+    const i = input({
+      findings: [ask, back],
+      review: { asked: ["mona"], answeredBy: Option.some("mona"), status: "approved" },
+    });
+    expect(planPost(i)).toEqual([]);
+    // Answered, but sending changes back: what it found still holds, and opens.
+    const changes = planPost({ ...i, review: { ...i.review, status: "changes" } });
+    expect(changes.map((x) => x.kind)).toContain("review");
   });
 
   it("posts no review where nothing holds, clears what held, and dismisses its request for changes", () => {

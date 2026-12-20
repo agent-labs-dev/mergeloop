@@ -669,6 +669,9 @@ export const make = (deps: StackDeps) => {
         Effect.gen(function* () {
           const r = yield* records.read(id);
           if (r === undefined) return true;
+          // Past its publish (its branches moved, or to move, as it tells the queue): not stopped,
+          // whoever asks; it tells the queue what it did.
+          if (r.phase === "ending" && r.outcome?.kind === "created") return false;
           yield* write(id, r, cancelled(r));
           yield* settle(id, undefined);
           const now = yield* records.read(id);
@@ -688,5 +691,12 @@ export const make = (deps: StackDeps) => {
       }),
     );
 
-  return { begin, delivered, started, cancel, stop, sweep };
+  /**
+   * Whether the run of queue job `id` has yet to move a branch, as every one moves at its end: by
+   * its record alone. None: no run of it is recorded.
+   */
+  const stoppable = (id: string): Effect.Effect<boolean | undefined, unknown> =>
+    Effect.map(records.read(id), (r) => (r === undefined ? undefined : r.phase === "running"));
+
+  return { begin, delivered, started, cancel, stop, sweep, stoppable };
 };

@@ -36,7 +36,6 @@ export type Missing =
   | "forks"
   | "fixes"
   | "billing"
-  | "a push that stops a running job"
   | "repo status"
   | "a runner's publish that asks the queue";
 

@@ -431,6 +431,13 @@ export class Run {
           : through.stop === undefined
             ? {}
             : { stop: through.stop }),
+        ...(through === undefined
+          ? this.rebase.saysStoppable
+            ? { stoppable: (id: string) => this.rebase.stoppable(id) }
+            : {}
+          : through.stoppable === undefined
+            ? {}
+            : { stoppable: through.stoppable }),
         ...((through?.waitsMs ?? this.rebase.waitsMs) === undefined
           ? {}
           : { waitsMs: through?.waitsMs ?? this.rebase.waitsMs }),
@@ -885,7 +892,7 @@ export class Run {
             continue;
           }
         }
-        yield* self.entry(queue.jobFinished(c.id, c.result));
+        yield* self.entry(queue.jobFinished(c.id, self.rebase.delivered(c)));
         self.rebase.completions = self.rebase.completions.filter((d) => d !== c);
       }
     });

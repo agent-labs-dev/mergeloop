@@ -56,7 +56,7 @@ const settled = (a: PassAnswer, now: number): Next | undefined => {
   if (a.replies?.some((r) => r.kind === "answered")) return { kind: "at", at: now };
   if (
     ((a.replies?.length ?? 0) >= REPLY_PRS_PER_PASS &&
-      !a.replies?.some((r) => r.kind === "failed" || r.kind === "spent")) ||
+      !a.replies?.some((r) => r.kind === "failed" || r.kind === "spent" || r.kind === "held")) ||
     a.own?.kind === "concluded" ||
     a.own?.kind === "stale" ||
     (a.ran !== undefined && PROGRESS.has(a.ran.kind))
@@ -81,8 +81,8 @@ export const nextPass = (a: PassAnswer, stored: Option.Option<number>, now: numb
   );
   for (const r of a.replies ?? []) {
     if (r.kind === "failed") times.push(r.next);
-    // Its share of this wake spent: the next wake's, a gap on.
-    if (r.kind === "spent") times.push(now);
+    // The step's share spent, or a PR backing off: when the pace lets it be read.
+    if (r.kind === "spent" || r.kind === "held") times.push(r.until);
   }
   if (Option.isSome(stored)) times.push(stored.value);
   return times.length === 0 ? { kind: "none" } : atLeastGap(Math.min(...times), now);

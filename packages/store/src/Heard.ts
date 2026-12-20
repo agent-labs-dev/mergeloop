@@ -22,10 +22,12 @@
 // `FACT_KEEP_MS` is dropped, its PR long gone or the queue long off; a delivery is kept
 // `DELIVERY_KEEP_MS`, as long as GitHub keeps one to send again. Every `keep` prunes, so the
 // tables never pass their bounds.
-import type { PrNumber } from "@mergeloop/core";
+import { PrNumber } from "@mergeloop/core";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import { capped, DAY_MS, integers, naturals, utf8Bytes } from "./internal.ts";
 import { type StoreError, wrap } from "./StoreError.ts";
@@ -41,6 +43,38 @@ export const FACT_KEEP_MS = 30 * DAY_MS;
  * dropped by the review's own wake (`expireReplies`), no webhook needed.
  */
 export const REPLY_KEEP_MS = DAY_MS;
+
+/** The `meta` key of the review's pace of taking replies (`RepliesPace`). */
+export const REPLIES_PACE_KEY = "review.replies.pace";
+
+/** The furthest ahead any time of the pace is taken to be: past it, a clock stepped back. */
+export const REPLIES_HOLD_MOST_MS = 60 * 60_000;
+
+/**
+ * The review's pace of taking replies, kept with the repo: the minute's window it spends in (its
+ * `start`, and the requests `spent` in it), the time the step is `hold` until, none before it, and
+ * the PRs backed off, each with its overruns (`n`) and the time it is held `until`.
+ */
+export const RepliesPace = Schema.Struct({
+  start: Schema.Natural,
+  spent: Schema.Natural,
+  hold: Schema.Natural,
+  backoff: Schema.Array(Schema.Struct({ pr: PrNumber, n: Schema.Natural, until: Schema.Natural })),
+});
+export type RepliesPace = typeof RepliesPace.Type;
+
+/**
+ * The order `replied` reads in: without the PRs `held`, and those that `overran` after the rest,
+ * in the order given.
+ */
+export interface RepliedOrder {
+  readonly held: ReadonlyArray<PrNumber>;
+  readonly overran: ReadonlyArray<PrNumber>;
+}
+
+/** `text` as a pace, where it reads as one: anything else is none, the pace begun afresh. */
+export const paceOf = (text: string): RepliesPace | undefined =>
+  Option.getOrUndefined(Schema.decodeUnknownOption(Schema.fromJsonString(RepliesPace))(text));
 
 /** The most deliveries kept as applied. */
 export const MAX_DELIVERIES = 1_000;
@@ -214,8 +248,21 @@ export class Heard extends Context.Service<
      * what the agent's review of it takes, and drops by `clear` once it has acted on them.
      */
     readonly replies: (pr: PrNumber) => Effect.Effect<ReadonlyArray<KeptReply>, StoreError>;
-    /** The PRs with replies kept, the earliest heard first, at most `limit`. */
-    readonly replied: (limit: number) => Effect.Effect<ReadonlyArray<PrNumber>, StoreError>;
+    /**
+     * The PRs with replies kept, the earliest heard first, at most `limit`; in `order`, without
+     * the PRs it holds, and those that overran after every other, in its order.
+     */
+    readonly replied: (
+      limit: number,
+      order?: RepliedOrder,
+    ) => Effect.Effect<ReadonlyArray<PrNumber>, StoreError>;
+    /** Which of `prs` still have replies kept. */
+    readonly stillReplied: (
+      prs: ReadonlyArray<PrNumber>,
+    ) => Effect.Effect<ReadonlyArray<PrNumber>, StoreError>;
+    /** The review's pace of taking replies, where one is kept and reads as one. */
+    readonly pace: Effect.Effect<RepliesPace | undefined, StoreError>;
+    readonly setPace: (pace: RepliesPace) => Effect.Effect<void, StoreError>;
     /** Drops every reply heard `REPLY_KEEP_MS` before `now` or longer: how many it dropped. */
     readonly expireReplies: (now: number) => Effect.Effect<number, StoreError>;
     /**
@@ -331,14 +378,44 @@ export class Heard extends Context.Service<
             wrap("read the replies heard"),
           ),
 
-        replied: (limit) =>
+        replied: (limit, order) =>
           integers({ limit }, 1).pipe(
             Effect.andThen(
-              sql<{ pr: number }>`SELECT pr FROM heard_facts WHERE kind IN ${sql.in(REPLY_KINDS)}
-                GROUP BY pr ORDER BY min(gen) LIMIT ${limit}`,
+              order === undefined
+                ? sql<{ pr: number }>`SELECT pr FROM heard_facts
+                    WHERE kind IN ${sql.in(REPLY_KINDS)}
+                    GROUP BY pr ORDER BY min(gen) LIMIT ${limit}`
+                : sql<{ pr: number }>`SELECT pr FROM heard_facts
+                    WHERE kind IN ${sql.in(REPLY_KINDS)}
+                      AND pr NOT IN (SELECT value FROM json_each(${JSON.stringify(order.held)}))
+                    GROUP BY pr
+                    ORDER BY coalesce((SELECT key FROM json_each(${JSON.stringify(order.overran)})
+                        WHERE value = pr), -1),
+                      min(gen)
+                    LIMIT ${limit}`,
             ),
             Effect.map((rows) => rows.map((r) => r.pr as PrNumber)),
             wrap("read the PRs replied on"),
+          ),
+
+        stillReplied: (prs) =>
+          sql<{ pr: number }>`SELECT DISTINCT pr FROM heard_facts
+            WHERE kind IN ${sql.in(REPLY_KINDS)}
+              AND pr IN (SELECT value FROM json_each(${JSON.stringify(prs)}))`.pipe(
+            Effect.map((rows) => rows.map((r) => r.pr as PrNumber)),
+            wrap("read which PRs are still replied on"),
+          ),
+
+        pace: sql<{ value: string }>`SELECT value FROM meta WHERE key = ${REPLIES_PACE_KEY}`.pipe(
+          Effect.map((rows) => (rows[0] === undefined ? undefined : paceOf(rows[0].value))),
+          wrap("read the replies' pace"),
+        ),
+
+        setPace: (pace) =>
+          sql`INSERT INTO meta (key, value) VALUES (${REPLIES_PACE_KEY}, ${JSON.stringify(pace)})
+            ON CONFLICT (key) DO UPDATE SET value = excluded.value`.pipe(
+            Effect.asVoid,
+            wrap("keep the replies' pace"),
           ),
 
         expireReplies: (now) =>

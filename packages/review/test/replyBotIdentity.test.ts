@@ -65,6 +65,10 @@ it.effect("a bot's GraphQL slug is not the same-named human collaborator's answe
           replies: () => Effect.succeed([kept]),
           clear: () => Effect.succeed(1),
           expire: () => Effect.succeed(0),
+          stillReplied: () => Effect.succeed([]),
+          pace: Effect.succeed(undefined),
+          setPace: () => Effect.void,
+          repo: "o/r",
           store: {
             latestReview: () => Effect.succeed(Option.some(review)),
             answerReview: () => Effect.sync(() => (answered = true)),

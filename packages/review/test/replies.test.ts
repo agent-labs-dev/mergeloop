@@ -12,22 +12,36 @@ import {
   type ReviewThread,
   STANDING_REVIEWS_READ,
 } from "@mergeloop/github";
-import type { KeptReply, ReviewAnswers, ReviewRecord } from "@mergeloop/store";
+import {
+  type KeptReply,
+  REPLIES_HOLD_MOST_MS,
+  type RepliesPace,
+  type ReviewAnswers,
+  type ReviewRecord,
+} from "@mergeloop/store";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
+import {
+  BACKOFF_ENTRIES,
+  BACKOFF_FIRST_MS,
+  backedOff,
+  paceAt,
+  REPLY_WINDOW_MS,
+} from "../src/Pace.ts";
 import {
   mentions,
   plain,
   REPLY_REQUESTS_PER_PR,
   REPLY_REQUESTS_PER_WAKE,
   type RepliesDeps,
+  type ReplyOutcome,
   replies,
   type Standing,
   TAKE_RESERVE_REQUESTS,
   threadAnswers,
 } from "../src/Replies.ts";
-import { nextPass, PASS_GAP_MS, type PassAnswer } from "../src/Wake.ts";
+import { nextPass, type PassAnswer } from "../src/Wake.ts";
 import { RETRY_AFTER_MS, type Told } from "../src/Worker.ts";
 import { finding } from "./support/world.ts";
 
@@ -117,7 +131,12 @@ const world = (o: {
   };
   /** How many replies the drop of those kept too long drops. */
   expires?: number;
+  /** The pace kept with the repo: shared by every step over it, as the store keeps it. */
+  kept?: PaceKept;
+  /** The PRs still replied on after a drop of those kept too long. */
+  stillReplied?: ReadonlyArray<PrNumber>;
 }) => {
+  const box = o.kept ?? paceKept();
   /** `n` requests on the wake's counter, as GitHub's client counts them. */
   const spend = (n: number) =>
     Effect.forEach(
@@ -140,11 +159,25 @@ const world = (o: {
   const answers: Array<ReviewAnswers> = [];
   const cleared: Array<ReadonlyArray<KeptReply>> = [];
   const d: RepliesDeps = {
-    replied: (limit) =>
+    replied: (limit, order) =>
       Effect.sync(() => {
         seen.push(`replied ${limit}`);
-        return o.prs ?? [PR];
+        const prs = (o.prs ?? [PR]).filter((p) => !order?.held.includes(p));
+        const later = (p: PrNumber) => order?.overran.indexOf(p) ?? -1;
+        return [...prs].sort((a, b) => later(a) - later(b)).slice(0, limit);
       }),
+    stillReplied: (prs) =>
+      Effect.succeed(prs.filter((p) => (o.stillReplied ?? o.prs ?? [PR]).includes(p))),
+    pace: Effect.sync(() => {
+      box.reads += 1;
+      return box.value;
+    }),
+    setPace: (pace) =>
+      Effect.sync(() => {
+        box.writes += 1;
+        box.value = pace;
+      }),
+    repo: "o/r",
     replies: (pr) =>
       Effect.suspend(() => {
         seen.push(`replies ${pr}`);
@@ -262,6 +295,7 @@ const world = (o: {
   };
   return {
     d,
+    kept: box,
     seen,
     answers,
     cleared,
@@ -272,6 +306,14 @@ const world = (o: {
     run: replies(d)(NOW),
   };
 };
+
+/** The pace as the store keeps it, and how often it was read and written. */
+interface PaceKept {
+  value: RepliesPace | undefined;
+  reads: number;
+  writes: number;
+}
+const paceKept = (value?: RepliesPace): PaceKept => ({ value, reads: 0, writes: 0 });
 
 const ONE_ASK = record([judged("f1")]);
 
@@ -955,11 +997,14 @@ describe("the step's share of the wake's requests", () => {
       const step = replies(w.d);
       const out = yield* under(step(NOW), wake);
       expect(out.map((r) => r.kind)).toEqual(["dropped", "dropped", "dropped", "spent"]);
-      expect(out.at(-1)).toEqual({ kind: "spent", pr: 4 });
+      // The minute's share spent: read again at the window's end.
+      expect(out.at(-1)).toEqual({ kind: "spent", pr: 4, until: NOW + REPLY_WINDOW_MS });
       expect([wake.count, w.cleared.length]).toEqual([171, 3]);
       // A later pass of the same wake: its share spent, nothing more read of GitHub.
       const seen = w.seen.length;
-      expect(yield* under(step(NOW), wake)).toEqual([{ kind: "spent", pr: 1 }]);
+      expect(yield* under(step(NOW), wake)).toEqual([
+        { kind: "spent", pr: 1, until: NOW + REPLY_WINDOW_MS },
+      ]);
       expect(w.seen.slice(seen).some((s) => s.startsWith("canWrite"))).toBe(false);
     }),
   );
@@ -978,13 +1023,14 @@ describe("the step's share of the wake's requests", () => {
       const out = yield* under(w.run, wake);
       expect(out).toEqual([
         { kind: "dropped", pr: 1, why: "by no one who may write" },
-        { kind: "spent", pr: 2 },
+        // Only the wake's requests spent, not the minute's share: the next wake's, a gap on.
+        { kind: "spent", pr: 2, until: NOW },
       ]);
       expect(wake.count).toBe(300);
     }),
   );
 
-  it.effect("spent mid-PR: that PR's replies kept for the next wake, the pass not stopped", () =>
+  it.effect("spent mid-PR: that PR's replies kept, the step held to the window's end", () =>
     Effect.gen(function* () {
       const w = world({
         review: ONE_ASK,
@@ -994,7 +1040,9 @@ describe("the step's share of the wake's requests", () => {
         perPr: true,
       });
       const wake = { count: 280, limit: 400 };
-      expect(yield* under(w.run, wake)).toEqual([{ kind: "spent", pr: 1 }]);
+      expect(yield* under(w.run, wake)).toEqual([
+        { kind: "spent", pr: 1, until: NOW + REPLY_WINDOW_MS },
+      ]);
       expect([wake.count, w.cleared]).toEqual([300, []]);
     }),
   );
@@ -1046,7 +1094,7 @@ describe("the step's share of the wake's requests", () => {
         perPr: true,
       });
       const wake = { count: 300, limit: 400 };
-      expect(yield* under(w.run, wake)).toEqual([{ kind: "spent", pr: 1 }]);
+      expect(yield* under(w.run, wake)).toEqual([{ kind: "spent", pr: 1, until: NOW }]);
       expect([wake.count, w.seen]).toEqual([300, ["replied 10"]]);
     }),
   );
@@ -1117,7 +1165,7 @@ describe("the step's share of the wake's requests", () => {
   );
 
   it.effect(
-    "a PR past one PR's bound with the whole share to itself: a failed read a minute on, the step done for the wake",
+    "a PR past one PR's bound with the whole share to itself: backed off, the PR behind it read at the window's end",
     () =>
       Effect.gen(function* () {
         const w = world({
@@ -1130,58 +1178,70 @@ describe("the step's share of the wake's requests", () => {
         });
         const wake = { count: 0, limit: 400 };
         const step = replies(w.d);
-        const failed = { kind: "failed", pr: PR, next: NOW + RETRY_AFTER_MS } as const;
         const out = yield* under(step(NOW), wake);
-        // No outcome, and no request, for the PR behind it this wake.
-        expect(out).toEqual([failed]);
+        // No request for the PR behind it: read at the window's end, the first back off after.
+        expect(out).toEqual([
+          { kind: "failed", pr: PR, next: NOW + BACKOFF_FIRST_MS },
+          { kind: "spent", pr: 8, until: NOW + REPLY_WINDOW_MS },
+        ]);
         expect([wake.count, w.cleared]).toEqual([171, []]);
         expect(w.seen.filter((s) => s.endsWith(" 8"))).toEqual([]);
         expect(nextPass(answer(out), Option.none(), NOW)).toEqual({
           kind: "at",
-          at: NOW + RETRY_AFTER_MS,
+          at: NOW + REPLY_WINDOW_MS,
         });
-        // A later pass of the same wake, after the take's progress: its minute stands, nothing
-        // sooner, nothing read.
+        // A later pass of the same wake, after the take's progress: nothing sooner, nothing read.
         const seen = w.seen.length;
         const later = yield* under(step(NOW + 1), wake);
-        expect(later).toEqual([failed]);
+        expect(later).toEqual([{ kind: "spent", pr: PR, until: NOW + REPLY_WINDOW_MS }]);
         expect(w.seen.slice(seen)).toEqual(["replied 10"]);
-        expect(nextPass(answer(later), Option.none(), NOW + 1)).toEqual({
-          kind: "at",
-          at: NOW + RETRY_AFTER_MS,
-        });
-      }),
-  );
-
-  it.effect(
-    "a PR past one PR's bound alone: a later pass of the wake asks for nothing sooner",
-    () =>
-      Effect.gen(function* () {
-        const w = world({
-          review: ONE_ASK,
-          prs: [PR],
-          replies: [kept("maint")],
-          writers: ["maint"],
-          counted: true,
-          costs: () => ({ pull: 1, told: 1, threads: 300 }),
-        });
-        const wake = { count: 0, limit: 400 };
-        const step = replies(w.d);
-        const first = yield* under(step(NOW), wake);
-        const second = yield* under(step(NOW + 1_000), wake);
-        expect([first, second]).toEqual([
-          [{ kind: "failed", pr: PR, next: NOW + RETRY_AFTER_MS }],
-          [{ kind: "failed", pr: PR, next: NOW + RETRY_AFTER_MS }],
+        // The window's end: the PR behind it read, the one backed off not.
+        const after = w.seen.length;
+        const next = { count: 0, limit: 400 };
+        expect(yield* under(replies(w.d)(NOW + REPLY_WINDOW_MS), next)).toEqual([
+          { kind: "unanswered", pr: 8 },
+          { kind: "held", pr: PR, until: NOW + BACKOFF_FIRST_MS },
         ]);
-        expect(nextPass(answer(second), Option.none(), NOW + 1_000)).toEqual({
-          kind: "at",
-          at: NOW + RETRY_AFTER_MS,
-        });
+        expect(w.seen.slice(after).filter((s) => s.endsWith(" 7"))).toEqual([]);
       }),
   );
 
+  it.effect("a PR past one PR's bound alone: nothing read of it before its back-off ends", () =>
+    Effect.gen(function* () {
+      const w = world({
+        review: ONE_ASK,
+        prs: [PR],
+        replies: [kept("maint")],
+        writers: ["maint"],
+        counted: true,
+        costs: () => ({ pull: 1, told: 1, threads: 300 }),
+      });
+      const wake = { count: 0, limit: 400 };
+      const step = replies(w.d);
+      const first = yield* under(step(NOW), wake);
+      const second = yield* under(step(NOW + 1_000), wake);
+      expect([first, second]).toEqual([
+        [{ kind: "failed", pr: PR, next: NOW + BACKOFF_FIRST_MS }],
+        [{ kind: "spent", pr: PR, until: NOW + REPLY_WINDOW_MS }],
+      ]);
+      expect(nextPass(answer(second), Option.none(), NOW + 1_000)).toEqual({
+        kind: "at",
+        at: NOW + REPLY_WINDOW_MS,
+      });
+      // The window's end: still backing off, nothing read; due when its back-off ends.
+      const next = { count: 0, limit: 400 };
+      const held = yield* under(replies(w.d)(NOW + REPLY_WINDOW_MS), next);
+      expect(held).toEqual([{ kind: "held", pr: PR, until: NOW + BACKOFF_FIRST_MS }]);
+      expect(next.count).toBe(0);
+      expect(nextPass(answer(held), Option.none(), NOW + REPLY_WINDOW_MS)).toEqual({
+        kind: "at",
+        at: NOW + BACKOFF_FIRST_MS,
+      });
+    }),
+  );
+
   it.effect(
-    "a PR past what is left of the share, not the whole of it: spent, for the next wake",
+    "a PR past what is left of the share, not the whole of it: spent, the step held to the window's end",
     () =>
       Effect.gen(function* () {
         for (const count of [200, 130]) {
@@ -1197,13 +1257,15 @@ describe("the step's share of the wake's requests", () => {
           const wake = { count, limit: 400 };
           const step = replies(w.d);
           const out = yield* under(step(NOW), wake);
-          expect(out).toEqual([{ kind: "spent", pr: PR }]);
+          const spent = [{ kind: "spent", pr: PR, until: NOW + REPLY_WINDOW_MS }];
+          expect(out).toEqual(spent);
           expect(nextPass(answer(out), Option.none(), NOW)).toEqual({
             kind: "at",
-            at: NOW + PASS_GAP_MS,
+            at: NOW + REPLY_WINDOW_MS,
           });
-          // A later pass of the same wake: still spent, a gap on, never the minute.
-          expect(yield* under(step(NOW + 1), wake)).toEqual([{ kind: "spent", pr: PR }]);
+          // Not backed off. A later pass of the same wake: held still, nothing read.
+          expect(w.kept.value?.backoff).toEqual([]);
+          expect(yield* under(step(NOW + 1), wake)).toEqual(spent);
         }
       }),
   );
@@ -1615,5 +1677,320 @@ describe("a review of the PR: whether it stands is read before whether its revie
       expect(w.seen.filter((s) => s.startsWith("canWrite"))).toEqual([]);
       expect(w.comments).toEqual([]);
     }),
+  );
+});
+
+describe("the replies' pace, kept with the repo", () => {
+  /**
+   * A repo's replies over wakes: each PR's one thread reply costs `need` requests to take, and is
+   * cleared once taken. The step is built afresh for every wake, as the object is: nothing but
+   * the pace kept carries from one wake to the next.
+   */
+  const repo = (need: (pr: PrNumber) => number, heard: ReadonlyArray<PrNumber>) => {
+    const kept: Array<PrNumber> = [...heard];
+    const box = paceKept();
+    let clock = NOW;
+    const sent: Array<{ readonly at: number; readonly pr: PrNumber }> = [];
+    const done = new Map<PrNumber, number>();
+    let current = PR;
+    const spend = (n: number) =>
+      Effect.forEach(
+        Array.from({ length: n }),
+        () =>
+          RequestCount.use((c) => {
+            if (c.limit !== undefined && c.count >= c.limit)
+              return Effect.fail(new GitHubBudgetExceeded(c.limit));
+            c.count += 1;
+            sent.push({ at: clock, pr: current });
+            return Effect.void;
+          }),
+        { discard: true },
+      );
+    const d: RepliesDeps = {
+      replied: (limit, order) =>
+        Effect.sync(() => {
+          const later = (p: PrNumber) => order?.overran.indexOf(p) ?? -1;
+          return kept
+            .filter((p) => !order?.held.includes(p))
+            .sort((a, b) => later(a) - later(b))
+            .slice(0, limit);
+        }),
+      replies: (pr) =>
+        Effect.sync(() => {
+          current = pr;
+          return [kept_("maint", pr)];
+        }),
+      clear: (taken) =>
+        Effect.sync(() => {
+          for (const t of taken) {
+            kept.splice(kept.indexOf(t.fact.pr), 1);
+            done.set(t.fact.pr, clock);
+          }
+          return taken.length;
+        }),
+      expire: () => Effect.succeed(0),
+      stillReplied: (prs) => Effect.succeed(prs.filter((p) => kept.includes(p))),
+      pace: Effect.sync(() => {
+        box.reads += 1;
+        return box.value;
+      }),
+      setPace: (pace) =>
+        Effect.sync(() => {
+          box.writes += 1;
+          box.value = pace;
+        }),
+      repo: "o/r",
+      store: {
+        latestReview: () => Effect.succeed(Option.some(ONE_ASK)),
+        answerReview: () => Effect.succeed(true),
+        nudgeReview: () => Effect.succeed(false),
+        releaseNudge: () => Effect.void,
+      } as unknown as RepliesDeps["store"],
+      pull: () => Effect.succeed({ now: {} as never, author: Option.none(), standing: [] }),
+      told: () => Effect.succeed({ requested: true } as never),
+      // A writer's word, then the threads: the rest of the PR's cost.
+      threads: (pr) => Effect.as(spend(need(pr) - 1), []),
+      canWrite: () => Effect.as(spend(1), true),
+      mention: Effect.succeed(MENTION),
+      comment: () => Effect.void,
+      askedAt: () => Effect.succeed(Option.some(0)),
+    };
+    /** A wake at `at`: the step built afresh, `passes` passes of it, on a wake of 400. */
+    const wake = (at: number, passes = 1) =>
+      Effect.gen(function* () {
+        clock = at;
+        const step = replies(d);
+        const count = { count: 0, limit: 400 };
+        const outs: Array<ReadonlyArray<ReplyOutcome>> = [];
+        for (let i = 0; i < passes; i++)
+          outs.push(yield* Effect.provideService(step(at), RequestCount, count));
+        return outs;
+      });
+    return { d, kept, box, sent, done, wake };
+  };
+  const kept_ = (by: string, pr: PrNumber) => kept(by, "thread", pr);
+  /** The requests sent in each window, by its start as the pace kept it. */
+  const perWindow = (
+    sent: ReadonlyArray<{ readonly at: number }>,
+    starts: ReadonlyArray<number>,
+  ): Array<number> =>
+    starts.map((s) => sent.filter((r) => r.at >= s && r.at < s + REPLY_WINDOW_MS).length);
+
+  for (const every of [15_000, 1_000])
+    it.effect(
+      `woken every ${every / 1000} s, a PR heard each minute: no window spends past the share, and a PR needing most of one, behind another, is taken`,
+      () =>
+        Effect.gen(function* () {
+          // PR 1 needs 100, PR 2 behind it 150; another of 120 heard each minute.
+          const need = (pr: PrNumber) => (pr === 1 ? 100 : pr === 2 ? 150 : 120);
+          const r = repo(need, [1 as PrNumber, 2 as PrNumber]);
+          const starts = new Set<number>();
+          for (let t = NOW; t < NOW + 8 * 60_000; t += every) {
+            if ((t - NOW) % 60_000 === 0 && t > NOW && t < NOW + 5 * 60_000)
+              r.kept.push((100 + (t - NOW) / 60_000) as PrNumber);
+            yield* r.wake(t, 5);
+            if (r.box.value !== undefined) starts.add(r.box.value.start);
+          }
+          // Every PR heard is taken, the one behind the first within the next window.
+          expect(r.kept).toEqual([]);
+          expect(r.done.get(2 as PrNumber)).toBeLessThanOrEqual(NOW + REPLY_WINDOW_MS + every);
+          // Never more than the share in a window, nor more than a share a minute over the eight.
+          for (const n of perWindow(r.sent, [...starts]))
+            expect(n).toBeLessThanOrEqual(REPLY_REQUESTS_PER_WAKE);
+          expect(r.sent.length).toBeLessThanOrEqual(8 * REPLY_REQUESTS_PER_WAKE);
+        }),
+    );
+
+  it.effect(
+    "a PR run out on less than the whole share is taken whole at the next window, never again part way",
+    () =>
+      Effect.gen(function* () {
+        const r = repo((pr) => (pr === 1 ? 100 : 150), [1 as PrNumber, 2 as PrNumber]);
+        // Woken each second: the first window spends 171 (100, then 71 of PR 2's 150), then holds.
+        for (let t = NOW; t < NOW + REPLY_WINDOW_MS; t += 1_000) yield* r.wake(t);
+        expect(r.sent.length).toBe(REPLY_REQUESTS_PER_WAKE);
+        expect(r.kept).toEqual([2]);
+        // The next window: PR 2 whole, once.
+        for (let t = NOW + REPLY_WINDOW_MS; t < NOW + 2 * REPLY_WINDOW_MS; t += 1_000)
+          yield* r.wake(t);
+        expect(r.kept).toEqual([]);
+        expect(r.sent.filter((s) => s.at >= NOW + REPLY_WINDOW_MS).length).toBe(150);
+      }),
+  );
+
+  for (const k of [1, 10])
+    it.effect(
+      `behind ${k} PR${k === 1 ? "" : "s"} past one PR's bound: a PR never run out so read within ${k} window${k === 1 ? "" : "s"}, and each backs off 2, 4, 8, 16, 32 and 60 minutes`,
+      () =>
+        Effect.gen(function* () {
+          const over = Array.from({ length: k }, (_, i) => (i + 1) as PrNumber);
+          const fresh = 100 as PrNumber;
+          const r = repo((pr) => (pr === fresh ? 50 : 300), [...over, fresh]);
+          for (let t = NOW; t < NOW + 3 * 3_600_000; t += 15_000) yield* r.wake(t);
+          expect(r.done.get(fresh)).toBeLessThanOrEqual(NOW + k * REPLY_WINDOW_MS + 15_000);
+          // Each over-bound PR's tries: the first at once or a window on per PR ahead of it,
+          // then each back-off, give or take the wakes' 15 s and the windows the others take.
+          const gaps = [2, 4, 8, 16, 32, 60, 60].map((m) => m * 60_000);
+          for (const pr of over) {
+            // Its tries with the whole share: one on less than that is no overrun, no back-off.
+            const tries = [...new Set(r.sent.filter((s) => s.pr === pr).map((s) => s.at))].filter(
+              (at) =>
+                r.sent.filter((s) => s.pr === pr && s.at === at).length === REPLY_REQUESTS_PER_WAKE,
+            );
+            for (const [i, gap] of gaps.entries()) {
+              const was = tries[i];
+              const next = tries[i + 1];
+              if (was === undefined || next === undefined) break;
+              expect(next - was, `PR ${pr}, try ${i + 2}`).toBeGreaterThanOrEqual(gap);
+              expect(next - was, `PR ${pr}, try ${i + 2}`).toBeLessThanOrEqual(
+                gap + k * REPLY_WINDOW_MS + 15_000,
+              );
+            }
+            expect(tries.length).toBeGreaterThanOrEqual(7);
+          }
+        }),
+    );
+
+  it.effect("a clock stepped back: no hold or back-off kept past the most, no window ahead", () =>
+    Effect.gen(function* () {
+      const w = world({ review: ONE_ASK, prs: [PR, 8 as PrNumber], writers: ["ann"] });
+      const far = NOW + 10 * REPLIES_HOLD_MOST_MS;
+      w.kept.value = { start: far, spent: 171, hold: far, backoff: [{ pr: 8, n: 1, until: far }] };
+      const out = yield* replies(w.d)(NOW);
+      expect(out).toEqual([
+        { kind: "spent", pr: PR, until: NOW + REPLIES_HOLD_MOST_MS },
+        { kind: "held", pr: 8, until: NOW + REPLIES_HOLD_MOST_MS },
+      ]);
+      // Read as the step reads it: the window opened at now, nothing spent in it.
+      expect(paceAt(w.kept.value, NOW)).toEqual({
+        start: NOW,
+        spent: 0,
+        hold: NOW + REPLIES_HOLD_MOST_MS,
+        backoff: [{ pr: 8, n: 1, until: NOW + REPLIES_HOLD_MOST_MS }],
+      });
+    }),
+  );
+
+  it.effect("a clock stepped forward: a hold and a back-off past are due, a new window whole", () =>
+    Effect.gen(function* () {
+      const w = world({ review: ONE_ASK, prs: [PR, 8 as PrNumber], writers: ["ann"] });
+      const past = NOW - 10 * REPLIES_HOLD_MOST_MS;
+      w.kept.value = {
+        start: past,
+        spent: 171,
+        hold: past,
+        backoff: [{ pr: 8, n: 3, until: past }],
+      };
+      const out = yield* replies(w.d)(NOW);
+      // Both read, the one that overran after the other; its back-off ended, not yet released.
+      expect(out.map((o) => o.pr)).toEqual([PR, 8]);
+      expect(w.kept.value).toMatchObject({ start: NOW, hold: past, backoff: [] });
+    }),
+  );
+
+  it("the list full: one ended gives way, the earliest; none ended, no PR read before its own", () => {
+    const full = (until: (i: number) => number) => ({
+      start: NOW,
+      spent: 0,
+      hold: 0,
+      backoff: Array.from({ length: BACKOFF_ENTRIES }, (_, i) => ({
+        pr: (i + 1) as PrNumber,
+        n: 1,
+        until: until(i),
+      })),
+    });
+    // Two ended: the earlier ended gives way.
+    const some = backedOff(
+      full((i) => (i === 4 ? NOW - 5 : i === 9 ? NOW - 9 : NOW + 1_000 + i)),
+      500 as PrNumber,
+      NOW,
+    );
+    expect(some.pace.backoff.map((b) => b.pr)).not.toContain(10);
+    expect(some.pace.backoff.map((b) => b.pr)).toContain(5);
+    expect(some.pace.backoff.at(-1)).toEqual({ pr: 500, n: 1, until: NOW + BACKOFF_FIRST_MS });
+    expect(some.pace.backoff.length).toBe(BACKOFF_ENTRIES);
+    // None ended: none gives way, the newcomer not kept; the step held until the soonest ends,
+    // and no sooner than the newcomer's own back-off would.
+    const none = backedOff(
+      full((i) => NOW + 10_000 + i),
+      500 as PrNumber,
+      NOW,
+    );
+    expect(none.pace.backoff.map((b) => b.pr)).not.toContain(500);
+    expect(none.pace.backoff.length).toBe(BACKOFF_ENTRIES);
+    expect([none.pace.hold, none.until]).toEqual([NOW + BACKOFF_FIRST_MS, NOW + BACKOFF_FIRST_MS]);
+    const later = backedOff(
+      full((i) => NOW + 5 * 60_000 + i),
+      500 as PrNumber,
+      NOW,
+    );
+    expect(later.pace.hold).toBe(NOW + 5 * 60_000);
+  });
+
+  it.effect("a PR backing off whose replies all expired: released, the pace written once", () =>
+    Effect.gen(function* () {
+      const w = world({
+        review: ONE_ASK,
+        prs: [PR],
+        writers: ["ann"],
+        expires: 2,
+        stillReplied: [PR],
+      });
+      w.kept.value = {
+        start: NOW,
+        spent: 0,
+        hold: 0,
+        backoff: [
+          { pr: 8, n: 2, until: NOW + 60_000 },
+          { pr: PR, n: 1, until: NOW + 60_000 },
+        ],
+      };
+      yield* replies(w.d)(NOW);
+      expect(w.kept.value?.backoff).toEqual([{ pr: PR, n: 1, until: NOW + 60_000 }]);
+      expect(w.kept.writes).toBe(1);
+    }),
+  );
+
+  it.effect("a PR whose back-off ended, taken: no longer backing off", () =>
+    Effect.gen(function* () {
+      const w = world({ review: ONE_ASK, prs: [PR], writers: ["ann"] });
+      w.kept.value = { start: NOW, spent: 0, hold: 0, backoff: [{ pr: PR, n: 4, until: NOW - 1 }] };
+      expect((yield* replies(w.d)(NOW))[0]?.kind).not.toBe("held");
+      expect(w.kept.value?.backoff).toEqual([]);
+    }),
+  );
+
+  it.effect(
+    "none kept: the pace neither read nor written; kept and nothing sent: read, not written",
+    () =>
+      Effect.gen(function* () {
+        const none = world({ review: ONE_ASK, prs: [] });
+        yield* replies(none.d)(NOW);
+        expect([none.kept.reads, none.kept.writes]).toEqual([0, 0]);
+        // Held: read, nothing sent, nothing written.
+        const held = world({ review: ONE_ASK, prs: [PR] });
+        held.kept.value = { start: NOW, spent: 171, hold: NOW + 1_000, backoff: [] };
+        yield* replies(held.d)(NOW);
+        expect([held.kept.reads, held.kept.writes]).toEqual([1, 0]);
+      }),
+  );
+
+  it.effect(
+    "the one writer check of a review that no longer stands is the PR's, not the wake's",
+    () =>
+      Effect.gen(function* () {
+        const w = world({
+          review: ONE_ASK,
+          prs: [PR, 8 as PrNumber],
+          repliesOf: (pr) =>
+            pr === PR ? [approval("bo"), approval("cy")] : [kept("dee", "approved", pr)],
+          standing: [],
+        });
+        expect(yield* w.run).toEqual([
+          { kind: "dropped", pr: PR, why: "no longer stands" },
+          { kind: "nudged", pr: 8 },
+        ]);
+        expect(w.comments[0]).toMatch(/^@dee,/);
+      }),
   );
 });

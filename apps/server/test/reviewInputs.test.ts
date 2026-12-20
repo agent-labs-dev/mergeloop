@@ -259,6 +259,9 @@ describe("the review's inputs for one repository", () => {
         replies: o.heard.replies,
         clear: o.heard.clear,
         expire: o.heard.expireReplies,
+        stillReplied: o.heard.stillReplied,
+        pace: o.heard.pace,
+        setPace: o.heard.setPace,
       });
       expect(i.github).toBe(fakeClients.github);
       expect(i.reviewing).toBe(fakeClients.reviewing);

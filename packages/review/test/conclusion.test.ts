@@ -1519,7 +1519,9 @@ describe("a pass of the worker", () => {
       expect(started).toEqual([]);
       expect(Option.getOrThrow(yield* store.review(r.id)).status).toBe("pending");
       // Its share of the wake spent: no limit of the pass's, the take goes on.
-      const spent: ReadonlyArray<ReplyOutcome> = [{ kind: "spent", pr: 71 as PrNumber }];
+      const spent: ReadonlyArray<ReplyOutcome> = [
+        { kind: "spent", pr: 71 as PrNumber, until: T0 + 60_000 },
+      ];
       const took = yield* pass(
         workerOf(store, w, { kind: "started" }, started),
         w.c,

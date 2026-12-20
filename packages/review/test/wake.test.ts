@@ -125,12 +125,20 @@ describe("when the next pass is due", () => {
       ],
     });
     expect(nextPass(oneFailed, Option.none(), NOW)).toEqual(at(NOW + RETRY_AFTER_MS));
-    // A share of the wake's requests spent: the next wake's, a gap on; never at once.
+    // The wake's share of its requests spent: the next wake's, a gap on; never at once.
     const spent = answer({
-      replies: [...page.slice(1), { kind: "spent", pr: 99 as PrNumber }],
+      replies: [...page.slice(1), { kind: "spent", pr: 99 as PrNumber, until: NOW }],
     });
     expect(nextPass(spent, Option.none(), NOW)).toEqual(at(NOW + PASS_GAP_MS));
     expect(nextPass(spent, Option.some(NOW + 1_000), NOW)).toEqual(at(NOW + PASS_GAP_MS));
+    // The minute's share spent, or a PR backing off: not before the pace lets it be read.
+    for (const kind of ["spent", "held"] as const) {
+      const held = answer({
+        replies: [...page.slice(1), { kind, pr: 99 as PrNumber, until: NOW + 50_000 }],
+      });
+      expect(nextPass(held, Option.none(), NOW), kind).toEqual(at(NOW + 50_000));
+      expect(nextPass(held, Option.some(NOW + 20_000), NOW), kind).toEqual(at(NOW + 20_000));
+    }
     const failedOne = answer({
       replies: [{ kind: "failed", pr: 7 as PrNumber, next: NOW + RETRY_AFTER_MS }],
     });

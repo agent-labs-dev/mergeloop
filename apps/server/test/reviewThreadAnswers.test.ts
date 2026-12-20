@@ -393,7 +393,7 @@ const owed = (w: World) =>
   Effect.gen(function* () {
     const reviews = Context.get(w.context, Store.ReviewStore);
     return {
-      due: yield* reviews.workDueAt(LEASE_MS, POST_RETRY_MS),
+      due: yield* reviews.workDueAt(LEASE_MS, POST_RETRY_MS, yield* Clock.currentTimeMillis),
       ends: (yield* reviews.endsDue(Number.MAX_SAFE_INTEGER)).length,
       posts: (yield* reviews.postsDue).length,
     };

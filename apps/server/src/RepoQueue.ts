@@ -369,19 +369,21 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
       );
       /**
        * Where the deployment runs reviews (`reviewRunners`) and the queue runs, the alarm brought
-       * to the review work now due (`workDueAt`: a review, an end due, a post owed): only ever
+       * to the review work now due (`workDueAt`: a review, an end due, a post owed, a reply the
+       * replies' pace lets be read): only ever
        * earlier than one pending, never before GitHub's limit kept for the queue, and through the
        * setter that marks it set while an alarm runs, so one that runs keeps it. In the caller's
        * transaction, with the write that made the work due.
        */
       const armForReviews = Effect.gen(function* () {
         if (Option.isNone(reviewRunners) || !(yield* switchOn)) return;
+        const now = yield* Clock.currentTimeMillis;
         const due = yield* Context.get(context, Store.ReviewStore).workDueAt(
           LEASE_MS,
           POST_RETRY_MS,
+          now,
         );
         if (Option.isNone(due)) return;
-        const now = yield* Clock.currentTimeMillis;
         const limit = finiteOrZero(yield* store.meta(META.rateLimitUntil));
         const at = Math.max(due.value, limit, now + ALARM_FLOOR_MS);
         const { live } = yield* alarms.pending(now);

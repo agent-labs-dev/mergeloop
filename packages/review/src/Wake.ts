@@ -4,15 +4,18 @@
 // One time for the repo: the earliest of everything a later pass has work for. A pass that met a
 // limit waits it out; one that made progress (the worker's own end concluded, whose post became
 // owed after the posts ran, or found stale; or its take started, dropped or ended a review, so
-// another may be ready) is followed at once, up to `PASSES_PER_WAKE` passes a wake. Otherwise the
-// earliest of the posts' next tries and the store's `dueAt`; none where nothing is owed anywhere,
-// for the next webhook or start to wake it. Every time is read from the clock after the pass,
-// and is no sooner than `PASS_GAP_MS` from then.
+// another may be ready, or it took a full page of replies, none failed) is followed at once, up to
+// `PASSES_PER_WAKE` passes a wake. One whose replies answered a review is due at once, ending the
+// wake: the answer lets the PR go, and the queue runs at the alarm that time brings. Otherwise
+// the earliest of the posts' and the replies' next tries and the store's `dueAt`; none where
+// nothing is owed anywhere, for the next webhook or start to wake it. Every time is read from the
+// clock after the pass and, an answer's aside, is no sooner than `PASS_GAP_MS` from then.
 import type { ReviewStore } from "@mergeloop/store";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import type { pass } from "./Conclusion.ts";
+import { REPLY_PRS_PER_PASS } from "./Replies.ts";
 import { LEASE_MS, LIMIT_UNTOLD_MS, RETRY_AFTER_MS, said } from "./Worker.ts";
 
 /** What one pass came to, as `pass` answers it. */
@@ -48,7 +51,11 @@ const settled = (a: PassAnswer, now: number): Next | undefined => {
       Option.getOrElse(a.limited, () => now + LIMIT_UNTOLD_MS),
       now,
     );
+  // An answer lets the PR go: the queue runs at the alarm's next, the soonest it takes.
+  if (a.replies?.some((r) => r.kind === "answered")) return { kind: "at", at: now };
   if (
+    ((a.replies?.length ?? 0) >= REPLY_PRS_PER_PASS &&
+      !a.replies?.some((r) => r.kind === "failed")) ||
     a.own?.kind === "concluded" ||
     a.own?.kind === "stale" ||
     (a.ran !== undefined && PROGRESS.has(a.ran.kind))
@@ -71,6 +78,7 @@ export const nextPass = (a: PassAnswer, stored: Option.Option<number>, now: numb
         ? [p.next]
         : [],
   );
+  for (const r of a.replies ?? []) if (r.kind === "failed") times.push(r.next);
   if (Option.isSome(stored)) times.push(stored.value);
   return times.length === 0 ? { kind: "none" } : atLeastGap(Math.min(...times), now);
 };

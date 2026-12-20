@@ -119,6 +119,7 @@ const setUp = (world: ReturnType<typeof makeWorld>, requests = REVIEW_REQUESTS_P
         }),
       store,
       repoStore,
+      heard: Context.get(o, Store.Heard),
       requests,
     };
     return { r, store, clients, started, seen, wake: liveReviewWake(of), of };

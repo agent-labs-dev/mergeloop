@@ -98,8 +98,8 @@ describe("a delivery in its object", () => {
   it.effect("keepsAPersonsWordOnlyWhenToldTo", () =>
     Effect.gen(function* () {
       const sql = yield* SqlClient.SqlClient;
-      yield* sql`INSERT INTO reviews (number, head_sha, created_at, updated_at)
-        VALUES (12, 'h', 0, 0)`;
+      yield* sql`INSERT INTO reviews (number, head_sha, status, created_at, updated_at)
+        VALUES (12, 'h', 'asks', 0, 0)`;
       const heard = yield* Store.Heard;
       const said = (delivery: string): DoorMessage => ({
         ...message(delivery),

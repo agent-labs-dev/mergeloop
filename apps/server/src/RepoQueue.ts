@@ -545,6 +545,7 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
               }),
             store: Context.get(context, Store.ReviewStore),
             repoStore: Context.get(context, Store.RepoStore),
+            heard: Context.get(context, Store.Heard),
             requests: REVIEW_REQUESTS_PER_ALARM,
           })(repoId).pipe(Effect.scoped, Effect.provide(world)),
       );

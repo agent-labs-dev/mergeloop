@@ -8,12 +8,14 @@
 // dismissal) names no PR: the post skips that step, the thread or comment gone. Nothing calls it
 // yet.
 
+import { Review } from "@mergeloop/core";
 import type { GitHub, Reviewing } from "@mergeloop/github";
 import type { RepoStore, ReviewStore } from "@mergeloop/store";
 import * as Effect from "effect/Effect";
 import { conclusion, pass } from "./Conclusion.ts";
 import { REVIEW_MARKS } from "./Pass.ts";
 import { type ReadsOf, reads } from "./Reads.ts";
+import { type RepliesDeps, replies } from "./Replies.ts";
 import { type PostSends, sendDue, sending } from "./Sending.ts";
 import type { PassAnswer } from "./Wake.ts";
 import { concluded, failed, postPass, settle } from "./Wiring.ts";
@@ -25,8 +27,10 @@ export interface RunOf extends ReadsOf {
   readonly reviewing: ReadsOf["reviewing"] &
     Pick<
       Reviewing["Service"],
-      "reviewLines" | "replyInThread" | "resolveThread" | "requestReviewers"
+      "reviewLines" | "replyInThread" | "resolveThread" | "requestReviewers" | "canWrite"
     >;
+  /** What the repo's object heard of people's replies, and its clear of those taken. */
+  readonly heard: Pick<RepliesDeps, "replied" | "replies" | "clear">;
   /** The App's bot's login, `<slug>[bot]`: the App is called into a thread as `@<slug>`. */
   readonly botLogin: Effect.Effect<string, unknown>;
   readonly place: WorkerDeps["place"];
@@ -53,10 +57,27 @@ export const sends = (i: RunOf, read: ReturnType<typeof reads>): PostSends => ({
   settle: settle(i.store, i.repoStore),
 });
 
-/** The pass `wake` runs for the repo `i` names, its deps built afresh for each. */
-export const reviewRun =
-  (i: RunOf) =>
-  (now: number): Effect.Effect<PassAnswer, unknown> =>
+/** The replies' step for one wake over `i`: who may write is asked once in it per login. */
+export const repliesOf = (i: RunOf) => {
+  const read = reads(i);
+  return replies({
+    ...i.heard,
+    store: i.store,
+    pull: read.pullAuthor,
+    told: read.told,
+    threads: (n) => i.reviewing.threadsMarked(i.repo, n, Review.FINDING_MARKS),
+    canWrite: (login) => i.reviewing.canWrite(i.repo, login),
+    mention: Effect.map(i.botLogin, mentionOf),
+  });
+};
+
+/**
+ * The pass `wake` runs for the repo `i` names, its deps built afresh for each; the replies' step
+ * once for the wake.
+ */
+export const reviewRun = (i: RunOf) => {
+  const heard = repliesOf(i);
+  return (now: number): Effect.Effect<PassAnswer, unknown> =>
     Effect.gen(function* () {
       const read = reads(i);
       const w = worker({
@@ -80,5 +101,6 @@ export const reviewRun =
         concluded: concluded(i.store, i.repoStore),
       });
       const posts = sendDue(postPass(i.store, i.repoStore), sending(sends(i, read)));
-      return yield* pass(w, c, posts)(now);
+      return yield* pass(w, c, posts, heard)(now);
     });
+};

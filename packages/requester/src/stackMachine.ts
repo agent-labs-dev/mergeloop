@@ -124,7 +124,23 @@ export interface StackRecord {
    * record from before it was kept.
    */
   readonly asks?: ReadonlyArray<string>;
+  /** The alarm's sweeps of it: how many left it owing, and when the last saw it. None: unseen. */
+  readonly swept?: Swept;
+  /** Given up by the sweep, after `SWEEPS_MAX` sweeps past its job: settled, whatever it owes. */
+  readonly givenUp?: true;
 }
+
+export interface Swept {
+  readonly count: number;
+  readonly at: number;
+}
+
+/** Seen by a sweep at `at`: first, its count 0; again, still owing, one more. */
+export const sweptAt = (r: StackRecord, at: number): StackRecord =>
+  next(r, { swept: { count: r.swept === undefined ? 0 : r.swept.count + 1, at } });
+
+/** Given up by the sweep: nothing more is asked of it. */
+export const givenUp = (r: StackRecord): StackRecord => next(r, { givenUp: true });
 
 /** The ask of `requesterId` recorded, once it is counted: once only. */
 export const askRecorded = (r: StackRecord, requesterId: string): StackRecord | undefined =>
@@ -445,8 +461,9 @@ export const runOver = (r: StackRecord): boolean =>
   r.refs.owed.length === 0 &&
   r.refs.gone.length === 0;
 
-/** Whether the run owes nothing more: over, and no count owed back. */
-export const settled = (r: StackRecord): boolean => runOver(r) && (r.asks ?? []).length === 0;
+/** Whether the run owes nothing more: over, and no count owed back; or given up. */
+export const settled = (r: StackRecord): boolean =>
+  r.givenUp === true || (runOver(r) && (r.asks ?? []).length === 0);
 
 /** The variant a stack's rebase of a layer is first asked as; a merge's retry is `again`'s. */
 export const LAYER_VARIANT: Variant = FIRST;

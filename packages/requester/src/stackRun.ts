@@ -34,6 +34,7 @@ import type { GitData, GitHub } from "@mergeloop/github";
 import type { JobResult, SandboxJob } from "@mergeloop/queue";
 import { Front } from "@mergeloop/sandbox";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { askCounted, mayMergeOf, RequestRefused } from "./ask.ts";
@@ -73,6 +74,7 @@ import {
   cancelled,
   concluded,
   finished,
+  givenUp,
   gone,
   halted,
   type InFlight,
@@ -90,6 +92,7 @@ import {
   type Stop,
   settled,
   stopped,
+  sweptAt,
   taken,
   told,
 } from "./stackMachine.ts";
@@ -124,6 +127,19 @@ export interface StackRecords {
 
 /** How many failed sweeps an unsettled record is kept through, past its job's row. */
 export const SWEEPS_MAX = 100;
+/** A run's wait for its first sweep, doubled with each that leaves it owing, up to the bound. */
+export const SWEEP_FIRST_MS = 60_000;
+export const SWEEP_WAIT_MAX_MS = 30 * 60_000;
+
+/** When a run the sweep saw `swept` is next due: its waits as the queue's own retries. */
+export const sweepDueAt = (swept: { readonly count: number; readonly at: number }): number =>
+  swept.at + Math.min(SWEEP_FIRST_MS * 2 ** Math.min(swept.count, 30), SWEEP_WAIT_MAX_MS);
+
+/** What a sweep of a run came to: when it is next due (none: settled, or given up), and whether it ran. */
+export interface Swept {
+  readonly next: number | undefined;
+  readonly ran: boolean;
+}
 
 /** Every restack ref the run of queue job `id`, on `layers`, could ever make: ours, by name. */
 export const restackRefsOf = (id: string, layers: ReadonlyArray<number>): ReadonlyArray<string> =>
@@ -684,13 +700,60 @@ export const make = (deps: StackDeps) => {
       { onFailure: () => false, onSuccess: (stopped) => stopped },
     );
 
+  /** Settles the run again, as its job `q` is: open, its spec; closed or gone, cancelled. */
+  const settledAgain = (id: string, q: QueueJob | undefined) =>
+    Effect.gen(function* () {
+      const spec = yield* stillQueued(id, q);
+      if (spec !== undefined) yield* settle(id, spec);
+    });
+
   /** Settles queue job `id`'s run again, or cancels it if its job closed: the sweep's call. */
   const sweep = (id: string): Effect.Effect<void, unknown> =>
     deps.lock.exclusively(
       id,
+      Effect.flatMap(queued(id), (q) => settledAgain(id, q)),
+    );
+
+  /**
+   * The alarm's sweep of queue job `id`'s run at `now`, where it is due (`sweepDueAt`): first seen,
+   * it waits for its own steps; then settled again, as `sweep` does. One still owing past its job
+   * after `SWEEPS_MAX` sweeps is given up, loudly: its restack refs deleted once more by name, its
+   * record settled with what it still owes logged. Its job open, it is never given up: the queue's
+   * deadline closes it.
+   */
+  const sweepDue = (id: string, now: number): Effect.Effect<Swept, unknown> =>
+    deps.lock.exclusively(
+      id,
       Effect.gen(function* () {
-        const spec = yield* stillQueued(id, yield* queued(id));
-        if (spec !== undefined) yield* settle(id, spec);
+        const r = yield* records.read(id);
+        if (r === undefined || settled(r)) return { next: undefined, ran: false };
+        if (r.swept === undefined || now < sweepDueAt(r.swept)) {
+          const seen = r.swept === undefined ? yield* write(id, r, sweptAt(r, now)) : r;
+          return { next: sweepDueAt(seen.swept ?? { count: 0, at: now }), ran: false };
+        }
+        const q = yield* queued(id);
+        const tried = yield* Effect.exit(settledAgain(id, q));
+        if (Exit.isFailure(tried))
+          yield* Effect.logWarning("a stack run's sweep left it owing", tried.cause);
+        const after = yield* records.read(id);
+        if (after === undefined || settled(after)) return { next: undefined, ran: true };
+        if (q?.open !== true && (after.swept?.count ?? 0) + 1 >= SWEEPS_MAX) {
+          for (const ref of restackRefsOf(id, after.layers))
+            yield* Effect.ignore(refs.deleteRef(repo, ref));
+          yield* write(id, after, givenUp(after));
+          yield* Effect.logError("a stack run's sweep gave up: what it still owes is left").pipe(
+            Effect.annotateLogs({
+              run: id,
+              sweeps: SWEEPS_MAX,
+              stop: after.stop === null ? null : after.stop.layer,
+              refs: after.refs.gone.join(" "),
+              counts: (after.asks ?? []).join(" "),
+            }),
+          );
+          return { next: undefined, ran: true };
+        }
+        const again = yield* write(id, after, sweptAt(after, now));
+        return { next: sweepDueAt(again.swept ?? { count: 0, at: now }), ran: true };
       }),
     );
 
@@ -701,5 +764,5 @@ export const make = (deps: StackDeps) => {
   const stoppable = (id: string): Effect.Effect<boolean | undefined, unknown> =>
     Effect.map(records.read(id), (r) => (r === undefined ? undefined : r.phase === "running"));
 
-  return { begin, delivered, started, cancel, stop, sweep, stoppable };
+  return { begin, delivered, started, cancel, stop, sweep, sweepDue, stoppable };
 };

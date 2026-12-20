@@ -758,5 +758,7 @@ export const make = (deps: Deps) => {
     started,
     /** Settles a stack's run again, or cancels it: the sweep's, over `Deps.stacks.owing`. */
     sweep: stack.sweep,
+    /** A stack's run swept where due, settled again or given up (`stackRun.ts`, `sweepDue`). */
+    sweepDue: stack.sweepDue,
   };
 };

@@ -103,6 +103,7 @@ import { runnersFor, runnersUnlessDev, sandboxSwitchAtRuntime } from "./Runners.
 import { noticeOver, portOf, type RunnerNamespace, reviewDeliveriesOver } from "./SandboxPort.ts";
 import { secretKeyAtRuntime } from "./Secrets.ts";
 import { storesOn } from "./Services.ts";
+import { runStackSweep } from "./StackSweep.ts";
 
 export { nextAlarm, TICK_AFTER_MS } from "./QueueStore.ts";
 
@@ -533,10 +534,21 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
           // is still taken, its result and spend kept, and no other job starts.
           const asked = runnersFor(true, runners, Option.isSome(seams));
           if (Option.isNone(asked)) return "off" as const;
+          const port = yield* portNow(asked.value);
+          if (Option.isNone(port)) return "dropped" as const;
+          return yield* noticeOver(port.value)(text);
+        }).pipe(Effect.scoped, Effect.provide(world));
+
+      /**
+       * The runners' port over `asked` for the repository the object holds, over its billing, the
+       * switch starting no job where it is off: none where it holds none of a workspace's.
+       */
+      const portNow = (asked: RunnerNamespace) =>
+        Effect.gen(function* () {
           const repoId = number(yield* store.meta(REPO_ID));
-          if (Option.isNone(repoId)) return "dropped" as const;
+          if (Option.isNone(repoId)) return Option.none();
           const record = yield* (yield* Workspaces).liveRepo(repoId.value);
-          if (Option.isNone(record)) return "dropped" as const;
+          if (Option.isNone(record)) return Option.none();
           const held = {
             repo: record.value.repo,
             repoId: repoId.value,
@@ -547,16 +559,9 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
           const billed = yield* Layer.build(
             yield* billing(held, { billing: yield* billingSetup, publicUrl }),
           );
-          const port = portFor(
-            held,
-            clients,
-            asked.value,
-            yield* Vault,
-            yield* Projection,
-            sandboxOn,
-          )(runCountsOf(Context.get(billed, Billing)));
-          return yield* noticeOver(port)(text);
-        }).pipe(Effect.scoped, Effect.provide(world));
+          const of = portFor(held, clients, asked, yield* Vault, yield* Projection, sandboxOn);
+          return Option.some(of(runCountsOf(Context.get(billed, Billing))));
+        });
 
       /** `rate_limit_until`, read as a time: 0 for none, or for anything that is not one. */
       const limitKept = Effect.map(store.meta(META.rateLimitUntil), finiteOrZero);
@@ -630,6 +635,46 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
         );
 
       /**
+       * The sweep of the stack runs that owe something (`runStackSweep`), after the queue's
+       * commit and the review's wake: with none owed, one indexed read and no more. Its next time
+       * may only bring the alarm earlier. Nothing in it fails the alarm or changes what the queue
+       * ran. With the runners unbound (dev), none is swept.
+       */
+      const sweepStep = (ran: Ran) =>
+        Effect.gen(function* () {
+          if (ran.kind !== "ran") return;
+          const owing = yield* Context.get(context, Store.QueueStore).unsettledStacks;
+          if (owing.length === 0) return;
+          const asked = runnersFor(true, runners, Option.isSome(seams));
+          if (Option.isNone(asked)) return;
+          const port = yield* portNow(asked.value);
+          if (Option.isNone(port)) return;
+          const now = yield* Clock.currentTimeMillis;
+          const next = yield* runStackSweep(owing, now, port.value.adapter.sweepDue).pipe(
+            Effect.annotateLogs({ repoId: yield* repoIdLogged }),
+          );
+          yield* store.transaction(
+            Effect.gen(function* () {
+              const pending = yield* alarms.get;
+              const at = heldAfter(Option.getOrNull(next), pending, setWhileRunning, now);
+              if (at !== null && at !== pending) yield* alarms.set(at);
+            }),
+          );
+        }).pipe(
+          Effect.scoped,
+          Effect.provide(world),
+          Effect.catchCause((cause) =>
+            Effect.ignoreCause(
+              Effect.suspend(() =>
+                Effect.logWarning("a repo's stack sweep could not be kept").pipe(
+                  Effect.annotateLogs({ detail: detail(cause) }),
+                ),
+              ),
+            ),
+          ),
+        );
+
+      /**
        * The platform's alarm: what it ran, then the next alarm, set in one transaction with what
        * the repo's failures say. Whatever happened, the next is no sooner than `alarmAfter` allows.
        */
@@ -687,7 +732,7 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
           // Then the review's wake, after the queue's own commit: whatever it does, that stands.
           yield* reviewStep(ran, armed);
           return ran;
-        }).pipe(timed),
+        }).pipe(Effect.tap(sweepStep), timed),
       );
 
       const read = (key: string) =>

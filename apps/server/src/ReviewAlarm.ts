@@ -16,6 +16,7 @@
 //   alone. Failing, it is retried from `RETRY_FIRST_MS` to `RETRY_MAX_MS` as the queue is, its
 //   count in a `meta` row of its own (`REVIEW_FAILING`), reset by the first wake that answers.
 import { MAX_RATE_LIMIT_SECS } from "@mergeloop/github";
+import type { Woke } from "@mergeloop/review";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -36,6 +37,16 @@ export interface ReviewWakeAnswer {
   /** When a rate limit it met lifts, where GitHub said. */
   readonly limitedUntil: Option.Option<number>;
 }
+
+/**
+ * What `wake` came to, as the alarm takes it: its next time, and when the limit its last pass met
+ * lifts, where GitHub said. A spent request budget is this alarm's own, not GitHub's: it is no
+ * limit for the queue, and the wake's next time already waits it out.
+ */
+export const wakeAnswerOf = (woke: Woke): ReviewWakeAnswer => ({
+  next: woke.next,
+  limitedUntil: woke.passes.at(-1)?.limited ?? Option.none(),
+});
 
 /** The review's wake for repository `repoId`. None by default: no review wake runs. */
 export const ReviewWake = Context.Reference<{

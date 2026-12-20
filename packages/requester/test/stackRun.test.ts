@@ -190,6 +190,17 @@ describe("a stack's run and the fair-use count of its runs", () => {
       }),
   );
 
+  it.effect("may be stopped while its layers run, and not once it ended or was cancelled", () =>
+    Effect.gen(function* () {
+      const w = world();
+      expect(yield* w.run.stoppable(ID)).toBe(false);
+      yield* w.run.begin(stack());
+      expect(yield* w.run.stoppable(ID)).toBe(true);
+      yield* w.run.cancel(ID);
+      expect(yield* w.run.stoppable(ID)).toBe(false);
+    }),
+  );
+
   it.effect("is never counted for a stack whose every layer is up to date: no run is asked", () =>
     Effect.gen(function* () {
       const w = world({ upToDate: [`${TRUNK_SHA}..${H1}`, `${H1}..${H2}`, `${H2}..${H3}`] });

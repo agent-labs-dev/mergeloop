@@ -890,7 +890,7 @@ export class Run {
             continue;
           }
         }
-        yield* self.entry(queue.jobFinished(c.id, c.result));
+        yield* self.entry(queue.jobFinished(c.id, self.rebase.delivered(c)));
         self.rebase.completions = self.rebase.completions.filter((d) => d !== c);
       }
     });

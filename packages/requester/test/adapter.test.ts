@@ -1794,6 +1794,25 @@ describe("a stop the queue asks of a job", () => {
   });
 });
 
+describe("whether a job may be stopped for a push", () => {
+  const stoppableOf = (w: ReturnType<typeof world>) => () =>
+    run(Effect.suspend(() => w.adapter.sandbox.stoppable?.(ID) ?? Effect.succeed(true)));
+
+  it("is so while its request takes a cancel, and not once it ended or was never asked", async () => {
+    const none = world();
+    expect(await stoppableOf(none)(), "never asked").toBe(false);
+    const w = world();
+    w.runner.startsIn = "Accepting";
+    await notYetOf(w.open(rebaseJob()));
+    const stoppable = stoppableOf(w);
+    expect(await stoppable(), "being accepted").toBe(true);
+    w.runner.goesThrough(RID);
+    expect(await stoppable(), "running").toBe(true);
+    w.runner.delivery(RID, failure("Unfinished"));
+    expect(await stoppable(), "past its run: its end told").toBe(false);
+  });
+});
+
 describe("a rebase that ran out of time past its job's deadline", () => {
   // Its delivery came late, and the lane has yet to take the job for lost: a merge asked now would
   // have less than a merge is allowed. It is answered as the timeout it is.

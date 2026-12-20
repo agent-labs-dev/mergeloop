@@ -62,11 +62,4 @@ describe("loop_tests", () => {
   todo("prsIntoAnotherBranchAreTestedTogether", "batches");
   todo("whileAPrWaitsForChecksTheOtherLanesSyncButNotOneARestartCutShort", "batches");
   todo("aStackStartsEveryLayerReviewBeforeReportingTheFirstHold", "reviews");
-  todo("aPushToldStopsARunningJobAndFreesItsSlot", "a push that stops a running job");
-  todo("aWebhookForAHeadGithubDoesNotShowLeavesTheJobRunning", "a push that stops a running job");
-  todo("aTickThatSeesAPushedHeadStopsTheJobOnTheOldOne", "a push that stops a running job");
-  todo(
-    "aWebhookBeforeGithubShowsThePushStopsTheJobOnALaterTick",
-    "a push that stops a running job",
-  );
 });

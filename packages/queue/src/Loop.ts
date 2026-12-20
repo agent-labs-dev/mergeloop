@@ -3635,7 +3635,7 @@ export const laneStep = (
             // A stack's run, stopped, tells the queue nothing, and moved no branch: it starts over
             // at once. One PR's job tells its end, its result or its deadline then ending it.
             if (taken && spec.stacked) {
-              yield* p.endJob(w.id, HEAD_MOVED);
+              p.finishJob(w.id, HEAD_MOVED, false);
               return yield* pushedAsItRan(c);
             }
             const next = taken

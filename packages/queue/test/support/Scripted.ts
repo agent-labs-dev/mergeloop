@@ -1,7 +1,7 @@
 // A sandbox that publishes `<branch>-r<n>` onto the trunk, as a job would, or fails as told: the
 // Rust tests' `Scripted`. A fix publishes `<head>-f<n>`, whose checks pass if `fixWorks`. A job's
 // branch changes land as it starts; its result comes back `delay` later, through the driver.
-import type { Job } from "@mergeloop/core";
+import type { Job, PrNumber } from "@mergeloop/core";
 import {
   type BillingUnavailable,
   commitOnly,
@@ -28,6 +28,11 @@ export interface Completion {
   readonly result: JobResult;
   /** Whether its repo is private: what its run's count is taken back by. */
   readonly private?: boolean;
+  /**
+   * Of a job that publishes at its end (`publishesAtEnd`): each branch it moves, from the head it
+   * found, as its delivery makes them, all or none.
+   */
+  readonly publish?: ReadonlyArray<readonly [PrNumber, string, string]>;
 }
 
 /**
@@ -106,6 +111,40 @@ export class Scripted {
   stopEnds = false;
   /** The jobs whose script moved a branch: past their publish, as a runner would be. */
   readonly published = new Set<string>();
+  /**
+   * Whether a rebase moves its branches only as it ends, as a runner publishes last: until then
+   * it may be stopped, and a branch pushed to meanwhile is not moved (`HeadMoved`).
+   */
+  publishesAtEnd = false;
+  /** The job a rebase is run for, while it is: what its moves are held under. */
+  private running: string | undefined;
+  private readonly moves = new Map<string, Array<readonly [PrNumber, string, string]>>();
+
+  /** Moves PR `pr`'s branch to `to`: now, or held for the job's end (`publishesAtEnd`). */
+  private pushOf(pr: PrNumber, to: string): void {
+    const s = this.gh.state;
+    if (!this.publishesAtEnd || this.running === undefined) {
+      s.push(pr, to);
+      return;
+    }
+    const moves = this.moves.get(this.running) ?? [];
+    moves.push([pr, s.head(pr), to]);
+    this.moves.set(this.running, moves);
+  }
+
+  /**
+   * The result of job `c` as it is delivered: its held moves made, where every branch is still at
+   * the head it found, or none, and the head moved.
+   */
+  delivered(c: Completion): JobResult {
+    if (c.publish === undefined) return c.result;
+    const s = this.gh.state;
+    if (c.publish.some(([pr, from]) => s.head(pr) !== from))
+      return { kind: "event", event: { kind: "HeadMoved" } };
+    for (const [pr, , to] of c.publish) s.push(pr, to);
+    this.published.add(c.id);
+    return c.result;
+  }
 
   /** The ids started, each once: a replayed start attaches to the job. */
   readonly started: Array<string> = [];
@@ -160,8 +199,11 @@ export class Scripted {
       self.started.push(job.id);
       const now = yield* Clock.currentTimeMillis;
       const before = job.layers.map((l) => self.gh.state.head(l.number)).join();
+      self.running = job.id;
       const scripted =
         self.custom === undefined ? { result: self.run(job) } : self.custom(job, self.gh);
+      self.running = undefined;
+      const publish = self.moves.get(job.id);
       // The script moves a branch as the job starts, which a runner does as it publishes, last.
       if (job.layers.map((l) => self.gh.state.head(l.number)).join() !== before)
         self.published.add(job.id);
@@ -173,6 +215,7 @@ export class Scripted {
         at: now + after,
         result: scripted.result,
         private: job.private ?? false,
+        ...(publish === undefined ? {} : { publish }),
       });
       return undefined;
     });
@@ -297,7 +340,7 @@ export class Scripted {
     for (const pr of job.layers) {
       head = `${pr.headRefName}-r${n}`;
       this.publishedFrom.set(head, pr.headRefOid);
-      s.push(pr.number, head);
+      this.pushOf(pr.number, head);
       // On the trunk, it conflicts no longer, as GitHub says once it reads the push.
       const ofPr = s.prs.get(pr.number);
       if (resolves && ofPr !== undefined) ofPr.conflicting = false;

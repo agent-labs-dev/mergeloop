@@ -141,6 +141,8 @@ describe("a write's size", () => {
     Effect.gen(function* () {
       const reviews = yield* ReviewStore;
       const r = yield* reviews.startReview(7, "a", Option.none(), Option.none(), T0);
+      // A review that takes questions: one asking a human.
+      yield* exec("UPDATE reviews SET status = 'asks' WHERE id = ?", r.id);
       const q = yield* reviews.addQuestion(r.id, "f1", "why?", "mona", T0);
       yield* reviews.answerQuestion(r.id, 0, q.id, { answer: "because" }, T0);
       // The row holds both now: within the caps, never near the limit.
@@ -159,6 +161,8 @@ describe("a review's questions", () => {
     Effect.gen(function* () {
       const reviews = yield* ReviewStore;
       const r = yield* reviews.startReview(7, "a", Option.none(), Option.none(), T0);
+      // A review that takes questions: one asking a human.
+      yield* exec("UPDATE reviews SET status = 'asks' WHERE id = ?", r.id);
       const add = (finding: string, question: string, by: string) =>
         reviews.addQuestion(r.id, finding, question, by, T0);
       // Each at its cap is taken; one byte more is refused before anything is written.
@@ -193,6 +197,8 @@ describe("a review's questions", () => {
     Effect.gen(function* () {
       const reviews = yield* ReviewStore;
       const r = yield* reviews.startReview(7, "a", Option.none(), Option.none(), T0);
+      // A review that takes questions: one asking a human.
+      yield* exec("UPDATE reviews SET status = 'asks' WHERE id = ?", r.id);
       // Control characters: JSON writes each as 6 bytes, the most any byte becomes.
       const worst = (n: number) => "\u0001".repeat(n);
       for (let i = 0; i < QUESTIONS_MAX; i++) {

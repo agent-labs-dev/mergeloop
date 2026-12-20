@@ -1232,6 +1232,23 @@ describe("ReviewStore's record of the attempts sent", () => {
     }).pipe(Effect.provide(Stores)),
   );
 
+  it.effect("answersAQuestionOnlyOnAReviewThatTakesThem", () =>
+    Effect.gen(function* () {
+      const store = yield* ReviewStore;
+      const r = yield* store.startReview(7, "a", Option.none(), Option.none(), T0);
+      const q = yield* store.addQuestion(r.id, "f1", "why?", "mona", T0);
+      // Pending, its claim the one asked under: no question of it is answered.
+      for (const status of ["pending", "running", "approved", "failed", "stale"]) {
+        yield* exec("UPDATE reviews SET status = ? WHERE id = ?", status, r.id);
+        expect(yield* store.answerQuestion(r.id, 0, q.id, { answer: "x" }, T0), status).toBe(false);
+      }
+      for (const status of ["asks", "changes"]) {
+        yield* exec("UPDATE reviews SET status = ? WHERE id = ?", status, r.id);
+        expect(yield* store.answerQuestion(r.id, 0, q.id, { answer: "y" }, T0), status).toBe(true);
+      }
+    }).pipe(Effect.provide(Stores)),
+  );
+
   it.effect("recordsNoAnswersAttemptOnceItsReviewsClaimEnded", () =>
     Effect.gen(function* () {
       const { store, r, q, at } = yield* askingClaimed(7);

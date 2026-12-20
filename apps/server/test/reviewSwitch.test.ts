@@ -8,7 +8,7 @@ import * as SqliteClient from "@effect/sql-sqlite-node/SqliteClient";
 import { describe, expect, it } from "@effect/vitest";
 import { Lane, type PrNumber, RepoConfig, RepoName } from "@mergeloop/core";
 import { RUST_DEFAULTS } from "@mergeloop/handlers";
-import { keptOf } from "@mergeloop/review";
+import { keptOf, LEASE_MS } from "@mergeloop/review";
 import * as Store from "@mergeloop/store";
 import { apiKeySecret, SecretRows, Vault, Scope as VaultScope } from "@mergeloop/vault";
 import { DoorMessage } from "@mergeloop/webhooks";
@@ -32,6 +32,7 @@ import * as Statement from "effect/sql/Statement";
 import { TestClock } from "effect/testing";
 import { vi } from "vitest";
 import { HEAD, makeWorld } from "../../../packages/review/test/support/world.ts";
+import { ALARM_FLOOR_MS } from "../src/Hosted.ts";
 import { REVIEW_REQUESTS_PER_ALARM } from "../src/LiveReviewWake.ts";
 import type { AppNow } from "../src/QueueEnv.ts";
 
@@ -58,6 +59,8 @@ const fixture = vi.hoisted(() => ({
   secretRows: undefined as unknown,
   /** Each runner's start, by its key; what it answers. */
   started: [] as Array<string>,
+  /** The store a review's delivery is taken through, as the last port was built. */
+  deliveries: undefined as unknown,
   /** The request ceiling each wake was handed. */
   requests: [] as Array<number>,
   /** Each fair-use count the workspace's billing store took: its installation and kind. */
@@ -162,6 +165,17 @@ vi.mock("../src/QueueEnv.ts", async (original) => {
     },
   };
 });
+// The store the runners' port takes a review's delivery through, as the object hands it over.
+vi.mock("@mergeloop/review", async (original) => {
+  const actual = await original<typeof import("@mergeloop/review")>();
+  return {
+    ...actual,
+    reviewDeliveriesOf: (store: Parameters<typeof actual.reviewDeliveriesOf>[0]) => {
+      fixture.deliveries = store;
+      return actual.reviewDeliveriesOf(store);
+    },
+  };
+});
 vi.mock("../src/LiveReviewWake.ts", async (original) => {
   const actual = await original<typeof import("../src/LiveReviewWake.ts")>();
   return {
@@ -184,6 +198,14 @@ import "../src/RepoQueue.ts";
 type Obj = {
   readonly alarm: () => Effect.Effect<void>;
   readonly deliver: (m: unknown) => Effect.Effect<unknown, unknown>;
+  readonly start: (repoId: number, delayMs: number) => Effect.Effect<string, unknown>;
+  readonly notice: (text: string) => Effect.Effect<string, unknown>;
+  readonly retryForAuthor: (
+    repoId: number,
+    pr: number,
+    head: string,
+    max: number,
+  ) => Effect.Effect<boolean, unknown>;
 };
 
 /** The object, its stores fresh, under the deployment's settings `env`. */
@@ -520,5 +542,185 @@ describe("with the review's switch on", () => {
         fixture.clients = undefined;
         fixture.secretRows = undefined;
       }).pipe(Effect.scoped),
+  );
+});
+
+describe("arming the alarm for review work that appears outside it", () => {
+  const ON = { sandbox: "true", review: "true", runners: true } as const;
+  const OFF = { sandbox: "true", runners: true } as const;
+  const NOW = 1_000_000;
+  /** A review of PR 7 ended failed, at `HEAD`: its author may retry it. */
+  const failedReview = (store: Store.ReviewStore["Service"]) =>
+    Effect.gen(function* () {
+      yield* store.startReview(7 as PrNumber, HEAD, Option.none(), Option.none(), 0);
+      const c = Option.getOrThrow(yield* store.claimReview(LEASE_MS, 1));
+      expect(
+        yield* store.finishReview(
+          c.id,
+          c.claim,
+          {
+            status: "failed",
+            error: Option.some("the run failed"),
+            refused: false,
+            ranOut: Option.none(),
+            summary: "",
+            findings: [],
+            asked: [],
+          },
+          2,
+        ),
+      ).toBe(true);
+      yield* store.postDone(c.id, 1, 3);
+      return c;
+    });
+
+  it.effect("an author's retry arms it, at once, only where reviews run", () =>
+    Effect.gen(function* () {
+      for (const [env, armed] of [
+        [ON, NOW + ALARM_FLOOR_MS],
+        [OFF, null],
+      ] as const)
+        yield* objectWith(env, (obj, stores) =>
+          Effect.gen(function* () {
+            yield* TestClock.setTime(NOW);
+            yield* failedReview(Context.get(stores, Store.ReviewStore));
+            fixture.alarm = null;
+            expect(yield* obj.retryForAuthor(42, 7, HEAD, 5)).toBe(true);
+            expect(fixture.alarm, JSON.stringify(env)).toBe(armed);
+          }),
+        );
+    }),
+  );
+
+  it.effect("never before GitHub's limit kept for the queue", () =>
+    objectWith(ON, (obj, stores) =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(NOW);
+        yield* failedReview(Context.get(stores, Store.ReviewStore));
+        yield* Context.get(stores, Store.RepoStore).setMeta(
+          "rate_limit_until",
+          String(NOW + 600_000),
+        );
+        fixture.alarm = null;
+        yield* obj.retryForAuthor(42, 7, HEAD, 5);
+        expect(fixture.alarm).toBe(NOW + 600_000);
+      }),
+    ),
+  );
+
+  it.effect(
+    "a run's delivery made due arms it, in its own transaction; one not awaited does not",
+    () =>
+      Effect.gen(function* () {
+        for (const [env, armed] of [
+          [ON, NOW + ALARM_FLOOR_MS],
+          [OFF, NOW + 3_600_000],
+        ] as const)
+          yield* objectWith(env, (obj, stores) =>
+            Effect.gen(function* () {
+              const store = Context.get(stores, Store.ReviewStore);
+              // The runners' port, as a runner's notice builds it: the store its deliveries go
+              // through captured; the notice itself is no job's.
+              fixture.deliveries = undefined;
+              yield* Effect.ignore(obj.notice("{}"));
+              yield* TestClock.setTime(NOW);
+              const r = yield* store.startReview(
+                7 as PrNumber,
+                HEAD,
+                Option.none(),
+                Option.none(),
+                0,
+              );
+              const c = Option.getOrThrow(yield* store.claimReview(LEASE_MS, NOW - 10));
+              const at = { review: r.id, kind: "review", attempt: c.claim } as const;
+              yield* store.attemptAwaited(at, NOW - 5);
+              const deliveries = fixture.deliveries as Pick<
+                Store.ReviewStore["Service"],
+                "attemptDelivered"
+              >;
+              const kept = keptOf({ kind: "failed", why: "the run failed" }, "main", null, []);
+              // One not awaited: nothing taken, nothing armed.
+              fixture.alarm = NOW + 3_600_000;
+              expect(
+                yield* deliveries.attemptDelivered(
+                  { ...at, attempt: c.claim + 9 },
+                  HEAD,
+                  kept,
+                  { kind: "conclude" },
+                  NOW,
+                ),
+              ).toBe("not awaited");
+              expect(fixture.alarm).toBe(NOW + 3_600_000);
+              expect(
+                yield* deliveries.attemptDelivered(at, HEAD, kept, { kind: "conclude" }, NOW),
+              ).toBe("due");
+              expect(fixture.alarm, JSON.stringify(env)).toBe(armed);
+            }),
+          );
+      }),
+  );
+
+  it.effect("start brings a later alarm to the review work due sooner, a post owed among it", () =>
+    Effect.gen(function* () {
+      for (const [env, armed] of [
+        [ON, NOW + ALARM_FLOOR_MS],
+        [OFF, NOW + 3_600_000],
+      ] as const)
+        yield* objectWith(env, (obj, stores) =>
+          Effect.gen(function* () {
+            const store = Context.get(stores, Store.ReviewStore);
+            yield* TestClock.setTime(NOW);
+            // A review ended, its post owed: no review falls due, only the post.
+            yield* store.startReview(7 as PrNumber, HEAD, Option.none(), Option.none(), 0);
+            const c = Option.getOrThrow(yield* store.claimReview(LEASE_MS, 1));
+            yield* store.concludeReview(
+              c.id,
+              { kind: "claim", claim: c.claim },
+              {
+                kind: "done",
+                done: {
+                  status: "failed",
+                  error: Option.some("the run failed"),
+                  refused: false,
+                  ranOut: Option.none(),
+                  summary: "",
+                  findings: [],
+                  asked: [],
+                },
+                settles: [],
+              },
+              2,
+            );
+            expect(yield* store.postsDue).toHaveLength(1);
+            expect(yield* store.dueAt(LEASE_MS)).toEqual(Option.none());
+            fixture.alarm = NOW + 3_600_000;
+            expect(yield* obj.start(42, 0)).toBe("armed");
+            expect(fixture.alarm, JSON.stringify(env)).toBe(armed);
+          }),
+        );
+    }),
+  );
+
+  it.effect("an author's retry while the alarm runs: the alarm it sets is kept", () =>
+    objectWith(ON, (obj, stores) =>
+      Effect.gen(function* () {
+        const repoStore = Context.get(stores, Store.RepoStore);
+        yield* TestClock.setTime(NOW);
+        yield* failedReview(Context.get(stores, Store.ReviewStore));
+        yield* repoStore.setMeta("rate_limit_until", String(NOW + 60_000));
+        yield* Effect.orDie(obj.deliver(Schema.encodeSync(DoorMessage)(QUIET)));
+        fixture.answer = Effect.succeed({ next: Option.none(), limitedUntil: Option.none() });
+        // The retry lands while the queue's steps run, the limit lifted.
+        fixture.afterRan = Effect.andThen(
+          repoStore.setMeta("rate_limit_until", "0"),
+          obj.retryForAuthor(42, 7, HEAD, 5),
+        );
+        fixture.alarm = null;
+        yield* obj.alarm();
+        fixture.afterRan = undefined;
+        fixture.answer = undefined;
+        expect(fixture.alarm).toBe(NOW + ALARM_FLOOR_MS);
+      }),
+    ),
   );
 });

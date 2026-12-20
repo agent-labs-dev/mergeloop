@@ -15,6 +15,7 @@ import {
   Billing,
   Builders,
   defaultSettings,
+  Loop,
   Prep,
   Queue,
   RepoStatus,
@@ -30,6 +31,7 @@ import * as Cause from "effect/Cause";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import { FetchHttpClient, HttpClient, HttpClientResponse } from "effect/http";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -45,6 +47,7 @@ import {
   nodeIdKept,
   nodeIdOf,
   queueEnv,
+  RECORD_HUNG,
   readApp,
   runCountsOf,
   webhooksOn,
@@ -79,6 +82,8 @@ interface World {
   readonly planDown?: boolean;
   /** Its billing store, for a test to read back; else one of its own. */
   readonly plans?: BillingStore["Service"];
+  /** A read's record on the workspace's row never answers, or fails. */
+  readonly record?: "hangs" | "fails";
   /** What history holds of each job's calls, by its key: none, unless given. */
   readonly calls?: Readonly<Record<string, { refusals: number; responses: number }>>;
 }
@@ -160,15 +165,22 @@ const around = (w: World = {}) =>
         isPrivate: boolean,
         agent: ReadonlyArray<{ readonly task: string }>,
       ) =>
-        Effect.sync(
-          () =>
-            void asked.push([
-              "repoRead",
-              installationId,
-              repoId,
-              isPrivate,
-              agent.map((t) => t.task),
-            ]),
+        Effect.andThen(
+          Effect.sync(
+            () =>
+              void asked.push([
+                "repoRead",
+                installationId,
+                repoId,
+                isPrivate,
+                agent.map((t) => t.task),
+              ]),
+          ),
+          w.record === "hangs"
+            ? Effect.never
+            : w.record === "fails"
+              ? Effect.fail(new Store.StoreError({ message: "D1 is busy" }))
+              : Effect.void,
         ),
     } as unknown as Workspaces["Service"]),
     Layer.succeed(BillingStore, w.plans ?? plansOf(w)),
@@ -347,6 +359,54 @@ describe("the queue's world in a repository's object", () => {
         ["repoRead", 7, 42, false, ["rebase", "fix"]],
       ]);
     }).pipe(Effect.provide(env())),
+  );
+
+  /** A read's record, bounded as the queue bounds it, run until it ends: how it failed. */
+  const recordOnce = Effect.gen(function* () {
+    const record = yield* Effect.forkChild(
+      (yield* RepoStatus)
+        .setRepoRead(false, repoWith(Option.none()))
+        .pipe(Effect.timeout(Loop.RECORD_READ_WITHIN), Effect.flip),
+    );
+    yield* Effect.yieldNow;
+    return { atOnce: record.pollUnsafe() !== undefined, record };
+  });
+
+  it.effect("cutsAReadsRecordThatHungForTheRestOfItsAlarmAndTriesItAgainAtTheNext", () =>
+    Effect.gen(function* () {
+      asked.length = 0;
+      const alarm = Effect.gen(function* () {
+        const first = yield* recordOnce;
+        expect(first.atOnce).toBe(false);
+        yield* TestClock.adjust(Loop.RECORD_READ_WITHIN);
+        expect((yield* Fiber.join(first.record))._tag).toBe("TimeoutError");
+        // The reads after it: failed at once, the store not asked.
+        for (let i = 0; i < 2; i++) {
+          const later = yield* recordOnce;
+          expect(later.atOnce, `${i}`).toBe(true);
+          expect(yield* Fiber.join(later.record), `${i}`).toMatchObject({
+            _tag: "StoreError",
+            message: RECORD_HUNG,
+          });
+        }
+      });
+      // Each alarm builds the world again: the next asks the store again.
+      yield* alarm.pipe(Effect.provide(env({ record: "hangs" })));
+      yield* alarm.pipe(Effect.provide(env({ record: "hangs" })));
+      expect(asked.filter((a) => a[0] === "repoRead").length).toBe(2);
+    }),
+  );
+
+  it.effect("triesEachReadsRecordAgainAfterOneThatFailedWithoutHanging", () =>
+    Effect.gen(function* () {
+      asked.length = 0;
+      for (let i = 0; i < 3; i++) {
+        const r = yield* recordOnce;
+        expect(r.atOnce, `${i}`).toBe(true);
+        expect(yield* Fiber.join(r.record), `${i}`).toMatchObject({ message: "D1 is busy" });
+      }
+      expect(asked.filter((a) => a[0] === "repoRead").length).toBe(3);
+    }).pipe(Effect.provide(env({ record: "fails" }))),
   );
 
   it.effect("givesTheQueueTheGitHubItIsHanded", () =>

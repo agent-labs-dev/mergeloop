@@ -60,7 +60,7 @@ const world = (o: {
           typeof ref === "string" ? Effect.succeed(ref) : Effect.fail(ref),
         ),
       threads: (pr) => read(`threads ${pr}`, o.threads ?? []),
-      ourReviews: (pr) => read(`reviews ${pr}`, o.reviews ?? []),
+      ourReviews: (pr) => read(`reviews ${pr}`, { ours: o.reviews ?? [], others: [] }),
       firstFile: (pr) => read(`first file ${pr}`, Option.some("src/a.rs")),
     });
     return { store, reads, read: read$ };
@@ -134,6 +134,7 @@ describe("the post of the PR's newest review", () => {
         placed: Option.some({ kind: "behind" }),
         author: Option.some("ada"),
         requested: [],
+        reviewed: [],
       });
     }).pipe(Effect.provide(stores)),
   );

@@ -1,0 +1,808 @@
+// The sweep of a repository's stack runs, as its object's alarm runs it (`RepoQueue.ts`,
+// `StackSweep.ts`): over the object's own store, runners and GitHub's refs in memory. What a run
+// left owing is settled at its due sweep; a run past its job still owing at the bound is given up,
+// loudly and once; whatever the sweep does, the queue's outcome and alarm stand; an idle alarm
+// reads one index and asks nothing; the alarm stays armed only while something is owed.
+
+import { StatementSync } from "node:sqlite";
+import * as Cloudflare from "@alchemy.run/cloudflare";
+import * as SqliteClient from "@effect/sql-sqlite-node/SqliteClient";
+import { describe, expect, it } from "@effect/vitest";
+import { RepoName } from "@mergeloop/core";
+import type { GitData, GitHub } from "@mergeloop/github";
+import {
+  FIRST,
+  requesterIdOf,
+  restackRef,
+  runKeyOf,
+  type StackRecord,
+  SWEEP_FIRST_MS,
+  SWEEPS_MAX,
+  type Swept,
+} from "@mergeloop/requester";
+import { JobRunner } from "@mergeloop/sandbox";
+import * as Store from "@mergeloop/store";
+import { SecretRows } from "@mergeloop/vault";
+import { DoorMessage } from "@mergeloop/webhooks";
+import { Projection, Workspaces } from "@mergeloop/workspace";
+import { RuntimeContext } from "alchemy/RuntimeContext";
+import * as Clock from "effect/Clock";
+import * as ConfigProvider from "effect/ConfigProvider";
+import * as Context from "effect/Context";
+import * as Deferred from "effect/Deferred";
+import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
+import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
+import * as Option from "effect/Option";
+import * as Redacted from "effect/Redacted";
+import * as Schema from "effect/Schema";
+import * as SqlClient from "effect/sql/SqlClient";
+import { TestClock } from "effect/testing";
+import { vi } from "vitest";
+import { begun } from "../../../packages/requester/src/stackMachine.ts";
+import { HEAD, rebaseJob, TRUNK_SHA } from "../../../packages/requester/test/support.ts";
+import { RETRY_FIRST_MS } from "../src/Hosted.ts";
+import type { AppNow } from "../src/QueueEnv.ts";
+import { ReviewWake } from "../src/ReviewAlarm.ts";
+import { SWEEP_WALL_MS } from "../src/StackSweep.ts";
+
+const fixture = vi.hoisted(() => ({
+  construct: undefined as unknown,
+  store: undefined as unknown,
+  sql: undefined as unknown,
+  alarm: null as number | null,
+  sets: [] as Array<number>,
+  runners: undefined as unknown,
+  /** What each runner says of its layer's job: running, none, or no answer at all. */
+  held: "running" as "running" | "none" | "down",
+  /** Whether a runner refuses a start for now, at capacity. */
+  full: false,
+  /** The digest of the request a runner took last: what its status says it holds. */
+  digest: "d",
+  /** Told once a run's sweep has begun, where a test waits for it. */
+  began: undefined as (() => void) | undefined,
+  /** Each call to a runner, and to GitHub, in order. */
+  calls: [] as Array<string>,
+  /** How many more deletes of a ref GitHub refuses. */
+  refusing: 0,
+  /** The plan's counts: whether a take-back fails, and each made. */
+  backDown: false,
+  back: [] as Array<string>,
+  /** In place of the adapter's sweep of a run, where given. */
+  sweepDue: undefined as ((id: string, now: number) => Effect.Effect<unknown, unknown>) | undefined,
+  /** Where set, reading the runs not settled dies. */
+  unsettledDies: false,
+  /** Reads of the workspace's live repository that answer before the next ones fail. */
+  liveReads: Number.POSITIVE_INFINITY,
+  /** Whether the reads past `liveReads` find no repository, rather than fail. */
+  liveGone: false,
+}));
+
+vi.mock("@alchemy.run/cloudflare", async (original) => {
+  const actual = await original<typeof import("@alchemy.run/cloudflare")>();
+  const Layer = await import("effect/Layer");
+  return {
+    ...actual,
+    DurableObject: () => (_name: string, construct: unknown) => {
+      fixture.construct = construct;
+      return class {};
+    },
+    D1: {
+      ...actual.D1,
+      QueryDatabase: () => Effect.succeed({}),
+      QueryDatabaseBinding: Layer.empty,
+    },
+  };
+});
+vi.mock("../src/Runners.ts", async (original) => ({
+  ...(await original<typeof import("../src/Runners.ts")>()),
+  runnersUnlessDev: Effect.sync(() =>
+    fixture.runners === undefined ? Option.none() : Option.some(fixture.runners),
+  ),
+}));
+vi.mock("../src/SandboxPort.ts", async (original) => {
+  const actual = await original<typeof import("../src/SandboxPort.ts")>();
+  return {
+    ...actual,
+    portOf: (deps: Parameters<typeof actual.portOf>[0]) => {
+      const port = actual.portOf(deps);
+      const sweepDue = (id: string, now: number) =>
+        fixture.sweepDue === undefined
+          ? port.adapter.sweepDue(id, now)
+          : (fixture.sweepDue(id, now) as Effect.Effect<Swept, unknown>);
+      return { ...port, adapter: { ...port.adapter, sweepDue } };
+    },
+  };
+});
+vi.mock("@alchemy.run/cloudflare/D1/SQL", () => ({ D1: () => Effect.sync(() => fixture.sql) }));
+vi.mock("../src/QueueStore.ts", async (original) => ({
+  ...(await original<typeof import("../src/QueueStore.ts")>()),
+  buildStore: () => Effect.sync(() => fixture.store),
+}));
+vi.mock("../src/Services.ts", () => ({
+  storesOn: () =>
+    Layer.mergeAll(
+      Layer.succeed(SecretRows, {} as never),
+      Layer.succeed(Projection, {} as never),
+      Layer.succeed(Workspaces, {
+        liveRepo: () =>
+          Effect.suspend(() =>
+            fixture.liveReads-- <= 0
+              ? fixture.liveGone
+                ? Effect.succeed(Option.none())
+                : Effect.fail(new Error("the workspace's store is down"))
+              : Effect.succeed(
+                  Option.some({
+                    repo: Option.getOrThrow(RepoName.parse("o/r")),
+                    repoId: 42,
+                    installationId: 7,
+                    enabled: Option.some(true),
+                    hasConfig: true,
+                    suspended: false,
+                  }),
+                ),
+          ),
+      } as unknown as Workspaces["Service"]),
+    ),
+}));
+vi.mock("../src/QueueEnv.ts", async (original) => {
+  const actual = await original<typeof import("../src/QueueEnv.ts")>();
+  const Effect = await import("effect/Effect");
+  const call = (what: string) => Effect.sync(() => void fixture.calls.push(what));
+  return {
+    ...actual,
+    readApp: Effect.sync(
+      () =>
+        ({
+          creds: { id: 1, pem: Redacted.make("a private key") },
+          webhookSecret: true,
+        }) as unknown as AppNow,
+    ),
+    appClients: () =>
+      Effect.sync(() => ({
+        github: {
+          branchSha: (_: unknown, branch: string) =>
+            Effect.as(call(`branchSha ${branch}`), branch === "main" ? TRUNK_SHA : HEAD),
+          behind: () => Effect.as(call("behind"), true),
+          branchRules: () =>
+            Effect.as(call("branchRules"), { mergeMethods: ["squash", "merge", "rebase"] }),
+        } as unknown as GitHub["Service"],
+        gitData: {
+          createRef: (_: unknown, name: string) => call(`createRef ${name}`),
+          deleteRef: (_: unknown, name: string) =>
+            Effect.suspend(() => {
+              fixture.calls.push(`deleteRef ${name}`);
+              if (fixture.refusing <= 0) return Effect.void;
+              fixture.refusing--;
+              return Effect.fail(new Error("Repository rule violations found"));
+            }),
+        } as unknown as GitData["Service"],
+        nodeIdOf: () => Effect.succeed("R"),
+      })),
+    onPlanOf: () => () => Effect.succeed(false),
+    // No step of the queue's runs: what the alarm commits is its own, the sweep's after it.
+    queueEnv: () => actual.doorEnv,
+    runCountsOf: () => ({
+      counted: (run: string) => Effect.sync(() => void fixture.calls.push(`counted ${run}`)),
+      takenBack: (run: string, _private: boolean, why: string) =>
+        Effect.suspend(() =>
+          fixture.backDown
+            ? Effect.fail(new Error("the plan's store is down"))
+            : Effect.sync(() => void fixture.back.push(`${run} ${why}`)),
+        ),
+    }),
+  };
+});
+
+import "../src/RepoQueue.ts";
+
+type Obj = {
+  readonly alarm: () => Effect.Effect<void>;
+  readonly deliver: (m: unknown) => Effect.Effect<unknown, unknown>;
+};
+
+const JOB = { ...rebaseJob(), stacked: true, private: false };
+const ID = JOB.id;
+const REF = restackRef(ID, 1);
+const RID = requesterIdOf(ID, FIRST, 1);
+
+/** A delivery of repository 42's with nothing in it for the queue. */
+const QUIET = {
+  delivery: "quiet",
+  repoId: 42,
+  repo: Option.getOrThrow(RepoName.parse("o/r")),
+  installationId: 7,
+  changes: [],
+  pushed: Option.none(),
+  labeled: Option.none(),
+  forkLabeled: Option.none(),
+  unlabeled: Option.none(),
+  labelChanged: [],
+} as unknown as DoorMessage;
+
+const runnerOf = () => ({
+  getByName: () => ({
+    status: () =>
+      Effect.suspend(() => {
+        fixture.calls.push("status");
+        if (fixture.held === "down") return Effect.fail(new Error("the runner is unreachable"));
+        return Effect.succeed(
+          fixture.held === "none"
+            ? undefined
+            : { attempt: 1, digest: fixture.digest, state: "Running:working" },
+        );
+      }),
+    cancel: () => Effect.sync(() => void fixture.calls.push("cancel")),
+    start: (input: unknown) =>
+      Effect.gen(function* () {
+        fixture.calls.push("start");
+        if (fixture.full) return { _tag: "Refused", reason: "AtCapacity" } as const;
+        fixture.digest = yield* JobRunner.digestOf(input as never);
+        return { _tag: "Accepted" } as const;
+      }),
+    ack: () => Effect.void,
+    result: () => Effect.succeed({ _tag: "Gone" } as const),
+  }),
+});
+
+/** The object, over a fresh store `seeded` first, at 1 000 on the test's clock. */
+const objectWith = <A>(
+  o: { readonly sandbox?: string; readonly runners?: boolean; readonly queue?: string },
+  seeded: (s: {
+    readonly store: Store.QueueStore["Service"];
+    readonly repo: Store.RepoStore["Service"];
+  }) => Effect.Effect<void, unknown>,
+  use: (obj: Obj) => Effect.Effect<A, unknown>,
+) =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      yield* TestClock.setTime(1_000);
+      const built = yield* Layer.build(
+        Layer.mergeAll(Store.layer, Store.QueueStore.layer).pipe(
+          Layer.provideMerge(SqliteClient.layer({ filename: ":memory:" })),
+        ),
+      );
+      const queueStore = Context.get(built, Store.QueueStore);
+      const context = Context.add(built, Store.QueueStore, {
+        ...queueStore,
+        unsettledStacks: Effect.suspend(() =>
+          fixture.unsettledDies
+            ? Effect.die(new Error("the read died"))
+            : queueStore.unsettledStacks,
+        ),
+      });
+      const store = Context.get(context, Store.RepoStore);
+      yield* store.setMeta("door.repo_id", "42");
+      yield* Effect.orDie(seeded({ store: queueStore, repo: store }));
+      Object.assign(fixture, {
+        alarm: null,
+        sets: [],
+        calls: [],
+        back: [],
+        sql: Context.get(context, SqlClient.SqlClient),
+        runners: o.runners === false ? undefined : runnerOf(),
+        store: {
+          context,
+          store,
+          alarms: {
+            get: Effect.sync(() => fixture.alarm),
+            set: (at: number) =>
+              Effect.sync(() => {
+                fixture.alarm = at;
+                fixture.sets.push(at);
+              }),
+          },
+        },
+      });
+      const initialize = fixture.construct as Effect.Effect<Effect.Effect<Obj>>;
+      const outer = yield* initialize.pipe(
+        Effect.provideService(Cloudflare.DurableObjectState, {} as never),
+      );
+      return yield* use(yield* outer.pipe(Effect.provideService(RuntimeContext, {} as never)));
+    }),
+  ).pipe(
+    Effect.provide(
+      ConfigProvider.layer(
+        ConfigProvider.fromEnv({
+          env: {
+            MERGELOOP_QUEUE: o.queue ?? "true",
+            MERGELOOP_PUBLIC_URL: "https://mergeloop.example.com",
+            MERGELOOP_SECRET_KEY: "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+            MERGELOOP_SANDBOX: o.sandbox ?? "true",
+          },
+        }),
+      ),
+    ),
+  );
+
+/** The stack's job, `open` or closed, and its run's record `as` given, in the object's store. */
+const seed =
+  (open: boolean, as: Partial<StackRecord>) =>
+  (s: { readonly store: Store.QueueStore["Service"]; readonly repo: Store.RepoStore["Service"] }) =>
+    Effect.gen(function* () {
+      yield* s.store.addJob({
+        id: ID,
+        trunk: "main",
+        pr: 1,
+        spec: JOB,
+        startedAt: 0,
+        deadline: 9e12,
+      });
+      if (!open)
+        yield* s.store.finishJob(
+          ID,
+          { kind: "error", reason: "cancelled", agentUnavailable: null },
+          1,
+        );
+      const record = { ...begun([1], [HEAD], TRUNK_SHA, false), ...as, version: 1 };
+      yield* s.repo.transaction(
+        s.store.writeStackRecord(ID, 0, { version: 1, settled: false, record }),
+      );
+    });
+
+const OVER = { phase: "cancelled" } as const;
+const STOP = { ...OVER, stop: { layer: 1, variant: FIRST } } as const;
+const REFS = { ...OVER, refs: { owed: [], gone: [REF] } } as const;
+const COUNT = { ...OVER, asks: [RID] } as const;
+
+const unsettled = Effect.suspend(
+  () =>
+    (fixture.store as { context: Context.Context<Store.QueueStore> }).context.pipe(
+      Context.get(Store.QueueStore),
+    ).unsettledStacks,
+);
+
+const record = Effect.suspend(() =>
+  Effect.map(
+    (fixture.store as { context: Context.Context<Store.QueueStore> }).context
+      .pipe(Context.get(Store.QueueStore))
+      .stackRecord(ID),
+    (r) => Option.getOrUndefined(r) as StackRecord | undefined,
+  ),
+);
+
+/** Each `meta` row, by key. */
+const meta = Effect.suspend(() =>
+  Effect.map(
+    (fixture.sql as SqlClient.SqlClient).unsafe<{ key: string; value: string }>(
+      "SELECT key, value FROM meta ORDER BY key",
+    ),
+    (rows) => Object.fromEntries(rows.map((r) => [r.key, r.value])),
+  ),
+);
+
+/** The alarm, run at `at` on the test's clock. */
+const alarmAt = (obj: Obj, at: number) => Effect.andThen(TestClock.setTime(at), obj.alarm());
+
+const reset = () => {
+  Object.assign(fixture, {
+    held: "running",
+    digest: "d",
+    full: false,
+    refusing: 0,
+    backDown: false,
+    sweepDue: undefined,
+    unsettledDies: false,
+    liveReads: Number.POSITIVE_INFINITY,
+    liveGone: false,
+  });
+};
+
+describe("the alarm's sweep of a stack's run", () => {
+  const cases = [
+    ["a stop the runner did not hear", seed(false, STOP), ["status", "cancel"]],
+    ["a restack ref GitHub refused to delete", seed(false, REFS), [`deleteRef ${REF}`]],
+    [
+      "a layer the runner refused for now, its job open",
+      seed(true, {}),
+      [`counted ${runKeyOf(ID, RID)}`, "start"],
+    ],
+    ["a count owed back", seed(false, COUNT), ["status"]],
+  ] as const;
+  for (const [what, seeded, asked] of cases)
+    it.effect(`settles ${what} at its due sweep, its alarm armed until then`, () =>
+      Effect.gen(function* () {
+        reset();
+        fixture.held = what.startsWith("a count") ? "none" : "running";
+        yield* objectWith({}, seeded, (obj) =>
+          Effect.gen(function* () {
+            // First seen: left to its own steps, the alarm armed for its sweep a minute on.
+            yield* obj.alarm();
+            expect(fixture.calls.filter((c) => !c.startsWith("branch"))).toEqual([]);
+            expect(fixture.alarm).toBe(1_000 + SWEEP_FIRST_MS);
+            const sweep = 1_000 + SWEEP_FIRST_MS;
+            fixture.calls = [];
+            if (what.startsWith("a stop")) {
+              yield* alarmAt(obj, sweep);
+              // Asked again; once the layer stopped, its next sweep settles it.
+              expect(fixture.calls).toEqual(asked);
+              fixture.held = "none";
+              yield* alarmAt(obj, fixture.alarm ?? 0);
+            } else yield* alarmAt(obj, sweep);
+            if (!what.startsWith("a stop"))
+              expect(fixture.calls).toEqual(expect.arrayContaining([...asked]));
+            if (what.startsWith("a layer")) {
+              // Asked, its run goes on: still owed while its job is open, its alarm armed.
+              expect([(yield* record)?.inFlight?.asked, yield* unsettled]).toEqual([true, [ID]]);
+              expect(fixture.alarm).toBe(sweep + 2 * SWEEP_FIRST_MS);
+              return;
+            }
+            expect(yield* unsettled).toEqual([]);
+            if (what.startsWith("a count"))
+              expect(fixture.back).toEqual([`${runKeyOf(ID, RID)} not held`]);
+            // Nothing owed: the next alarm finds nothing, and arms none.
+            const sets = fixture.sets.length;
+            fixture.calls = [];
+            yield* alarmAt(obj, 10_000_000);
+            expect([fixture.sets.length, fixture.calls]).toEqual([sets, []]);
+          }),
+        );
+      }),
+    );
+
+  it.effect(
+    "gives up a run past its job still owing at the bound: loudly, once, and arms no alarm for it",
+    () =>
+      Effect.gen(function* () {
+        reset();
+        fixture.refusing = 1_000_000;
+        const logs: Array<string> = [];
+        const logged = Logger.layer([
+          Logger.make((l) => void logs.push(Logger.formatLogFmt.log(l))),
+        ]);
+        yield* objectWith(
+          {},
+          seed(false, { ...REFS, swept: { count: SWEEPS_MAX - 1, at: 0, closed: true } }),
+          (obj) =>
+            Effect.gen(function* () {
+              yield* obj.alarm();
+              fixture.sets = [];
+              yield* alarmAt(obj, 10_000_000);
+              const gaveUp = logs.filter((l) => l.includes("gave up"));
+              expect(gaveUp).toHaveLength(1);
+              expect(gaveUp[0]).toContain("level=ERROR");
+              expect(gaveUp[0]).toContain("repoId=42");
+              expect(gaveUp[0]).toContain(`run=${ID}`);
+              expect(gaveUp[0]).toContain(`refs=${REF}`);
+              expect([(yield* record)?.givenUp, yield* unsettled, fixture.sets]).toEqual([
+                true,
+                [],
+                [],
+              ]);
+            }).pipe(Effect.provide(logged)),
+        );
+      }),
+  );
+
+  /**
+   * The queue's alarm pending at 60 000, as a delivery under GitHub's limit set it, the limit since
+   * lifted: the queue's commit keeps it, and the sweep runs.
+   */
+  const queueHeld = (obj: Obj) =>
+    Effect.gen(function* () {
+      const store = (fixture.store as { store: Store.RepoStore["Service"] }).store;
+      yield* store.setMeta("rate_limit_until", "60000");
+      yield* Effect.orDie(obj.deliver(Schema.encodeSync(DoorMessage)(QUIET)));
+      yield* store.setMeta("rate_limit_until", "0");
+      fixture.sets = [];
+    });
+
+  const outcomes = [
+    ["fails", () => Effect.fail(new Error("the runner's store is busy"))],
+    ["dies", () => Effect.die(new Error("a defect"))],
+    ["is interrupted", () => Effect.interrupt],
+    [
+      "hangs",
+      () =>
+        Effect.andThen(
+          Effect.sync(() => fixture.began?.()),
+          Effect.never,
+        ),
+    ],
+  ] as const;
+
+  /** The alarm, run at `at`; a sweep that hangs waited for, then let run past its time. */
+  const pastItsTime = (obj: Obj, at: number, hangs: boolean) =>
+    Effect.gen(function* () {
+      const began = yield* Deferred.make<void>();
+      fixture.began = () => Deferred.doneUnsafe(began, Effect.void);
+      const fiber = yield* Effect.forkChild(alarmAt(obj, at));
+      if (hangs) {
+        yield* Deferred.await(began);
+        yield* TestClock.adjust(SWEEP_WALL_MS + 1);
+      }
+      yield* Fiber.join(fiber);
+    });
+
+  it.effect("leaves the queue's outcome and alarm as they are without it, however it ends", () =>
+    Effect.gen(function* () {
+      /** The queue's alarm and `meta` after one alarm, the run `seeded` as given. */
+      const outcomeOf = (
+        seeded: ReturnType<typeof seed> | (() => Effect.Effect<void>),
+        hangs = false,
+      ) =>
+        objectWith({}, seeded, (obj) =>
+          Effect.gen(function* () {
+            yield* queueHeld(obj);
+            yield* pastItsTime(obj, 1_000, hangs);
+            const rows = yield* meta;
+            return {
+              at: fixture.alarm,
+              sets: fixture.sets,
+              failing: rows["queue.failing"] ?? null,
+            };
+          }),
+        );
+      reset();
+      const without = yield* outcomeOf(() => Effect.void);
+      // The queue's own alarm, sooner than any retry of the sweep's: the one to keep.
+      expect(without.failing).toBeNull();
+      expect(without.at ?? Number.MAX_SAFE_INTEGER).toBeLessThan(1_000 + RETRY_FIRST_MS);
+      for (const [label, sweepDue] of outcomes) {
+        reset();
+        // Due at once: its sweep runs in this alarm.
+        fixture.sweepDue = sweepDue;
+        const r = yield* outcomeOf(
+          seed(false, { ...STOP, swept: { count: 0, at: -SWEEP_FIRST_MS } }),
+          label === "hangs",
+        );
+        expect([label, r]).toEqual([label, without]);
+      }
+      reset();
+      fixture.unsettledDies = true;
+      expect(yield* outcomeOf(seed(false, STOP))).toEqual(without);
+    }),
+  );
+
+  for (const [label, sweepDue] of outcomes)
+    it.effect(`a run whose sweep ${label} is due again a minute on`, () =>
+      Effect.gen(function* () {
+        reset();
+        fixture.sweepDue = sweepDue;
+        yield* objectWith(
+          {},
+          seed(false, { ...STOP, swept: { count: 0, at: -SWEEP_FIRST_MS } }),
+          (obj) =>
+            Effect.gen(function* () {
+              yield* pastItsTime(obj, 1_000, label === "hangs");
+              // A minute after the sweep ended: past its time, that is a minute past its time.
+              const ended = 1_000 + (label === "hangs" ? SWEEP_WALL_MS : 0);
+              expect(fixture.alarm).toBe(ended + RETRY_FIRST_MS);
+              expect(fixture.alarm ?? 0).toBeGreaterThan(yield* Clock.currentTimeMillis);
+            }),
+        );
+      }),
+    );
+
+  it.effect(
+    "idle: one indexed read of the runs not settled, and nothing asked of GitHub or a runner",
+    () =>
+      Effect.gen(function* () {
+        reset();
+        const seen: Array<string> = [];
+        const spies = (["all", "run", "get", "iterate"] as const).map((m) => {
+          const original = StatementSync.prototype[m] as (...a: Array<unknown>) => unknown;
+          return vi.spyOn(StatementSync.prototype, m).mockImplementation(function (
+            this: StatementSync,
+            ...args: Array<unknown>
+          ) {
+            seen.push(this.sourceSQL);
+            return original.apply(this, args);
+          } as never);
+        });
+        const statements = yield* objectWith(
+          {},
+          () => Effect.void,
+          (obj) =>
+            Effect.gen(function* () {
+              seen.length = 0;
+              yield* obj.alarm();
+              return [...seen];
+            }),
+        ).pipe(
+          Effect.ensuring(
+            Effect.sync(() => {
+              for (const s of spies) s.mockRestore();
+            }),
+          ),
+        );
+        expect(statements.filter((s) => s.includes("stack_records"))).toEqual([
+          "SELECT id FROM stack_records WHERE settled = 0 ORDER BY id",
+        ]);
+        expect([fixture.calls, fixture.sets]).toEqual([[], []]);
+        // The queue's own 19, as without the sweep, and that one read.
+        expect(statements.length).toBe(20);
+        expect(statements.at(-1)).toContain("stack_records");
+      }),
+  );
+
+  it.effect("with the sandbox's switch off: stops a closed job's run, and asks no new layer", () =>
+    Effect.gen(function* () {
+      reset();
+      for (const [seeded, expected] of [
+        [seed(false, STOP), ["status", "cancel"]],
+        [seed(true, {}), []],
+      ] as const)
+        yield* objectWith({ sandbox: "false" }, seeded, (obj) =>
+          Effect.gen(function* () {
+            yield* obj.alarm();
+            fixture.calls = [];
+            yield* alarmAt(obj, 1_000 + SWEEP_FIRST_MS);
+            // An open job's layer is not asked: neither counted nor started.
+            const asked = fixture.calls.filter(
+              (c) => ["status", "cancel", "start"].includes(c) || c.startsWith("counted"),
+            );
+            expect(asked).toEqual(expected);
+          }),
+        );
+    }),
+  );
+
+  it.effect("sweeps nothing where the queue's alarm did not run: its switch off", () =>
+    Effect.gen(function* () {
+      reset();
+      const due = { ...STOP, swept: { count: 0, at: -SWEEP_FIRST_MS } };
+      yield* objectWith({ queue: "false" }, seed(false, due), (obj) =>
+        Effect.gen(function* () {
+          yield* obj.alarm();
+          expect([fixture.calls, fixture.sets, (yield* record)?.swept]).toEqual([
+            [],
+            [],
+            due.swept,
+          ]);
+        }),
+      );
+    }),
+  );
+
+  const DUE = { ...STOP, swept: { count: 0, at: -SWEEP_FIRST_MS } };
+
+  it.effect("keeps the queue's alarm its commit kept, though the review ran past it", () =>
+    Effect.gen(function* () {
+      reset();
+      yield* objectWith({}, seed(false, DUE), (obj) =>
+        Effect.gen(function* () {
+          // The queue's wake-up pending, as the delivery set it: its commit keeps it, setting none.
+          yield* Effect.orDie(obj.deliver(Schema.encodeSync(DoorMessage)(QUIET)));
+          const pending = fixture.alarm;
+          fixture.sets = [];
+          const began = yield* Deferred.make<void>();
+          const slow = Effect.andThen(
+            Deferred.succeed(began, undefined),
+            Effect.as(Effect.sleep(70_000), { next: Option.none(), limitedUntil: Option.none() }),
+          );
+          const fiber = yield* Effect.forkChild(
+            obj.alarm().pipe(Effect.provideService(ReviewWake, { wake: Option.some(() => slow) })),
+          );
+          yield* Deferred.await(began);
+          yield* TestClock.adjust(70_000);
+          yield* Fiber.join(fiber);
+          expect(pending).not.toBeNull();
+          expect(pending ?? 0).toBeLessThan(70_000);
+          expect([fixture.alarm, fixture.sets]).toEqual([pending, []]);
+          // The sweep ran all the same.
+          expect(fixture.calls).toContain("status");
+        }),
+      );
+    }),
+  );
+
+  it.effect("keeps a wake-up set while it ran, though the review ran past it", () =>
+    Effect.gen(function* () {
+      reset();
+      yield* objectWith({}, seed(false, DUE), (obj) =>
+        Effect.gen(function* () {
+          const began = yield* Deferred.make<void>();
+          // A delivery as the review wakes: its wake-up set while the alarm ran, soon.
+          const slow = Effect.gen(function* () {
+            yield* Effect.orDie(obj.deliver(Schema.encodeSync(DoorMessage)(QUIET)));
+            yield* Deferred.succeed(began, undefined);
+            yield* Effect.sleep(70_000);
+            return { next: Option.none(), limitedUntil: Option.none() };
+          });
+          const fiber = yield* Effect.forkChild(
+            obj.alarm().pipe(Effect.provideService(ReviewWake, { wake: Option.some(() => slow) })),
+          );
+          yield* Deferred.await(began);
+          const set = fixture.alarm;
+          yield* TestClock.adjust(70_000);
+          yield* Fiber.join(fiber);
+          expect(set ?? Number.MAX_SAFE_INTEGER).toBeLessThan(70_000);
+          expect(fixture.alarm).toBe(set);
+        }),
+      );
+    }),
+  );
+
+  it.effect("is held while GitHub's limit the queue keeps is ahead: nothing asked, no sooner", () =>
+    Effect.gen(function* () {
+      reset();
+      yield* objectWith({}, seed(false, DUE), (obj) =>
+        Effect.gen(function* () {
+          const store = (fixture.store as { store: Store.RepoStore["Service"] }).store;
+          yield* store.setMeta("rate_limit_until", "600000");
+          yield* obj.alarm();
+          expect([fixture.calls, (yield* record)?.swept]).toEqual([[], DUE.swept]);
+          expect(fixture.alarm ?? 0).toBeGreaterThanOrEqual(600_000);
+          // The limit lifts at its very time: the sweep runs then.
+          yield* alarmAt(obj, 600_000);
+          expect(fixture.calls).toContain("status");
+        }),
+      );
+    }),
+  );
+
+  it.effect(
+    "is held by the limit though the read of the runs owing fails: no retry before it",
+    () =>
+      Effect.gen(function* () {
+        reset();
+        yield* objectWith({}, seed(false, DUE), (obj) =>
+          Effect.gen(function* () {
+            const store = (fixture.store as { store: Store.RepoStore["Service"] }).store;
+            yield* store.setMeta("rate_limit_until", "600000");
+            fixture.unsettledDies = true;
+            yield* obj.alarm();
+            expect(fixture.calls).toEqual([]);
+            expect(fixture.alarm ?? 0).toBeGreaterThanOrEqual(600_000);
+          }),
+        );
+      }),
+  );
+
+  for (const [what, failing] of [
+    [
+      "the port's reads",
+      () => {
+        fixture.liveReads = 1;
+      },
+    ],
+    [
+      "the read of the runs owing",
+      () => {
+        fixture.unsettledDies = true;
+      },
+    ],
+    [
+      "the port's reads, finding no repository,",
+      () => {
+        fixture.liveReads = 1;
+        fixture.liveGone = true;
+      },
+    ],
+  ] as const)
+    it.effect(`arms a retry a minute on where ${what} fail, nothing else arming one`, () =>
+      Effect.gen(function* () {
+        reset();
+        yield* objectWith({}, seed(false, DUE), (obj) =>
+          Effect.gen(function* () {
+            failing();
+            yield* alarmAt(obj, 7_000);
+            expect([fixture.alarm, fixture.calls]).toEqual([7_000 + RETRY_FIRST_MS, []]);
+            fixture.unsettledDies = false;
+            expect(yield* unsettled).toEqual([ID]);
+          }),
+        );
+      }),
+    );
+
+  it.effect("sweeps nothing where the runners are not bound", () =>
+    Effect.gen(function* () {
+      reset();
+      yield* objectWith(
+        { runners: false },
+        seed(false, { ...STOP, swept: { count: 0, at: -SWEEP_FIRST_MS } }),
+        (obj) =>
+          Effect.gen(function* () {
+            yield* obj.alarm();
+            expect([fixture.calls, fixture.sets, (yield* record)?.swept]).toEqual([
+              [],
+              [],
+              { count: 0, at: -SWEEP_FIRST_MS },
+            ]);
+          }),
+      );
+    }),
+  );
+});

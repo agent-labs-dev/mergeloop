@@ -240,9 +240,26 @@ export const threadComments = (
 /** The most pages of a PR's reviews read: 5000 reviews. */
 const REVIEW_PAGES = 50;
 
+/** A review someone other than this App's bot left on a PR: who, on which commit, in what state. */
+export interface OtherReview {
+  readonly login: string;
+  readonly commitId: string | undefined;
+  /** As GitHub names it: `COMMENTED`, `APPROVED`, `CHANGES_REQUESTED`, `DISMISSED`, `PENDING`. */
+  readonly state: string | undefined;
+}
+
+/** A PR's reviews as a post reads them: this App's bot's, and everyone else's. */
+export interface ReviewsRead {
+  /** The bodies of the reviews this App's bot wrote, oldest first. */
+  readonly ours: ReadonlyArray<string>;
+  /** Each other review, oldest first. */
+  readonly others: ReadonlyArray<OtherReview>;
+}
+
 /**
- * The bodies of the PR's reviews this App's bot wrote, oldest first, 100 a page. The bot's login
- * costs one request, once, where a bot wrote a review.
+ * The PR's reviews, 100 a page: the bodies of those this App's bot wrote, oldest first, and every
+ * other one, by whom, on which commit, in what state. The bot's login costs one request, once,
+ * where a bot wrote a review.
  *
  * Requests: 1 a page, and the bot's login.
  */
@@ -251,17 +268,26 @@ export const ourReviews = (
   app: App["Service"],
   repo: RepoName,
   number: PrNumber,
-): Effect.Effect<ReadonlyArray<string>, GitHubError> =>
+): Effect.Effect<ReviewsRead, GitHubError> =>
   Effect.gen(function* () {
     const bodies: Array<string> = [];
+    const others: Array<OtherReview> = [];
     for (let page = 1; ; page++) {
       const path = `/repos/${repo.toString()}/pulls/${number}/reviews?per_page=100&page=${page}`;
       const listed = arr(yield* api.rest("GET", path));
       if (listed === undefined) return yield* failed(`GET ${path}`, "reviews");
-      for (const r of listed)
-        if (yield* isOurBot(app, at(r, "user", "type"), at(r, "user", "login"), false))
+      for (const r of listed) {
+        const login = at(r, "user", "login");
+        if (yield* isOurBot(app, at(r, "user", "type"), login, false))
           bodies.push(str(at(r, "body")) ?? "");
-      if (listed.length < 100) return bodies;
+        else if (str(login) !== undefined)
+          others.push({
+            login: str(login) ?? "",
+            commitId: str(at(r, "commit_id")),
+            state: str(at(r, "state")),
+          });
+      }
+      if (listed.length < 100) return { ours: bodies, others };
       if (page >= REVIEW_PAGES)
         return yield* failed(`GET ${path}`, `more than ${REVIEW_PAGES} pages`);
     }
@@ -640,7 +666,7 @@ export class Reviewing extends Context.Service<
     readonly ourReviews: (
       repo: RepoName,
       number: PrNumber,
-    ) => Effect.Effect<ReadonlyArray<string>, GitHubError>;
+    ) => Effect.Effect<ReviewsRead, GitHubError>;
     readonly firstFile: (
       repo: RepoName,
       number: PrNumber,

@@ -81,7 +81,7 @@ it.effect(
         pullHead: () => Effect.succeed(HEAD),
         // GitHub's reviews endpoint has caught up, but its threads query has not.
         threads: () => Effect.sync(() => (lagging ? [] : [...acceptedThreads])),
-        ourReviews: () => Effect.sync(() => [...reviews]),
+        ourReviews: () => Effect.sync(() => ({ ours: [...reviews], others: [] })),
         firstFile: () => Effect.succeed(Option.some("src/a.rs")),
         reviewLines: (_pr, _head, _verdict, body, comments) =>
           Effect.suspend(() => {

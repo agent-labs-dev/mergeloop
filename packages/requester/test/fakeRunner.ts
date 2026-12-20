@@ -78,6 +78,8 @@ export class FakeRunner {
   answersLost = false;
   /** While on, the runner cannot be found to be asked anything: nothing reaches it. */
   down = false;
+  /** The runner never answers a call: the caller waits until it is interrupted. */
+  hangs = false;
   /** How many starts are lost on their way there: the runner never has them. */
   startsLost = 0;
   /** The runner refuses each request itself, as one it will never take. */
@@ -100,9 +102,11 @@ export class FakeRunner {
     const reached = <A, E>(e: Effect.Effect<A, E>): Effect.Effect<A, E | RunnerUnavailable> =>
       Effect.suspend(
         (): Effect.Effect<A, E | RunnerUnavailable> =>
-          this.down
-            ? Effect.fail(new RunnerUnavailable({ reason: "the runner cannot be found" }))
-            : e,
+          this.hangs
+            ? Effect.never
+            : this.down
+              ? Effect.fail(new RunnerUnavailable({ reason: "the runner cannot be found" }))
+              : e,
       );
     return {
       start: (input) => {

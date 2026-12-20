@@ -1685,6 +1685,23 @@ describe("the posts owed, in a pass", () => {
   );
 
   it.effect(
+    "GitHub's limit past its bound, begun after the wake's earlier work: given up as ever",
+    () =>
+      Effect.gen(function* () {
+        const r = yield* ended([of(7)], { pr: 7 as PrNumber, said: NOW - POST_OWED_MS });
+        const gh = github({
+          errors: {
+            "threads 7": new GitHubRateLimited({ until: DateTime.makeUnsafe(NOW + 1) }),
+          },
+        });
+        yield* spentBy(399);
+        expect(yield* (yield* posts(gh))(NOW)).toEqual([
+          { kind: "given up", review: r.id, why: LIMITS_HELD_POST, limited: Option.some(NOW + 1) },
+        ]);
+      }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect(
     "two posts in one wake, the first sent whole, the second past its bound meeting the budget: the second owed still",
     () =>
       Effect.gen(function* () {

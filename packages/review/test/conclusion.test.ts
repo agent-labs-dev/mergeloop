@@ -1248,7 +1248,6 @@ describe("the worker's own end, concluded under its claim", () => {
         expect(yield* store.claimReview(LEASE, T0 + HELD_FOR_MS - 1)).toEqual(Option.none());
         const b = Option.getOrThrow(yield* store.claimReview(LEASE, T0 + HELD_FOR_MS));
         expect(b.id).toBe(a.id);
-        yield* spentBy(0);
         expect(yield* w.c.concludeOwn(b, refusedEnd, T0 + HELD_FOR_MS)).toEqual({
           kind: "concluded",
           review: a.id,
@@ -1594,41 +1593,54 @@ describe("a pass of the worker", () => {
     );
 
   it.effect(
-    "a take that meets the budget a day after its review began waiting: ended where it began the wake, paused where earlier work did",
+    "a take, its prep, its start or its own end meeting the budget a day after its review began waiting: ended where it began the wake, paused where earlier work did",
     () =>
       Effect.gen(function* () {
-        for (const [before, kind] of [
-          [0, "failed"],
-          [5, "limited"],
-        ] as const)
-          yield* Effect.gen(function* () {
-            const store = yield* Store.ReviewStore;
-            const take = yield* world();
-            // Its PR read, a request of its own; then the budget.
-            take.fails.set("told 77", new GitHubBudgetExceeded(400));
-            const w = yield* world();
-            yield* store.startReview(77 as PrNumber, HEAD, Option.none(), Option.none(), T0);
-            yield* spentBy(before);
-            const end = Store.finishReviewSaying(store, yield* Store.RepoStore);
-            const out = yield* pass(
-              worker({
-                place: { installationId: 1, repoId: 2, publicUrl: "https://example.com" },
-                repo: "o/r",
-                store,
-                pull: take.pull,
-                told: take.told,
-                filesChanged: () => Effect.succeed(1),
-                headOf: () => Effect.succeed("base"),
-                threads: () => Effect.succeed([]),
-                credential: () => Effect.succeed(Option.some({ onPlan: false })),
-                start: () => Effect.succeed({ kind: "started" } as const),
-                failed: (r, done, said, now) => end(r.id, r.claim, done, now, said),
-              }),
-              w.c,
-              NO_POSTS,
-            )(T0 + HELD_FOR_MS);
-            expect(out.ran?.kind, `${before}`).toBe(kind);
-          }).pipe(Effect.provide(stores));
+        const budget = Effect.fail(new GitHubBudgetExceeded(400));
+        // Each after the PR's reads, requests of its own.
+        for (const site of ["take", "prep", "start", "own end"] as const)
+          for (const [before, kind] of [
+            [0, "ended"],
+            [5, "limited"],
+          ] as const)
+            yield* Effect.gen(function* () {
+              const at = `${site} ${before}`;
+              const store = yield* Store.ReviewStore;
+              const take = yield* world();
+              if (site === "take") take.fails.set("told 77", new GitHubBudgetExceeded(400));
+              const w = yield* world();
+              // The own end reads the PR again: there, the budget.
+              if (site === "own end") w.fails.set("pull", new GitHubBudgetExceeded(400));
+              yield* store.startReview(77 as PrNumber, HEAD, Option.none(), Option.none(), T0);
+              yield* spentBy(before);
+              const end = Store.finishReviewSaying(store, yield* Store.RepoStore);
+              const out = yield* pass(
+                worker({
+                  place: { installationId: 1, repoId: 2, publicUrl: "https://example.com" },
+                  repo: "o/r",
+                  store,
+                  pull: take.pull,
+                  told: take.told,
+                  filesChanged: () => Effect.succeed(1),
+                  headOf: () => (site === "prep" ? budget : Effect.succeed("base")),
+                  threads: () => Effect.succeed([]),
+                  credential: () => Effect.succeed(Option.some({ onPlan: false })),
+                  start: () =>
+                    site === "start"
+                      ? budget
+                      : site === "own end"
+                        ? Effect.succeed({ kind: "refused", why: "too large" } as const)
+                        : Effect.succeed({ kind: "started" } as const),
+                  failed: (r, done, said, now) => end(r.id, r.claim, done, now, said),
+                }),
+                w.c,
+                NO_POSTS,
+              )(T0 + HELD_FOR_MS);
+              const got = site === "own end" ? out.own?.kind : out.ran?.kind;
+              expect(got, at).toBe(
+                kind === "limited" ? "limited" : site === "own end" ? "concluded" : "failed",
+              );
+            }).pipe(Effect.provide(stores));
       }),
   );
 

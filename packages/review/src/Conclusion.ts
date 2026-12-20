@@ -404,10 +404,8 @@ export const conclusion = (deps: ConclusionDeps) => {
    * a failed read gives its claim back a minute on, each time: nothing stored says how long the
    * last wait was.
    */
-  const concludeOwn = (r: ReviewRecord, u: Unreviewed, now: number, from?: number) =>
+  const concludeOwn = (r: ReviewRecord, u: Unreviewed, now: number, from = 0) =>
     Effect.gen(function* () {
-      // One unit with its take: where the wake stood as the pass began the take, where given.
-      const began = from ?? (yield* requestsSoFar);
       const since = yield* deps.store.waitingSince(r.id);
       return yield* conclude(
         r,
@@ -416,7 +414,7 @@ export const conclusion = (deps: ConclusionDeps) => {
         u.refused,
         now,
         Option.getOrUndefined(Option.map(since, (t) => t + HELD_FOR_MS)),
-        began,
+        from,
       );
     });
 

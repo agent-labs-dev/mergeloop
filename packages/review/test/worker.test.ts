@@ -540,6 +540,18 @@ const prepared = (
     return t.kind === "ready" ? yield* deps.prepare(t, now, from) : t;
   });
 
+/** Takes the next review, prepares its run, and starts it, as far as each gets. */
+const begun = (
+  w: ReturnType<typeof world>,
+  store: Store.ReviewStore["Service"],
+  now: number,
+  from: number,
+) =>
+  Effect.gen(function* () {
+    const p = yield* prepared(w, store, now, from);
+    return p.kind === "asking" ? yield* (yield* w.deps(store)).start(p, now, from) : p;
+  });
+
 describe("what a ready review's run is asked from", () => {
   it.effect("is asked from the PR as read, the base's head, and its own claim as its attempt", () =>
     Effect.gen(function* () {
@@ -902,14 +914,16 @@ describe("what a ready review's run is asked from", () => {
     "a review waiting to start a day, its take begun after the wake's earlier work, the budget met: paused until twice the day",
     () =>
       Effect.gen(function* () {
-        // Its first read already past the budget, or one of its own sent first.
-        for (const fails of ["pull", "told"] as const)
+        const since = "e".repeat(40);
+        // Its first read already past the budget, or one of its own sent first: in its take, its
+        // prep or its start.
+        for (const fails of ["pull", "told", `files ${since}..${HEAD}`, "head of main", "start"])
           yield* Effect.gen(function* () {
             const w = world();
             w.fails.add(fails);
             w.failing.set(fails, new GitHubBudgetExceeded(400));
-            const { store, r } = yield* started();
-            expect(yield* prepared(w, store, T0 + HELD_FOR_MS, 399), fails).toMatchObject({
+            const { store, r } = yield* started(Option.some(since));
+            expect(yield* begun(w, store, T0 + HELD_FOR_MS, 399), fails).toMatchObject({
               kind: "limited",
               review: { id: r.id },
               until: Option.none(),
@@ -922,7 +936,7 @@ describe("what a ready review's run is asked from", () => {
             ]);
             // Twice the day: ended, the budget's line, whatever was spent before it.
             expect(
-              (yield* prepared(w, store, T0 + 2 * HELD_FOR_MS + LIMIT_UNTOLD_MS, 399)).kind,
+              (yield* begun(w, store, T0 + 2 * HELD_FOR_MS + LIMIT_UNTOLD_MS, 399)).kind,
               fails,
             ).toBe("failed");
             expect(Option.getOrThrow(yield* store.review(r.id)).error, fails).toEqual(
@@ -930,6 +944,40 @@ describe("what a ready review's run is asked from", () => {
             );
           }).pipe(Effect.provide(stores));
       }),
+  );
+
+  it.effect(
+    "a review begun after the wake's earlier work, the budget met: paused just before twice the day, ended at it",
+    () =>
+      Effect.gen(function* () {
+        for (const [now, kind] of [
+          [T0 + 2 * HELD_FOR_MS - 1, "limited"],
+          [T0 + 2 * HELD_FOR_MS, "failed"],
+        ] as const)
+          yield* Effect.gen(function* () {
+            const w = world();
+            w.fails.add("told");
+            w.failing.set("told", new GitHubBudgetExceeded(400));
+            const { store } = yield* started();
+            expect((yield* begun(w, store, now, 399)).kind, `${now}`).toBe(kind);
+          }).pipe(Effect.provide(stores));
+      }),
+  );
+
+  it.effect(
+    "GitHub's limit a day after the review began waiting, begun after the wake's earlier work: ended as ever",
+    () =>
+      Effect.gen(function* () {
+        const w = world();
+        w.fails.add("told");
+        w.failing.set(
+          "told",
+          new GitHubRateLimited({ until: DateTime.makeUnsafe(T0 + HELD_FOR_MS + 1) }),
+        );
+        const { store, r } = yield* started();
+        expect((yield* begun(w, store, T0 + HELD_FOR_MS, 399)).kind).toBe("failed");
+        expect(Option.getOrThrow(yield* store.review(r.id)).error).toEqual(Option.some(HELD));
+      }).pipe(Effect.provide(stores)),
   );
 
   it.effect("a review waiting to start a day, paused by a limit again, ends failed saying so", () =>

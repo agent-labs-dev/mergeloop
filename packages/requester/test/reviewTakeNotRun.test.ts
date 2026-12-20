@@ -55,6 +55,8 @@ const ask = (attempt: number): ReviewAsk => ({
   files: 9,
 });
 
+const TOLD = [{ kind: "agent-unavailable", message: "the provider refused" }];
+
 const named = (attempt: number): Named => ({ kind: "review", pr: PR, review: 12, attempt });
 
 const requestOf = (attempt: number): Front.Asked => {
@@ -82,7 +84,9 @@ const deliveryOf = (
           ),
           REVIEW_TAG,
         );
-  return { ...d, metered };
+  // What the run told, kept with its spend.
+  const told = how === "not run" && d.ran !== null ? { ...d.ran, events: TOLD } : d.ran;
+  return { ...d, ran: told, metered };
 };
 
 /**
@@ -161,7 +165,7 @@ describe("a review's run the provider would not run", () => {
             task: "review",
             effort: deliveryOf(1).request.settings.effort,
             metered: REFUSED,
-            events: [],
+            events: TOLD,
           },
         ]);
       }),

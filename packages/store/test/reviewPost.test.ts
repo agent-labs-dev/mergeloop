@@ -1189,6 +1189,19 @@ describe("a post owed again", () => {
           Option.some("approved"),
         );
         expect((yield* postOf(w))[0]).toMatchObject({ post_ended: null });
+        // A finding withdrawn with another still sent back: still changes, its drop kept.
+        const two = yield* owed(
+          9 as PrNumber,
+          HEAD,
+          ending("changes", {
+            findings: [judged("f1", { sent_back: true }), judged("f2", { sent_back: true })],
+          }),
+        );
+        expect(yield* store.postDone(two, 1, T0 + 2, "dropped")).toBe(true);
+        expect(yield* store.withdrawFinding(two, "f1", "wrong", T0 + 3)).toEqual(
+          Option.some("changes"),
+        );
+        expect((yield* postOf(two))[0]).toMatchObject({ post_ended: "dropped" });
       }).pipe(Effect.provide(Stores)),
   );
 

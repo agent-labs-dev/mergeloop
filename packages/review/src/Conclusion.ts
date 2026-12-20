@@ -251,15 +251,23 @@ export const conclusion = (deps: ConclusionDeps) => {
             ranOut,
             now,
           );
-        // The worker's own end waits a minute, or out the limit as the worker's pause does.
-        const wait = Option.match(limit, {
-          onNone: () => RETRY_AFTER_MS,
-          onSome: (until) => limitWait(until, now),
-        });
-        const given =
-          by.kind === "due" || (yield* deps.store.waitReview(r.id, by.claim, wait, now));
-        if (Option.isSome(limit))
+        // The worker's own end waits out the limit as the worker's pause does; the limit is told
+        // whether or not the store keeps that wait.
+        if (Option.isSome(limit)) {
+          if (by.kind === "claim") {
+            const kept = yield* Effect.result(
+              deps.store.waitReview(r.id, by.claim, limitWait(limit.value, now), now),
+            );
+            if (kept._tag === "Failure")
+              yield* Effect.logWarning(
+                "a review's wait on a limit could not be kept: the limit still stops the pass",
+              ).pipe(Effect.annotateLogs({ review: r.id, why: said(kept.failure) }));
+          }
           return { kind: "limited", review: r.id, until: limit.value } as const;
+        }
+        // Else a minute.
+        const given =
+          by.kind === "due" || (yield* deps.store.waitReview(r.id, by.claim, RETRY_AFTER_MS, now));
         if (by.kind === "due") return { kind: "left due", review: r.id, why } as const;
         return given
           ? ({ kind: "waiting", review: r.id, why } as const)

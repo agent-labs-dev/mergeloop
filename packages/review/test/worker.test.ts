@@ -20,8 +20,10 @@ import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
+import { type conclusion, pass } from "../src/Conclusion.ts";
 import { budgetOf } from "../src/Decide.ts";
 import { endKey } from "../src/Keys.ts";
+import { nextPass } from "../src/Wake.ts";
 import {
   ATTEMPTS,
   earlierOf,
@@ -760,6 +762,55 @@ describe("what a ready review's run is asked from", () => {
               if (at > now) expect((yield* (yield* w.deps(store)).take(at - 1)).kind).toBe("none");
               now = Math.max(at, now + 1);
             }
+          }).pipe(Effect.provide(stores));
+      }),
+  );
+
+  it.effect(
+    "a limit met, then the store failing to keep its pause: the limit still told, the pass stopped, the wake at its time",
+    () =>
+      Effect.gen(function* () {
+        const LIFTS = T0 + HELD_FOR_MS + 5 * 60_000;
+        const busy = () => Effect.fail(new Store.StoreError({ message: "the store is busy" }));
+        for (const [name, now, over, recordFails] of [
+          ["its wait's start read", T0, { waitingSince: busy }, false],
+          ["its wait kept", T0, { waitReview: busy }, false],
+          ["its end at the held bound", T0 + HELD_FOR_MS, {}, true],
+        ] as const)
+          yield* Effect.gen(function* () {
+            const real = yield* Store.ReviewStore;
+            const store = { ...real, ...over } as Store.ReviewStore["Service"];
+            const w = world({ recordFails });
+            w.fails.add("pull");
+            w.failing.set("pull", new GitHubRateLimited({ until: DateTime.makeUnsafe(LIFTS) }));
+            const r = yield* real.startReview(PR, HEAD, Option.none(), Option.none(), T0);
+            const logs: Array<string> = [];
+            const logged = Logger.layer([
+              Logger.make((l) => void logs.push(Logger.formatLogFmt.log(l))),
+            ]);
+            const out = yield* pass(
+              yield* w.deps(store),
+              {
+                concludeDue: () => Effect.succeed([]),
+                concludeOwn: () => Effect.die("no end of its own on a limit"),
+              } as unknown as ReturnType<typeof conclusion>,
+              () => Effect.succeed([]),
+            )(now).pipe(Effect.provide(logged));
+            expect(out.ran, name).toEqual({
+              kind: "limited",
+              review: expect.objectContaining({ id: r.id }),
+              until: Option.some(LIFTS),
+            });
+            expect(out.limited, name).toEqual(Option.some(LIFTS));
+            expect(nextPass(out, Option.none(), now), name).toEqual({ kind: "at", at: LIFTS });
+            expect(w.reads, name).toEqual(["pull"]);
+            expect(w.starts, name).toEqual([]);
+            const back = Option.getOrThrow(yield* real.review(r.id));
+            expect([back.status, back.attempts], name).toEqual(["running", 0]);
+            expect(
+              logs.filter((l) => l.includes("pause on a limit could not be kept")),
+              name,
+            ).toHaveLength(1);
           }).pipe(Effect.provide(stores));
       }),
   );

@@ -36,12 +36,13 @@ import {
   nextTry,
   POST_OWED_MS,
   POST_RETRY_MS,
+  type PostOutcome,
   REVIEWERS_PER_REQUEST,
   sendDue,
   sending,
 } from "../src/Sending.ts";
 import { nextPass } from "../src/Wake.ts";
-import { worker } from "../src/Worker.ts";
+import { LIMIT_UNTOLD_MS, worker } from "../src/Worker.ts";
 
 const stores = Store.layer.pipe(Layer.provideMerge(SqliteClient.layer({ filename: ":memory:" })));
 const T0 = 1_000_000;
@@ -1162,7 +1163,12 @@ describe("whom a post asks for their review", () => {
 
 describe("the posts owed, in a pass", () => {
   /** The pass's posts over `gh`: each post's time owed read from its end's line, each try kept. */
-  const posts = (gh: ReturnType<typeof github>, failSettles = 0, failTried = false) =>
+  const posts = (
+    gh: ReturnType<typeof github>,
+    failSettles = 0,
+    failTried = false,
+    over?: Store.ReviewStore["Service"],
+  ) =>
     Effect.gen(function* () {
       const store = yield* Store.ReviewStore;
       const repo = yield* Store.RepoStore;
@@ -1178,7 +1184,7 @@ describe("the posts owed, in a pass", () => {
                 : store.postTried(due.review, due.end, now),
             ),
         },
-        yield* sender(gh, failSettles),
+        yield* sender(gh, failSettles, over),
       );
     });
   const NOW = T0 + 2 * POST_OWED_MS;
@@ -1399,6 +1405,119 @@ describe("the posts owed, in a pass", () => {
         expect(logs.filter((l) => l.includes("could not be given up: it stays owed"))).toHaveLength(
           1,
         );
+      }).pipe(Effect.provide(stores)),
+  );
+
+  /** A pass over `sent` alone: the worker and the conclusion's own ends never reached. */
+  const postsOnly = (
+    sent: (now: number) => Effect.Effect<ReadonlyArray<PostOutcome>, unknown>,
+    logs: Array<string>,
+  ) =>
+    pass(
+      { take: () => Effect.die("no take past a limit") } as unknown as ReturnType<typeof worker>,
+      {
+        concludeDue: () => Effect.succeed([]),
+        concludeOwn: () => Effect.die("no end past a limit"),
+      } as unknown as ReturnType<typeof conclusion>,
+      sent,
+    )(NOW).pipe(
+      Effect.provide(
+        Logger.layer([Logger.make((l) => void logs.push(Logger.formatLogFmt.log(l)))]),
+      ),
+    );
+
+  it.effect(
+    "owed its bound, given up on a limit, a second post owed: the second untouched, the pass stopped, the wake at the limit's time",
+    () =>
+      Effect.gen(function* () {
+        const until = NOW + 60_000;
+        for (const [limit, held, next] of [
+          [new GitHubRateLimited({ until: DateTime.makeUnsafe(until) }), Option.some(until), until],
+          [new GitHubBudgetExceeded(100), Option.none(), NOW + LIMIT_UNTOLD_MS],
+        ] as const)
+          yield* Effect.gen(function* () {
+            const r = yield* ended([of(7)], { pr: 7 as PrNumber, said: NOW - POST_OWED_MS });
+            const second = yield* ended([of(8)], { pr: 8 as PrNumber, said: NOW - 1 });
+            const gh = github({ errors: { "threads 7": limit } });
+            const logs: Array<string> = [];
+            const out = yield* postsOnly(yield* posts(gh), logs);
+            expect(out.posts).toEqual([
+              { kind: "given up", review: r.id, why: LIMITS_HELD_POST, limited: held },
+            ]);
+            expect(out.limited).toEqual(held);
+            expect(nextPass(out, Option.none(), NOW)).toEqual({ kind: "at", at: next });
+            expect(gh.calls).toEqual([
+              ...READ(7).slice(0, 2),
+              `settle ${r.id} 1 review-post-given-up`,
+            ]);
+            expect((yield* (yield* Store.ReviewStore).postsDue).map((p) => p.review)).toEqual([
+              second.id,
+            ]);
+            expect(logs.filter((l) => l.includes("level=WARN"))).toEqual([]);
+          }).pipe(Effect.provide(stores));
+      }),
+  );
+
+  it.effect(
+    "a limit met, then the store failing on its next read: the limit still told, the pass stopped, the wake at its time",
+    () =>
+      Effect.gen(function* () {
+        const r = yield* ended([of(7)], { pr: 7 as PrNumber, said: NOW - POST_OWED_MS + 1 });
+        const second = yield* ended([of(8)], { pr: 8 as PrNumber, said: NOW - 1 });
+        const until = NOW + 60_000;
+        const gh = github({
+          errors: { "threads 7": new GitHubRateLimited({ until: DateTime.makeUnsafe(until) }) },
+        });
+        const real = yield* Store.ReviewStore;
+        let reads = 0;
+        const failing = {
+          ...real,
+          review: (id: number) =>
+            reads++ === 0
+              ? real.review(id)
+              : Effect.fail(new Store.StoreError({ message: "the store is busy" })),
+        };
+        const logs: Array<string> = [];
+        const out = yield* postsOnly(yield* posts(gh, 0, false, failing), logs);
+        expect(out.posts).toEqual([
+          { kind: "limited", review: r.id, until: Option.some(until), onGitHub: false },
+        ]);
+        expect(out.limited).toEqual(Option.some(until));
+        expect(nextPass(out, Option.none(), NOW)).toEqual({ kind: "at", at: until });
+        expect(gh.calls).toEqual(READ(7).slice(0, 2));
+        expect((yield* real.postsDue).map((p) => p.review)).toEqual([r.id, second.id]);
+      }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect(
+    "owed its bound, held by limits, another writer settling it meanwhile: not owed, the limit told, nothing said",
+    () =>
+      Effect.gen(function* () {
+        const r = yield* ended([of(7)], { pr: 7 as PrNumber, said: NOW - POST_OWED_MS });
+        const until = NOW + 60_000;
+        const gh = github({
+          errors: { "threads 7": new GitHubRateLimited({ until: DateTime.makeUnsafe(until) }) },
+        });
+        const real = yield* Store.ReviewStore;
+        let reads = 0;
+        // Settled by another writer between the try's read and its give-up.
+        const racing = {
+          ...real,
+          review: (id: number) =>
+            reads++ === 0
+              ? real.review(id)
+              : Effect.andThen(real.postDone(id, 1, NOW), real.review(id)),
+        };
+        const logs: Array<string> = [];
+        const out = yield* postsOnly(yield* posts(gh, 0, false, racing), logs);
+        expect(out.posts).toEqual([
+          { kind: "not owed", review: r.id, limited: Option.some(until) },
+        ]);
+        expect(out.limited).toEqual(Option.some(until));
+        expect(nextPass(out, Option.none(), NOW)).toEqual({ kind: "at", at: until });
+        expect(logs.filter((l) => l.includes("level=WARN"))).toEqual([]);
+        expect((yield* activity).map((e) => e.kind)).toEqual(["review-sent-back"]);
+        expect(yield* real.postsDue).toEqual([]);
       }).pipe(Effect.provide(stores)),
   );
 

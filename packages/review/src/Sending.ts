@@ -83,8 +83,12 @@ export type Sent =
       readonly why: string;
       readonly limited?: Option.Option<number>;
     }
-  /** Not owed for this end now (an author's retry), or its review gone: nothing sent or settled. */
-  | { readonly kind: "not owed"; readonly review: number }
+  /**
+   * Not owed for this end now (an author's retry, or another writer settled it), or its review
+   * gone: nothing sent or settled. `limited`: found so where it was to be given up on a limit that
+   * still holds, for the pass to stop on.
+   */
+  | { readonly kind: "not owed"; readonly review: number; readonly limited?: Option.Option<number> }
   /**
    * GitHub failed: owed still, for the next pass. `onGitHub`: this try knows its review is on
    * GitHub (it posted it, or found it posted).
@@ -223,6 +227,15 @@ export const sending = (deps: PostSends) => {
       if (read._tag === "Failure") {
         // The store failing is no answer of GitHub's: the pass says it failed.
         if (!isGitHubError(read.failure)) return yield* Effect.fail(read.failure);
+        // A limit is told before any read of the store, so the store failing cannot hide it.
+        const limit = limitOf(read.failure);
+        if (Option.isSome(limit))
+          return {
+            kind: "limited",
+            review: due.review,
+            until: limit.value,
+            onGitHub: false,
+          } as const;
         const r = yield* deps.store.review(due.review);
         if (Option.isNone(r)) return yield* Effect.fail(read.failure);
         return yield* failed(r.value, due.end, read.failure, now, false);
@@ -441,7 +454,8 @@ export const sendDue =
           onGitHub = one.success.onGitHub;
         } else if (one.success.kind === "limited") {
           // Held by limits at or past its bound, this try was its last: given up, the limit still
-          // told. One the store fails to give up stays owed, limited.
+          // told. One the store fails to give up stays owed, limited; one another writer settled
+          // meanwhile is not owed, limited.
           const limit = one.success;
           const gave =
             now - from >= POST_OWED_MS
@@ -451,11 +465,7 @@ export const sendDue =
             yield* Effect.logWarning("a review's post could not be given up: it stays owed").pipe(
               Effect.annotateLogs({ review: due.review, end: due.end, why: said(gave.failure) }),
             );
-          out.push(
-            gave?._tag === "Success" && gave.success.kind === "given up"
-              ? { ...gave.success, limited: limit.until }
-              : limit,
-          );
+          out.push(gave?._tag === "Success" ? { ...gave.success, limited: limit.until } : limit);
           break;
         } else {
           out.push(one.success);

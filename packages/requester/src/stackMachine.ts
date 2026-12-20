@@ -373,7 +373,7 @@ export const finished = (r: StackRecord): StackRecord | undefined =>
 
 /**
  * The run's next layer, at `index`, cannot be asked: the runner may start none now. The run ends
- * there, failed, saying why, nothing made for that layer; what it made before goes.
+ * there, failed, saying why, nothing made for that layer; what it noted before goes.
  */
 export const refusedAt = (
   r: StackRecord,
@@ -383,11 +383,9 @@ export const refusedAt = (
   r.phase === "running"
     ? next(r, {
         phase: "ending",
-        // A ref never made is not asked to go.
-        refs: {
-          owed: [],
-          gone: [...r.refs.gone, ...r.refs.owed.filter((o) => o.made).map((o) => o.ref)],
-        },
+        // A ref noted but not yet recorded as made may exist all the same, its step having died
+        // after GitHub made it: every ref noted is asked to go, one never made being gone already.
+        refs: allGone(r),
         outcome: { kind: "failed", index, heads: r.heads, delivery: null, reason, fixed: r.fixed },
       })
     : undefined;

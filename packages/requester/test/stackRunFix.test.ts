@@ -652,7 +652,7 @@ describe("a fix or a re-check of a stack's layer, the sandbox switched off", () 
       }),
   );
 
-  it.effect("asks the refs made by earlier layers to go as it ends at a later one", () =>
+  it.effect("asks every ref it noted to go as it ends at a later layer, made or not", () =>
     Effect.gen(function* () {
       const w = world();
       yield* begin(w, stack());
@@ -661,7 +661,12 @@ describe("a fix or a re-check of a stack's layer, the sandbox switched off", () 
       w.switched(false);
       yield* w.deliver(2, out(C2));
       expect(w.log.filter((l) => l === `create ${ref(2)}`)).toEqual([]);
-      expect(w.log.filter((l) => l.startsWith("delete"))).toEqual([`delete ${ref(1)}`]);
+      // The second layer's ref was noted and never made: asked to go all the same, as a step that
+      // died after GitHub made it would have left it.
+      expect(w.log.filter((l) => l.startsWith("delete")).sort()).toEqual([
+        `delete ${ref(1)}`,
+        `delete ${ref(2)}`,
+      ]);
       expect([w.restacks(), yield* w.owing]).toEqual([[], []]);
     }),
   );
@@ -739,8 +744,9 @@ describe("a fix or a re-check of a stack's layer, the sandbox switched off", () 
         yield* begin(w, stack());
         w.switched(false);
         yield* w.deliver(1, out(C1));
-        // Nothing made, so nothing asked to go either.
-        expect(w.log.filter((l) => l.startsWith("create") || l.startsWith("delete"))).toEqual([]);
+        // Nothing made. The delivered layer's ref was noted, so it is asked to go: gone already.
+        expect(w.log.filter((l) => l.startsWith("create"))).toEqual([]);
+        expect(w.log.filter((l) => l.startsWith("delete"))).toEqual([`delete ${ref(1)}`]);
         expect(w.runner.calls.filter((c) => c.startsWith(`start ${rid(2)}`))).toEqual([]);
         expect(JSON.stringify(w.finished[0])).toContain(SWITCHED_OFF);
         expect([w.restacks(), yield* w.owing]).toEqual([[], []]);

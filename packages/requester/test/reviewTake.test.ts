@@ -123,6 +123,14 @@ const fakeStore = () => {
   };
 };
 
+/** A review take's billing that no test here reads: every run ran. */
+const UNBILLED = {
+  runs: { counted: () => Effect.void, takenBack: () => Effect.void },
+  history: { spent: () => Effect.void },
+  repoNodeId: Effect.succeed("R"),
+  isPrivate: Effect.succeed(false),
+};
+
 const REVIEW_NAMED: Named = { kind: "review", pr: PR.number, review: 12, attempt: 1 };
 const ANSWER_NAMED: Named = {
   kind: "answer",
@@ -157,7 +165,9 @@ describe("the review requester's take of a delivered attempt", () => {
       const s = fakeStore();
       s.wait(REVIEW_NAMED);
       const { job, text } = yield* run(w, REVIEW, { result: DONE, review: OUTPUT });
-      const consume = dispatch([reviewConsumer({ place: HERE, runner: w.review, store: s.store })]);
+      const consume = dispatch([
+        reviewConsumer({ place: HERE, runner: w.review, store: s.store, ...UNBILLED }),
+      ]);
       const d = yield* told(w, job);
       expect(yield* consume(text)).toBe("acked");
       expect(s.concluded).toEqual([[REVIEW_NAMED, { kind: "reviewed", output: OUTPUT }]]);
@@ -176,7 +186,9 @@ describe("the review requester's take of a delivered attempt", () => {
       const s = fakeStore();
       s.wait(ANSWER_NAMED);
       const { job, text } = yield* run(w, ANSWER, { result: DONE, answer: "Because it can." });
-      const consume = dispatch([reviewConsumer({ place: HERE, runner: w.review, store: s.store })]);
+      const consume = dispatch([
+        reviewConsumer({ place: HERE, runner: w.review, store: s.store, ...UNBILLED }),
+      ]);
       expect(yield* consume(text)).toBe("acked");
       expect(s.concluded).toEqual([[ANSWER_NAMED, { kind: "answered", text: "Because it can." }]]);
       expect(s.concluded[0]?.[1]).toEqual(answerEnded(yield* told(w, job)));
@@ -192,7 +204,7 @@ describe("the review requester's take of a delivered attempt", () => {
         const s = fakeStore();
         const { job, text } = yield* run(w, REVIEW, { result: DONE, review: OUTPUT });
         const consume = dispatch([
-          reviewConsumer({ place: HERE, runner: w.review, store: s.store }),
+          reviewConsumer({ place: HERE, runner: w.review, store: s.store, ...UNBILLED }),
         ]);
         yield* told(w, job);
         expect(yield* consume(text)).toBe("acked");
@@ -207,7 +219,9 @@ describe("the review requester's take of a delivered attempt", () => {
       const s = fakeStore();
       s.wait(REVIEW_NAMED);
       const { text } = yield* run(w, REVIEW, { result: DONE, review: OUTPUT });
-      const consume = dispatch([reviewConsumer({ place: HERE, runner: w.review, store: s.store })]);
+      const consume = dispatch([
+        reviewConsumer({ place: HERE, runner: w.review, store: s.store, ...UNBILLED }),
+      ]);
       const both = yield* Effect.all([consume(text), consume(text)], { concurrency: 2 });
       expect(both).toEqual(["acked", "acked"]);
       expect([s.concluded.length, s.kept.size]).toEqual([1, 1]);
@@ -224,7 +238,7 @@ describe("the review requester's take of a delivered attempt", () => {
         const s = fakeStore();
         const { text } = yield* run(w, REVIEW, { result: DONE, review: OUTPUT });
         const consume = dispatch([
-          reviewConsumer({ place: HERE, runner: w.review, store: s.store }),
+          reviewConsumer({ place: HERE, runner: w.review, store: s.store, ...UNBILLED }),
         ]);
         expect(yield* consume(text)).toBe("acked");
         s.wait(REVIEW_NAMED);
@@ -246,7 +260,7 @@ describe("the review requester's take of a delivered attempt", () => {
           kind === "reviewed" ? { result: DONE, review: OUTPUT } : { result: DONE, answer: "a" },
         );
         const consume = dispatch([
-          reviewConsumer({ place: HERE, runner: w.review, store: s.store }),
+          reviewConsumer({ place: HERE, runner: w.review, store: s.store, ...UNBILLED }),
         ]);
         expect(Exit.isFailure(yield* Effect.exit(consume(text)))).toBe(true);
         expect((yield* w.review.status(job))?.state).toBe("Notifying");
@@ -260,7 +274,9 @@ describe("the review requester's take of a delivered attempt", () => {
       const w = world();
       const s = fakeStore();
       s.wait(REVIEW_NAMED);
-      const consume = dispatch([reviewConsumer({ place: HERE, runner: w.review, store: s.store })]);
+      const consume = dispatch([
+        reviewConsumer({ place: HERE, runner: w.review, store: s.store, ...UNBILLED }),
+      ]);
       // Not told yet: left.
       expect(yield* w.review.start(REVIEW)).toMatchObject({ _tag: "Accepted" });
       const real = [...w.real.values()].at(-1) as Real;
@@ -287,7 +303,7 @@ describe("the review requester's take of a delivered attempt", () => {
         const s = fakeStore();
         s.wait(REVIEW_NAMED);
         const consume = dispatch([
-          reviewConsumer({ place: HERE, runner: w.review, store: s.store }),
+          reviewConsumer({ place: HERE, runner: w.review, store: s.store, ...UNBILLED }),
         ]);
         // An id of a review on an answer's task: told, but not what its id names.
         const odd = { ...ANSWER, requesterId: "r/5/12/1" } as Front.Asked;
@@ -304,7 +320,9 @@ describe("the review requester's take of a delivered attempt", () => {
 
   it("is built over the review's front alone", () => {
     const w = world();
-    expect(() => reviewTake({ place: HERE, runner: w.queue, store: fakeStore().store })).toThrow();
+    expect(() =>
+      reviewTake({ place: HERE, runner: w.queue, store: fakeStore().store, ...UNBILLED }),
+    ).toThrow();
   });
 });
 
@@ -332,7 +350,7 @@ describe("both requesters' consumers on one queue", () => {
             ),
           started: () => true,
         }),
-        reviewConsumer({ place: HERE, runner: w.review, store: s.store }),
+        reviewConsumer({ place: HERE, runner: w.review, store: s.store, ...UNBILLED }),
       ]);
       expect(yield* consume(review.text)).toBe("acked");
       expect([s.concluded.length, queued]).toEqual([1, []]);

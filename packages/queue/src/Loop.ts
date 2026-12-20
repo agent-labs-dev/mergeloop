@@ -5256,6 +5256,8 @@ const cannotYet = (feature: string): string => {
       return "run a PR's checks again on a new commit";
     case "sandbox":
       return "run a job here: this deployment has no sandbox for one";
+    case "sandbox switched off":
+      return "run a job here while this deployment's sandbox is switched off";
     case "review":
       return "review a PR with its agent here";
     case "billing":

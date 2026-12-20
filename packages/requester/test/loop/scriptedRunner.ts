@@ -222,6 +222,8 @@ export interface Control {
   asGitHubSays: boolean;
   /** How many of one PR's rebases its author pushes to, just before the sandbox starts them. */
   pushesBeforeStart: number;
+  /** The deployment's sandbox switched off: the adapter starts no job, as the object's port. */
+  switchedOff: boolean;
 }
 
 /**
@@ -283,6 +285,7 @@ const through = (run: Run) => {
     began: () => began,
     asGitHubSays: false,
     pushesBeforeStart: 0,
+    switchedOff: false,
   };
   let began = 0;
   const queueJob = (named: Named) => {
@@ -552,7 +555,7 @@ const through = (run: Run) => {
   };
   /** The stacks' runs as the adapter keeps them: what a test reads of what is still owed. */
   const stackRecords = memoryStackRecords();
-  const adapter = make({
+  const deps: Parameters<typeof make>[0] = {
     place: PLACE,
     repo: REPO,
     // GitHub's node id of the repo, which the queue's job ids begin with, as in production.
@@ -672,7 +675,22 @@ const through = (run: Run) => {
         ? Effect.die("an extension before any result")
         : run.entry(queue.jobExtended(id, until)),
     history: { record: () => Effect.void, spent: () => Effect.void },
-  });
+  };
+  // One adapter a switch, over the same runner, records and lock: each call made through the one
+  // the switch says now, as each alarm builds its port anew.
+  const on = make(deps);
+  const off = make({ ...deps, starts: false });
+  const adapter = {
+    get sandbox() {
+      return (control.switchedOff ? off : on).sandbox;
+    },
+    get delivered() {
+      return (control.switchedOff ? off : on).delivered;
+    },
+    get started() {
+      return (control.switchedOff ? off : on).started;
+    },
+  };
   /**
    * On the script itself: what the adapter does not take, and a stack's job under a test's own
    * sandbox. A stack's rebase, fix and re-check otherwise run through the adapter and its run, a

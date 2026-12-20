@@ -44,6 +44,7 @@ import {
   type Delivered,
   ownedBy,
   type RunnerPort,
+  SWITCHED_OFF,
   type Taken,
   type Who,
 } from "./contract.ts";
@@ -85,6 +86,7 @@ import {
   owed,
   published,
   REBASE,
+  refusedAt,
   runOver,
   type StackOutcome,
   type StackRecord,
@@ -185,6 +187,8 @@ export interface StackDeps {
   readonly records: StackRecords;
   /** One step of a queue job's at a time: the adapter's own lock, shared with its steps. */
   readonly lock: JobLock;
+  /** Whether a layer may be asked: not while the deployment's sandbox is switched off. */
+  readonly starts?: boolean;
   /**
    * The run ended: told at least once, from the record, under the run's lock (it must not call
    * back into the run); safe to call twice. A created run's branches move here (`stackEnd.ts`).
@@ -264,6 +268,23 @@ export const make = (deps: StackDeps) => {
         let r = yield* records.read(id);
         if (r === undefined) return;
         const o = owed(r);
+        // Switched off, a run with a layer still to do ends before anything is made for it: a
+        // re-check's commit, a ref the next layer would go onto, an ask the runner would refuse.
+        // A re-check's next layer is its own: those below it are kept as they are.
+        const left =
+          job === undefined ? undefined : nextLayer(job, r.heads, r.progress, r.trunkSha)?.index;
+        if (deps.starts === false && o.action.kind === "next" && left !== undefined) {
+          r = yield* write(id, r, refusedAt(r, left, SWITCHED_OFF));
+          continue;
+        }
+        // A layer about to be asked, its ref perhaps not yet made: not asked, its ref not made;
+        // the run ends, the layer's stop asked, as the runner may hold an ask whose answer was lost.
+        if (deps.starts === false && o.action.kind === "ask" && job !== undefined) {
+          if (left !== o.action.inFlight.index)
+            return yield* Effect.die(new StackDefect("the record asks another layer"));
+          r = yield* write(id, r, stopped(r, o.action.inFlight.layer, SWITCHED_OFF));
+          continue;
+        }
         for (const m of o.make) {
           yield* refs.createRef(repo, m.ref, m.sha);
           r = yield* write(id, r, made(r, m.ref));
@@ -634,9 +655,9 @@ export const make = (deps: StackDeps) => {
             };
           }
           // A replay that may merge ran out of time: the same layer is asked again as a merge of
-          // its base, as one PR's rebase is (`nextOf`).
+          // its base, as one PR's rebase is (`nextOf`). Switched off, it is not: the layer failed.
           const retry = created === null ? nextOf(d, named.variant, spec.trunk) : undefined;
-          if (retry?.kind === "again") {
+          if (retry?.kind === "again" && deps.starts !== false) {
             const at = nextLayer(spec, r.heads, r.progress, r.trunkSha) as LayerAt;
             const f = r.inFlight as InFlight;
             const mayMerge = mayMergeAt(r.mayMerge, r.progress);

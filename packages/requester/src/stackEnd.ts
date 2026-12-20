@@ -121,11 +121,12 @@ export const failedOf = (job: SandboxJob, o: Failed): JobResult => {
       // HeadMoved, which has none: the author's push is read afresh at the queue's next tick.
       return r;
     }
-    // Never: the run asks such a layer again as a merge (`stackRun.ts`), and ends on that.
+    // Only where no job starts: the run asks such a layer again as a merge otherwise
+    // (`stackRun.ts`), so no merge is said to follow.
     case "again":
       return {
         kind: "error",
-        reason: layerFailure(pr, next.why),
+        reason: layerFailure(pr, next.reason),
         agentUnavailable: null,
         heads: o.heads,
       };

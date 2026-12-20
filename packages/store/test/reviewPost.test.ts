@@ -676,6 +676,8 @@ describe("a post's last try", () => {
       expect(yield* exec("SELECT status, post_due FROM reviews WHERE id = ?", id)).toEqual([
         { status: "stale", post_due: 0 },
       ]);
+      // Settled already: not settled again.
+      expect(yield* store.postDone(id, 2, T0 + 10, true)).toBe(false);
       // Stale, it holds nothing of the end dropped: as a review newly started, but stale.
       expect(yield* rowOf(id)).toEqual({ ...(yield* newlyStarted), status: "stale" });
       expect(yield* childrenOf(id)).toEqual({ findings: 0, questions: 0 });

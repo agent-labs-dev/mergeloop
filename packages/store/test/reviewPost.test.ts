@@ -731,6 +731,27 @@ describe("an end due's tries", () => {
     }).pipe(Effect.provide(Stores)),
   );
 
+  it.effect("are not kept for an attempt whose delivery handed no end on, its review open", () =>
+    Effect.gen(function* () {
+      const store = yield* ReviewStore;
+      const r = yield* store.startReview(PR, HEAD, Option.none(), Option.none(), T0);
+      const c = Option.getOrThrow(yield* store.claimReview(LEASE, T0));
+      const at = { review: r.id, kind: "review", attempt: c.claim } as const;
+      yield* store.attemptAwaited(at, T0);
+      // Retried: its review pending again, its attempt concluded, no end due.
+      expect(
+        yield* store.attemptDelivered(
+          at,
+          HEAD,
+          "{}",
+          { kind: "retry", error: "502", after: 1, below: 3 },
+          T0 + 1,
+        ),
+      ).toBe("retried");
+      expect(yield* store.endTried(r.id, c.claim, 60_000, T0 + 60_000)).toBe(false);
+    }).pipe(Effect.provide(Stores)),
+  );
+
   it.effect("refuses a wait of none, and a time before none", () =>
     Effect.gen(function* () {
       const store = yield* ReviewStore;

@@ -32,11 +32,13 @@ import { endKey, postKey } from "../src/Keys.ts";
 import { REVIEW_MARKS } from "../src/Pass.ts";
 import { openedMark, postMark } from "../src/Post.ts";
 import {
+  BUDGET_HELD_POST,
   LIMITS_HELD_POST,
   nextTry,
   POST_OWED_MS,
   POST_RETRY_MS,
   type PostOutcome,
+  REVIEWERS_PER_POST,
   REVIEWERS_PER_REQUEST,
   sendDue,
   sending,
@@ -102,6 +104,8 @@ const github = (o: {
   noFiles?: boolean;
   /** The PR's author: `Ada` unless said, none for one gone. */
   author?: Option.Option<string>;
+  /** Those already asked for a review on the PR, as its read shows them. */
+  requested?: ReadonlyArray<string>;
 }) => {
   const state = {
     threads: o.threads ?? [],
@@ -159,6 +163,8 @@ const github = (o: {
             private: false,
             changedFiles: 1,
             author: o.author ?? Option.some("Ada"),
+            // As GitHub shows them: those a test names, and those asked since.
+            requested: [...(o.requested ?? []), ...state.asked],
           }),
         ),
       pullHead: (pr: PrNumber) => call(`pull head ${pr}`, () => Effect.succeed(o.head ?? A)),
@@ -406,14 +412,17 @@ const CASES = [
     github: () => ({ threads: whole() }),
     writes: 6,
     dismissal: undefined,
+    notAsked: [],
   },
   {
-    name: "the review in its body, a dismissal, whom it asks in two requests",
+    name: "the review in its body, a dismissal, whom it asks: the first fifteen",
     review: ended([ask], { status: "asks", asked: many }),
     github: () => ({ went: "body" as const }),
-    writes: 4,
+    writes: 3,
     // As the Rust: a dismissal that fails is said, and the post goes on without it.
     dismissal: 2,
+    // Seventeen named: the two past fifteen not asked.
+    notAsked: ["request 2 more not asked"],
   },
 ];
 
@@ -478,7 +487,11 @@ describe("the post of the PR's newest review", () => {
                 // Taken, GitHub shows it; else nothing of it.
                 expect(gh.cut.changed).toBe(taken ? true : undefined);
                 if (at === c.dismissal) {
-                  expect(first).toEqual({ kind: "posted", review: r.id, skipped: ["dismiss"] });
+                  expect(first).toEqual({
+                    kind: "posted",
+                    review: r.id,
+                    skipped: ["dismiss", ...c.notAsked],
+                  });
                   expect(yield* leaves(gh, r.id)).toEqual({
                     ...uncut,
                     github: { ...uncut.github, dismissed: taken },
@@ -518,10 +531,11 @@ describe("the post of the PR's newest review", () => {
           const shown = JSON.stringify(gh.state);
           gh.calls.length = 0;
           expect((yield* s.sendPost({ review: r.id, end: 1 }, T0 + 1)).kind).toBe("posted");
-          // Asking for reviews again sets who is asked: nothing new on GitHub.
+          // Who is asked already is not asked again; a team is, which the PR's read does not
+          // show: nothing new on GitHub.
           expect(gh.calls).toEqual([
             ...READS,
-            "request 7 mona,octo/team",
+            "request 7 octo/team",
             "threads 7",
             `markThreaded ${r.id} f1,f2`,
             `settle ${r.id} 1`,
@@ -921,6 +935,7 @@ describe("a post whose GitHub fails", () => {
       expect(yield* (yield* sender(gh)).sendPost({ review: r.id, end: 1 }, T0 + 1)).toEqual({
         kind: "limited",
         review: r.id,
+        by: "github",
         until: Option.some(T0 + 60_000),
         // Before its review is posted: not known on GitHub.
         onGitHub: false,
@@ -987,6 +1002,7 @@ describe("a post whose GitHub fails", () => {
       expect(yield* (yield* sender(gh)).sendPost({ review: r.id, end: 1 }, T0 + 1)).toEqual({
         kind: "limited",
         review: r.id,
+        by: "github",
         until: Option.some(T0 + 60_000),
         onGitHub: true,
       });
@@ -1024,18 +1040,23 @@ describe("a post whose GitHub fails", () => {
 
 describe("whom a post asks for their review", () => {
   it.effect(
-    "never the PR's author; so many a request; one refused asked alone, the rest asked",
+    "never the PR's author; the first fifteen in one request; one refused asked alone, the rest asked; how many were not asked, said",
     () =>
       Effect.gen(function* () {
-        expect(REVIEWERS_PER_REQUEST).toBe(15);
+        expect([REVIEWERS_PER_REQUEST, REVIEWERS_PER_POST]).toEqual([15, 15]);
         const r = yield* ended([ask], { status: "asks", asked: ["ADA", ...many, "octo/ada"] });
         const gh = github({
           refuses: ["u3"],
           errors: { dismiss: new GitHubFailed({ reason: "x" }) },
         });
         const out = yield* (yield* sender(gh)).sendPost({ review: r.id, end: 1 }, T0 + 1);
-        expect(out).toEqual({ kind: "posted", review: r.id, skipped: ["dismiss", "request u3"] });
-        const first = many.slice(0, REVIEWERS_PER_REQUEST);
+        // Seventeen and a team named: fifteen asked, three not, no name said.
+        expect(out).toEqual({
+          kind: "posted",
+          review: r.id,
+          skipped: ["dismiss", "request u3", "request 3 more not asked"],
+        });
+        const first = many.slice(0, REVIEWERS_PER_POST);
         expect(gh.calls).toEqual([
           ...READS,
           "review aaaaaaa COMMENT 1",
@@ -1043,17 +1064,26 @@ describe("whom a post asks for their review", () => {
           "dismiss 7",
           `request 7 ${first.join(",")}`,
           ...first.map((l) => `request 7 ${l}`),
-          `request 7 ${[...many.slice(REVIEWERS_PER_REQUEST), "octo/ada"].join(",")}`,
           "threads 7",
           `markThreaded ${r.id} f3`,
           `settle ${r.id} 1`,
         ]);
-        expect(gh.state.asked).toEqual([
-          ...first.filter((l) => l !== "u3"),
-          ...many.slice(REVIEWERS_PER_REQUEST),
-          "octo/ada",
-        ]);
+        // At most one request, and one more for each alone: sixteen.
+        expect(gh.calls.filter((c) => c.startsWith("request")).length).toBe(1 + REVIEWERS_PER_POST);
+        expect(gh.state.asked).toEqual(first.filter((l) => l !== "u3"));
       }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect("those the PR already asks for a review are not asked again", () =>
+    Effect.gen(function* () {
+      const r = yield* ended([ask], { status: "asks", asked: ["mona", "lisa", "octo/team"] });
+      const gh = github({ requested: ["Mona"] });
+      expect((yield* (yield* sender(gh)).sendPost({ review: r.id, end: 1 }, T0 + 1)).kind).toBe(
+        "posted",
+      );
+      // A team is asked again: the PR's read shows people alone.
+      expect(gh.calls.filter((c) => c.startsWith("request"))).toEqual(["request 7 lisa,octo/team"]);
+    }).pipe(Effect.provide(stores)),
   );
 
   it.effect("the PR's author gone: no one is taken for them, all are asked", () =>
@@ -1113,6 +1143,7 @@ describe("whom a post asks for their review", () => {
       expect(yield* (yield* sender(gh)).sendPost({ review: r.id, end: 1 }, T0 + 1)).toEqual({
         kind: "limited",
         review: r.id,
+        by: "github",
         until: Option.some(T0 + 60_000),
         onGitHub: true,
       });
@@ -1339,7 +1370,13 @@ describe("the posts owed, in a pass", () => {
       const early = yield* ended([of(8)], { pr: 8 as PrNumber, said: NOW - POST_OWED_MS + 1 });
       const held = github({ errors: { "threads 8": new GitHubRateLimited({ until }) } });
       expect(yield* (yield* posts(held))(NOW)).toEqual([
-        { kind: "limited", review: early.id, until: Option.some(NOW + 60_000), onGitHub: false },
+        {
+          kind: "limited",
+          review: early.id,
+          by: "github",
+          until: Option.some(NOW + 60_000),
+          onGitHub: false,
+        },
       ]);
     }).pipe(Effect.provide(stores)),
   );
@@ -1397,7 +1434,13 @@ describe("the posts owed, in a pass", () => {
           sent,
         )(NOW).pipe(Effect.provide(logged));
         expect(out.posts).toEqual([
-          { kind: "limited", review: r.id, until: Option.some(NOW + 60_000), onGitHub: false },
+          {
+            kind: "limited",
+            review: r.id,
+            by: "github",
+            until: Option.some(NOW + 60_000),
+            onGitHub: false,
+          },
         ]);
         expect(out.limited).toEqual(Option.some(NOW + 60_000));
         expect(nextPass(out, Option.none(), NOW)).toEqual({ kind: "at", at: NOW + 60_000 });
@@ -1431,9 +1474,14 @@ describe("the posts owed, in a pass", () => {
     () =>
       Effect.gen(function* () {
         const until = NOW + 60_000;
-        for (const [limit, held, next] of [
-          [new GitHubRateLimited({ until: DateTime.makeUnsafe(until) }), Option.some(until), until],
-          [new GitHubBudgetExceeded(100), Option.none(), NOW + LIMIT_UNTOLD_MS],
+        for (const [limit, held, next, why] of [
+          [
+            new GitHubRateLimited({ until: DateTime.makeUnsafe(until) }),
+            Option.some(until),
+            until,
+            LIMITS_HELD_POST,
+          ],
+          [new GitHubBudgetExceeded(400), Option.none(), NOW + LIMIT_UNTOLD_MS, BUDGET_HELD_POST],
         ] as const)
           yield* Effect.gen(function* () {
             const r = yield* ended([of(7)], { pr: 7 as PrNumber, said: NOW - POST_OWED_MS });
@@ -1441,9 +1489,10 @@ describe("the posts owed, in a pass", () => {
             const gh = github({ errors: { "threads 7": limit } });
             const logs: Array<string> = [];
             const out = yield* postsOnly(yield* posts(gh), logs);
-            expect(out.posts).toEqual([
-              { kind: "given up", review: r.id, why: LIMITS_HELD_POST, limited: held },
-            ]);
+            expect(out.posts).toEqual([{ kind: "given up", review: r.id, why, limited: held }]);
+            expect((yield* activity).at(-1)?.message).toBe(
+              `the post of the review of \`aaaaaaa\` was not finished (${why})`,
+            );
             expect(out.limited).toEqual(held);
             expect(nextPass(out, Option.none(), NOW)).toEqual({ kind: "at", at: next });
             expect(gh.calls).toEqual([
@@ -1456,6 +1505,89 @@ describe("the posts owed, in a pass", () => {
             expect(logs.filter((l) => l.includes("level=WARN"))).toEqual([]);
           }).pipe(Effect.provide(stores));
       }),
+  );
+
+  it.effect(
+    "the budget spent at every try for a day, then at its bound: given up, saying MergeLoop's own budget held it, never GitHub",
+    () =>
+      Effect.gen(function* () {
+        expect(BUDGET_HELD_POST).toBe(
+          "MergeLoop's own request budget for one wake held it for 24 hours",
+        );
+        const r = yield* ended([of(7)], { pr: 7 as PrNumber, said: NOW - POST_OWED_MS });
+        const gh = github({ errors: { "threads 7": new GitHubBudgetExceeded(400) } });
+        const at = (t: number) => Effect.flatMap(posts(gh), (sent) => sent(t));
+        // Before its bound: owed, nothing said.
+        for (const t of [NOW - POST_OWED_MS + 1, NOW - 1])
+          expect(yield* at(t), `${t}`).toEqual([
+            { kind: "limited", review: r.id, by: "budget", until: Option.none(), onGitHub: false },
+          ]);
+        expect((yield* activity).map((e) => e.kind)).not.toContain("review-post-given-up");
+        expect(yield* at(NOW)).toEqual([
+          { kind: "given up", review: r.id, why: BUDGET_HELD_POST, limited: Option.none() },
+        ]);
+        const said = (yield* activity).at(-1);
+        expect(said?.kind).toBe("review-post-given-up");
+        expect(said?.message).toContain("MergeLoop's own request budget for one wake");
+        expect(said?.message).not.toContain("GitHub's rate limits");
+      }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect("GitHub's limit, then the budget at the bound: the line names the last try's", () =>
+    Effect.gen(function* () {
+      const r = yield* ended([of(7)], { pr: 7 as PrNumber, said: NOW - POST_OWED_MS });
+      const errors: Record<string, unknown> = {
+        "threads 7": new GitHubRateLimited({ until: DateTime.makeUnsafe(NOW) }),
+      };
+      const gh = github({ errors });
+      expect((yield* (yield* posts(gh))(NOW - 1))[0]?.kind).toBe("limited");
+      errors["threads 7"] = new GitHubBudgetExceeded(400);
+      expect(yield* (yield* posts(gh))(NOW)).toEqual([
+        { kind: "given up", review: r.id, why: BUDGET_HELD_POST, limited: Option.none() },
+      ]);
+      // And the other way: the budget, then GitHub's limit at the bound.
+      const p = yield* ended([of(8)], { pr: 8 as PrNumber, said: NOW - POST_OWED_MS });
+      const other: Record<string, unknown> = { "threads 8": new GitHubBudgetExceeded(400) };
+      const gh8 = github({ errors: other });
+      expect((yield* (yield* posts(gh8))(NOW - 1))[0]?.kind).toBe("limited");
+      other["threads 8"] = new GitHubRateLimited({ until: DateTime.makeUnsafe(NOW + 1) });
+      expect(yield* (yield* posts(gh8))(NOW)).toEqual([
+        { kind: "given up", review: p.id, why: LIMITS_HELD_POST, limited: Option.some(NOW + 1) },
+      ]);
+    }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect(
+    "its budget spent after its review was posted, before its bound: kept owed; the next wake goes on without posting it again",
+    () =>
+      Effect.gen(function* () {
+        const ask = judged("f3", "Is this intended", { asked: true, sent_back: false });
+        const r = yield* ended([ask], {
+          status: "asks",
+          asked: ["mona"],
+          pr: 7 as PrNumber,
+          said: NOW - 1,
+        });
+        const errors: Record<string, unknown> = { request: new GitHubBudgetExceeded(400) };
+        const gh = github({ errors });
+        const logs: Array<string> = [];
+        const first = yield* postsOnly(yield* posts(gh), logs);
+        expect(first.posts).toEqual([
+          { kind: "limited", review: r.id, by: "budget", until: Option.none(), onGitHub: true },
+        ]);
+        expect(logs.filter((l) => l.includes("level=WARN"))).toEqual([]);
+        expect(gh.calls.filter((c) => c.startsWith("review "))).toHaveLength(1);
+        // The next wake, its budget whole: the review found posted, the rest sent, settled.
+        delete errors.request;
+        const at = gh.calls.length;
+        expect(yield* (yield* posts(gh))(NOW + LIMIT_UNTOLD_MS)).toEqual([
+          { kind: "posted", review: r.id, skipped: [] },
+        ]);
+        const later = gh.calls.slice(at);
+        expect(later.filter((c) => c.startsWith("review "))).toEqual([]);
+        expect(later.filter((c) => c.startsWith("request"))).toHaveLength(1);
+        expect(yield* (yield* Store.ReviewStore).postsDue).toEqual([]);
+      }).pipe(Effect.provide(stores)),
   );
 
   it.effect(
@@ -1480,7 +1612,13 @@ describe("the posts owed, in a pass", () => {
         const logs: Array<string> = [];
         const out = yield* postsOnly(yield* posts(gh, 0, false, failing), logs);
         expect(out.posts).toEqual([
-          { kind: "limited", review: r.id, until: Option.some(until), onGitHub: false },
+          {
+            kind: "limited",
+            review: r.id,
+            by: "github",
+            until: Option.some(until),
+            onGitHub: false,
+          },
         ]);
         expect(out.limited).toEqual(Option.some(until));
         expect(nextPass(out, Option.none(), NOW)).toEqual({ kind: "at", at: until });
@@ -1792,12 +1930,18 @@ describe("the posts owed, in a pass", () => {
         const until = DateTime.makeUnsafe(NOW + 60_000);
         const limited = github({ errors: { "threads 7": new GitHubRateLimited({ until }) } });
         expect(yield* (yield* posts(limited))(NOW)).toEqual([
-          { kind: "limited", review: a.id, until: Option.some(NOW + 60_000), onGitHub: false },
+          {
+            kind: "limited",
+            review: a.id,
+            by: "github",
+            until: Option.some(NOW + 60_000),
+            onGitHub: false,
+          },
         ]);
         expect(limited.calls).toEqual(["pull 7", "threads 7"]);
         const spent = github({ errors: { "threads 7": new GitHubBudgetExceeded(5) } });
         expect(yield* (yield* posts(spent))(NOW)).toEqual([
-          { kind: "limited", review: a.id, until: Option.none(), onGitHub: false },
+          { kind: "limited", review: a.id, by: "budget", until: Option.none(), onGitHub: false },
         ]);
         expect(spent.calls).toEqual(["pull 7", "threads 7"]);
         expect((yield* (yield* Store.ReviewStore).postsDue).map((p) => p.triedAt)).toEqual([

@@ -1099,11 +1099,12 @@ export class ReviewStore extends Context.Service<
         reowePostForAuthor: (id, head, maxAttempts, now) =>
           Effect.gen(function* () {
             yield* naturals({ id, maxAttempts, now });
-            const given = sql`id = ${id} AND head_sha = ${head} AND post_due = 0
+            // A post given up is neither owed nor tried: `postDone` ends both.
+            const given = sql`id = ${id} AND head_sha = ${head}
               AND post_ended = 'given_up' AND answered_by IS NULL
               AND status IN ('approved', 'changes', 'asks', 'failed')`;
             const [owed] = yield* sql<{ ends: number; post_round: number }>`UPDATE reviews
-              SET post_due = 1, post_ended = NULL, post_begun = NULL, post_tried_at = NULL,
+              SET post_due = 1, post_ended = NULL, post_begun = NULL,
                 post_owed_at = ${now}, post_round = post_round + 1,
                 author_attempts = author_attempts + 1, updated_at = ${now}
               WHERE ${given} AND author_attempts < ${maxAttempts}

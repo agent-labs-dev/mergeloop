@@ -1353,7 +1353,7 @@ describe("a given-up post owed again by its author", () => {
   const rowOf = (id: number) =>
     exec(
       `SELECT status, error, summary, answered_by, post_due, post_ended, post_begun, post_tried_at,
-        post_owed_at, post_round, author_attempts FROM reviews WHERE id = ?`,
+        post_owed_at, post_round, author_attempts, updated_at FROM reviews WHERE id = ?`,
       id,
     );
   /** The line an owing says, keyed by the test as the review package keys it. */
@@ -1393,6 +1393,7 @@ describe("a given-up post owed again by its author", () => {
             post_owed_at: T0 + 4,
             post_round: 1,
             author_attempts: 1,
+            updated_at: T0 + 4,
           },
         ]);
         // The review as it concluded: its findings, status and claim untouched, nothing to run.

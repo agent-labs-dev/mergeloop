@@ -51,7 +51,13 @@ import type { RunCounts } from "@mergeloop/requester";
 import { reviewGate } from "@mergeloop/review";
 import { StoreError } from "@mergeloop/store";
 import { CHATGPT_LOGIN, GITHUB_APP, Scope, Vault } from "@mergeloop/vault";
-import { Billing as BillingStore, History, Settings, Workspaces } from "@mergeloop/workspace";
+import {
+  type AgentTask,
+  Billing as BillingStore,
+  History,
+  Settings,
+  Workspaces,
+} from "@mergeloop/workspace";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Data from "effect/Data";
@@ -250,6 +256,40 @@ const reviewSettings = (installationId: number, repo: RepoConfig.RepoSettings) =
   });
 
 /**
+ * The agent's tasks a repo with `settings` runs, and on whose models, as the Rust's `read_repo`
+ * records them: the rebase always, the CI fix where it may try, the review where it is on.
+ */
+export const agentTasks = (
+  settings: RepoConfig.RepoSettings,
+  reviewOn: boolean,
+): ReadonlyArray<AgentTask> =>
+  (
+    [
+      ["rebase", true],
+      ["fix", RepoConfig.fixCiAllowed(settings.fix_ci) > 0],
+      ["review", reviewOn],
+    ] as const
+  )
+    .filter(([, runs]) => runs)
+    .map(([task]) => ({ task, provider: RepoConfig.agentModel(settings.agent, task)[0] }));
+
+/**
+ * What a read of `held` saw, recorded on its workspace's row as the Rust's `set_repo_read`: its
+ * visibility, and the agent's tasks its settings run with the review as the gate decides it. The
+ * row is written only where either differs (`Workspaces.setRepoRead`).
+ */
+export const repoReadRecorded = (held: Held, isPrivate: boolean, repo: RepoConfig.RepoSettings) =>
+  Effect.gen(function* () {
+    const review = yield* reviewSettings(held.installationId, repo);
+    yield* (yield* Workspaces).setRepoRead(
+      held.installationId,
+      held.repoId,
+      isPrivate,
+      agentTasks(repo, review.enabled),
+    );
+  });
+
+/**
  * The queue's adapter's `onPlan` for `installationId` (`@mergeloop/requester`'s `Deps`): whether
  * the workspace's credential for `provider`'s models is its ChatGPT login, which a job prefers to
  * an API key (`Vault.hasModelKey`). Only OpenAI's models run on one; for the rest the vault is not
@@ -301,7 +341,7 @@ const withCause = (e: StoreError): string =>
 export const queueEnv = (held: Held, given: Given) =>
   Layer.unwrap(
     Effect.gen(function* () {
-      const context = yield* Effect.context<Settings | Vault | BillingStore>();
+      const context = yield* Effect.context<Settings | Vault | BillingStore | Workspaces>();
       const review = yield* reviewGate({
         repo: held.repo,
         sandbox: given.sandbox !== undefined,
@@ -327,6 +367,8 @@ export const queueEnv = (held: Held, given: Given) =>
           RepoStatus.of({
             setConfigError: (error) =>
               workspaces.setConfigError(held.installationId, held.repoId, error),
+            setRepoRead: (isPrivate, repo) =>
+              repoReadRecorded(held, isPrivate, repo).pipe(Effect.provide(context)),
           }),
         ),
         Layer.succeed(ReviewGate, review),

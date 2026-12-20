@@ -1041,6 +1041,14 @@ export const readRepo = (
       failed,
       (e): e is BillingUnavailable => e._tag === "BillingUnavailable",
     );
+    // What this read saw, recorded where the Rust records it: last, after the gate. Its store
+    // failing is said, and the read goes on: the row is the dashboard's and the review's, not the
+    // queue's.
+    yield* Effect.catch(status.setRepoRead(snap.private, settings), (e) =>
+      Effect.logWarning("what the repo's read saw could not be recorded").pipe(
+        Effect.annotateLogs({ why: e.message }),
+      ),
+    );
     return Option.some({
       settings,
       snap,

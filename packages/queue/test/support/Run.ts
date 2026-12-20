@@ -17,7 +17,7 @@ import {
   Sandbox,
   Workspace,
 } from "@mergeloop/queue";
-import { Migrations, QueueStore, RepoStore } from "@mergeloop/store";
+import { Migrations, QueueStore, RepoStore, StoreError } from "@mergeloop/store";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -107,6 +107,10 @@ export class Run {
   settings: RepoConfig.RepoSettings = defaultSettings();
   /** What the dashboard was told of the config file. */
   configError: Option.Option<string> = Option.none();
+  /** What each read of the repo recorded: its visibility, and the trigger label it ran with. */
+  repoReads: Array<{ readonly isPrivate: boolean; readonly label: string }> = [];
+  /** Whether recording a read fails in the store. */
+  repoReadFails = false;
   /** Every GitHub and sandbox call so far. */
   calls = 0;
   evictions = 0;
@@ -443,6 +447,12 @@ export class Run {
           Effect.sync(() => {
             this.configError = error;
           }),
+        setRepoRead: (isPrivate, settings) =>
+          this.repoReadFails
+            ? Effect.fail(new StoreError({ message: "the workspace's store is busy" }))
+            : Effect.sync(() => {
+                this.repoReads.push({ isPrivate, label: settings.label });
+              }),
       }),
     );
     const workspace = Layer.succeed(

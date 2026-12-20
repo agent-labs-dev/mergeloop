@@ -333,15 +333,24 @@ describe("the switch, as a repository's alarm reads it", () => {
     }),
   );
 
-  it.effect("gives it none where the switch is off, unset, or the runners unbound", () =>
+  it.effect(
+    "gives it the port starting no job where the switch is off or unset, the runners bound",
+    () =>
+      Effect.gen(function* () {
+        for (const o of [
+          { sandbox: "false", runners: true },
+          { runners: true },
+          { sandbox: "TRUE", runners: true },
+        ])
+          expect((yield* alarmWith(o)).map((g) => g.port)).toEqual([true]);
+      }),
+  );
+
+  it.effect("gives it none where the runners are unbound", () =>
     Effect.gen(function* () {
-      for (const o of [
-        { sandbox: "false", runners: true },
-        { runners: true },
-        { sandbox: "TRUE", runners: true },
-        { sandbox: "true", runners: false },
-      ])
-        expect((yield* alarmWith(o)).map((g) => g.port)).toEqual([false]);
+      expect((yield* alarmWith({ sandbox: "true", runners: false })).map((g) => g.port)).toEqual([
+        false,
+      ]);
     }),
   );
 

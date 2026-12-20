@@ -44,6 +44,7 @@ import {
   type Delivered,
   ownedBy,
   type RunnerPort,
+  SWITCHED_OFF,
   type Taken,
   type Who,
 } from "./contract.ts";
@@ -184,6 +185,8 @@ export interface StackDeps {
   readonly records: StackRecords;
   /** One step of a queue job's at a time: the adapter's own lock, shared with its steps. */
   readonly lock: JobLock;
+  /** Whether a layer may be asked: not while the deployment's sandbox is switched off. */
+  readonly starts?: boolean;
   /**
    * The run ended: told at least once, from the record, under the run's lock (it must not call
    * back into the run); safe to call twice. A created run's branches move here (`stackEnd.ts`).
@@ -324,6 +327,12 @@ export const make = (deps: StackDeps) => {
             const at = nextLayer(job, r.heads, r.progress, r.trunkSha);
             if (at === undefined || at.index !== f.index)
               return yield* Effect.die(new StackDefect("the record asks another layer"));
+            // The sandbox switched off: no layer is asked, so the run ends here as a failed one,
+            // its stop and refs settled and the queue told why.
+            if (deps.starts === false) {
+              yield* write(id, r, stopped(r, f.layer, SWITCHED_OFF));
+              continue;
+            }
             const mayMerge = mayMergeAt(r.mayMerge, r.progress);
             const request = fixing(r)
               ? fixRequest(place, job as FixJob, f.onPlan)

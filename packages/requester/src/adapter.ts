@@ -43,8 +43,10 @@ import {
   ACCEPTING,
   type Delivered,
   type JobOf,
+  OFF,
   ownedBy,
   type RunnerPort,
+  SWITCHED_OFF,
   type Taken,
   type Who,
 } from "./contract.ts";
@@ -201,6 +203,7 @@ export const make = (deps: Deps) => {
     runs: deps.runs,
     records: deps.stacks,
     lock: deps.lock,
+    starts: deps.starts,
     ended: ending({
       repo,
       repoNodeId: deps.repoNodeId,
@@ -305,6 +308,14 @@ export const make = (deps: Deps) => {
         // The queue ejects a stack with a fork's PR before it asks.
         if (job.layers.some((l) => l.isCrossRepository))
           return yield* new NotPorted({ feature: "sandbox", where: "a stack with a fork's PR" });
+        // Switched off, only a run already begun goes on, to its end: none begins.
+        if (
+          deps.starts === false &&
+          (yield* deps.stacks
+            .read(job.id)
+            .pipe(Effect.mapError(transient("the stack's record")))) === undefined
+        )
+          return yield* new NotPorted({ feature: OFF, where: SWITCHED_OFF });
         yield* stack.begin(job).pipe(Effect.mapError(kept("the stack's start")));
         return undefined;
       }
@@ -368,7 +379,14 @@ export const make = (deps: Deps) => {
             ),
         },
       };
-      const tried = yield* Effect.exit(unheld(job, mark));
+      // Switched off, a job the runner holds goes on (above); one it does not is not asked now.
+      const tried = yield* Effect.exit(
+        deps.starts === false
+          ? Effect.fail<SandboxError | SandboxNotYet | NotPorted | BillingUnavailable>(
+              new NotPorted({ feature: OFF, where: SWITCHED_OFF }),
+            )
+          : unheld(job, mark),
+      );
       // A request asked before and not again now never reached the runner: its count goes, once.
       // The same request asked again and refused had it taken back by its own ask already.
       if (earlier !== undefined && earlier !== now && earlier !== sent) {

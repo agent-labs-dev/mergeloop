@@ -594,12 +594,13 @@ describe("the alarm's sweep of a stack's run", () => {
       }),
   );
 
-  it.effect("with the sandbox's switch off: stops a closed job's run, and asks no new layer", () =>
+  it.effect("with the sandbox's switch off: stops a closed job's run, and ends an open one's", () =>
     Effect.gen(function* () {
       reset();
+      // The open job's run asks no new layer: it ends, the layer it would ask told to stop.
       for (const [seeded, expected] of [
         [seed(false, STOP), ["status", "cancel"]],
-        [seed(true, {}), []],
+        [seed(true, {}), ["status", "cancel"]],
       ] as const)
         yield* objectWith({ sandbox: "false" }, seeded, (obj) =>
           Effect.gen(function* () {
@@ -611,6 +612,7 @@ describe("the alarm's sweep of a stack's run", () => {
               (c) => ["status", "cancel", "start"].includes(c) || c.startsWith("counted"),
             );
             expect(asked).toEqual(expected);
+            expect((yield* record)?.phase).not.toBe("running");
           }),
         );
     }),

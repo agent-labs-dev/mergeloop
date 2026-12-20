@@ -24,6 +24,16 @@ export type JobOf = Front.JobOf;
 /** The runner's states in which a job is not yet its: an acceptance it may still roll back. */
 export const ACCEPTING: ReadonlySet<string> = new Set(["Accepting", "Leased"]);
 
+/** What a job not started is refused as, the deployment's sandbox switched off: the PR is told so. */
+export const OFF = "sandbox switched off";
+
+/**
+ * Why no job starts: the deployment's sandbox is switched off. What is already running is still
+ * taken, stopped and settled; a job not yet started, or a stack's next layer, is not asked.
+ */
+export const SWITCHED_OFF =
+  "this deployment's sandbox is switched off, so no job starts: queue the PR again once it is back on";
+
 /** The runner could not be asked: transient. */
 export class RunnerUnavailable extends Schema.TaggedError<RunnerUnavailable>()(
   "RunnerUnavailable",

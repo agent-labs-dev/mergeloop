@@ -9,6 +9,7 @@ import {
   requesterIdOf,
   runKeyOf,
   type StackRecord,
+  SWITCHED_OFF,
 } from "@mergeloop/requester";
 import * as Store from "@mergeloop/store";
 import * as Effect from "effect/Effect";
@@ -150,35 +151,56 @@ describe("a stack's counted start when no runner holds its layer", () => {
     );
   }
 
-  for (const replay of ["billing down", "the switch off"] as const)
-    it.effect(
-      `keeps an unanswered start's ask through a replay with ${replay}, and takes its count back on cancellation`,
-      () =>
-        Effect.gen(function* () {
-          const store = yield* Store.QueueStore;
-          const repo = yield* Store.RepoStore;
-          const b: Billing = { counts: new Set(), countFails: false, refundFails: false };
-          const port = portWith(store, repo, b, unanswered);
-          yield* added(store);
-          expect((yield* Effect.flip(port.sandbox.start(job)))._tag).toBe("SandboxNotYet");
-          expect([[...b.counts], yield* asksOf(store)]).toEqual([
-            [key],
-            [requesterIdOf(job.id, FIRST, 1)],
-          ]);
+  it.effect(
+    "ends an unanswered start's run on its replay with the switch off: its count taken back then",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* Store.QueueStore;
+        const repo = yield* Store.RepoStore;
+        const b: Billing = { counts: new Set(), countFails: false, refundFails: false };
+        yield* added(store);
+        const port = portWith(store, repo, b, unanswered);
+        expect((yield* Effect.flip(port.sandbox.start(job)))._tag).toBe("SandboxNotYet");
+        expect([...b.counts]).toEqual([key]);
+        // The queue asks again, the switch off: the layer is not asked again, and the run ends.
+        yield* Effect.exit(portWith(store, repo, b, unanswered, false).sandbox.start(job));
+        expect([[...b.counts], yield* asksOf(store), yield* store.unsettledStacks]).toEqual([
+          [],
+          [],
+          [],
+        ]);
+        // Ended saying why, for the queue to tell its PR.
+        const ended = Option.getOrUndefined(yield* store.stackRecord(job.id)) as StackRecord;
+        expect(ended.outcome).toMatchObject({ kind: "failed", reason: SWITCHED_OFF });
+      }).pipe(Effect.provide(stores)),
+  );
 
-          // The queue asks again; this time the count cannot be made.
-          b.countFails = replay === "billing down";
-          const again =
-            replay === "billing down" ? port : portWith(store, repo, b, unanswered, false);
-          expect(yield* Effect.flip(again.sandbox.start(job))).toBeDefined();
-          expect([[...b.counts], yield* asksOf(store)]).toEqual([
-            [key],
-            [requesterIdOf(job.id, FIRST, 1)],
-          ]);
+  it.effect(
+    "keeps an unanswered start's ask through a replay with billing down, and takes its count back on cancellation",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* Store.QueueStore;
+        const repo = yield* Store.RepoStore;
+        const b: Billing = { counts: new Set(), countFails: false, refundFails: false };
+        const port = portWith(store, repo, b, unanswered);
+        yield* added(store);
+        expect((yield* Effect.flip(port.sandbox.start(job)))._tag).toBe("SandboxNotYet");
+        expect([[...b.counts], yield* asksOf(store)]).toEqual([
+          [key],
+          [requesterIdOf(job.id, FIRST, 1)],
+        ]);
 
-          b.countFails = false;
-          yield* closedAndCancelled(store, port);
-          expect([[...b.counts], yield* store.unsettledStacks]).toEqual([[], []]);
-        }).pipe(Effect.provide(stores)),
-    );
+        // The queue asks again; this time the count cannot be made.
+        b.countFails = true;
+        expect(yield* Effect.flip(port.sandbox.start(job))).toBeDefined();
+        expect([[...b.counts], yield* asksOf(store)]).toEqual([
+          [key],
+          [requesterIdOf(job.id, FIRST, 1)],
+        ]);
+
+        b.countFails = false;
+        yield* closedAndCancelled(store, port);
+        expect([[...b.counts], yield* store.unsettledStacks]).toEqual([[], []]);
+      }).pipe(Effect.provide(stores)),
+  );
 });

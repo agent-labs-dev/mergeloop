@@ -2,9 +2,10 @@
 // stands for a run the runner held, and is taken back for one it never held.
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import { FIRST, requesterIdOf, runKeyOf } from "../src/request.ts";
-import { ID, out, rid, stack, world } from "./stackWorld.ts";
-import { failure } from "./support.ts";
+import { ID, METERED, out, rid, stack, world } from "./stackWorld.ts";
+import { failure, unfinished } from "./support.ts";
 
 const C1 = "a".repeat(40);
 const key = (pr: number) => runKeyOf(ID, requesterIdOf(ID, FIRST, pr));
@@ -141,21 +142,22 @@ describe("a stack's run over, its layers' counts", () => {
       }),
   );
 
-  it.effect(
-    "keep a layer's ask owed while the runner is still accepting it, until it rolls back",
-    () =>
-      Effect.gen(function* () {
-        const w = world();
-        w.runner.startsIn = "Accepting";
-        yield* Effect.exit(w.run.begin(stack()));
-        yield* w.run.cancel(ID);
-        // Still being accepted: it may roll back, so its count is neither kept nor taken back yet.
-        expect([w.takenBack, w.records.get(ID)?.asks]).toEqual([[], [rid(1)]]);
-        w.runner.rollsBack(rid(1));
-        yield* w.run.sweep(ID);
-        expect([w.takenBack, yield* w.owing]).toEqual([[[key(1), "not held"]], []]);
-      }),
-  );
+  for (const state of ["Accepting", "Leased"] as const)
+    it.effect(
+      `keep a layer's ask owed while the runner is still accepting it (${state}), until it rolls back`,
+      () =>
+        Effect.gen(function* () {
+          const w = world();
+          w.runner.startsIn = state;
+          yield* Effect.exit(w.run.begin(stack()));
+          yield* w.run.cancel(ID);
+          // Still being accepted: it may roll back, so its count is neither kept nor taken back yet.
+          expect([w.takenBack, w.records.get(ID)?.asks]).toEqual([[], [rid(1)]]);
+          w.runner.rollsBack(rid(1));
+          yield* w.run.sweep(ID);
+          expect([w.takenBack, yield* w.owing]).toEqual([[[key(1), "not held"]], []]);
+        }),
+    );
 
   it.effect("record a layer's ask once, however often its start is asked again", () =>
     Effect.gen(function* () {
@@ -191,6 +193,60 @@ describe("a stack's run over, its layers' counts", () => {
         w.counts.backDown = false;
         yield* w.run.sweep(ID);
         expect([w.takenBack, yield* w.owing]).toEqual([[[key(1), "not held"]], []]);
+      }),
+  );
+
+  it.effect(
+    "keep an unanswered start's ask through a replay whose count fails, and take its count back once over",
+    () =>
+      Effect.gen(function* () {
+        const w = world();
+        w.runner.startsLost = 1;
+        yield* Effect.exit(w.run.begin(stack()));
+        expect([w.runsCounted.map(([k]) => k), w.records.get(ID)?.asks]).toEqual([
+          [key(1)],
+          [rid(1)],
+        ]);
+        // Asked again with the plan's store down: nothing counted, and the first ask stays.
+        w.counts.down = true;
+        expect(Exit.isFailure(yield* Effect.exit(w.run.begin(stack())))).toBe(true);
+        expect([w.runsCounted.length, w.records.get(ID)?.asks]).toEqual([1, [rid(1)]]);
+        w.counts.down = false;
+        yield* w.run.cancel(ID);
+        // Taken back as a public repo's: a private one's take-back takes nothing.
+        expect([w.takenBack, w.privately.at(-1)]).toEqual([
+          [[key(1), "not held"]],
+          ["takenBack", false],
+        ]);
+        expect(yield* w.owing).toEqual([]);
+      }),
+  );
+
+  it.effect(
+    "keep a layer's ask, its delivery not taken, until the take-back of a run not run is made",
+    () =>
+      Effect.gen(function* () {
+        const w = world();
+        yield* w.run.begin(stack());
+        const notRun = w.runner.delivery(
+          rid(1),
+          failure("Unfinished"),
+          unfinished("unavailable", "credit balance is too low"),
+          METERED,
+        );
+        w.counts.backDown = true;
+        const exit = yield* Effect.exit(w.take(notRun));
+        const acked = () => w.runner.calls.some((c) => c.startsWith(`ack ${rid(1)}`));
+        expect([Exit.isFailure(exit) || exit.value !== "acked", acked()]).toEqual([true, false]);
+        expect(w.records.get(ID)?.asks).toEqual([rid(1)]);
+        // Told again, the plan's store back: taken back once, the ask settled with it.
+        w.counts.backDown = false;
+        yield* w.take(notRun);
+        expect([w.takenBack, w.records.get(ID)?.asks ?? [], acked()]).toEqual([
+          [[key(1), "not run"]],
+          [],
+          true,
+        ]);
       }),
   );
 

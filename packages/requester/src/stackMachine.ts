@@ -118,7 +118,7 @@ export interface StackRecord {
   readonly outcome: StackOutcome | null;
   /**
    * Each layer's request asked of the runner whose count may stand and whose run may not be held,
-   * by its requester id, as one PR's job row keeps its ask (`asked`): recorded before it is counted,
+   * by its requester id, as one PR's job row keeps its ask (`asked`): recorded once it is counted,
    * forgotten once its count was taken back, once its delivery is taken, or once the run is over
    * and the runner holds it, or not. Only a public repo's: a private one counts nothing. None: a
    * record from before it was kept.
@@ -126,7 +126,7 @@ export interface StackRecord {
   readonly asks?: ReadonlyArray<string>;
 }
 
-/** The ask of `requesterId` recorded, before it is counted: once only. */
+/** The ask of `requesterId` recorded, once it is counted: once only. */
 export const askRecorded = (r: StackRecord, requesterId: string): StackRecord | undefined =>
   (r.asks ?? []).includes(requesterId)
     ? undefined

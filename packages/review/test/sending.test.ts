@@ -572,6 +572,21 @@ describe("a post whose GitHub fails", () => {
     }).pipe(Effect.provide(stores)),
   );
 
+  it.effect("a rate limit on the dismissal: stops the post all the same", () =>
+    Effect.gen(function* () {
+      const ask = judged("f3", "Is this intended", { asked: true, sent_back: false });
+      const r = yield* ended([ask], { status: "asks", asked: ["mona"] });
+      const until = DateTime.makeUnsafe(T0 + 60_000);
+      const gh = github({ errors: { dismiss: new GitHubRateLimited({ until }) } });
+      expect(yield* (yield* sender(gh)).sendPost({ review: r.id, end: 1 }, T0 + 1)).toEqual({
+        kind: "limited",
+        review: r.id,
+        until: Option.some(T0 + 60_000),
+      });
+      expect(gh.calls).toEqual([...READS, "review aaaaaaa COMMENT 1", "dismiss 7"]);
+    }).pipe(Effect.provide(stores)),
+  );
+
   it.effect("as the Rust: a dismissal that fails is said, and the post goes on", () =>
     Effect.gen(function* () {
       const ask = judged("f3", "Is this intended", { asked: true, sent_back: false });
@@ -599,6 +614,7 @@ describe("whom a post asks for their review", () => {
     "never the PR's author; so many a request; one refused asked alone, the rest asked",
     () =>
       Effect.gen(function* () {
+        expect(REVIEWERS_PER_REQUEST).toBe(15);
         const many = Array.from({ length: REVIEWERS_PER_REQUEST + 2 }, (_, n) => `u${n}`);
         const ask = judged("f3", "Is this intended", { asked: true, sent_back: false });
         const r = yield* ended([ask], { status: "asks", asked: ["ADA", ...many, "octo/ada"] });

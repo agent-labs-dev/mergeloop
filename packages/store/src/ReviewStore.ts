@@ -84,7 +84,19 @@ export interface ReviewRecord {
   readonly postEnded?: PostEnded;
   /** How many times its post was owed again after a drop: absent where never. */
   readonly postRound?: number;
+  /** Its post is owed: absent where none is. */
+  readonly postDue?: true;
 }
+
+/**
+ * What an author's retry of a review's given-up post came to: owed again, at its end and round;
+ * refused at the author's retries' limit; or refused as the review is no longer one whose post
+ * was given up (its post owed already, settled, or the review answered or moved on).
+ */
+export type PostRetried =
+  | { readonly kind: "done"; readonly end: number; readonly round: number }
+  | { readonly kind: "limit" }
+  | { readonly kind: "changed" };
 
 /** How a post owed ended where it did not go out. */
 export type PostEnded = "dropped" | "given_up";
@@ -146,6 +158,7 @@ type Row = {
   answered_at: number | null;
   post_ended: string | null;
   post_round: number;
+  post_due: number;
   /** The review's questions, as a JSON array of `QuestionRow`s. */
   questions: string;
   /** One finding of the review, on each row the join gives it; NULL for a review without. */
@@ -171,7 +184,7 @@ type QuestionRow = typeof QuestionRow.Type;
  */
 const COLUMNS = `id, number, head_sha, since_head, diff_id, status, claim, ends, error, refused, ran_out,
   attempts, summary, asked, answers, answered_by, note, created_at, updated_at,
-  asked_at, answered_at, post_ended, post_round,
+  asked_at, answered_at, post_ended, post_round, post_due,
   (SELECT json_group_array(json_object('position', q.position, 'id', q.id,
       'finding', q.finding, 'question', q.question, 'asked_by', q.asked_by,
       'answer', q.answer, 'error', q.error))
@@ -296,6 +309,7 @@ const record = (rows: readonly [Row, ...Array<Row>]): Effect.Effect<ReviewRecord
         ? { postEnded: row.post_ended }
         : {}),
       ...(row.post_round === 0 ? {} : { postRound: row.post_round }),
+      ...(row.post_due === 1 ? { postDue: true as const } : {}),
     };
   });
 
@@ -442,6 +456,18 @@ export class ReviewStore extends Context.Service<
       since: Option.Option<string>,
       now: number,
     ) => Effect.Effect<ReviewRecord, StoreError>;
+    /**
+     * Review `id`'s post, given up, owed again as its author asked: only of `head`, only a review
+     * concluded and answered by no one, while nothing is owed, and below `maxAttempts` of its
+     * author's retries, which runs and posts share. Writes the post's columns and that count alone:
+     * the review is as it concluded. Its round moves on, and its bound is reckoned from `now`.
+     */
+    readonly reowePostForAuthor: (
+      id: number,
+      head: string,
+      maxAttempts: number,
+      now: number,
+    ) => Effect.Effect<PostRetried, StoreError>;
     /** Re-queues a failed review when its author requests another bounded attempt. */
     readonly retryAuthorReview: (
       id: number,
@@ -1069,6 +1095,27 @@ export class ReviewStore extends Context.Service<
               }),
             );
           }).pipe(wrap("start a review")),
+
+        reowePostForAuthor: (id, head, maxAttempts, now) =>
+          Effect.gen(function* () {
+            yield* naturals({ id, maxAttempts, now });
+            const given = sql`id = ${id} AND head_sha = ${head} AND post_due = 0
+              AND post_ended = 'given_up' AND answered_by IS NULL
+              AND status IN ('approved', 'changes', 'asks', 'failed')`;
+            const [owed] = yield* sql<{ ends: number; post_round: number }>`UPDATE reviews
+              SET post_due = 1, post_ended = NULL, post_begun = NULL, post_tried_at = NULL,
+                post_owed_at = ${now}, post_round = post_round + 1,
+                author_attempts = author_attempts + 1, updated_at = ${now}
+              WHERE ${given} AND author_attempts < ${maxAttempts}
+              RETURNING ends, post_round`;
+            if (owed !== undefined)
+              return { kind: "done", end: owed.ends, round: owed.post_round } as const;
+            // Not owed again: read why, to answer the author.
+            const [still] = yield* sql`SELECT 1 AS given FROM reviews WHERE ${given}`;
+            return still === undefined
+              ? ({ kind: "changed" } as const)
+              : ({ kind: "limit" } as const);
+          }).pipe(wrap("owe a given-up post again")),
 
         retryAuthorReview: (id, head, maxAttempts, now) =>
           Effect.gen(function* () {

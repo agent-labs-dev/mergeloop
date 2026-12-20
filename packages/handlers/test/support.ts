@@ -43,6 +43,7 @@ import {
   OAuthLive,
   Owners,
   type Polled,
+  type PostRetry,
   ProviderFailed,
   PullStatus,
   PullsLive,
@@ -354,6 +355,14 @@ export interface AppOptions extends Options {
   readonly reviews?: Array<ReviewRecord>;
   /** The repo, by GitHub's id, whose object keeps `reviews`: 501 by default. */
   readonly reviewsOf?: number;
+  /**
+   * The PRs a lane of that object holds, for an author's retry of a given-up post: all by
+   * default. A retry that owes the post again marks it owed, moves its round on and counts it in
+   * `attempts`, the review as it was.
+   */
+  readonly queued?: ReadonlyArray<number>;
+  /** What the object answers an author's retry of a post instead, writing nothing. */
+  readonly postRetried?: PostRetry;
   /** What each repo's object answers of a PR for its need (`QueueLanes.need`): by default nothing. */
   readonly needRead?: (repoId: number, pr: number, eventsOf: number) => Omit<NeedRead, "read">;
   /** What each repo's object answers of its events (`QueueLanes.events`): by default none. */
@@ -530,6 +539,32 @@ export const app = (options: AppOptions = {}) => {
           if (r === undefined || r.status !== "failed" || r.attempts >= max) return false;
           all[k] = { ...r, status: "pending", attempts: r.attempts + 1 };
           return true;
+        }),
+      retryPostForAuthor: (repoId, pr, head, max) =>
+        Effect.sync(() => {
+          retried.push(`post ${repoId} #${pr} ${head}`);
+          if (options.postRetried !== undefined) return options.postRetried;
+          if (options.queued !== undefined && !options.queued.includes(pr))
+            return "not queued" as const;
+          const all = repoId === (options.reviewsOf ?? 501) ? (options.reviews ?? []) : [];
+          const k = all.findLastIndex((r) => r.number === pr && r.headSha === head);
+          const r = all[k];
+          if (
+            r === undefined ||
+            r.postEnded !== "given_up" ||
+            r.postDue === true ||
+            Option.isSome(r.answeredBy)
+          )
+            return "changed" as const;
+          if (r.attempts >= max) return "limit" as const;
+          const { postEnded: _, ...owed } = r;
+          all[k] = {
+            ...owed,
+            postDue: true,
+            postRound: (r.postRound ?? 0) + 1,
+            attempts: r.attempts + 1,
+          };
+          return "done" as const;
         }),
     }),
   );

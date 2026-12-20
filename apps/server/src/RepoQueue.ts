@@ -26,6 +26,7 @@ import {
   LEASE_MS,
   POST_RETRY_MS,
   retryForAuthor,
+  retryPostForAuthor,
   reviewAttemptsOf,
   reviewDeliveriesOf,
 } from "@mergeloop/review";
@@ -109,7 +110,7 @@ import {
   reviewAlarmAfter,
   runReviewWake,
 } from "./ReviewAlarm.ts";
-import { privacyOf } from "./ReviewInputs.ts";
+import { inAnyLane, privacyOf } from "./ReviewInputs.ts";
 import {
   reviewSwitchAtRuntime,
   runnersFor,
@@ -261,6 +262,18 @@ export const objectReview = (repoId: number, repo: string, pr: number, head: str
  */
 export const objectRetryForAuthor = (repoId: number, pr: number, head: string, max: number) =>
   Effect.andThen(ownRepo(repoId), retryForAuthor(pr as PrNumber, head, max));
+
+/**
+ * Owes PR `pr`'s given-up post of its review of exactly `head` again for its author
+ * (`retryPostForAuthor`), only while the PR is in a lane, which spends no retry where it is not:
+ * done, limit, changed, or not queued. Refused for a repository id not the object's own.
+ */
+export const objectRetryPostForAuthor = (repoId: number, pr: number, head: string, max: number) =>
+  Effect.gen(function* () {
+    yield* ownRepo(repoId);
+    if (!(yield* inAnyLane(yield* Store.RepoStore, pr as PrNumber))) return "not queued" as const;
+    return (yield* retryPostForAuthor(pr as PrNumber, head, max)).kind;
+  });
 
 /**
  * One repo's queue actor: the single writer of that repo's queue, kept in the object's own SQLite
@@ -1105,6 +1118,15 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
             store.transaction(
               Effect.tap(objectRetryForAuthor(repoId, pr, head, max), (will) =>
                 will ? armForReviews : Effect.void,
+              ),
+            ),
+          ),
+        /** Its author's retry of PR `pr`'s given-up post of `head` (`objectRetryPostForAuthor`). */
+        retryPostForAuthor: (repoId: number, pr: number, head: string, max: number) =>
+          provideStore(
+            store.transaction(
+              Effect.tap(objectRetryPostForAuthor(repoId, pr, head, max), (retried) =>
+                retried === "done" ? armForReviews : Effect.void,
               ),
             ),
           ),

@@ -142,6 +142,7 @@ const probing = (report: ProbeReport) =>
       need: () => Effect.die("unused"),
       review: () => Effect.die("unused"),
       retryForAuthor: () => Effect.die("unused"),
+      retryPostForAuthor: () => Effect.die("unused"),
       dev: () => Effect.die("unused") as never,
       start: () => Effect.die("unused"),
       startCursor: Effect.die("unused"),

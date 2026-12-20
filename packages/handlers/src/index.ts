@@ -309,6 +309,7 @@ export {
   HISTORY_PAGE,
   LANES_AT_ONCE,
   llmStats,
+  type PostRetry,
   QueueLanes,
   QueueLanesFailed,
   QueueLive,

@@ -18,6 +18,13 @@ export const postKey = (review: number, end: number, round = 0) =>
     ? `review-post:${review}:end:${end}`
     : `review-post:${review}:end:${end}:round:${round}`;
 
+/**
+ * The key of the line an author's retry of a given-up post says: its own prefix, so it never
+ * shares a key with a line of the post itself, the review, the end, and the round it owed.
+ */
+export const postRetryKey = (review: number, end: number, round: number) =>
+  `review-post-retry:${review}:end:${end}:round:${round}`;
+
 /** What review `r`'s next end says, `[kind, message]`, under that end's key (`r.ends + 1`). */
 export const endSaid = (r: ReviewRecord, [kind, message]: readonly [string, string]): EndSaid => ({
   pr: r.number,

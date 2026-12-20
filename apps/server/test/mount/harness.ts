@@ -42,6 +42,7 @@ import {
   objectNeed,
   objectRead,
   objectRetryForAuthor,
+  objectRetryPostForAuthor,
   objectReview,
 } from "../../src/RepoQueue.ts";
 import { QueueUnavailable, RepoQueues } from "../../src/RepoQueues.ts";
@@ -316,6 +317,15 @@ export const makeWorld = async (options: Options = {}) => {
         return obj === undefined
           ? Effect.succeed(false)
           : objectRetryForAuthor(repoId, pr, head, max).pipe(
+              Effect.provide(obj.context),
+              Effect.orDie,
+            );
+      },
+      retryPostForAuthor: (repoId, pr, head, max) => {
+        const obj = objects.get(`repo:${repoId}`);
+        return obj === undefined
+          ? Effect.succeed("not queued" as const)
+          : objectRetryPostForAuthor(repoId, pr, head, max).pipe(
               Effect.provide(obj.context),
               Effect.orDie,
             );

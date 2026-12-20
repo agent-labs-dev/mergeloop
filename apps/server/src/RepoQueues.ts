@@ -3,6 +3,7 @@ import type { Views } from "@mergeloop/api/routes";
 import type { PrNumber, RepoName } from "@mergeloop/core";
 import {
   type NeedRead,
+  type PostRetry,
   type QueueEvent,
   QueueLanes,
   QueueLanesFailed,
@@ -158,6 +159,13 @@ export class RepoQueues extends Context.Service<
       head: string,
       max: number,
     ) => Effect.Effect<boolean, QueueUnavailable>;
+    /** Its author's retry of PR `pr`'s given-up post of `head` (`objectRetryPostForAuthor`). */
+    readonly retryPostForAuthor: (
+      repoId: number,
+      pr: number,
+      head: string,
+      max: number,
+    ) => Effect.Effect<PostRetry, QueueUnavailable>;
     /**
      * Starts the repository's queue, the switch on, if it has no alarm yet, its first alarm
      * `delayMs` on (`RepoQueue.start`).
@@ -201,6 +209,10 @@ export class RepoQueues extends Context.Service<
           ),
         retryForAuthor: (repoId, pr, head, max) =>
           onRepo(repoId)((name) => queues.getByName(name).retryForAuthor(repoId, pr, head, max)),
+        retryPostForAuthor: (repoId, pr, head, max) =>
+          onRepo(repoId)((name) =>
+            queues.getByName(name).retryPostForAuthor(repoId, pr, head, max),
+          ),
         dev: (repoId) => {
           const on = onRepo(repoId);
           return {
@@ -269,6 +281,7 @@ export class RepoQueues extends Context.Service<
         Effect.succeed({ read: { lanes: [], exits: [] }, exit: null, events: [], enqueued: null }),
       review: () => Effect.succeed(Option.none()),
       retryForAuthor: () => Effect.succeed(false),
+      retryPostForAuthor: () => Effect.succeed("not queued" as const),
       dev: noDev,
       start: (repoId) =>
         Effect.fail(new QueueUnavailable({ key: nameOf(repoId), cause: "no SQLite in memory" })),
@@ -297,6 +310,8 @@ export class RepoQueues extends Context.Service<
       need: (repoId) => Effect.fail(new QueueUnavailable({ key: nameOf(repoId), cause: "down" })),
       review: (repoId) => Effect.fail(new QueueUnavailable({ key: nameOf(repoId), cause: "down" })),
       retryForAuthor: (repoId) =>
+        Effect.fail(new QueueUnavailable({ key: nameOf(repoId), cause: "down" })),
+      retryPostForAuthor: (repoId) =>
         Effect.fail(new QueueUnavailable({ key: nameOf(repoId), cause: "down" })),
       dev: noDev,
       start: (repoId) => Effect.fail(new QueueUnavailable({ key: nameOf(repoId), cause: "down" })),
@@ -338,6 +353,11 @@ export class RepoQueues extends Context.Service<
         retryForAuthor: (repoId, pr, head, max) =>
           Effect.mapError(
             queues.retryForAuthor(repoId, pr, head, max),
+            (cause) => new QueueLanesFailed({ repoId, cause }),
+          ),
+        retryPostForAuthor: (repoId, pr, head, max) =>
+          Effect.mapError(
+            queues.retryPostForAuthor(repoId, pr, head, max),
             (cause) => new QueueLanesFailed({ repoId, cause }),
           ),
       }),

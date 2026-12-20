@@ -230,6 +230,12 @@ type Obj = {
     head: string,
     max: number,
   ) => Effect.Effect<boolean, unknown>;
+  readonly retryPostForAuthor: (
+    repoId: number,
+    pr: number,
+    head: string,
+    max: number,
+  ) => Effect.Effect<string, unknown>;
 };
 
 /** The object, its stores fresh, under the deployment's settings `env`. */
@@ -621,6 +627,68 @@ describe("arming the alarm for review work that appears outside it", () => {
           }),
         );
     }),
+  );
+
+  it.effect(
+    "an author's post retry owes a given-up post only for a PR in a lane, arming the alarm where it does",
+    () =>
+      objectWith(ON, (obj, stores) =>
+        Effect.gen(function* () {
+          yield* TestClock.setTime(NOW);
+          const store = Context.get(stores, Store.ReviewStore);
+          // Refused, so not one to run again; its post given up.
+          yield* store.startReview(7 as PrNumber, HEAD, Option.none(), Option.none(), 0);
+          const c = Option.getOrThrow(yield* store.claimReview(LEASE_MS, 1));
+          expect(
+            yield* store.concludeReview(
+              c.id,
+              { kind: "claim", claim: c.claim },
+              {
+                kind: "done",
+                done: {
+                  status: "failed",
+                  error: Option.some("the model refused"),
+                  refused: true,
+                  ranOut: Option.none(),
+                  summary: "",
+                  findings: [],
+                  asked: [],
+                },
+                settles: [],
+              },
+              2,
+            ),
+          ).toBe(true);
+          const [due] = yield* store.postsDue;
+          expect(yield* store.postDone(c.id, due?.end ?? -1, 3, "given_up")).toBe(true);
+          fixture.alarm = null;
+          expect(yield* obj.retryPostForAuthor(42, 7, HEAD, 5)).toBe("not queued");
+          expect(fixture.alarm).toBeNull();
+          expect(Option.getOrThrow(yield* store.review(c.id)).postEnded).toBe("given_up");
+          yield* Context.get(stores, Store.RepoStore).saveLane("main", {
+            ...Lane.emptyLane,
+            entries: [
+              {
+                number: 7 as PrNumber,
+                priority: false,
+                state: { kind: "waiting" },
+                summary: Lane.emptyPrSummary,
+                layers: [],
+                heads: [],
+                recheck: Option.none(),
+                gaveUp: Option.none(),
+                labeled: [],
+              },
+            ],
+          });
+          expect(yield* obj.retryPostForAuthor(42, 7, HEAD, 5)).toBe("done");
+          expect(fixture.alarm).toBe(NOW + ALARM_FLOOR_MS);
+          expect(Option.getOrThrow(yield* store.review(c.id)).postDue).toBe(true);
+          fixture.alarm = null;
+          expect(yield* obj.retryPostForAuthor(42, 7, HEAD, 5)).toBe("changed");
+          expect(fixture.alarm).toBeNull();
+        }),
+      ),
   );
 
   /** `QUIET`, bringing a person's word on PR 7: a thread replied in. */

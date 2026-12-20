@@ -8,7 +8,7 @@ import * as SqliteClient from "@effect/sql-sqlite-node/SqliteClient";
 import { describe, expect, it } from "@effect/vitest";
 import { Lane, type PrNumber, RepoConfig, RepoName } from "@mergeloop/core";
 import { RUST_DEFAULTS } from "@mergeloop/handlers";
-import { keptOf, LEASE_MS } from "@mergeloop/review";
+import { keptOf, LEASE_MS, type reviewDeliveriesOf } from "@mergeloop/review";
 import * as Store from "@mergeloop/store";
 import { apiKeySecret, SecretRows, Vault, Scope as VaultScope } from "@mergeloop/vault";
 import { DoorMessage } from "@mergeloop/webhooks";
@@ -170,9 +170,10 @@ vi.mock("@mergeloop/review", async (original) => {
   const actual = await original<typeof import("@mergeloop/review")>();
   return {
     ...actual,
-    reviewDeliveriesOf: (store: Parameters<typeof actual.reviewDeliveriesOf>[0]) => {
-      fixture.deliveries = store;
-      return actual.reviewDeliveriesOf(store);
+    reviewDeliveriesOf: (...args: Parameters<typeof actual.reviewDeliveriesOf>) => {
+      const made = actual.reviewDeliveriesOf(...args);
+      fixture.deliveries = made;
+      return made;
     },
   };
 });
@@ -665,26 +666,33 @@ describe("arming the alarm for review work that appears outside it", () => {
               const c = Option.getOrThrow(yield* store.claimReview(LEASE_MS, NOW - 10));
               const at = { review: r.id, kind: "review", attempt: c.claim } as const;
               yield* store.attemptAwaited(at, NOW - 5);
-              const deliveries = fixture.deliveries as Pick<
-                Store.ReviewStore["Service"],
-                "attemptDelivered"
-              >;
-              const kept = keptOf({ kind: "failed", why: "the run failed" }, "main", null, []);
+              const deliveries = fixture.deliveries as ReturnType<typeof reviewDeliveriesOf>;
+              // A run's review delivered: its end due for the conclusion.
+              const delivery = {
+                kind: "reviewed",
+                output: { summary: "it reads well", findings: [] },
+              } as const;
+              const kept = keptOf(delivery, "main", null, []);
               // One not awaited: nothing taken, nothing armed.
               fixture.alarm = NOW + 3_600_000;
               expect(
-                yield* deliveries.attemptDelivered(
-                  { ...at, attempt: c.claim + 9 },
+                yield* deliveries.reviewed(
+                  { review: r.id, attempt: c.claim + 9 },
+                  delivery,
                   HEAD,
                   kept,
-                  { kind: "conclude" },
-                  NOW,
                 ),
               ).toBe("not awaited");
               expect(fixture.alarm).toBe(NOW + 3_600_000);
               expect(
-                yield* deliveries.attemptDelivered(at, HEAD, kept, { kind: "conclude" }, NOW),
-              ).toBe("due");
+                yield* deliveries.reviewed(
+                  { review: r.id, attempt: c.claim },
+                  delivery,
+                  HEAD,
+                  kept,
+                ),
+              ).toBe("concluded");
+              expect(yield* store.endsDue(NOW)).toHaveLength(1);
               expect(fixture.alarm, JSON.stringify(env)).toBe(armed);
             }),
           );

@@ -313,6 +313,33 @@ describe("an alarm's sweep of the stack runs owing", () => {
     }),
   );
 
+  it.effect("keeps the cause of its last failure: a due time unread, or a pass cut short", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(NOW);
+      const unread: { count: number; detail?: string } = { count: 0 };
+      yield* runStackSweep(
+        ids(1),
+        NOW,
+        Effect.succeed({
+          dueAt: () => Effect.fail(new Error("the record is unreadable")),
+          sweepDue: () => Effect.succeed({ next: undefined, ran: true }),
+        }),
+        RETRY_FIRST_MS,
+        unread,
+      );
+      expect(unread.detail).toContain("the record is unreadable");
+      const unbuilt: { count: number; detail?: string } = { count: 0 };
+      yield* runStackSweep(
+        ids(1),
+        NOW,
+        Effect.fail(new Error("D1 is down")),
+        RETRY_FIRST_MS,
+        unbuilt,
+      );
+      expect(unbuilt.detail).toContain("D1 is down");
+    }),
+  );
+
   it.effect("sends its GitHub requests on a counter of its own, bounded", () =>
     Effect.gen(function* () {
       yield* TestClock.setTime(NOW);

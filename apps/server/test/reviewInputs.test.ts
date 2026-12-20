@@ -74,7 +74,7 @@ describe("the App's clients", () => {
       const c = yield* appClients(app, 7);
       expect(yield* c.botLogin).toBe("mergeloop[bot]");
       const ours = yield* c.reviewing.ourReviews(REPO, pr(5));
-      expect(ours).toHaveLength(1);
+      expect(ours).toEqual({ ours: ["it reads well"], others: [] });
       yield* c.github.dismissReviewsMarked(REPO, pr(5), ["<!-- mark -->"], "superseded");
       expect(yield* c.botLogin).toBe("mergeloop[bot]");
       expect(sent.filter((s) => s === "GET /app")).toEqual(["GET /app"]);

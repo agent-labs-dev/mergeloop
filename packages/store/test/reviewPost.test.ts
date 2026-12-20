@@ -562,3 +562,95 @@ describe("a post's last try", () => {
     }).pipe(Effect.provide(Stores)),
   );
 });
+
+describe("when the repo's reviews fall due", () => {
+  it.effect(
+    "is the earliest of a pending review's retry, a running one's lease, an end due; none with none",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* ReviewStore;
+        expect(yield* store.dueAt(LEASE)).toEqual(Option.none());
+        // Ended, owing a post: nothing for a pass to take.
+        yield* owed();
+        expect(yield* store.dueAt(LEASE)).toEqual(Option.none());
+        // Running: its claim's lease.
+        yield* store.startReview(8 as PrNumber, "b".repeat(40), Option.none(), Option.none(), T0);
+        const c = Option.getOrThrow(yield* store.claimReview(LEASE, T0 + 5));
+        expect(yield* store.dueAt(LEASE)).toEqual(Option.some(T0 + 5 + LEASE));
+        // Waiting a minute: its retry, sooner than the lease.
+        expect(yield* store.waitReview(c.id, c.claim, 60_000, T0 + 6)).toBe(true);
+        expect(yield* store.dueAt(LEASE)).toEqual(Option.some(T0 + 6 + 60_000));
+        // Pending with no retry: due now.
+        yield* store.startReview(9 as PrNumber, "c".repeat(40), Option.none(), Option.none(), T0);
+        expect(yield* store.dueAt(LEASE)).toEqual(Option.some(0));
+      }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("an end a delivery handed on is due now, while its review is open", () =>
+    Effect.gen(function* () {
+      const store = yield* ReviewStore;
+      const r = yield* store.startReview(PR, HEAD, Option.none(), Option.none(), T0);
+      const c = Option.getOrThrow(yield* store.claimReview(LEASE, T0));
+      const at = { review: r.id, kind: "review", attempt: c.claim } as const;
+      yield* store.attemptAwaited(at, T0);
+      expect(yield* store.attemptDelivered(at, HEAD, "{}", { kind: "conclude" }, T0 + 1)).toBe(
+        "due",
+      );
+      expect(yield* store.dueAt(LEASE)).toEqual(Option.some(0));
+      // Its review no longer open, its end due all the same: nothing for the conclusion, as
+      // `endsDue` reads it.
+      yield* exec("UPDATE reviews SET status = 'approved' WHERE id = ?", r.id);
+      expect(yield* store.dueAt(LEASE)).toEqual(Option.none());
+      expect(yield* store.endsDue).toEqual([]);
+      yield* exec("UPDATE reviews SET status = 'running' WHERE id = ?", r.id);
+      // Concluded: none.
+      expect(
+        yield* store.concludeReview(
+          r.id,
+          { kind: "due", attempt: c.claim },
+          { kind: "done", done: ending("failed"), settles: [] },
+          T0 + 2,
+        ),
+      ).toBe(true);
+      expect(yield* store.dueAt(LEASE)).toEqual(Option.none());
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("an end due is due now though its review waits a minute, pending", () =>
+    Effect.gen(function* () {
+      const store = yield* ReviewStore;
+      const r = yield* store.startReview(PR, HEAD, Option.none(), Option.none(), T0);
+      const c = Option.getOrThrow(yield* store.claimReview(LEASE, T0));
+      const at = { review: r.id, kind: "review", attempt: c.claim } as const;
+      yield* store.attemptAwaited(at, T0);
+      expect(yield* store.waitReview(r.id, c.claim, 60_000, T0)).toBe(true);
+      expect(yield* store.dueAt(LEASE)).toEqual(Option.some(T0 + 60_000));
+      expect(yield* store.attemptDelivered(at, HEAD, "{}", { kind: "conclude" }, T0 + 1)).toBe(
+        "due",
+      );
+      expect((yield* store.review(r.id)).pipe(Option.map((v) => v.status))).toEqual(
+        Option.some("pending"),
+      );
+      expect(yield* store.dueAt(LEASE)).toEqual(Option.some(0));
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("reads the open reviews through their partial index", () =>
+    Effect.gen(function* () {
+      const plan = (yield* exec(
+        `EXPLAIN QUERY PLAN SELECT CASE status WHEN 'pending' THEN coalesce(retry_at, 0)
+           ELSE claimed_at + 1 END AS at
+         FROM reviews
+         WHERE status IN ('pending', 'running')`,
+      )) as ReadonlyArray<{ detail: string }>;
+      const detail = plan.map((p) => p.detail).join("\n");
+      expect(detail).toContain("USING INDEX reviews_todo");
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("refuses a lease of none", () =>
+    Effect.gen(function* () {
+      expect(yield* Effect.flip((yield* ReviewStore).dueAt(-1))).toBeInstanceOf(StoreError);
+    }).pipe(Effect.provide(Stores)),
+  );
+});

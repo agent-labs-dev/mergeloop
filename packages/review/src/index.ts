@@ -9,4 +9,6 @@ export * from "./Posting.ts";
 export * from "./Retry.ts";
 export * from "./Sending.ts";
 export * from "./Service.ts";
+export * from "./Wake.ts";
+export * from "./Wiring.ts";
 export * from "./Worker.ts";

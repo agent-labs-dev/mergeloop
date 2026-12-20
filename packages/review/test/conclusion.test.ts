@@ -18,7 +18,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import { conclusion, outputOf, pass, UNREADABLE } from "../src/Conclusion.ts";
 import { type DeliveredEnd, keptOf } from "../src/Deliveries.ts";
 import type { PostOutcome } from "../src/Sending.ts";
-import { type StartAnswer, type WorkerDeps, worker } from "../src/Worker.ts";
+import { LIMIT_UNTOLD_MS, type StartAnswer, type WorkerDeps, worker } from "../src/Worker.ts";
 
 /** A pass's posts where none is owed. */
 const NO_POSTS = () => Effect.succeed<ReadonlyArray<PostOutcome>>([]);
@@ -928,6 +928,26 @@ describe("the worker's own end, concluded under its claim", () => {
     }).pipe(Effect.provide(stores)),
   );
 
+  it.effect("gives its claim back until the limit lifts, as the worker's pause does", () =>
+    Effect.gen(function* () {
+      for (const [e, lifts] of [
+        [new GitHubRateLimited({ until: DateTime.makeUnsafe(T0 + 300_000) }), T0 + 300_000],
+        [new GitHubBudgetExceeded(100), T0 + 1 + LIMIT_UNTOLD_MS],
+      ] as const)
+        yield* Effect.gen(function* () {
+          const store = yield* Store.ReviewStore;
+          const w = yield* world();
+          w.fails.set("pull", e);
+          const r = yield* claimed();
+          expect((yield* w.c.concludeOwn(r, refusedEnd, T0 + 1)).kind).toBe("limited");
+          expect(yield* store.claimReview(LEASE, lifts - 1)).toEqual(Option.none());
+          expect(Option.map(yield* store.claimReview(LEASE, lifts), (c) => c.id)).toEqual(
+            Option.some(r.id),
+          );
+        }).pipe(Effect.provide(stores));
+    }),
+  );
+
   it.effect("leaves a line for each end of one review, its key moving on with its claim", () =>
     Effect.gen(function* () {
       const store = yield* Store.ReviewStore;
@@ -1131,6 +1151,44 @@ describe("a pass of the worker", () => {
         expect(yield* seen(r.id)).toMatchObject({
           status: "pending",
           attempts: 0,
+          post: 0,
+          activity: [],
+        });
+      }).pipe(Effect.provide(stores)),
+    );
+
+  for (const [label, error, until] of [
+    [
+      "GitHub's rate limit",
+      new GitHubRateLimited({ until: DateTime.makeUnsafe(T0 + 60_000) }),
+      Option.some(T0 + 60_000),
+    ],
+    ["the calls' budget spent", new GitHubBudgetExceeded(50), Option.none()],
+  ] as const)
+    it.effect(`says ${label} on the take's own read, the review paused with no attempt spent`, () =>
+      Effect.gen(function* () {
+        const store = yield* Store.ReviewStore;
+        const take = yield* world();
+        take.fails.set("pull 77", error);
+        const w = yield* world();
+        const r = yield* store.startReview(77 as PrNumber, HEAD, Option.none(), Option.none(), T0);
+        const started: Array<string> = [];
+        const out = yield* pass(
+          workerOf(store, take, { kind: "started" }, started),
+          w.c,
+          NO_POSTS,
+        )(T0 + 2);
+        expect(out).toMatchObject({
+          due: [],
+          limited: until,
+          ran: { kind: "limited", until },
+          own: undefined,
+        });
+        expect([take.reads, w.reads, started]).toEqual([["pull 77"], [], []]);
+        expect(yield* seen(r.id)).toMatchObject({
+          status: "pending",
+          attempts: 0,
+          error: null,
           post: 0,
           activity: [],
         });

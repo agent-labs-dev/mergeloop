@@ -1,0 +1,52 @@
+// The review's dependencies on the repo's store and the PR's read, as the server will give them:
+// plain adapters, each a door of the store's or a field of a read already made. Nothing calls
+// them yet.
+import type { PullRequest } from "@mergeloop/github";
+import {
+  concludeSaying,
+  finishReviewSaying,
+  postDoneSaying,
+  type RepoStore,
+  type ReviewStore,
+} from "@mergeloop/store";
+import * as Option from "effect/Option";
+import type { ConclusionDeps } from "./Conclusion.ts";
+import { endKey } from "./Keys.ts";
+import type { PostPull } from "./Posting.ts";
+import type { PostPass, PostSends } from "./Sending.ts";
+import type { PullNow, WorkerDeps } from "./Worker.ts";
+
+type Reviews = ReviewStore["Service"];
+type Repo = RepoStore["Service"];
+
+/**
+ * The posts owed, how long each has been owed (when its end's line was recorded, by `endKey`),
+ * and a try that left one owed kept (`postTried`).
+ */
+export const postPass = (store: Reviews, repo: Repo): PostPass => ({
+  postsDue: store.postsDue,
+  owedSince: (due) => repo.recordedAt(endKey(due.review, due.end)),
+  tried: (due, now) => store.postTried(due.review, due.end, now),
+});
+
+/** A post settled, its line, if any, recorded in the same commit. */
+export const settle = (store: Reviews, repo: Repo): PostSends["settle"] =>
+  postDoneSaying(store, repo);
+
+/** A review concluded, its end's line as the conclusion keyed it, unchanged. */
+export const concluded =
+  (store: Reviews, repo: Repo): ConclusionDeps["concluded"] =>
+  (r, by, end, said, now) =>
+    concludeSaying(store, repo)(r.id, by, end, now, said);
+
+/** A review its worker ended failed, under its claim, its end's line unchanged. */
+export const failed =
+  (store: Reviews, repo: Repo): WorkerDeps["failed"] =>
+  (r, done, said, now) =>
+    finishReviewSaying(store, repo)(r.id, r.claim, done, now, said);
+
+/** The PR as the post reads it: the worker's read, and its author's login from the PR's read. */
+export const postPull = (now: PullNow, pr: PullRequest.PullRequest): PostPull => ({
+  ...now,
+  author: Option.map(pr.details.author, (a) => a.login),
+});

@@ -25,8 +25,18 @@ import { reviewInputs } from "./ReviewInputs.ts";
  * about 8), a post with about twenty thread steps (its reads, the review, a reply or a resolve
  * each, the dismissal's listing and writes, the reviewers asked: about 60), a run started (the PR,
  * its config, its threads, the base's head: about 6), and a token minted: about 80. A wake runs
- * at most `PASSES_PER_WAKE` (5) passes: 400. With the queue's 900, an alarm sends at most 1,300,
- * well under the platform's 10,000 subrequests an invocation (`Hosted.ts`).
+ * at most `PASSES_PER_WAKE` (5) passes: 400.
+ *
+ * Each wake has the whole of it, never what another left: its counter is made for the wake, and
+ * its passes share it. The heaviest single step is a post on a PR at the paging caps (5,000
+ * threads, 5,000 reviews): its reads about 100 requests, the whole post about 200 with its threads
+ * read again and its reviews listed for the dismissal. A wake that stops mid-post goes on at the
+ * next from the steps already taken.
+ *
+ * The alarm's ceiling, in one place: the platform's subrequests per invocation, 10,000 on the paid
+ * plan, as `Hosted.ts`' note on the platform reads it. An alarm sends GitHub at most the queue's
+ * `GITHUB_REQUESTS_PER_ALARM` (900) and this (400): 1,300. The stores' and the runners' calls come
+ * on top where the platform counts them: a few per step, far from the rest.
  */
 export const REVIEW_REQUESTS_PER_ALARM = 400;
 

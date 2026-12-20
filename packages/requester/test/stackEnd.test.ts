@@ -377,8 +377,8 @@ describe("crates/mergepatrol/src/queue.rs rebase_and_publish: a stack's ending, 
     });
   });
 
-  // Never from a stack's run, which asks such a layer again as a merge: told as an error all the same.
-  it("a layer's replay to be asked again as a merge is an error, its layer named", () => {
+  // Only where no job starts: a stack's run asks such a layer again as a merge otherwise.
+  it("a layer's replay that ran out of time, no merge asked, is an error naming its layer and no merge", () => {
     const timed = failedAt(failure("DeadlineExceeded", "the job ran out of time"));
     const o: Failed = {
       ...timed,
@@ -389,7 +389,7 @@ describe("crates/mergepatrol/src/queue.rs rebase_and_publish: a stack's ending, 
     };
     expect(failedOf(job, o)).toEqual({
       kind: "error",
-      reason: "#2: the job ran out of time: merging `main` in instead",
+      reason: "#2: the job ran out of time",
       agentUnavailable: null,
       heads: [H1, H2, H3],
     });

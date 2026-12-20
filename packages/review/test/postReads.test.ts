@@ -12,7 +12,7 @@ import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
 import { REVIEW_MARKS } from "../src/Pass.ts";
-import { postMark } from "../src/Post.ts";
+import { openedMark, postMark } from "../src/Post.ts";
 import { placedBy, postedAlready, readPost } from "../src/Posting.ts";
 
 const stores = Store.layer.pipe(Layer.provideMerge(SqliteClient.layer({ filename: ":memory:" })));
@@ -130,8 +130,8 @@ describe("the post of the PR's newest review", () => {
           newest: true,
           firstFile: Option.some("src/a.rs"),
         },
-        // A thread its review opened: on its line.
-        placed: Option.some("lines"),
+        // A thread its review opened, its review not read yet: behind.
+        placed: Option.some({ kind: "behind" }),
         author: Option.some("ada"),
       });
     }).pipe(Effect.provide(stores)),
@@ -315,6 +315,10 @@ describe("whether this end's review is posted", () => {
 describe("where a posted review's comments went", () => {
   const mark = postMark(12, 2);
   const END = `\n\n${REVIEW_MARKS[0]}\n${mark}`;
+  const listing = (places: ReadonlyArray<number>) =>
+    `\n\n${openedMark(places)}\n${REVIEW_MARKS[0]}\n${mark}`;
+  const lines = (places: ReadonlyArray<number>) =>
+    Option.some({ kind: "lines", opened: Option.some(places) });
   const opened: CommentedThread = {
     id: "T",
     resolved: false,
@@ -322,9 +326,23 @@ describe("where a posted review's comments went", () => {
     comments: [{ body: `a finding\n${mark}`, ours: true }],
   };
 
-  it("on their lines: a thread it opened, or its body ending as planned", () => {
-    expect(placedBy(mark, [opened], [])).toEqual(Option.some("lines"));
-    expect(placedBy(mark, [], [`said${END}\n`])).toEqual(Option.some("lines"));
+  it("on their lines: what its body lists it opened, by place", () => {
+    expect(openedMark([0, 2])).toBe("<!-- mergeloop-opened 0,2 -->");
+    expect(openedMark([])).toBe("<!-- mergeloop-opened -->");
+    expect(placedBy(mark, [], [`said${listing([0, 2])}\n`])).toEqual(lines([0, 2]));
+    expect(placedBy(mark, [], [`said${listing([])}`])).toEqual(lines([]));
+    // Seen by a thread too: its body read all the same.
+    expect(placedBy(mark, [opened], [`said${listing([1])}`])).toEqual(lines([1]));
+  });
+
+  it("posted before its body listed what it opened: on their lines, none listed", () => {
+    expect(placedBy(mark, [], [`said${END}`])).toEqual(
+      Option.some({ kind: "lines", opened: Option.none() }),
+    );
+  });
+
+  it("seen by a thread of its own, its review not read yet: behind", () => {
+    expect(placedBy(mark, [opened], [])).toEqual(Option.some({ kind: "behind" }));
   });
 
   it("in its body: the mark saying so just before its own", () => {
@@ -332,31 +350,45 @@ describe("where a posted review's comments went", () => {
       placedBy(
         mark,
         [],
-        [`said\n\n**\`a.rs:1\`**\nx\n\n${REVIEW_MARKS[0]}\n${COMMENTS_IN_BODY}\n${mark}`],
+        [
+          `said\n\n**\`a.rs:1\`**\nx\n\n${openedMark([0])}\n${REVIEW_MARKS[0]}\n${COMMENTS_IN_BODY}\n${mark}`,
+        ],
       ),
-    ).toEqual(Option.some("body"));
+    ).toEqual(Option.some({ kind: "body" }));
   });
 
-  it("text a run wrote cannot make one read as the other: the lines that end it are MergeLoop's", () => {
+  it("a list that does not read: cannot be told", () => {
+    for (const bad of [
+      "<!-- mergeloop-opened 0,,2 -->",
+      "<!-- mergeloop-opened a -->",
+      "<!-- mergeloop-opened 1 2 -->",
+      "<!-- mergeloop-opened  -->",
+      "<!-- mergeloop-opened -1 -->",
+      "<!-- mergeloop-opened 1234567 -->",
+    ])
+      expect(placedBy(mark, [], [`said\n\n${bad}\n${REVIEW_MARKS[0]}\n${mark}`]), bad).toEqual(
+        Option.some({ kind: "unknown" }),
+      );
+  });
+
+  it("text a run wrote cannot make one read as another: the lines that end it are MergeLoop's", () => {
     // A summary ending in the mark of a body that holds its comments, before MergeLoop's own.
-    expect(placedBy(mark, [], [`said ${COMMENTS_IN_BODY}${END}`])).toEqual(Option.some("lines"));
-    // A comment in the body quoting the review's mark.
-    expect(
-      placedBy(
-        mark,
-        [],
-        [`x ${REVIEW_MARKS[0]}\n${mark} y\n\n${REVIEW_MARKS[0]}\n${COMMENTS_IN_BODY}\n${mark}`],
-      ),
-    ).toEqual(Option.some("body"));
+    expect(placedBy(mark, [], [`said ${COMMENTS_IN_BODY}${listing([0])}`])).toEqual(lines([0]));
+    // A summary ending in a list of its own, before MergeLoop's.
+    expect(placedBy(mark, [], [`said\n${openedMark([5])}${listing([0])}`])).toEqual(lines([0]));
+    // Text quoting the review's mark and the post's, before MergeLoop's own.
+    expect(placedBy(mark, [], [`x ${REVIEW_MARKS[0]}\n${mark} y${listing([])}`])).toEqual(
+      lines([]),
+    );
   });
 
   it("not posted: none; ending in its mark otherwise: unknown", () => {
     expect(placedBy(mark, [], [])).toEqual(Option.none());
     expect(placedBy(mark, [], [`said\n${postMark(12, 1)}`])).toEqual(Option.none());
-    expect(placedBy(mark, [], [`edited\n${mark}`])).toEqual(Option.some("unknown"));
+    expect(placedBy(mark, [], [`edited\n${mark}`])).toEqual(Option.some({ kind: "unknown" }));
     // The review's mark earlier in it is not the line before its own.
     expect(placedBy(mark, [], [`x ${REVIEW_MARKS[0]} y\nedited\n${mark}`])).toEqual(
-      Option.some("unknown"),
+      Option.some({ kind: "unknown" }),
     );
   });
 });

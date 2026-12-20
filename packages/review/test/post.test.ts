@@ -8,11 +8,13 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { REVIEW_MARKS } from "../src/Pass.ts";
 import {
+  openedMark,
   type PostComment,
   type PostInput,
   type PostThread,
   planPost,
   postMark,
+  readOpened,
   threadedAmong,
 } from "../src/Post.ts";
 import { reviewBody } from "../src/ReviewBody.ts";
@@ -106,8 +108,11 @@ const input = (
 };
 
 const marked = (body: string) => `${body}\n${MARK}`;
-const summary = (i: PostInput) =>
-  marked(`${reviewBody(i.mention, i.repo, i.number, i.review)}\n\n${REVIEW_MARKS[0]}`);
+/** The review's body: its summary, then what it opened (by place in its findings) and its marks. */
+const summary = (i: PostInput, opened: ReadonlyArray<number> = []) =>
+  marked(
+    `${reviewBody(i.mention, i.repo, i.number, i.review)}\n\n${openedMark(opened)}\n${REVIEW_MARKS[0]}`,
+  );
 
 const cleared = marked(`Cleared by the review of \`${SHORT}\`.\n\n${REPLY_MARK}`);
 const dismiss = {
@@ -136,7 +141,7 @@ describe("the post of a review that sends findings back", () => {
         kind: "review",
         head: HEAD,
         verdict: "REQUEST_CHANGES",
-        body: summary(i),
+        body: summary(i, [0]),
         comments: [
           { path: "src/a.rs", line: Option.some(3), body: marked(threadBody(back, SHORT)) },
         ],
@@ -159,7 +164,7 @@ describe("the post of a review that sends findings back", () => {
         kind: "review",
         head: HEAD,
         verdict: "REQUEST_CHANGES",
-        body: summary(i),
+        body: summary(i, [0]),
         comments: [{ path: "src/a.rs", line: Option.some(3), body: comment }],
       },
     ]);
@@ -174,7 +179,7 @@ describe("the post of a review that sends findings back", () => {
         kind: "review",
         head: HEAD,
         verdict: "REQUEST_CHANGES",
-        body: summary(i),
+        body: summary(i, [0]),
         comments: [
           { path: "src/a.rs", line: Option.some(3), body: marked(threadBody(back, SHORT)) },
         ],
@@ -193,10 +198,32 @@ describe("the post of a review that sends findings back", () => {
   });
 });
 
+describe("what the review says it opened", () => {
+  it("lists, by place in its findings, those it opens on their lines: not a reply, nor one in its body", () => {
+    const fine = judged("f3", "A note", { lean: "fine" });
+    const replied = judged("f2", "The lock is held twice", { sent_back: true });
+    const opened = judged("f1", "The loop never ends", { sent_back: true });
+    const about = judged("f4", "The PR as a whole", { sent_back: true, file: null });
+    const i = input({
+      findings: [fine, replied, about, opened],
+      threads: [thread("t21", "The lock is held twice")],
+      firstFile: Option.none(),
+    });
+    const review = planPost(i).find((s) => s.kind === "review");
+    if (review?.kind !== "review") throw new Error("no review");
+    expect(review.comments).toHaveLength(1);
+    expect(review.body.endsWith(`\n\n${openedMark([3])}\n${REVIEW_MARKS[0]}\n${MARK}`)).toBe(true);
+    expect(openedMark([0, 3])).toBe("<!-- mergeloop-opened 0,3 -->");
+    expect(readOpened(openedMark([0, 3]))).toEqual(Option.some([0, 3]));
+    expect(readOpened(openedMark([]))).toEqual(Option.some([]));
+    expect(readOpened("<!-- mergeloop-opened x -->")).toEqual(Option.none());
+  });
+});
+
 describe("a finding about the whole PR", () => {
   // A line with no file is none, as the Rust's `file.and(line)`.
   const whole = judged("f4", "The PR as a whole", { sent_back: true, file: null, line: 5 });
-  const TAIL = `\n\n${REVIEW_MARKS[0]}\n${MARK}`;
+  const TAIL = `\n\n${openedMark([])}\n${REVIEW_MARKS[0]}\n${MARK}`;
   const ends = (f: Review.Judged) =>
     `\n\n${Review.FINDING_MARKS[0]}${Review.threadTitle(f.finding.title)} -->`;
   /** Its text in the review's body: without its own marks. */
@@ -233,7 +260,7 @@ describe("a finding about the whole PR", () => {
         kind: "review",
         head: HEAD,
         verdict: "REQUEST_CHANGES",
-        body: summary(i),
+        body: summary(i, [0]),
         comments: [
           { path: "src/first.rs", line: Option.none(), body: marked(threadBody(whole, SHORT)) },
         ],
@@ -360,7 +387,7 @@ describe("the post of a review that asks, or that approves", () => {
         kind: "review",
         head: HEAD,
         verdict: "COMMENT",
-        body: summary(i),
+        body: summary(i, [0]),
         comments: [
           { path: "src/a.rs", line: Option.some(3), body: marked(threadBody(ask, SHORT)) },
         ],
@@ -382,7 +409,7 @@ describe("the post of a review that asks, or that approves", () => {
         kind: "review",
         head: HEAD,
         verdict: "COMMENT",
-        body: summary(i),
+        body: summary(i, [0]),
         comments: [
           { path: "src/a.rs", line: Option.some(3), body: marked(threadBody(ask, SHORT)) },
         ],
@@ -528,7 +555,7 @@ describe("a thread a person started", () => {
         kind: "review",
         head: HEAD,
         verdict: "REQUEST_CHANGES",
-        body: summary(i),
+        body: summary(i, [0]),
         comments: [
           { path: "src/a.rs", line: Option.some(3), body: marked(threadBody(back, SHORT)) },
         ],
@@ -556,7 +583,7 @@ describe("a thread a person started, MergeLoop replying in it later", () => {
         kind: "review",
         head: HEAD,
         verdict: "REQUEST_CHANGES",
-        body: summary(i),
+        body: summary(i, [0]),
         comments: [
           { path: "src/a.rs", line: Option.some(3), body: marked(threadBody(back, SHORT)) },
         ],
@@ -585,7 +612,7 @@ describe("the marks and bounds of a post", () => {
     const bodies: Array<readonly [string, string]> = [];
     for (const s of steps) {
       if (s.kind === "review") {
-        bodies.push([s.body, `\n\n${REVIEW_MARKS[0]}\n${MARK}`]);
+        bodies.push([s.body, `\n${REVIEW_MARKS[0]}\n${MARK}`]);
         for (const c of s.comments) {
           bodies.push([c.body, ` -->\n${MARK}`]);
           expect(Option.isSome(Review.findingTitle(c.body))).toBe(true);

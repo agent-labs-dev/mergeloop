@@ -32,6 +32,7 @@ import { type DeliveredEnd, keptEnd } from "./Deliveries.ts";
 import { endSaid } from "./Keys.ts";
 import type { PostOutcome } from "./Sending.ts";
 import {
+  byGitHub,
   earlierOf,
   HELD_FOR_MS,
   limitOf,
@@ -91,7 +92,10 @@ export const END_RETRY_MS = 60 * 1000;
 export const unconcluded = (why: string): string =>
   heldLine({ ran: true, by: "reads", hours: END_DUE_MS / 3_600_000, last: why });
 
-/** An end given up, held by GitHub's limits past its bound: its run finished (`ran`), or not. */
+/**
+ * An end given up, held by GitHub's limits past its bound: its run finished (`ran`), or not.
+ * Never for MergeLoop's own request budget, which gives nothing up (`byGitHub`).
+ */
 export const limitHeld = (ran: boolean): string =>
   heldLine({ ran, by: "limits", hours: END_DUE_MS / 3_600_000 });
 
@@ -224,7 +228,8 @@ export const conclusion = (deps: ConclusionDeps) => {
         const limit = limitOf(read.failure);
         const past = bound !== undefined && now >= bound;
         const ranOut = ranOutOf(output);
-        if (Option.isSome(limit) && past) {
+        // GitHub's limit past the bound ends it; a spent budget waits for the next wake.
+        if (Option.isSome(limit) && byGitHub(limit.value) && past) {
           const gave = yield* Effect.result(
             giveUp(r, by, limitHeld(by.kind === "due"), refused, ranOut, now, limit.value),
           );
@@ -236,7 +241,7 @@ export const conclusion = (deps: ConclusionDeps) => {
           return { kind: "limited", review: r.id, until: limit.value } as const;
         }
         // The worker's own end: its own reason stands, and that GitHub could not be read.
-        if (by.kind === "claim" && past)
+        if (Option.isNone(limit) && by.kind === "claim" && past)
           return yield* giveUp(
             r,
             by,

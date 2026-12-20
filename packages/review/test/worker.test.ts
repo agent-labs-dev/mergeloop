@@ -843,6 +843,35 @@ describe("what a ready review's run is asked from", () => {
       }),
   );
 
+  it.effect(
+    "a review waiting to start a day, its read stopped by a spent request budget: paused, never ended",
+    () =>
+      Effect.gen(function* () {
+        const w = world();
+        w.fails.add("pull");
+        w.failing.set("pull", new GitHubBudgetExceeded(400));
+        const { store, r } = yield* started();
+        for (const now of [T0 + HELD_FOR_MS, T0 + 2 * HELD_FOR_MS]) {
+          expect(yield* prepared(w, store, now), `${now}`).toMatchObject({
+            kind: "limited",
+            review: { id: r.id },
+            until: Option.none(),
+          });
+          const back = Option.getOrThrow(yield* store.review(r.id));
+          expect([back.status, back.attempts, back.error], `${now}`).toEqual([
+            "pending",
+            0,
+            Option.none(),
+          ]);
+        }
+        // The next wake's budget: its run asked as any other.
+        w.fails.delete("pull");
+        expect((yield* prepared(w, store, T0 + 2 * HELD_FOR_MS + LIMIT_UNTOLD_MS)).kind).toBe(
+          "asking",
+        );
+      }).pipe(Effect.provide(stores)),
+  );
+
   it.effect("a review waiting to start a day, paused by a limit again, ends failed saying so", () =>
     Effect.gen(function* () {
       const w = world();

@@ -30,7 +30,7 @@ import { held } from "./Decide.ts";
 import { postKey } from "./Keys.ts";
 import { opening, type PostStep, planPost, threadedAmong } from "./Post.ts";
 import { ENDED, type PostReads, readPost } from "./Posting.ts";
-import { said } from "./Worker.ts";
+import { byGitHub, said } from "./Worker.ts";
 
 /** The most logins and teams asked in one request for reviewers. */
 export const REVIEWERS_PER_REQUEST = 15;
@@ -453,12 +453,13 @@ export const sendDue =
           why = one.success.why;
           onGitHub = one.success.onGitHub;
         } else if (one.success.kind === "limited") {
-          // Held by limits at or past its bound, this try was its last: given up, the limit still
-          // told. One the store fails to give up stays owed, limited; one another writer settled
+          // Held by GitHub's limits at or past its bound, this try was its last: given up, the
+          // limit still told. A spent budget gives nothing up: the next wake goes on from the
+          // steps already taken. One the store fails to give up stays owed, limited; one another writer settled
           // meanwhile is not owed, limited.
           const limit = one.success;
           const gave =
-            now - from >= POST_OWED_MS
+            now - from >= POST_OWED_MS && byGitHub(limit.until)
               ? yield* Effect.result(s.abandon(due, now, limit.onGitHub === true, LIMITS_HELD_POST))
               : undefined;
           if (gave?._tag === "Failure")

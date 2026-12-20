@@ -331,6 +331,27 @@ describe("an end due whose reads keep failing", () => {
     }).pipe(Effect.provide(stores)),
   );
 
+  it.effect(
+    "a spent request budget at its bound and a day past it: never given up; the next wake with its budget concludes it",
+    () =>
+      Effect.gen(function* () {
+        const w = yield* world();
+        const r = yield* due(reviewed());
+        const bound = T0 + 1 + END_DUE_MS;
+        for (const now of [bound, bound + END_DUE_MS]) {
+          w.fails.set("pull", new GitHubBudgetExceeded(400));
+          expect(yield* w.c.concludeDue(now), `${now}`).toEqual([
+            { kind: "limited", review: r.id, until: Option.none() },
+          ]);
+          expect(yield* seen(r.id), `${now}`).toMatchObject({ due: true, post: 0, activity: [] });
+        }
+        w.fails.delete("pull");
+        expect(yield* w.c.concludeDue(bound + END_DUE_MS + 1)).toEqual([
+          { kind: "concluded", review: r.id, status: "approved" },
+        ]);
+      }).pipe(Effect.provide(stores)),
+  );
+
   it.effect("a try at its bound that reads concludes it as any other", () =>
     Effect.gen(function* () {
       const w = yield* world();
@@ -1089,6 +1110,29 @@ describe("the worker's own end, concluded under its claim", () => {
       expect(gone.reads).toEqual(["pull"]);
       expect(yield* seen(b.id)).toMatchObject({ status: "stale", post: 0, activity: [] });
     }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect(
+    "a spent request budget a day after its review began waiting to start: paused, never ended",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* Store.ReviewStore;
+        const w = yield* world();
+        w.fails.set("pull", new GitHubBudgetExceeded(400));
+        const a = yield* claimed();
+        const b = Option.getOrThrow(yield* store.claimReview(LEASE, T0 + HELD_FOR_MS));
+        expect(b.id).toBe(a.id);
+        expect(yield* w.c.concludeOwn(b, refusedEnd, T0 + HELD_FOR_MS)).toEqual({
+          kind: "limited",
+          review: a.id,
+          until: Option.none(),
+        });
+        expect(yield* seen(a.id)).toMatchObject({ status: "pending", post: 0, activity: [] });
+        // Its claim given back for the next wake's, as any spent budget's.
+        expect(yield* store.claimReview(LEASE, T0 + HELD_FOR_MS + LIMIT_UNTOLD_MS - 1)).toEqual(
+          Option.none(),
+        );
+      }).pipe(Effect.provide(stores)),
   );
 
   it.effect(

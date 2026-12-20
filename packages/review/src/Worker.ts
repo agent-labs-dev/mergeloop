@@ -195,7 +195,9 @@ export const sentBackOf = (
 const encodeSettings = Schema.encodeSync(RepoConfig.RepoSettings);
 
 /**
- * Where `e` is GitHub's rate limit, or the calls' budget spent: when it lifts, where GitHub said.
+ * Where `e` is GitHub's rate limit, or the calls' budget spent: when it lifts. GitHub's limit
+ * always says when (`GitHubRateLimited`); none is MergeLoop's own request budget for one wake
+ * spent (`GitHubBudgetExceeded`), which `byGitHub` tells apart.
  */
 export const limitOf = (e: unknown): Option.Option<Option.Option<number>> =>
   e instanceof GitHubRateLimited
@@ -204,10 +206,18 @@ export const limitOf = (e: unknown): Option.Option<Option.Option<number>> =>
       ? Option.some(Option.none())
       : Option.none();
 
-/** How long a limit GitHub gave no time for is waited out: GitHub's own fallback. */
+/**
+ * Whether a limit `limitOf` found is GitHub's (it says when it lifts), not MergeLoop's own request
+ * budget for one wake. Only GitHub's holds anything past its bound: a spent budget is the wake's
+ * own, the next wake has its own, and the steps already taken are not taken again, so it ends no
+ * review and gives up no post.
+ */
+export const byGitHub = (until: Option.Option<number>): boolean => Option.isSome(until);
+
+/** How long a spent budget, a limit with no time, is waited out: the next wake's. */
 export const LIMIT_UNTOLD_MS = LIMIT_UNTOLD_SECS * 1000;
 
-/** How long from `now` a limit that lifts `until` (none: GitHub gave no time) is waited out. */
+/** How long from `now` a limit that lifts `until` (none: a spent budget) is waited out. */
 export const limitWait = (until: Option.Option<number>, now: number): number =>
   Option.match(until, { onNone: () => LIMIT_UNTOLD_MS, onSome: (t) => Math.max(0, t - now) });
 
@@ -397,8 +407,9 @@ export const worker = (deps: WorkerDeps) => {
    * A read that met a limit (`limitOf`): the review's claim given back until it lifts
    * (`limitWait`), no attempt spent. Limited whether or not the claim was still its own: the
    * limit is the installation's, not the review's. A review waiting to start `HELD_FOR_MS` or
-   * longer ends failed instead, saying so, under its claim, the limit still told; never while a
-   * run of it may be in flight (`mayRun`), whose delivery is its end. Where the store fails, the
+   * longer that meets GitHub's limit (`byGitHub`) ends failed instead, saying so, under its claim,
+   * the limit still told; never while a run of it may be in flight (`mayRun`), whose delivery is
+   * its end, and never on a spent budget. Where the store fails, the
    * review stays as it was, and the limit is still told.
    */
   const paused = (r: ReviewRecord, until: Option.Option<number>, now: number) =>
@@ -415,7 +426,7 @@ export const worker = (deps: WorkerDeps) => {
     Effect.gen(function* () {
       const since = yield* store.waitingSince(r.id);
       const held = Option.isSome(since) && now - since.value >= HELD_FOR_MS;
-      if (held && !mayRun(yield* newestAwaited(r), now)) {
+      if (held && byGitHub(until) && !mayRun(yield* newestAwaited(r), now)) {
         const done = failedEnd(HELD, HELD);
         return (yield* deps.failed(r, done, endSaid(r, ended(done, done.status)), now))
           ? ({ kind: "failed", review: r, limited: until } as const)

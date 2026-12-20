@@ -584,6 +584,22 @@ describe("the findings a post marks threaded", () => {
     }).pipe(Effect.provide(stores)),
   );
 
+  it.effect("a review that opens no thread: nothing marked when GitHub takes it", () =>
+    Effect.gen(function* () {
+      const r = yield* ended([], { status: "failed" });
+      const gh = github({});
+      expect((yield* (yield* sender(gh)).sendPost({ review: r.id, end: 1 }, T0 + 1)).kind).toBe(
+        "posted",
+      );
+      expect(gh.calls).toEqual([
+        ...READS,
+        "review aaaaaaa COMMENT 0",
+        "threads 7",
+        `settle ${r.id} 1`,
+      ]);
+    }).pipe(Effect.provide(stores)),
+  );
+
   it.effect("a finding about the whole PR, in the review's body: not threaded", () =>
     Effect.gen(function* () {
       const about = judged("f4", "The PR as a whole", { file: null });

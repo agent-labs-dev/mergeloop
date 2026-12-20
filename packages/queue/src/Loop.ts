@@ -477,13 +477,18 @@ const unitRef = (u: Unit): UnitRef => ({
  * (`behind`), each labeled PR that says it is in a stack but is a layer of no unit read: the read
  * is behind for it, as a unit of its own on the stack's trunk. So no PR is both in a unit and
  * behind, whichever of its stack and the stacks' listings the read has older.
+ *
+ * A unit is known by its number alone, in the lanes and everywhere after: GitHub numbers a stack
+ * among the repo's PRs and issues (`Lane.Candidate`), so no PR has a stack's number. That is
+ * checked here: a stack numbered as a PR of the read, labelled or a layer of a stack, fails the
+ * read (`QueueFailed`), and nothing of the repo is acted on this tick.
  */
 const units = (
   repo: RepoName,
   labeled: ReadonlyArray<PullRequest.PullRequest>,
 ): Effect.Effect<
   { readonly all: Array<Unit>; readonly behind: Array<Unit> },
-  GitHubError,
+  GitHubError | QueueFailed,
   GitHub
 > =>
   Effect.gen(function* () {
@@ -495,7 +500,7 @@ const units = (
         continue;
       }
       const stack = pr.stack.value;
-      if (out.some((u) => u.number === stack.number)) continue;
+      if (out.some((u) => u.stacked && u.number === stack.number)) continue;
       const layers: Array<PullRequest.PullRequest> = [];
       for (const n of yield* gh.stackLayers(repo, stack.number)) {
         layers.push(labeled.find((l) => l.number === n) ?? (yield* gh.pullRequest(repo, n)));
@@ -503,6 +508,15 @@ const units = (
       if (layers.length === 0) continue;
       out.push({ number: stack.number, base: stack.baseRefName, layers, stacked: true });
     }
+    const prs = new Set([
+      ...labeled.map((pr) => pr.number),
+      ...out.flatMap((u) => u.layers.map((l) => l.number)),
+    ]);
+    const clash = out.find((u) => u.stacked && prs.has(u.number));
+    if (clash !== undefined)
+      return yield* new QueueFailed({
+        reason: `stack #${clash.number} has the number of a PR this read has: MergeLoop assumes GitHub numbers a stack among the repo's PRs and issues, and acts on none of the repo's PRs while that does not hold`,
+      });
     const behind = labeled.flatMap((pr): Array<Unit> => {
       if (Option.isNone(pr.stack)) return [];
       const listed = out.some((u) => u.layers.some((l) => l.number === pr.number));

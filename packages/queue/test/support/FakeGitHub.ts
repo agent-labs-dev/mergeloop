@@ -149,6 +149,11 @@ export class State {
   repoLabels: Array<string> = [];
   /** Each stack's PRs, bottom to top. */
   stacks = new Map<PrNumber, Array<PrNumber>>();
+  /**
+   * New: lets a stack have a PR's number, which GitHub never gives one, for the test of the queue's
+   * check of that alone. Otherwise the fake refuses such a stack (`addPr`, `addStack`, `stackLayers`).
+   */
+  stackNumbersOfPrs = false;
   /** How many PR reads fail next, as in a GitHub outage. */
   outage = 0;
   /** Heads with a workflow run that has yet to finish, and no Actions check run. */
@@ -259,6 +264,8 @@ export class State {
   }
 
   addPr(number: PrNumber): void {
+    if (this.stacks.has(number) && !this.stackNumbersOfPrs)
+      throw new Error(`#${number} is a stack's number: GitHub numbers a PR and a stack apart`);
     const before = this.prs.get(number);
     const branch = `pr-${number}`;
     const head = `${branch}-v0`;
@@ -305,6 +312,8 @@ export class State {
     layers: ReadonlyArray<PrNumber>,
     labeled: ReadonlyArray<PrNumber>,
   ): void {
+    if (this.prs.has(number) && !this.stackNumbersOfPrs)
+      throw new Error(`#${number} is a PR's number: GitHub numbers a stack and a PR apart`);
     let base = "main";
     for (const n of layers) {
       this.addPr(n);
@@ -1069,6 +1078,10 @@ export class Fake {
         Effect.suspend((): Effect.Effect<Array<PrNumber>, GitHubError> => {
           const layers = s.stacks.get(stack);
           if (layers === undefined) return notFound(`stack ${stack}`);
+          if (s.prs.has(stack) && !s.stackNumbersOfPrs)
+            throw new Error(
+              `stack #${stack} has a PR's number: GitHub numbers a stack and a PR apart`,
+            );
           const stale = s.staleStacks.get(stack);
           if (stale !== undefined) {
             stale[1] -= 1;

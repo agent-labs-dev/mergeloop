@@ -129,7 +129,11 @@ export const layerSummary = (number: PrNumber, pr: PrSummary): LayerSummary => (
 
 /** A labeled pull request, or a stack with a labeled layer, as GitHub shows it now. */
 export interface Candidate {
-  /** The PR's number, or the stack's: GitHub numbers stacks among PRs and issues. */
+  /**
+   * The PR's number, or the stack's: GitHub numbers stacks among PRs and issues, so no PR has a
+   * stack's number. The queue's read checks that, where it builds its units, and fails the repo's
+   * read when it does not hold.
+   */
   readonly number: PrNumber;
   readonly priority: boolean;
   /** `Some(hold)` when the queue may not merge the PR yet: a draft, or missing approvals. */

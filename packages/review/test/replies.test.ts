@@ -729,6 +729,8 @@ describe("a reply that does not answer the review: the PR told how, once for the
       expect(w.comments[0]).toContain(
         "it asks a human about 2 things. Comments here don't answer it. Answer each ask",
       );
+      // Told: the fence stays, so the review is told once.
+      expect(w.nudged()).toBe(true);
       const failed = world({ review: FAILED, replies: [kept("cy", "said")] });
       yield* failed.run;
       expect(failed.comments[0]).toContain(
@@ -775,6 +777,30 @@ describe("a reply that does not answer the review: the PR told how, once for the
         { kind: "limited", pr: PR, until: Option.some(NOW + 5_000) },
       ]);
       expect([limited.cleared, limited.nudged()]).toEqual([[], false]);
+    }),
+  );
+
+  it.effect("the earliest reply that missed is the one told", () =>
+    Effect.gen(function* () {
+      const w = world({
+        review: ONE_ASK,
+        replies: [kept("cy", "said"), approval("bo", "c".repeat(40))],
+      });
+      expect(yield* w.run).toEqual([{ kind: "nudged", pr: PR }]);
+      expect(w.comments).toHaveLength(1);
+      expect(w.comments[0]).toMatch(/^@cy, .* Comments here don't answer it\./);
+    }),
+  );
+
+  it.effect("a stranger's word in a thread, then something said: told how", () =>
+    Effect.gen(function* () {
+      const w = world({
+        review: ONE_ASK,
+        replies: [kept("dee"), kept("cy", "said")],
+        threads: [thread("f1", { resolvedBy: "dee" })],
+      });
+      expect(yield* w.run).toEqual([{ kind: "nudged", pr: PR }]);
+      expect(w.seen.some((s) => s.startsWith("threads"))).toBe(false);
     }),
   );
 

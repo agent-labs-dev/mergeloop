@@ -25,6 +25,8 @@ import { endKey } from "../src/Keys.ts";
 import {
   ATTEMPTS,
   earlierOf,
+  HELD,
+  HELD_FOR_MS,
   LEASE_MS,
   LIMIT_UNTOLD_MS,
   NO_KEY,
@@ -788,6 +790,111 @@ describe("what a ready review's run is asked from", () => {
             expect([back.status, back.attempts], read).toEqual(["pending", 0]);
           }).pipe(Effect.provide(stores));
       }),
+  );
+
+  it.effect("a review waiting to start a day, paused by a limit again, ends failed saying so", () =>
+    Effect.gen(function* () {
+      const w = world();
+      w.fails.add("pull");
+      const { store, r } = yield* started();
+      // Each pause until the limit lifts at once: taken again at the next pass.
+      const pause = (now: number) => {
+        w.failing.set("pull", new GitHubRateLimited({ until: DateTime.makeUnsafe(now) }));
+        return prepared(w, store, now);
+      };
+      expect((yield* pause(T0 + HELD_FOR_MS - 1)).kind).toBe("limited");
+      expect(Option.getOrThrow(yield* store.review(r.id)).status).toBe("pending");
+      // Ended, the limit it met still told.
+      expect(yield* pause(T0 + HELD_FOR_MS)).toMatchObject({
+        kind: "failed",
+        review: { id: r.id },
+        limited: Option.some(T0 + HELD_FOR_MS),
+      });
+      const back = Option.getOrThrow(yield* store.review(r.id));
+      expect([back.status, back.attempts, back.error, back.summary]).toEqual([
+        "failed",
+        0,
+        Option.some(HELD),
+        HELD,
+      ]);
+      // Said on the PR's activity, as the worker's other ends before a run are: no post owed.
+      const [row] = yield* exec("SELECT post_due FROM reviews WHERE id = ?", r.id);
+      expect(row).toEqual({ post_due: 0 });
+      expect(yield* saidOn).toEqual([`${PR} review-failed ${HELD}`]);
+      expect(HELD).toBe(
+        "The automatic review could not start: GitHub's rate limits held it for 24 hours.",
+      );
+    }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect("a day on, but a run of it may be in flight: paused, and its delivery taken", () =>
+    Effect.gen(function* () {
+      const w = world();
+      const { store, r } = yield* started();
+      // A run asked for half an hour before the day; its lease runs out after the day.
+      const asked = T0 + HELD_FOR_MS - 30 * 60_000;
+      const c = Option.getOrThrow(yield* store.claimReview(LEASE_MS, asked));
+      const attempt = { review: r.id, kind: "review", attempt: c.claim } as const;
+      yield* store.attemptAwaited(attempt, asked);
+      const now = asked + LEASE_MS;
+      w.fails.add("pull");
+      w.failing.set("pull", new GitHubRateLimited({ until: DateTime.makeUnsafe(now + 60_000) }));
+      expect(yield* prepared(w, store, now)).toMatchObject({
+        kind: "limited",
+        until: Option.some(now + 60_000),
+      });
+      expect(Option.getOrThrow(yield* store.review(r.id)).status).toBe("pending");
+      // The run ends: its delivery is the review's end.
+      expect(
+        yield* store.attemptDelivered(attempt, HEAD, "{}", { kind: "conclude" }, now + 1),
+      ).toBe("due");
+    }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect("a day on, its claim lost while the PR was read: lost, the limit still told", () =>
+    Effect.gen(function* () {
+      const w = world();
+      const { store, r } = yield* started();
+      const now = T0 + HELD_FOR_MS;
+      w.fails.add("pull");
+      w.failing.set("pull", new GitHubRateLimited({ until: DateTime.makeUnsafe(now + 60_000) }));
+      const sql = yield* SqlClient.SqlClient;
+      w.before.set(
+        "pull",
+        Effect.provideService(
+          exec("UPDATE reviews SET claim = claim + 1 WHERE id = ?", r.id),
+          SqlClient.SqlClient,
+          sql,
+        ),
+      );
+      expect(yield* prepared(w, store, now)).toMatchObject({
+        kind: "lost",
+        limited: Option.some(now + 60_000),
+      });
+      expect(Option.getOrThrow(yield* store.review(r.id)).status).toBe("running");
+    }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect(
+    "the day counts from when it last began waiting: an author's retry starts it again",
+    () =>
+      Effect.gen(function* () {
+        const w = world();
+        const { store, r } = yield* started();
+        // Ended failed, then retried by its author a day and more after it was asked for.
+        const c = Option.getOrThrow(yield* store.claimReview(LEASE_MS, T0));
+        yield* exec(
+          "UPDATE reviews SET status = 'failed', claimed_at = NULL, error = 'x' WHERE id = ?",
+          c.id,
+        );
+        expect(yield* store.retryAuthorReview(r.id, HEAD, 5, T0 + HELD_FOR_MS)).toBe(true);
+        w.fails.add("pull");
+        w.failing.set(
+          "pull",
+          new GitHubRateLimited({ until: DateTime.makeUnsafe(T0 + HELD_FOR_MS + 1) }),
+        );
+        expect((yield* prepared(w, store, T0 + HELD_FOR_MS + 1)).kind).toBe("limited");
+      }).pipe(Effect.provide(stores)),
   );
 
   it.effect(

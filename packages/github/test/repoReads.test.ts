@@ -176,6 +176,15 @@ describe("repo reads", () => {
         { login: "ann", state: "APPROVED", commit: Option.some("c1") },
         { login: "bo", state: "CHANGES_REQUESTED", commit: Option.none() },
       ]);
+      // A standing review with no state is no answer of GitHub's this read takes.
+      const stateless = UNREVIEWED.replace(
+        '"latestOpinionatedReviews":{"nodes":[]}',
+        '"latestOpinionatedReviews":{"nodes":[]},"standingReviews":{"nodes":[{"author":{"login":"ann"}}]}',
+      );
+      const bad = withGitHub([[200, "", stateless]], (gh) =>
+        Effect.flip(gh.pullRequest(repo(), 11186)),
+      );
+      expect((yield* bad.effect)._tag).toBe("GitHubFailed");
       // Asked of writers, the last 20, on this read.
       expect(JSON.parse(calls[0]?.body ?? "{}").query).toContain(
         "standingReviews: latestOpinionatedReviews(last: 20, writersOnly: true) { nodes { state author { login } commit { oid } } }",

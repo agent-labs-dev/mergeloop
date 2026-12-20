@@ -69,6 +69,8 @@ const fixture = vi.hoisted(() => ({
   setFails: false,
   /** Each alarm set, in order. */
   sets: [] as Array<number>,
+  /** What the last runners' port was built with: a job's facts among it. */
+  port: undefined as unknown,
   /** The store a review's delivery is taken through, as the last port was built. */
   deliveries: undefined as unknown,
   /** The request ceiling each wake was handed. */
@@ -184,6 +186,17 @@ vi.mock("@mergeloop/review", async (original) => {
       const made = actual.reviewDeliveriesOf(...args);
       fixture.deliveries = made;
       return made;
+    },
+  };
+});
+// What the runners' port is built with, as the object hands it over.
+vi.mock("../src/SandboxPort.ts", async (original) => {
+  const actual = await original<typeof import("../src/SandboxPort.ts")>();
+  return {
+    ...actual,
+    portOf: (...args: Parameters<typeof actual.portOf>) => {
+      fixture.port = args[0];
+      return actual.portOf(...args);
     },
   };
 });
@@ -1279,6 +1292,54 @@ describe("arming the alarm for review work that appears outside it", () => {
           expect(fixture.alarm).toBe(NOW + 600_000);
           // Not again: no alarm at or before now remains.
           expect(fixture.alarm).toBeGreaterThan(NOW + 5_000);
+        }),
+      ),
+  );
+
+  it.effect(
+    "a job's fact keeps the alarm that stands: an overdue one is not pushed to the queue's later time",
+    () =>
+      objectWith(ON, (obj, stores) =>
+        Effect.gen(function* () {
+          fixture.port = undefined;
+          yield* Effect.ignore(obj.notice("{}"));
+          yield* TestClock.setTime(NOW);
+          yield* again(obj);
+          yield* queueNextAt(stores, NOW + 600_000);
+          const port = fixture.port as {
+            readonly extended: (id: string, until: number) => Effect.Effect<void, unknown>;
+          };
+          fixture.alarm = NOW - 4_000;
+          fixture.sets = [];
+          // A runner's lease extended, for a job the queue does not hold: the fact changes nothing.
+          yield* port.extended("no-such-job", NOW + 3_600_000);
+          expect([fixture.alarm, fixture.sets]).toEqual([NOW - 4_000, []]);
+          // With no alarm pending, the queue's next.
+          fixture.alarm = null;
+          yield* port.extended("no-such-job", NOW + 3_600_000);
+          expect(fixture.alarm).toBe(NOW + 600_000);
+        }),
+      ),
+  );
+
+  it.effect(
+    "a webhook that calls for nothing while the alarm runs sets nothing: the firing alarm's own time is not set again",
+    () =>
+      objectWith(ON, (obj, stores) =>
+        Effect.gen(function* () {
+          yield* TestClock.setTime(NOW);
+          yield* again(obj);
+          const queue = Context.get(stores, Store.QueueStore);
+          yield* queue.disarm("wake");
+          fixture.answer = Effect.gen(function* () {
+            yield* again(obj);
+            return { next: Option.none(), limitedUntil: Option.none() };
+          });
+          fixture.alarm = NOW;
+          fixture.sets = [];
+          yield* obj.alarm();
+          fixture.answer = undefined;
+          expect(fixture.sets).toEqual([]);
         }),
       ),
   );

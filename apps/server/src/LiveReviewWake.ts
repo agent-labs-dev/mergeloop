@@ -2,7 +2,8 @@
 // (`ReviewWake`): the repository read live, the App's clients and the run's start for it, the
 // review's inputs (`reviewInputs`), and `wake` over its pass (`reviewRun`), answered as the alarm
 // takes it (`wakeAnswerOf`). Built afresh by every wake: nothing of one alarm's is kept for the
-// next. Nothing provides it to the alarm yet.
+// next. The alarm is given it where the deployment runs reviews (`MERGELOOP_REVIEW`,
+// `RepoQueue.ts`).
 //
 // Its requests to GitHub are counted on a counter of its own (`REVIEW_REQUESTS_PER_ALARM`), set
 // for each wake, whatever counter the fiber that runs it carries: the queue's requests never count
@@ -42,13 +43,13 @@ export const REVIEW_REQUESTS_PER_ALARM = 400;
 
 type Clients = Effect.Success<ReturnType<typeof appClients>>;
 
-/** What the object hands the live wake: each read for the alarm it runs in. */
-export interface LiveWakeOf {
+/** What the object hands the live wake: each read for the alarm it runs in, needing `R`. */
+export interface LiveWakeOf<R = never> {
   readonly publicUrl: string;
   /** The App's clients for the installation, as the alarm built them. */
-  readonly clientsFor: (installationId: number) => Effect.Effect<Clients, unknown>;
+  readonly clientsFor: (installationId: number) => Effect.Effect<Clients, unknown, R>;
   /** The run's start for `held`, over `clients`: the runners' port's `review.startFor`. */
-  readonly startFor: (held: Held, clients: Clients) => Effect.Effect<RunOf["start"], unknown>;
+  readonly startFor: (held: Held, clients: Clients) => Effect.Effect<RunOf["start"], unknown, R>;
   readonly store: ReviewStore["Service"];
   readonly repoStore: RepoStore["Service"];
   /** Its requests' ceiling: `REVIEW_REQUESTS_PER_ALARM`. */
@@ -61,22 +62,24 @@ const NOTHING: ReviewWakeAnswer = { next: Option.none(), limitedUntil: Option.no
  * The review's wake for repository `repoId`: none where no workspace has it, or its queue is off
  * or its installation suspended since the alarm's own check (`isOn`).
  */
-export const liveReviewWake = (o: LiveWakeOf) => (repoId: number) =>
-  Effect.gen(function* () {
-    const row = yield* (yield* Workspaces).liveRepo(repoId);
-    if (Option.isNone(row) || !isOn(row.value)) return NOTHING;
-    const held = { repo: row.value.repo, repoId, installationId: row.value.installationId };
-    const counter = { count: 0, limit: o.requests };
-    return yield* Effect.gen(function* () {
-      const clients = yield* o.clientsFor(held.installationId);
-      const inputs = yield* reviewInputs({
-        held,
-        publicUrl: o.publicUrl,
-        clients,
-        start: yield* o.startFor(held, clients),
-        store: o.store,
-        repoStore: o.repoStore,
-      });
-      return wakeAnswerOf(yield* wake(reviewRun(inputs), o.store));
-    }).pipe(Effect.provideService(RequestCount, counter));
-  });
+export const liveReviewWake =
+  <R = never>(o: LiveWakeOf<R>) =>
+  (repoId: number) =>
+    Effect.gen(function* () {
+      const row = yield* (yield* Workspaces).liveRepo(repoId);
+      if (Option.isNone(row) || !isOn(row.value)) return NOTHING;
+      const held = { repo: row.value.repo, repoId, installationId: row.value.installationId };
+      const counter = { count: 0, limit: o.requests };
+      return yield* Effect.gen(function* () {
+        const clients = yield* o.clientsFor(held.installationId);
+        const inputs = yield* reviewInputs({
+          held,
+          publicUrl: o.publicUrl,
+          clients,
+          start: yield* o.startFor(held, clients),
+          store: o.store,
+          repoStore: o.repoStore,
+        });
+        return wakeAnswerOf(yield* wake(reviewRun(inputs), o.store));
+      }).pipe(Effect.provideService(RequestCount, counter));
+    });

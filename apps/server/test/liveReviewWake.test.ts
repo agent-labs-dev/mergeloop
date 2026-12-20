@@ -12,7 +12,7 @@ import { InstanceDefaults, RUST_DEFAULTS } from "@mergeloop/handlers";
 import { keptOf, LEASE_MS, LIMIT_UNTOLD_MS } from "@mergeloop/review";
 import * as Store from "@mergeloop/store";
 import { apiKeySecret, Scope, Vault } from "@mergeloop/vault";
-import { Batch, migrate, primaryServices, Workspaces } from "@mergeloop/workspace";
+import { Batch, migrate, primaryServices, Settings, Workspaces } from "@mergeloop/workspace";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -87,28 +87,41 @@ const setUp = (world: ReturnType<typeof makeWorld>, requests = REVIEW_REQUESTS_P
     const r = yield* store.startReview(pr(7), HEAD, Option.none(), Option.none(), T0);
     const clients = yield* Effect.provide(appClients(app, 7), world.http);
     const started: Array<string> = [];
+    /** What the wake handed its parts: the counter each was built under, the start's clients, each ask. */
+    const seen = {
+      counters: [] as Array<unknown>,
+      startClients: [] as Array<unknown>,
+      asks: [] as Array<{ readonly publicUrl: string; readonly isPrivate: boolean }>,
+    };
     const of: LiveWakeOf = {
       publicUrl: "https://mergeloop.example.com",
       clientsFor: (installationId) =>
         installationId === 7
-          ? Effect.succeed(clients)
+          ? Effect.map(RequestCount.use(Effect.succeed), (c) => {
+              seen.counters.push(c);
+              return clients;
+            })
           : Effect.die(`no clients for installation ${installationId}`),
-      startFor: (held) =>
-        Effect.succeed((ask) =>
-          Effect.gen(function* () {
-            started.push(`start ${held.repo} ${ask.pr} ${ask.attempt}`);
-            yield* store.attemptAwaited(
-              { review: ask.review, kind: "review", attempt: ask.attempt },
-              0,
-            );
-            return { kind: "started" } as const;
-          }),
-        ),
+      startFor: (held, given) =>
+        Effect.map(RequestCount.use(Effect.succeed), (c) => {
+          seen.counters.push(c);
+          seen.startClients.push(given);
+          return (ask, isPrivate) =>
+            Effect.gen(function* () {
+              seen.asks.push({ publicUrl: ask.place.publicUrl, isPrivate });
+              started.push(`start ${held.repo} ${ask.pr} ${ask.attempt}`);
+              yield* store.attemptAwaited(
+                { review: ask.review, kind: "review", attempt: ask.attempt },
+                0,
+              );
+              return { kind: "started" } as const;
+            });
+        }),
       store,
       repoStore,
       requests,
     };
-    return { r, store, clients, started, wake: liveReviewWake(of), of };
+    return { r, store, clients, started, seen, wake: liveReviewWake(of), of };
   });
 
 /** Its run delivered failed, a second after it started. */
@@ -124,9 +137,14 @@ describe("the review's live wake", () => {
   it.effect("starts a review: the repo read live, its run asked, the wake at its lease", () =>
     Effect.gen(function* () {
       const world = makeWorld();
-      const { started, wake } = yield* setUp(world);
+      const { started, seen, clients, wake } = yield* setUp(world);
       expect(yield* wake(42)).toEqual({ next: Option.some(LEASE_MS), limitedUntil: Option.none() });
       expect(started).toEqual(["start o/r 7 1"]);
+      // The start over the alarm's own clients; the ask with the dashboard's place and the row's
+      // privacy.
+      expect(seen.startClients).toEqual([clients]);
+      expect(seen.startClients[0]).toBe(clients);
+      expect(seen.asks).toEqual([{ publicUrl: "https://mergeloop.example.com", isPrivate: false }]);
       expect(world.seen).toEqual([
         "POST /app/installations/7/access_tokens",
         "graphql pull",
@@ -228,6 +246,74 @@ describe("the review's live wake", () => {
   );
 });
 
+describe("each wake, afresh", () => {
+  it.effect(
+    "the repo's row read at every wake of one value: turned off, nothing read; on again and private, its run asked as private",
+    () =>
+      Effect.gen(function* () {
+        const world = makeWorld();
+        const { started, seen, wake } = yield* setUp(world);
+        const w = yield* Workspaces;
+        // Turned off since the alarm's own check: nothing read, nothing run.
+        yield* w.setEnabled(7, { repoId: 42, name: REPO }, Option.some(false), T0);
+        expect(yield* wake(42)).toEqual({ next: Option.none(), limitedUntil: Option.none() });
+        expect([world.seen, started]).toEqual([[], []]);
+        // On again, made private: the same wake value sees both.
+        yield* w.setEnabled(7, { repoId: 42, name: REPO }, Option.some(true), T0);
+        yield* w.setRepoRead(7, 42, true, []);
+        yield* wake(42);
+        expect(started).toEqual(["start o/r 7 1"]);
+        expect(seen.asks.map((a) => a.isPrivate)).toEqual([true]);
+      }).pipe(Effect.scoped, Effect.provide(workspace)),
+  );
+
+  it.effect("the repo's lanes and the workspace's defaults read at every wake of one value", () =>
+    Effect.gen(function* () {
+      const world = makeWorld();
+      const { started, wake, of, store } = yield* setUp(world);
+      const lane = (yield* of.repoStore.lanes)[0]?.lane ?? Lane.emptyLane;
+      // Out of its lane: not asked to run.
+      yield* of.repoStore.saveLane("main", Lane.emptyLane);
+      yield* wake(42);
+      expect(started).toEqual([]);
+      // In its lane again, a new head: its run asked.
+      yield* of.repoStore.saveLane("main", lane);
+      world.setHead("c".repeat(40));
+      yield* store.startReview(pr(7), "c".repeat(40), Option.none(), Option.none(), T0);
+      yield* wake(42);
+      expect(started).toHaveLength(1);
+      // The workspace's trigger label changed: the PR not told to merge, not asked to run.
+      const settings = yield* Settings;
+      yield* settings.set(
+        7,
+        "repo_defaults",
+        { ...RepoConfig.workspaceFromSettings(RUST_DEFAULTS), label: "ship" },
+        T0,
+      );
+      world.setHead("d".repeat(40));
+      yield* store.startReview(pr(7), "d".repeat(40), Option.none(), Option.none(), T0);
+      yield* wake(42);
+      expect(started).toHaveLength(1);
+    }).pipe(Effect.scoped, Effect.provide(workspace)),
+  );
+
+  it.effect("the repo's read failing is the wake's failure, not a wake with nothing to do", () =>
+    Effect.gen(function* () {
+      const world = makeWorld();
+      const { started, wake } = yield* setUp(world);
+      const w = yield* Workspaces;
+      const down = new Store.StoreError({ message: "the workspace's store is busy" });
+      const failed = yield* Effect.flip(
+        wake(42).pipe(
+          Effect.provideService(Workspaces, { ...w, liveRepo: () => Effect.fail(down) }),
+        ),
+      );
+      expect(failed).toBe(down);
+      expect([world.seen, started]).toEqual([[], []]);
+    }).pipe(Effect.scoped, Effect.provide(workspace)),
+  );
+});
+
 describe("the review's requests, apart from the queue's", () => {
   /** What the queue asks GitHub in its step, on its own counter: the PR, as its read sees it. */
   const queueStep = (
@@ -245,7 +331,7 @@ describe("the review's requests, apart from the queue's", () => {
         const outcomes: Array<unknown> = [];
         for (const withWake of [false, true]) {
           const world = makeWorld();
-          const { clients, of } = yield* setUp(world);
+          const { clients, of, seen } = yield* setUp(world);
           const queue = { count: 0, limit: 900 };
           const before = yield* queueStep(clients, queue);
           const afterBefore = queue.count;
@@ -258,6 +344,12 @@ describe("the review's requests, apart from the queue's", () => {
             // The review's own: its budget spent, none of it on the queue's counter.
             expect(world.seen.length - sent).toBe(2);
             expect(queue.count).toBe(afterBefore);
+            // Its clients and its start built on its own counter too, never the queue's.
+            expect(seen.counters.length).toBeGreaterThan(0);
+            for (const c of seen.counters) {
+              expect(c).not.toBe(queue);
+              expect(c).toMatchObject({ limit: 2 });
+            }
           }
           const after = yield* queueStep(clients, queue);
           outcomes.push({ before, after, count: queue.count, answer });
@@ -278,6 +370,10 @@ describe("the review's requests, apart from the queue's", () => {
         expect(withIt?.answer).toMatchObject({ limitedUntil: Option.none() });
       }).pipe(Effect.scoped, Effect.provide(workspace)),
   );
+
+  it("the review's budget a wake: 400 requests", () => {
+    expect(REVIEW_REQUESTS_PER_ALARM).toBe(400);
+  });
 
   it.effect("a queue whose counter is spent leaves the review's whole", () =>
     Effect.gen(function* () {

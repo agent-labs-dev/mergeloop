@@ -12,7 +12,7 @@
 import { RequestCount } from "@mergeloop/github";
 import { type RunOf, reviewRun, wake } from "@mergeloop/review";
 import type { RepoStore, ReviewStore } from "@mergeloop/store";
-import { Workspaces } from "@mergeloop/workspace";
+import { isOn, Workspaces } from "@mergeloop/workspace";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import type { appClients, Held } from "./QueueEnv.ts";
@@ -57,11 +57,14 @@ export interface LiveWakeOf {
 
 const NOTHING: ReviewWakeAnswer = { next: Option.none(), limitedUntil: Option.none() };
 
-/** The review's wake for repository `repoId`: none where no workspace has it. */
+/**
+ * The review's wake for repository `repoId`: none where no workspace has it, or its queue is off
+ * or its installation suspended since the alarm's own check (`isOn`).
+ */
 export const liveReviewWake = (o: LiveWakeOf) => (repoId: number) =>
   Effect.gen(function* () {
     const row = yield* (yield* Workspaces).liveRepo(repoId);
-    if (Option.isNone(row)) return NOTHING;
+    if (Option.isNone(row) || !isOn(row.value)) return NOTHING;
     const held = { repo: row.value.repo, repoId, installationId: row.value.installationId };
     const counter = { count: 0, limit: o.requests };
     return yield* Effect.gen(function* () {

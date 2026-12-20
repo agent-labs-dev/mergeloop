@@ -329,6 +329,8 @@ const through = (run: Run) => {
         run.gh.log.push(["sandbox.start", job.number, job.id]);
         script.started.push(job.id);
       }
+      // A job the script's runner loses: no result of it ever comes, as the script's own.
+      if (script.lost) return;
       // The runner reads the PR first: on another head it runs nothing.
       if (s.trunkOf(pr.headRefName) !== h.request.expectedHead)
         return owe(k, now, HEAD_MOVED, null);

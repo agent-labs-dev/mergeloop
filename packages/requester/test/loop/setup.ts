@@ -51,14 +51,6 @@ const THE_SCRIPTS_STOP =
   "through the adapter, a stop is taken only once the runner says the job stopped, which a lost job never does";
 
 const DIFFER = new Map([
-  [
-    "a layer of a stack's row beside the lane, unlabelled as a stack of its number is",
-    THE_SCRIPTS_STOP,
-  ],
-  [
-    "a stack's row beside the lane, its layers unlabelled as a lone PR of its number is",
-    THE_SCRIPTS_STOP,
-  ],
   ["a job not yet taken waits while the gate holds, and is not asked again", THE_SCRIPTS_NOT_YET],
   [
     "a PR the sync ejected has its not-yet-taken job dropped, and nothing started",

@@ -299,9 +299,54 @@ describe("a number the queue holds as a PR's, from this tick or an earlier one, 
       );
     },
   );
+  it.effect("a layer of a stack's entry, unlabelled as a stack of its number is labelled", () => {
+    const run = Run.new(
+      new Fake((s) => {
+        s.addStack(30, [20], [20]);
+        s.pr(20).reviewDecision = Option.some("REVIEW_REQUIRED");
+      }),
+    );
+    const queued = told(run);
+    return Effect.provide(
+      Effect.gen(function* () {
+        yield* run.tick();
+        expect(yield* run.laneInto("main")).toEqual(Option.some([30]));
+        const s = run.gh.state;
+        s.stackNumbersOfPrs = true;
+        s.pr(20).labels = [];
+        s.addStack(20, [15], [15]);
+        s.pr(15).reviewDecision = Option.some("REVIEW_REQUIRED");
+        yield* failsOn20(run, queued);
+      }),
+      run.layer,
+    );
+  });
 });
 
 describe("a number the queue holds as a stack's, from an earlier tick, read as a PR's", () => {
+  it.effect("a one-layer stack's entry, its layer unlabelled as a lone PR of its number is", () => {
+    const run = Run.new(
+      new Fake((s) => {
+        s.addStack(20, [15], [15]);
+        s.pr(15).reviewDecision = Option.some("REVIEW_REQUIRED");
+      }),
+    );
+    const queued = told(run);
+    return Effect.provide(
+      Effect.gen(function* () {
+        yield* run.tick();
+        expect(yield* run.laneInto("main")).toEqual(Option.some([20]));
+        const s = run.gh.state;
+        s.stackNumbersOfPrs = true;
+        s.pr(15).labels = [];
+        s.addPr(20);
+        s.pr(20).reviewDecision = Option.some("REVIEW_REQUIRED");
+        yield* failsOn20(run, queued);
+      }),
+      run.layer,
+    );
+  });
+
   it.effect("a stack's entry, its layers unlabelled as a lone PR of its number is labelled", () => {
     const run = Run.new(
       new Fake((s) => {

@@ -2,15 +2,19 @@
 // whether it is still the PR's newest, MergeLoop's threads on the PR, whether this end's review
 // is on GitHub already, and the PR's first file; the plan's input (`Post.ts`) from them.
 //
+// Owed: the review still has the count of ends the post was listed for, and is ended; else an
+// author's retry came between, and nothing is sent.
+//
 // Newest: the review GitHub's head of the PR has in the store now (`reviewAtHead`, the newest
-// review of that very head) is this one. So a newer head pushed before its review exists makes
+// review of that very head) is this one. A fork's head is read from the PR's pull ref, as the
+// queue reads it when it starts a fork's review: GraphQL's lags it. So a newer head pushed before its review exists makes
 // this one not the newest, and a force-push back to this review's head makes it the newest again,
 // whatever reviews of other heads came between.
 //
 // Once: the threads are read before the reviews. This end's review is posted where a review of
 // MergeLoop's bot ends in its mark, or a thread MergeLoop started does: the threads a review opens
 // go out with it, so a lag of the reviews' read behind the threads' never posts it twice.
-import type { PrNumber, RepoName } from "@mergeloop/core";
+import type { PrNumber, RepoName, ReviewStatus } from "@mergeloop/core";
 import type { CommentedThread } from "@mergeloop/github";
 import type { PostDue, ReviewRecord, ReviewStore } from "@mergeloop/store";
 import * as Effect from "effect/Effect";
@@ -24,6 +28,8 @@ export interface PostReads {
   readonly mention: string;
   readonly store: Pick<ReviewStore["Service"], "review" | "reviewAtHead">;
   readonly pull: (pr: PrNumber) => Effect.Effect<PullNow, unknown>;
+  /** The PR's head from its pull ref, `refs/pull/<n>/head`: a fork's real head. */
+  readonly pullHead: (pr: PrNumber) => Effect.Effect<string, unknown>;
   /** The PR's review threads, each comment with whether MergeLoop's bot wrote it. */
   readonly threads: (pr: PrNumber) => Effect.Effect<ReadonlyArray<CommentedThread>, unknown>;
   /** The bodies of the PR's reviews MergeLoop's bot wrote. */
@@ -33,12 +39,22 @@ export interface PostReads {
 
 /** What a post owed reads as. */
 export type PostRead =
-  /** Its review is not in the store. */
+  /** Its review is not in the store: nothing to send or settle. */
   | { readonly kind: "missing" }
+  /** Its review is no longer at the end the post was listed for, or not ended: nothing sent. */
+  | { readonly kind: "moved"; readonly review: ReviewRecord }
   /** No longer the PR's newest: it writes nothing. */
   | { readonly kind: "superseded"; readonly review: ReviewRecord }
   /** The PR's newest: the plan's input, and the threads it was read from. */
   | { readonly kind: "ready"; readonly review: ReviewRecord; readonly input: PostInput };
+
+/** The statuses of a review that ended: what a post is owed for. */
+const ENDED: ReadonlySet<ReviewStatus.ReviewStatus> = new Set([
+  "asks",
+  "failed",
+  "approved",
+  "changes",
+]);
 
 /** Whether `mark`'s review is posted: a review of MergeLoop's, or a thread it started, ends in it. */
 export const postedAlready = (
@@ -55,10 +71,17 @@ export const readPost =
   (due: PostDue): Effect.Effect<PostRead, unknown> =>
     Effect.gen(function* () {
       const found = yield* deps.store.review(due.review);
-      if (Option.isNone(found)) return { kind: "missing" } as const;
+      if (Option.isNone(found)) {
+        yield* Effect.logWarning("a post owed has no review: nothing is sent").pipe(
+          Effect.annotateLogs({ review: due.review, end: due.end }),
+        );
+        return { kind: "missing" } as const;
+      }
       const r = found.value;
+      if (r.ends !== due.end || !ENDED.has(r.status)) return { kind: "moved", review: r } as const;
       const pull = yield* deps.pull(r.number);
-      const atHead = yield* deps.store.reviewAtHead(r.number, pull.head);
+      const head = pull.fork ? yield* deps.pullHead(r.number) : pull.head;
+      const atHead = yield* deps.store.reviewAtHead(r.number, head);
       if (!Option.exists(atHead, (h) => h.id === r.id))
         return { kind: "superseded", review: r } as const;
       // The threads first: see the top of this file.

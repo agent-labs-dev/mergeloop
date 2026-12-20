@@ -273,6 +273,15 @@ describe("a thread of an asked finding, as GitHub has it now", () => {
     expect(
       threadAnswers(ONE_ASK, [thread("f1", { reply: { login: "bo", body: "fix" } })], MENTION),
     ).toEqual([{ finding: "f1", answer: { call: "change", note: "fix" }, by: "bo" }]);
+    // Trimmed before the cut too: leading spaces take none of its 4,000.
+    const spaced = threadAnswers(
+      ONE_ASK,
+      [thread("f1", { reply: { login: "bo", body: `   ${"x".repeat(4_001)}` } })],
+      MENTION,
+    );
+    expect(spaced.map((a) => (a.answer.call === "change" ? a.answer.note : ""))).toEqual([
+      "x".repeat(4_000),
+    ]);
     // A long reply: its note cut to 4,000 characters.
     const long = threadAnswers(
       ONE_ASK,

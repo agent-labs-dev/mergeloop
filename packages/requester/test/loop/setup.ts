@@ -70,6 +70,10 @@ const DIFFER = new Map([
   ],
   ["told twice stops it once", THE_SCRIPTS_PUBLISH_AT_END],
   [
+    "whose stopped job's end never comes starts over at its deadline, not failed",
+    THE_SCRIPTS_PUBLISH_AT_END,
+  ],
+  [
     "told of a push its branch no longer shows, pushed back, leaves it running",
     THE_SCRIPTS_PUBLISH_AT_END,
   ],

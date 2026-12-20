@@ -228,6 +228,40 @@ describe("a push while the lane's job runs", () => {
     },
   );
 
+  it.effect("whose stopped job's end never comes starts over at its deadline, not failed", () => {
+    const run = slow();
+    // The runner loses the job: its stop is taken, and no end of it ever comes.
+    run.rebase.lost = true;
+    run.rebase.stopEnds = false;
+    const stops = stopsOf(run);
+    const starts = startsOf(run);
+    const stop = run.rebase.stop.bind(run.rebase);
+    // Once asked to stop, the next job runs as any.
+    run.rebase.stop = (id) =>
+      Effect.tap(stop(id), () =>
+        Effect.sync(() => {
+          run.rebase.lost = false;
+        }),
+      );
+    run.at(5 * MIN, (s) => {
+      s.push(1, "pr-1-v1");
+      return run.webhook();
+    });
+    return Effect.provide(
+      Effect.gen(function* () {
+        yield* until(run, 150);
+        const [first, second] = ofPr1(run);
+        expect(stops).toHaveLength(1);
+        expect([first, second]).toEqual(["R/main/1/1/0", "R/main/1/1/1"]);
+        // Not before its deadline, and the unit never failed for it.
+        expect(starts.get(second ?? "") ?? 0).toBeGreaterThan(30 * MIN);
+        expect(yield* run.kinds(1)).not.toContain("ejected");
+        expect(run.merged()).toContain(1);
+      }),
+      run.layer,
+    );
+  });
+
   it.effect("keeps the stopped run's count, as the Rust's: nothing taken back", () => {
     const run = slow();
     const counted: Array<string> = [];

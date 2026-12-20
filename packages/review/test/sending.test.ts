@@ -271,7 +271,7 @@ const sender = (
     const settle = Store.postDoneSaying(store, repo);
     return sending({
       repo: REPO,
-      mention: "@mergeloop",
+      mention: Effect.succeed("@mergeloop"),
       ...gh.deps,
       store: {
         review: store.review,

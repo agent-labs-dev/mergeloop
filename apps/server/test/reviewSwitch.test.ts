@@ -1323,16 +1323,22 @@ describe("arming the alarm for review work that appears outside it", () => {
   );
 
   it.effect(
-    "a webhook that calls for nothing while the alarm runs sets nothing: the firing alarm's own time is not set again",
+    "a webhook, or a job's fact, that calls for nothing while the alarm runs sets nothing: the firing alarm's own time is not set again",
     () =>
       objectWith(ON, (obj, stores) =>
         Effect.gen(function* () {
+          fixture.port = undefined;
+          yield* Effect.ignore(obj.notice("{}"));
+          const port = fixture.port as {
+            readonly extended: (id: string, until: number) => Effect.Effect<void, unknown>;
+          };
           yield* TestClock.setTime(NOW);
           yield* again(obj);
           const queue = Context.get(stores, Store.QueueStore);
           yield* queue.disarm("wake");
           fixture.answer = Effect.gen(function* () {
             yield* again(obj);
+            yield* port.extended("no-such-job", NOW + 3_600_000);
             return { next: Option.none(), limitedUntil: Option.none() };
           });
           fixture.alarm = NOW;

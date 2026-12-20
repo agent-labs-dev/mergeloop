@@ -13,6 +13,7 @@ import type { GitHub, Reviewing } from "@mergeloop/github";
 import type { RepoStore, ReviewStore } from "@mergeloop/store";
 import * as Effect from "effect/Effect";
 import { conclusion, pass } from "./Conclusion.ts";
+import { endKey } from "./Keys.ts";
 import { REVIEW_MARKS } from "./Pass.ts";
 import { type ReadsOf, reads } from "./Reads.ts";
 import { type RepliesDeps, replies } from "./Replies.ts";
@@ -27,7 +28,12 @@ export interface RunOf extends ReadsOf {
   readonly reviewing: ReadsOf["reviewing"] &
     Pick<
       Reviewing["Service"],
-      "reviewLines" | "replyInThread" | "resolveThread" | "requestReviewers" | "canWrite"
+      | "reviewLines"
+      | "replyInThread"
+      | "resolveThread"
+      | "requestReviewers"
+      | "canWrite"
+      | "comment"
     >;
   /** What the repo's object heard of people's replies, and its clear of those taken. */
   readonly heard: Pick<RepliesDeps, "replied" | "replies" | "clear">;
@@ -68,6 +74,8 @@ export const repliesOf = (i: RunOf) => {
     threads: (n) => i.reviewing.threadsMarked(i.repo, n, Review.FINDING_MARKS),
     canWrite: (login) => i.reviewing.canWrite(i.repo, login),
     mention: Effect.map(i.botLogin, mentionOf),
+    comment: (n, body) => i.reviewing.comment(i.repo, n, body),
+    askedAt: (r) => i.repoStore.recordedAt(endKey(r.id, r.ends)),
   });
 };
 

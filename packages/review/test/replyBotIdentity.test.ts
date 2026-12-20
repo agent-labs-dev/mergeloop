@@ -67,8 +67,13 @@ it.effect("a bot's GraphQL slug is not the same-named human collaborator's answe
           store: {
             latestReview: () => Effect.succeed(Option.some(review)),
             answerReview: () => Effect.sync(() => (answered = true)),
+            nudgeReview: () => Effect.succeed(false),
+            releaseNudge: () => Effect.void,
           },
-          pull: () => Effect.succeed({ now: {} as never, author: Option.some("ada") }),
+          pull: () =>
+            Effect.succeed({ now: {} as never, author: Option.some("ada"), standing: [] }),
+          askedAt: () => Effect.succeed(Option.some(0)),
+          comment: () => Effect.void,
           told: () => Effect.succeed({ requested: true } as never),
           threads: (pr) => github.threadsMarked(repo(), pr, Review.FINDING_MARKS),
           canWrite: (login) => github.canWrite(repo(), login),

@@ -134,6 +134,7 @@ describe("pullRequest", () => {
           },
           review("CHANGES_REQUESTED", false),
         ],
+        standingReviews: [],
         // The team asked, `{}`, is gone by now.
         requestedReviewers: [{ login: "bob", avatarUrl: "b", typename: "" }],
         checks: Option.some("PENDING"),

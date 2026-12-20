@@ -1,31 +1,40 @@
-// A person's word in the review's threads, taken in the review's pass: the Rust's `heard` for a
-// thread (`crates/web/src/pr_reply.rs`: `heard`, `in_threads`, `read`, `every_ask_answered`,
-// `answered`, `settle`). The kept reply is only the signal: what a thread says is what GitHub
-// says now, read once per PR however many replies came.
+// A person's word on a PR the agent reviewed, taken in the review's pass: the Rust's `heard`
+// (`crates/web/src/pr_reply.rs`: `heard`, `in_threads`, `read`, `every_ask_answered`, `answered`,
+// `settle`, `nudge`). The kept reply is only the signal: what a thread says is what GitHub says
+// now, read once per PR however many replies came.
 //
-// - Only a review that asks a human (`asks`) is answered by its threads, each only where its
-//   post marked the finding threaded, and a thread counts only where the App wrote its first
-//   comment (`threadsMarked`). A review with nothing to answer, a PR not told to merge, or
-//   replies by no one who may write, is taken and dropped.
-// - In a thread of an asked finding: resolved, it is fine as it is, by whoever resolved it; open,
-//   its last reply asks for that change, unless it carries MergeLoop's reply mark or mentions the
-//   App (a question for the agent: not taken here).
+// - Only a review that waits on a human (`asks`, `failed`) is answered or its PR told how, and
+//   only while the PR is told to merge. Every other is taken and dropped.
+// - A review of the PR at the head the agent reviewed, by someone who may write: an approval
+//   answers each ask as fine, and releases a review that failed; a request for changes sends each
+//   ask back, its body the note, and makes the review `changes`. The first that answers wins.
+// - Its threads answer only a review that asks: each only where its post marked the finding
+//   threaded, a thread counting only where the App wrote its first comment (`threadsMarked`).
+//   Resolved, an ask is fine as it is, by whoever resolved it; open, its last reply asks for that
+//   change, unless it carries MergeLoop's reply mark or mentions the App (a question for the
+//   agent: not taken here). Every ask answered, the review is answered: `changes` where a change
+//   is asked for or anything sent back is still owed, else `approved`, by the last who answered.
 // - Kept only from those who may write to the repo, asked once per login a wake, in any case.
-//   A change asked for by the PR's own author is theirs to make: not an answer.
-// - Every ask answered, the review is answered: `changes` where a change is asked for or anything
-//   it sent back is still owed, else `approved`, by the last who answered.
-// - The replies of the other kinds (a review of the PR, something said) are taken and dropped:
-//   nothing here answers by them.
+//   A change asked for in a thread by the PR's own author is theirs to make: not an answer.
+// - Where nothing answered it, a review of another commit, by someone who may not write, or
+//   something said tells the PR how to answer it: once for the review (`nudgeReview`), the fence
+//   let go where the comment is not posted.
 // - What a person wrote is kept plain: a note without control or bidirectional characters, cut
 //   to `ANSWER_NOTE_CHARS` and trimmed before and after; a login kept only as GitHub makes them
-//   (`isLogin` of `@mergeloop/github`).
+//   (`isLogin` of `@mergeloop/github`); a commit shown only where it reads as one.
 //
 // A PR's replies are cleared once taken, at the generations read, and a PR GitHub has none of is
 // dropped. A limit stops the step there, its replies kept for the wake after it; any other
 // failure keeps that PR's for a later pass.
 import { type PrNumber, Review, Str } from "@mergeloop/core";
 import { GitHubNotFound, isLogin, type ReviewThread } from "@mergeloop/github";
-import type { KeptReply, ReviewAnswers, ReviewRecord, ReviewStore } from "@mergeloop/store";
+import type {
+  KeptReply,
+  Replied,
+  ReviewAnswers,
+  ReviewRecord,
+  ReviewStore,
+} from "@mergeloop/store";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import { limitOf, type PullNow, RETRY_AFTER_MS, said, type Told } from "./Worker.ts";
@@ -42,17 +51,44 @@ export interface RepliesDeps {
   readonly replied: (limit: number) => Effect.Effect<ReadonlyArray<PrNumber>, unknown>;
   readonly replies: (pr: PrNumber) => Effect.Effect<ReadonlyArray<KeptReply>, unknown>;
   readonly clear: (taken: ReadonlyArray<KeptReply>) => Effect.Effect<number, unknown>;
-  readonly store: Pick<ReviewStore["Service"], "latestReview" | "answerReview">;
-  /** The PR now, and its author's login. */
-  readonly pull: (
-    pr: PrNumber,
-  ) => Effect.Effect<{ readonly now: PullNow; readonly author: Option.Option<string> }, unknown>;
+  readonly store: Pick<
+    ReviewStore["Service"],
+    "latestReview" | "answerReview" | "nudgeReview" | "releaseNudge"
+  >;
+  /** The PR now, its author's login, and the reviews that stand on it. */
+  readonly pull: (pr: PrNumber) => Effect.Effect<PrRead, unknown>;
+  /**
+   * When `review` came to wait on a human: the time its latest end was said on the PR (`endKey`
+   * of its `ends`). None where it was said nothing.
+   */
+  readonly askedAt: (review: ReviewRecord) => Effect.Effect<Option.Option<number>, unknown>;
   readonly told: (pr: PrNumber, now: PullNow) => Effect.Effect<Told, unknown>;
   /** MergeLoop's threads on the PR, as GitHub has them now. */
   readonly threads: (pr: PrNumber) => Effect.Effect<ReadonlyArray<ReviewThread>, unknown>;
   readonly canWrite: (login: string) => Effect.Effect<boolean, unknown>;
   /** How the App is called into a thread: `@<slug>`. */
   readonly mention: Effect.Effect<string, unknown>;
+  /** A comment on the PR, as the App's. */
+  readonly comment: (pr: PrNumber, body: string) => Effect.Effect<void, unknown>;
+}
+
+/** A person's latest review of the PR that approves or asks for changes, as GitHub has it now. */
+export interface Standing {
+  readonly login: string;
+  /** `APPROVED` or `CHANGES_REQUESTED`. */
+  readonly state: string;
+  readonly commit: Option.Option<string>;
+}
+
+/** The PR as the step reads it. */
+export interface PrRead {
+  readonly now: PullNow;
+  readonly author: Option.Option<string>;
+  /**
+   * Each person's standing review, of the latest 20 writers' that GitHub lists
+   * (`standingReviews`), a person's alone.
+   */
+  readonly standing: ReadonlyArray<Standing>;
 }
 
 /** What the step came to for one PR. */
@@ -62,6 +98,8 @@ export type ReplyOutcome =
   | { readonly kind: "dropped"; readonly pr: PrNumber; readonly why: string }
   /** Taken: its threads read, an ask still unanswered. */
   | { readonly kind: "unanswered"; readonly pr: PrNumber }
+  /** Taken: the PR told, once for its review, how to answer it. */
+  | { readonly kind: "nudged"; readonly pr: PrNumber }
   | { readonly kind: "limited"; readonly pr: PrNumber; readonly until: Option.Option<number> }
   /** Kept, for a pass at `next`. */
   | { readonly kind: "failed"; readonly pr: PrNumber; readonly next: number };
@@ -146,13 +184,92 @@ export const answered = (
   review: ReviewRecord,
   answers: Review.Answers,
   by: string,
+  note = "",
 ): ReviewAnswers => {
   const changes = [...answers.values()].some((a) => a.call === "change");
   const owed = review.findings.some((f) => f.sent_back);
-  return { answers, by, note: "", status: changes || owed ? "changes" : "approved" };
+  return { answers, by, note, status: changes || owed ? "changes" : "approved" };
+};
+
+/** The note a request for changes carries when its body says none: the Rust's. */
+export const NO_NOTE = "Asked for changes on GitHub.";
+
+/**
+ * A review of the PR at the head the agent reviewed, by someone who may write: an approval
+ * answers each ask as fine, a request for changes each as the change it notes, and makes the
+ * review `changes` whatever it asked, as one the agent could not make is sent back whole.
+ */
+export const reviewedAnswer = (
+  review: ReviewRecord,
+  reply: Extract<Replied, { kind: "approved" | "changes_requested" }>,
+): ReviewAnswers => {
+  const asks = review.findings.filter((f) => f.asked);
+  if (reply.kind === "approved")
+    return answered(review, new Map(asks.map((f) => [f.finding.id, { call: "fine" }])), reply.by);
+  const note = Str.trim(plain(Str.trim(reply.note), ANSWER_NOTE_CHARS)) || NO_NOTE;
+  const changes = new Map<string, Review.Answer>(
+    asks.map((f) => [f.finding.id, { call: "change", note }]),
+  );
+  return { ...answered(review, changes, reply.by, note), status: "changes" };
+};
+
+/** Why a reply did not answer the review, as the PR is told. */
+export type Missed =
+  | { readonly kind: "said" }
+  | { readonly kind: "other commit"; readonly commit: string }
+  | { readonly kind: "no write" };
+
+/** A commit's first 7, where it reads as one; untrusted text is never shown. */
+const shortSha = (sha: string): string =>
+  /^[0-9a-f]{7,64}$/i.test(sha) ? `\`${sha.slice(0, 7)}\`` : "another commit";
+
+/**
+ * What the PR is told, as the Rust's `nudge`: that its review still holds it, why `login`'s
+ * reply did not clear it, and how to. `login` is one `isLogin` takes.
+ */
+export const nudgeText = (
+  review: ReviewRecord,
+  login: string,
+  missed: Missed,
+  mention: string,
+): string => {
+  const asks = review.findings.filter((f) => f.asked).length;
+  const what =
+    review.status === "failed"
+      ? "the agent's review failed, so it waits for a human's review"
+      : asks === 1
+        ? "it asks a human about 1 thing"
+        : `it asks a human about ${asks} things`;
+  const answer =
+    asks === 0
+      ? "Approve the PR, or request changes"
+      : `Answer each ask in its thread: resolve it if it's fine as it is, or reply with the change it needs. Reply there with ${mention} to ask the agent about it first. Approving the PR answers them all as fine, and requesting changes sends them all to the author`;
+  const how =
+    missed.kind === "said"
+      ? `Comments here don't answer it. ${answer}.`
+      : missed.kind === "other commit"
+        ? `Your review is of ${shortSha(missed.commit)}, but the agent reviewed ${shortSha(review.headSha)}, so it doesn't answer it. ${answer}.`
+        : "Your review doesn't answer it: only someone who can push to the repo may. Ask someone who can.";
+  return `@${login}, MergeLoop's review still holds this PR: ${what}. ${how} The PR keeps its place in the queue meanwhile.`;
 };
 
 const sameLogin = (a: string, b: string): boolean => a.toLowerCase() === b.toLowerCase();
+
+/**
+ * Whether `reply` is still its author's standing review of the PR: their latest that approves or
+ * asks for changes, of the same commit, in the same state. One dismissed, or since followed by
+ * another, does not stand. Where GitHub has more than the 20 read and theirs is not among them,
+ * it is not known to stand: no answer, and the reply is dropped.
+ */
+export const stands = (
+  read: Pick<PrRead, "standing">,
+  reply: Extract<Replied, { kind: "approved" | "changes_requested" }>,
+): boolean => {
+  const mine = read.standing.find((s) => sameLogin(s.login, reply.by));
+  if (mine === undefined) return false;
+  const state = reply.kind === "approved" ? "APPROVED" : "CHANGES_REQUESTED";
+  return mine.state === state && Option.contains(mine.commit, reply.commit);
+};
 
 /** The step, for one wake: who may write is asked of GitHub once per login in it. */
 export const replies = (d: RepliesDeps) => {
@@ -167,45 +284,119 @@ export const replies = (d: RepliesDeps) => {
         : Effect.tap(d.canWrite(login), (w) => Effect.sync(() => writers.set(key, w)));
     });
 
-  const onePr = (pr: PrNumber, kept: ReadonlyArray<KeptReply>, now: number) =>
+  /** What a PR's replies come to; taken by the caller, whatever it is. */
+  const decide = (pr: PrNumber, kept: ReadonlyArray<KeptReply>, now: number) =>
     Effect.gen(function* () {
-      const drop = (why: string) =>
-        Effect.as(d.clear(kept), { kind: "dropped", pr, why } as ReplyOutcome);
+      const dropped = (why: string): ReplyOutcome => ({ kind: "dropped", pr, why });
       const latest = yield* d.store.latestReview(pr);
-      if (Option.isNone(latest)) return yield* drop("no review");
+      if (Option.isNone(latest)) return dropped("no review");
       const review = latest.value;
-      if (review.status !== "asks") return yield* drop("asks no one");
-      const inThreads = kept.filter((k) => k.fact.kind === "thread");
-      if (inThreads.length === 0) return yield* drop("no thread replied in");
-      // A stranger's word costs its writer check alone.
-      let writer = false;
-      for (const k of inThreads) {
-        writer = yield* may(k.fact.by);
-        if (writer) break;
+      // Only a review that waits on a human is answered or nudged; threads answer only asks.
+      if (review.status !== "asks" && review.status !== "failed") return dropped("asks no one");
+      // A reply heard before the review came to ask answers nothing of it: the person never saw it.
+      const asked = yield* d.askedAt(review);
+      const heard = kept.filter((k) => Option.exists(asked, (t) => k.heardAt >= t));
+      if (heard.length === 0 && kept.length > 0) return dropped("heard before it asked");
+      const ofPr = heard.filter((k) => k.fact.kind !== "thread");
+      const inThreads =
+        review.status === "asks" ? heard.filter((k) => k.fact.kind === "thread") : [];
+      if (ofPr.length === 0 && inThreads.length === 0)
+        return dropped(review.status === "asks" ? "no thread replied in" : "asks no one");
+      let read: (PrRead & { readonly told: boolean }) | undefined;
+      const told = Effect.gen(function* () {
+        if (read !== undefined) return read;
+        const pull = yield* d.pull(pr);
+        read = { ...pull, told: (yield* d.told(pr, pull.now)).requested };
+        return read;
+      });
+      const settle = (answer: ReviewAnswers) =>
+        Effect.gen(function* () {
+          if (!(yield* d.store.answerReview(review.id, answer, now)))
+            return dropped("answered already");
+          yield* Effect.logInfo("the agent's review is answered on GitHub").pipe(
+            Effect.annotateLogs({ pr, review: review.id, by: answer.by, status: answer.status }),
+          );
+          return { kind: "answered", pr, status: answer.status } as ReplyOutcome;
+        });
+
+      // A review of the PR, or something said on it, the earliest heard first.
+      let missed: { readonly by: string; readonly missed: Missed } | undefined;
+      let gone = false;
+      for (const k of ofPr) {
+        const f = k.fact;
+        if (f.kind === "thread") continue;
+        if (f.kind === "said") {
+          missed ??= { by: f.by, missed: { kind: "said" } };
+          continue;
+        }
+        if (f.commit !== review.headSha) {
+          missed ??= { by: f.by, missed: { kind: "other commit", commit: f.commit } };
+          continue;
+        }
+        if (!(yield* may(f.by))) {
+          missed ??= { by: f.by, missed: { kind: "no write" } };
+          continue;
+        }
+        const pulled = yield* told;
+        if (!pulled.told) return dropped("not told to merge");
+        // Still that person's review on GitHub, of that commit, in that state: else no answer.
+        if (!stands(pulled, f)) {
+          gone = true;
+          continue;
+        }
+        return yield* settle(reviewedAnswer(review, f));
       }
-      if (!writer) return yield* drop("by no one who may write");
-      const { now: read, author } = yield* d.pull(pr);
-      if (!(yield* d.told(pr, read)).requested) return yield* drop("not told to merge");
-      const found = threadAnswers(review, yield* d.threads(pr), yield* d.mention);
-      const answers = new Map<string, Review.Answer>();
-      let last = "";
-      for (const a of found) {
-        const own = a.answer.call === "change" && Option.exists(author, (l) => sameLogin(l, a.by));
-        if (own || !(yield* may(a.by))) continue;
-        answers.set(a.finding, a.answer);
-        last = a.by;
+
+      // Its threads, read once however many replied in them.
+      let threads: ReplyOutcome | undefined;
+      if (inThreads.length > 0) {
+        // A stranger's word costs its writer check alone.
+        let writer = false;
+        for (const k of inThreads) {
+          writer = yield* may(k.fact.by);
+          if (writer) break;
+        }
+        if (!writer) threads = dropped("by no one who may write");
+        else {
+          const { told: requested, author } = yield* told;
+          if (!requested) return dropped("not told to merge");
+          const found = threadAnswers(review, yield* d.threads(pr), yield* d.mention);
+          const answers = new Map<string, Review.Answer>();
+          let last = "";
+          for (const a of found) {
+            const own =
+              a.answer.call === "change" && Option.exists(author, (l) => sameLogin(l, a.by));
+            if (own || !(yield* may(a.by))) continue;
+            answers.set(a.finding, a.answer);
+            last = a.by;
+          }
+          if (everyAskAnswered(review, answers))
+            return yield* settle(answered(review, answers, last));
+          threads = { kind: "unanswered", pr };
+        }
       }
-      if (!everyAskAnswered(review, answers))
-        return yield* Effect.as(d.clear(kept), { kind: "unanswered", pr } as ReplyOutcome);
-      const answer = answered(review, answers, last);
-      const done = yield* d.store.answerReview(review.id, answer, now);
-      yield* d.clear(kept);
-      if (!done) return { kind: "dropped", pr, why: "answered already" } as ReplyOutcome;
-      yield* Effect.logInfo("the agent's review is answered on GitHub").pipe(
-        Effect.annotateLogs({ pr, review: review.id, by: last, status: answer.status }),
+
+      // Told how to answer, once for the review, where nothing answered it.
+      if (missed === undefined || !isLogin(missed.by))
+        return threads ?? dropped(gone ? "no longer stands" : "by no one named");
+      if (!(yield* d.store.nudgeReview(review.id, now))) return threads ?? dropped("told already");
+      const nudge = Effect.gen(function* () {
+        if (!(yield* told).told) return dropped("not told to merge");
+        const body = nudgeText(review, missed.by, missed.missed, yield* d.mention);
+        yield* d.comment(pr, body);
+        return { kind: "nudged", pr } as ReplyOutcome;
+      });
+      // Not told after all: a later reply tries again.
+      const out = yield* Effect.onExit(nudge, (exit) =>
+        exit._tag === "Success" && exit.value.kind === "nudged"
+          ? Effect.void
+          : Effect.ignore(d.store.releaseNudge(review.id)),
       );
-      return { kind: "answered", pr, status: answer.status } as ReplyOutcome;
+      return out;
     });
+
+  const onePr = (pr: PrNumber, kept: ReadonlyArray<KeptReply>, now: number) =>
+    Effect.tap(decide(pr, kept, now), () => d.clear(kept));
 
   return (now: number): Effect.Effect<ReadonlyArray<ReplyOutcome>, unknown> =>
     Effect.gen(function* () {

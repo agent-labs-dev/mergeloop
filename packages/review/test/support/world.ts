@@ -47,7 +47,20 @@ export const finding = (
       : { command: "pnpm test", output: "FAIL", failed: true, files: [], patch: "" },
   });
 
-export const prNode = (head = HEAD, authorLogin = "ada") => ({
+/** A person's standing review of the PR, as GitHub lists it. */
+export interface Opinion {
+  state: string;
+  login: string;
+  commit: string;
+  /** Its author's kind, as GraphQL names it: a person unless given. */
+  type?: string;
+}
+
+export const prNode = (
+  head = HEAD,
+  authorLogin = "ada",
+  opinions: ReadonlyArray<Opinion> = [],
+) => ({
   number: 7,
   state: "OPEN",
   title: "t",
@@ -68,6 +81,13 @@ export const prNode = (head = HEAD, authorLogin = "ada") => ({
   changedFiles: 2,
   author: { __typename: "User", login: authorLogin, avatarUrl: "" },
   latestOpinionatedReviews: { nodes: [] },
+  standingReviews: {
+    nodes: opinions.map((o) => ({
+      state: o.state,
+      author: { __typename: o.type ?? "User", login: o.login },
+      commit: { oid: o.commit },
+    })),
+  },
   reviewRequests: { nodes: [] },
   commits: { nodes: [] },
 });
@@ -127,6 +147,10 @@ export const makeWorld = (
   let nextReviewId = 900;
   let lostOnce = false;
   const requested: Array<string> = [];
+  /** The comments the App posted on the PR's conversation, each body. */
+  const issueComments: Array<string> = [];
+  /** The reviews that stand on the PR, as the test sets them. */
+  const opinions: Array<Opinion> = [];
 
   const answer = (c: Call): Scripted => {
     const name = named(c);
@@ -156,7 +180,7 @@ export const makeWorld = (
       return ok({
         data: {
           repository: {
-            pullRequest: prNode(head, opts.author ?? "ada"),
+            pullRequest: prNode(head, opts.author ?? "ada", opinions),
             defaultBranchRef: { name: "main", rules: { nodes: [] } },
             codeowners0: null,
             codeowners1: null,
@@ -308,6 +332,10 @@ export const makeWorld = (
       if (r) r.state = "DISMISSED";
       return ok({ id, state: "DISMISSED" });
     }
+    if (name === "POST /repos/o/r/issues/7/comments") {
+      issueComments.push((JSON.parse(c.body) as { body: string }).body);
+      return [201, "", JSON.stringify({ id: nextCommentId++ })];
+    }
     if (name === "POST /repos/o/r/pulls/7/requested_reviewers") {
       const parsed = JSON.parse(c.body) as {
         reviewers?: Array<string>;
@@ -332,6 +360,8 @@ export const makeWorld = (
     bodies,
     threads,
     reviews,
+    issueComments,
+    opinions,
     setHead: (h: string) => {
       head = h;
     },

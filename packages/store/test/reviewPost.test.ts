@@ -533,6 +533,56 @@ describe("a post's last try", () => {
     }).pipe(Effect.provide(Stores)),
   );
 
+  it.effect(
+    "its begun mark kept for the end it is owed for, while owed; a later end owed unbegun",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* ReviewStore;
+        const id = yield* owed();
+        expect(yield* store.postsDue).toEqual([{ review: id, end: 1 }]);
+        // Another end's: nothing marked.
+        expect(yield* store.postBegun(id, 2)).toBe(false);
+        expect(yield* store.postBegun(id, 1)).toBe(true);
+        expect(yield* store.postsDue).toEqual([{ review: id, end: 1, begun: true }]);
+        // Retried by its author and ended again: its later end's post owed, never begun.
+        expect(yield* store.retryAuthorReview(id, HEAD, 5, T0 + 6)).toBe(true);
+        const c = Option.getOrThrow(yield* store.claimReview(LEASE, T0 + 7));
+        expect(
+          yield* store.concludeReview(
+            c.id,
+            { kind: "claim", claim: c.claim },
+            { kind: "done", done: ending("failed"), settles: [] },
+            T0 + 8,
+          ),
+        ).toBe(true);
+        expect(yield* store.postsDue).toEqual([{ review: id, end: 2 }]);
+        expect(yield* store.postDone(id, 2, T0 + 9)).toBe(true);
+        expect(yield* store.postBegun(id, 2)).toBe(false);
+        expect(
+          Exit.isFailure(
+            yield* Effect.exit(exec("UPDATE reviews SET post_begun = 0 WHERE id = ?", id)),
+          ),
+        ).toBe(true);
+      }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("settled with its review left stale: the review stale, nothing else of it", () =>
+    Effect.gen(function* () {
+      const store = yield* ReviewStore;
+      const id = yield* owed(PR, HEAD, ending("changes"));
+      expect(yield* store.postDone(id, 1, T0 + 5, true)).toBe(true);
+      expect(yield* exec("SELECT status, post_due FROM reviews WHERE id = ?", id)).toEqual([
+        { status: "stale", post_due: 0 },
+      ]);
+      // Settled without it: its status as it was.
+      const other = yield* owed(8 as PrNumber, HEAD, ending("changes"));
+      expect(yield* store.postDone(other, 1, T0 + 6)).toBe(true);
+      expect(yield* exec("SELECT status FROM reviews WHERE id = ?", other)).toEqual([
+        { status: "changes" },
+      ]);
+    }).pipe(Effect.provide(Stores)),
+  );
+
   it.effect("goes with an author's retry", () =>
     Effect.gen(function* () {
       const store = yield* ReviewStore;

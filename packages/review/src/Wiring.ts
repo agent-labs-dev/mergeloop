@@ -27,6 +27,7 @@ export const postPass = (store: Reviews, repo: Repo): PostPass => ({
   postsDue: store.postsDue,
   owedSince: (due) => repo.recordedAt(endKey(due.review, due.end)),
   tried: (due, now) => store.postTried(due.review, due.end, now),
+  begun: (due) => store.postBegun(due.review, due.end),
 });
 
 /** A post settled, its line, if any, recorded in the same commit. */

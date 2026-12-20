@@ -191,7 +191,7 @@ describe("the review's live wake", () => {
         });
         expect(world.seen).toHaveLength(12);
         expect(world.seen.at(-1)).toBe(POST_REVIEW);
-        expect(yield* store.postsDue).toEqual([{ review: r.id, end: 1 }]);
+        expect(yield* store.postsDue).toEqual([{ review: r.id, end: 1, begun: true }]);
         // The next wake, its budget whole: the review found posted by its mark, the post settled.
         yield* TestClock.adjust(LIMIT_UNTOLD_MS);
         world.seen.length = 0;

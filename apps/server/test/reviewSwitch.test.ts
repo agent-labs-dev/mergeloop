@@ -470,7 +470,7 @@ describe("what an alarm with no review work does more with the switch on", () =>
         expect(Object.fromEntries(more)).toEqual({
           "SELECT value FROM meta": 3,
           "SELECT d.review, d.attempt, d.delivery,": 1,
-          "SELECT id, ends, post_tried_at": 1,
+          "SELECT id, ends, post_tried_at,": 1,
           "UPDATE reviews SET status": 1,
           "SELECT min(at) AS at": 1,
         });

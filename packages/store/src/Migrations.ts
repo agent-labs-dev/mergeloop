@@ -459,6 +459,14 @@ export const STACK_UNSETTLED_DDL = [
   "CREATE INDEX IF NOT EXISTS stack_records_unsettled ON stack_records (id) WHERE settled = 0",
 ];
 
+/**
+ * The end whose post owed has had a try begun (`post_begun`): marked before a try sends anything
+ * (`postBegun`), so a post whose mark is not its review's end has never been tried.
+ */
+const REVIEW_POST_BEGUN_DDL = [
+  "ALTER TABLE reviews ADD COLUMN post_begun INTEGER CHECK (post_begun IS NULL OR post_begun >= 1)",
+];
+
 /** By `<id>_<name>`, as `Migrator.fromRecord` reads them: no files, so a Durable Object can run them. */
 export const migrations = {
   "1_repo_store": statements(...REPO_STORE_DDL),
@@ -476,6 +484,7 @@ export const migrations = {
   "13_review_post_tried": statements(...REVIEW_POST_TRIED_DDL),
   "14_review_backoff": statements(...REVIEW_BACKOFF_DDL),
   "15_stack_unsettled": statements(...STACK_UNSETTLED_DDL),
+  "16_review_post_begun": statements(...REVIEW_POST_BEGUN_DDL),
 };
 
 /**

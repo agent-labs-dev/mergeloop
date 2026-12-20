@@ -13,7 +13,14 @@ import {
   repoLanes,
   reviewRead,
 } from "@mergeloop/handlers";
-import { Billing, type JobResult, Queue, type QueueEnv, type Sandbox } from "@mergeloop/queue";
+import {
+  Billing,
+  type JobResult,
+  META,
+  Queue,
+  type QueueEnv,
+  type Sandbox,
+} from "@mergeloop/queue";
 import { memoryJobLock, type RunCounts } from "@mergeloop/requester";
 import { retryForAuthor, reviewAttemptsOf, reviewDeliveriesOf } from "@mergeloop/review";
 import * as Store from "@mergeloop/store";
@@ -83,6 +90,15 @@ import {
   TICKS,
   WOKE_AT,
 } from "./QueueStore.ts";
+import {
+  decodeReviewFailing,
+  failingRow,
+  finiteOrZero,
+  limitCeiling,
+  REVIEW_FAILING,
+  reviewAlarmAfter,
+  runReviewWake,
+} from "./ReviewAlarm.ts";
 import { runnersFor, runnersUnlessDev, sandboxSwitchAtRuntime } from "./Runners.ts";
 import { noticeOver, portOf, type RunnerNamespace, reviewDeliveriesOver } from "./SandboxPort.ts";
 import { secretKeyAtRuntime } from "./Secrets.ts";
@@ -542,6 +558,74 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
           return yield* noticeOver(port)(text);
         }).pipe(Effect.scoped, Effect.provide(world));
 
+      /** `rate_limit_until`, read as a time: 0 for none, or for anything that is not one. */
+      const limitKept = Effect.map(store.meta(META.rateLimitUntil), finiteOrZero);
+
+      /** The repo's id, for a log line: none where it cannot be read, however that fails. */
+      const repoIdLogged = Effect.catchCause(
+        Effect.map(store.meta(REPO_ID), (id) => Option.getOrNull(number(id))),
+        () => Effect.succeed(null),
+      );
+
+      /**
+       * The review's wake after the queue's alarm `ran` and committed, where one is given: its
+       * own commit may only bring the alarm earlier (`armed`: the queue's commit left an alarm
+       * standing, live however soon), writes its failure count where it changed, and keeps a
+       * limit it met for the queue. Nothing in it fails the alarm: the queue's commit stands.
+       */
+      const reviewStep = (ran: Ran, armed: boolean) =>
+        Effect.gen(function* () {
+          const woke = yield* runReviewWake(ran, {
+            repoId: Effect.map(store.meta(REPO_ID), (id) => number(id)),
+            limitUntil: limitKept,
+          });
+          if (woke.kind === "off") return;
+          const now = yield* Clock.currentTimeMillis;
+          const kept = yield* Effect.exit(
+            store.transaction(
+              Effect.gen(function* () {
+                const was = Option.flatMap(yield* store.meta(REVIEW_FAILING), decodeReviewFailing);
+                const review = reviewAlarmAfter(now, woke, was);
+                if (failingRow(review.failing) !== failingRow(was))
+                  yield* store.setMeta(REVIEW_FAILING, failingRow(review.failing));
+                if (woke.kind === "woke" && Option.isSome(woke.limitedUntil)) {
+                  const until = limitCeiling(woke.limitedUntil.value, now);
+                  if (until > (yield* limitKept))
+                    yield* store.setMeta(META.rateLimitUntil, String(until));
+                }
+                // Only ever earlier: an alarm the queue's commit left, or one set since, stands.
+                const pending = yield* alarms.get;
+                const at = heldAfter(review.at, pending, setWhileRunning || armed, now);
+                if (at !== null && at !== pending) yield* alarms.set(at);
+                return review.failing;
+              }),
+            ),
+          );
+          if (Exit.isFailure(kept)) {
+            yield* Effect.logWarning("a repo's review wake could not keep its alarm").pipe(
+              Effect.annotateLogs({ repoId: yield* repoIdLogged, detail: detail(kept.cause) }),
+            );
+            return;
+          }
+          if (woke.kind === "failed" && Option.isSome(kept.value)) {
+            const f = kept.value.value;
+            yield* (f.count >= FAILING_AFTER ? Effect.logError : Effect.logWarning)(
+              f.count >= FAILING_AFTER
+                ? "a repo's review wake keeps failing"
+                : "a repo's review wake failed",
+            ).pipe(Effect.annotateLogs({ repoId: yield* repoIdLogged, ...f, detail: woke.detail }));
+          }
+        }).pipe(
+          // Past the queue's commit, nothing rejects the alarm: the platform would run it again.
+          Effect.catchCause((cause) =>
+            Effect.ignore(
+              Effect.logWarning("a repo's review wake could not be kept").pipe(
+                Effect.annotateLogs({ detail: detail(cause) }),
+              ),
+            ),
+          ),
+        );
+
       /**
        * The platform's alarm: what it ran, then the next alarm, set in one transaction with what
        * the repo's failures say. Whatever happened, the next is no sooner than `alarmAfter` allows.
@@ -566,6 +650,9 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
                 detail: detail(exit.cause),
               };
           const now = yield* Clock.currentTimeMillis;
+          // Whether the queue's commit left an alarm standing, set or kept: the review's own may
+          // then only bring it earlier.
+          let armed = false;
           const failing = yield* store.transaction(
             Effect.gen(function* () {
               const was = Option.flatMap(yield* store.meta(FAILING), decodeFailing);
@@ -577,6 +664,7 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
               const pending = yield* alarms.get;
               const at = heldAfter(next.at, pending, setWhileRunning, now);
               if (at !== null && at !== pending) yield* alarms.set(at);
+              armed = at !== null;
               return next.failing;
             }),
           );
@@ -593,6 +681,8 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
               }),
             );
           }
+          // Then the review's wake, after the queue's own commit: whatever it does, that stands.
+          yield* reviewStep(ran, armed);
           return ran;
         }).pipe(timed),
       );

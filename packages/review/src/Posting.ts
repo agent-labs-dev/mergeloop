@@ -32,7 +32,11 @@ import {
 import type { PullNow } from "./Worker.ts";
 
 /** The PR as the post reads it: the worker's read, and its author's login, none for one gone. */
-export type PostPull = PullNow & { readonly author: Option.Option<string> };
+export type PostPull = PullNow & {
+  readonly author: Option.Option<string>;
+  /** The logins already asked for a review on the PR, as its read shows them: none for none read. */
+  readonly requested?: ReadonlyArray<string>;
+};
 
 export interface PostReads {
   readonly repo: RepoName;
@@ -62,7 +66,7 @@ export type PostRead =
   | { readonly kind: "superseded"; readonly review: ReviewRecord }
   /**
    * The PR's newest: the plan's input; where its review is posted already, where its comments
-   * went; and the PR's author, never asked for a review.
+   * went; the PR's author, never asked for a review; and those already asked, not asked again.
    */
   | {
       readonly kind: "ready";
@@ -70,6 +74,7 @@ export type PostRead =
       readonly input: PostInput;
       readonly placed: Option.Option<Placed>;
       readonly author: Option.Option<string>;
+      readonly requested: ReadonlyArray<string>;
     };
 
 /** The statuses of a review that ended: what a post is owed for. */
@@ -178,5 +183,12 @@ export const readPost =
         newest: true,
         firstFile,
       };
-      return { kind: "ready", review: r, input, placed, author: pull.author } as const;
+      return {
+        kind: "ready",
+        review: r,
+        input,
+        placed,
+        author: pull.author,
+        requested: pull.requested ?? [],
+      } as const;
     });

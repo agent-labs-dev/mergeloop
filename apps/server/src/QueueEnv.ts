@@ -32,7 +32,17 @@
 
 import { forQueue, ProviderVerdict, plansFromWorkspace, QueueBilling } from "@mergeloop/billing";
 import { type Provider, RepoConfig, type RepoName, ReviewSettings } from "@mergeloop/core";
-import { Api, App, Client, GitData, GitHub, GitHubFailed, Tokens, User } from "@mergeloop/github";
+import {
+  Api,
+  App,
+  Client,
+  GitData,
+  GitHub,
+  GitHubFailed,
+  Reviewing,
+  Tokens,
+  User,
+} from "@mergeloop/github";
 import { InstanceDefaults, STRIPE_ENV, stripeConfig } from "@mergeloop/handlers";
 import {
   Analytics,
@@ -126,17 +136,18 @@ export const readApp: Effect.Effect<AppNow, GitHubUnavailable, Vault> = Effect.g
 
 /**
  * The App's clients for `installationId`, for as long as the scope lasts: GitHub's reads and
- * writes, its git data, and a repository's GraphQL node id, over the one set of the installation's
- * tokens.
+ * writes, its git data, the review's reads and writes, the App's bot's login, and a repository's
+ * GraphQL node id, over the one set of the installation's tokens and the one App, so the App is
+ * read once for all of them.
  */
 export const appClients = (app: AppNow, installationId: number) =>
   Effect.gen(function* () {
     const http = yield* HttpClient.HttpClient;
     const context = yield* Layer.build(
-      Layer.mergeAll(Client.layer, GitData.layer).pipe(
+      Layer.mergeAll(Client.layer, GitData.layer, Reviewing.layer).pipe(
         Layer.provideMerge(Api.layer),
         Layer.provide(Tokens.layerMemory(installationId)),
-        Layer.provide(App.layer({ appId: app.creds.id, privateKey: app.creds.pem })),
+        Layer.provideMerge(App.layer({ appId: app.creds.id, privateKey: app.creds.pem })),
         Layer.provide(Layer.succeed(HttpClient.HttpClient, http)),
       ),
     ).pipe(
@@ -153,6 +164,8 @@ export const appClients = (app: AppNow, installationId: number) =>
     return {
       github: Context.get(context, GitHub),
       gitData: Context.get(context, GitData),
+      reviewing: Context.get(context, Reviewing),
+      botLogin: Context.get(context, App).botLogin,
       nodeIdOf: (repoId: number) => nodeIdOf(api, repoId),
     };
   });

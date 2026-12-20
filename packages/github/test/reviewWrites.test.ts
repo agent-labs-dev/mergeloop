@@ -8,6 +8,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import { TestClock } from "effect/testing";
 import { Tokens } from "../src/auth/Tokens.ts";
+import { isRefused } from "../src/errors.ts";
 import {
   COMMENT_CHARS,
   fitBefore,
@@ -232,6 +233,63 @@ describe("a review of a head", () => {
       );
       expect(yield* down.effect).toMatchObject({ reason: expect.stringContaining("sent once") });
       expect(down.lines()).toHaveLength(1);
+    }),
+  );
+});
+
+describe("where a review went, and a write GitHub refuses", () => {
+  it.effect("its comments as threads on their lines, as with none; or in its body", () =>
+    Effect.gen(function* () {
+      const onLines = withReviewing([ok], (r) =>
+        r.reviewLines(repo(), 7, "abc", "COMMENT", "body", [line("a.rs", 1, "x")]),
+      );
+      expect(yield* onLines.effect).toBe("lines");
+      const none = withReviewing([ok], (r) =>
+        r.reviewLines(repo(), 7, "abc", "COMMENT", "body", []),
+      );
+      expect(yield* none.effect).toBe("lines");
+      const inBody = withReviewing([turnedDown, ok], (r) =>
+        r.reviewLines(repo(), 7, "abc", "COMMENT", "body", [line("a.rs", 1, "x")]),
+      );
+      expect(yield* inBody.effect).toBe("body");
+      // Refused as a request for changes, taken on its lines as a comment.
+      const asComment = withReviewing([turnedDown, turnedDown, ok], (r) =>
+        r.reviewLines(repo(), 7, "abc", "REQUEST_CHANGES", "body", [line("a.rs", 1, "x")]),
+      );
+      expect(yield* asComment.effect).toBe("lines");
+    }),
+  );
+
+  it.effect(
+    "refused (422) after every way, or a reply refused: GitHubRefused; any other answer is not",
+    () =>
+      Effect.gen(function* () {
+        const review = withReviewing([turnedDown, turnedDown], (r) =>
+          Effect.flip(r.reviewLines(repo(), 7, "abc", "COMMENT", "body", [line("a.rs", 1, "x")])),
+        );
+        expect(isRefused(yield* review.effect)).toBe(true);
+        const reply = withReviewing([turnedDown], (r) =>
+          Effect.flip(r.replyInThread(repo(), 7, 11, "x")),
+        );
+        expect(isRefused(yield* reply.effect)).toBe(true);
+        const forbidden = withReviewing([[403, "", "{}"]], (r) =>
+          Effect.flip(r.replyInThread(repo(), 7, 11, "x")),
+        );
+        expect(isRefused(yield* forbidden.effect)).toBe(false);
+      }),
+  );
+
+  it.effect("reviewers refused (422): GitHubRefused, sent once; gone (404): not found", () =>
+    Effect.gen(function* () {
+      const refused = withReviewing([turnedDown], (r) =>
+        Effect.flip(r.requestReviewers(repo(), 7, ["alice"])),
+      );
+      expect(isRefused(yield* refused.effect)).toBe(true);
+      expect(refused.lines()).toHaveLength(1);
+      const gone = withReviewing([[404, "", "{}"]], (r) =>
+        Effect.flip(r.requestReviewers(repo(), 7, ["alice"])),
+      );
+      expect((yield* gone.effect)._tag).toBe("GitHubNotFound");
     }),
   );
 });

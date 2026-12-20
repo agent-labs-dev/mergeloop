@@ -49,7 +49,7 @@ export type PostRead =
   | { readonly kind: "ready"; readonly review: ReviewRecord; readonly input: PostInput };
 
 /** The statuses of a review that ended: what a post is owed for. */
-const ENDED: ReadonlySet<ReviewStatus.ReviewStatus> = new Set([
+export const ENDED: ReadonlySet<ReviewStatus.ReviewStatus> = new Set([
   "asks",
   "failed",
   "approved",

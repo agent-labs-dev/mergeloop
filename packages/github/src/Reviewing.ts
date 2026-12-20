@@ -19,9 +19,15 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import { App } from "./auth/Tokens.ts";
 import * as CodeOwners from "./codeOwners.ts";
-import { catchFailure, type GitHubError, GitHubFailed, GitHubNotFound } from "./errors.ts";
+import {
+  catchFailure,
+  type GitHubError,
+  GitHubFailed,
+  GitHubNotFound,
+  GitHubRefused,
+} from "./errors.ts";
 import { defaultBranchFile, isOurBot } from "./files.ts";
-import { Api, statusError } from "./http/Api.ts";
+import { Api, type Response, statusError } from "./http/Api.ts";
 import { Cursors } from "./http/paging.ts";
 import { part, refPath } from "./http/paths.ts";
 import { arr, at, bool, type Json, obj, str, u64, WireError } from "./wire/json.ts";
@@ -425,11 +431,18 @@ export const withComments = (body: string, comments: ReadonlyArray<ThreadComment
   return fitBefore(all, tail);
 };
 
+/** A write's failure: refused (422) as `GitHubRefused`, which a repeat meets again. */
+const refusedOr = (what: string, res: Response) =>
+  res.status === 422
+    ? new GitHubRefused({ reason: `${what}: 422 ${JSON.stringify(res.body)}` })
+    : writeError(what, res);
+
 /**
  * Posts a review of `head` with `verdict`: its body, and a thread for each comment. Each try
  * GitHub turns down (422) gives way to the next, as the Rust's: the comments in the body instead
  * (a line outside the diff), then as a comment (a request for changes on a PR the App opened),
- * then both. Any other answer fails it, as does the last try turned down.
+ * then both. Any other answer fails it, as does the last try turned down (`GitHubRefused`). Where
+ * it went: its comments as threads on their lines (`"lines"`, as with none), or in its body.
  *
  * Requests: 1 to 4.
  */
@@ -441,7 +454,7 @@ export const reviewLines = (
   verdict: Verdict,
   body: string,
   comments: ReadonlyArray<ThreadComment>,
-): Effect.Effect<void, GitHubError> =>
+): Effect.Effect<"lines" | "body", GitHubError> =>
   Effect.gen(function* () {
     const path = `/repos/${repo.toString()}/pulls/${number}/reviews`;
     const lines: Array<Json> = comments.map((c) =>
@@ -465,8 +478,8 @@ export const reviewLines = (
         { commit_id: head, event, body: text, comments: these },
         { retries: false },
       );
-      if (ok(res)) return;
-      last = writeError(`POST ${path}`, res);
+      if (ok(res)) return these.length > 0 || comments.length === 0 ? "lines" : "body";
+      last = refusedOr(`POST ${path}`, res);
       if (res.status !== 422) return yield* last;
     }
     return yield* last ?? failed(`POST ${path}`, "nothing to post");
@@ -491,7 +504,7 @@ export const replyInThread = (
       { body: fitComment(body) },
       { retries: false },
     ),
-    (res) => (ok(res) ? Effect.void : Effect.fail(writeError(`reply in #${number}`, res))),
+    (res) => (ok(res) ? Effect.void : Effect.fail(refusedOr(`reply in #${number}`, res))),
   );
 
 const RESOLVE =
@@ -513,7 +526,8 @@ export const resolveThread = (
 
 /**
  * Asks these users, and teams as `org/team`, to review the PR. GitHub skips the PR's author.
- * Nothing to ask asks nothing.
+ * Nothing to ask asks nothing. One GitHub refuses (422), as a login that may not review, fails
+ * it as `GitHubRefused`.
  *
  * Requests: 0 or 1.
  */
@@ -525,8 +539,8 @@ export const requestReviewers = (
 ): Effect.Effect<void, GitHubError> =>
   asked.length === 0
     ? Effect.void
-    : Effect.asVoid(
-        api.rest(
+    : Effect.flatMap(
+        api.request(
           "POST",
           `/repos/${repo.toString()}/pulls/${number}/requested_reviewers`,
           {
@@ -539,6 +553,14 @@ export const requestReviewers = (
           // It sets who is asked: asking again asks no one twice.
           { retries: true },
         ),
+        (res) =>
+          ok(res)
+            ? Effect.void
+            : Effect.fail(
+                res.status === 422
+                  ? refusedOr(`request reviewers on #${number}`, res)
+                  : statusError(`request reviewers on #${number}`, res),
+              ),
       );
 
 /**
@@ -588,7 +610,7 @@ export class Reviewing extends Context.Service<
       verdict: Verdict,
       body: string,
       comments: ReadonlyArray<ThreadComment>,
-    ) => Effect.Effect<void, GitHubError>;
+    ) => Effect.Effect<"lines" | "body", GitHubError>;
     readonly replyInThread: (
       repo: RepoName,
       number: PrNumber,

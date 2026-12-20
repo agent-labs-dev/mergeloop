@@ -369,7 +369,7 @@ const makeRun = (
         repoStore,
         start: (ask) =>
           Effect.gen(function* () {
-            o.started?.push(`start ${ask.pr} ${ask.attempt}`);
+            o.started?.push(`start ${ask.repo} ${ask.pr} ${ask.attempt}`);
             if ((o.start ?? "started") === "for now")
               return { kind: "for now", why: "the runner is busy" } as const;
             yield* store.attemptAwaited(
@@ -437,7 +437,7 @@ describe("a review, end to end", () => {
       const run = yield* makeRun(world, { started });
       // The first wake: taken, read and started; no post owed, so the App's login not read.
       const first = yield* wake(run, store);
-      expect(started).toEqual(["start 7 1"]);
+      expect(started).toEqual(["start o/r 7 1"]);
       expect(world.seen).toEqual([
         "graphql pull",
         "graphql config",
@@ -537,7 +537,9 @@ describe("a review, end to end", () => {
           ["src/a.ts", 10],
           ["src/b.ts", 20],
         ]);
-        expect(review?.body).toContain("@mergeloop");
+        // The App by its slug, as a person would call it.
+        expect(review?.body).toContain("@mergeloop ");
+        expect(review?.body).not.toContain("mergeloop[bot]");
         expect(review?.body).toContain(openedMark([0, 1]));
         expect(review?.body).toContain(postMark(r.id, 1));
         // The reply reopening the earlier thread, and the cleared thread's: each says something.

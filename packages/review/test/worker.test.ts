@@ -28,6 +28,7 @@ import {
   ATTEMPTS,
   earlierOf,
   HELD,
+  HELD_BY_BUDGET,
   HELD_FOR_MS,
   LEASE_MS,
   LIMIT_UNTOLD_MS,
@@ -844,30 +845,36 @@ describe("what a ready review's run is asked from", () => {
   );
 
   it.effect(
-    "a review waiting to start a day, its read stopped by a spent request budget: paused, never ended",
+    "a review waiting to start, its read stopped by the request budget: paused till the next wake; at a day, ended failed saying MergeLoop's own budget held it",
     () =>
       Effect.gen(function* () {
         const w = world();
         w.fails.add("pull");
         w.failing.set("pull", new GitHubBudgetExceeded(400));
         const { store, r } = yield* started();
-        for (const now of [T0 + HELD_FOR_MS, T0 + 2 * HELD_FOR_MS]) {
-          expect(yield* prepared(w, store, now), `${now}`).toMatchObject({
-            kind: "limited",
-            review: { id: r.id },
-            until: Option.none(),
-          });
-          const back = Option.getOrThrow(yield* store.review(r.id));
-          expect([back.status, back.attempts, back.error], `${now}`).toEqual([
-            "pending",
-            0,
-            Option.none(),
-          ]);
-        }
-        // The next wake's budget: its run asked as any other.
-        w.fails.delete("pull");
-        expect((yield* prepared(w, store, T0 + 2 * HELD_FOR_MS + LIMIT_UNTOLD_MS)).kind).toBe(
-          "asking",
+        const now = T0 + HELD_FOR_MS - LIMIT_UNTOLD_MS;
+        expect(yield* prepared(w, store, now)).toMatchObject({
+          kind: "limited",
+          review: { id: r.id },
+          until: Option.none(),
+        });
+        // Not taken again before the next wake's.
+        expect(yield* store.claimReview(LEASE_MS, now + LIMIT_UNTOLD_MS - 1)).toEqual(
+          Option.none(),
+        );
+        expect(yield* prepared(w, store, T0 + HELD_FOR_MS)).toMatchObject({
+          kind: "failed",
+          review: { id: r.id },
+          limited: Option.none(),
+        });
+        const back = Option.getOrThrow(yield* store.review(r.id));
+        expect([back.status, back.attempts, back.error]).toEqual([
+          "failed",
+          0,
+          Option.some(HELD_BY_BUDGET),
+        ]);
+        expect(HELD_BY_BUDGET).toBe(
+          "The automatic review could not start: MergeLoop's own request budget for one wake held it for 24 hours.",
         );
       }).pipe(Effect.provide(stores)),
   );

@@ -31,6 +31,7 @@ import type { PostOutcome } from "../src/Sending.ts";
 import { nextPass, type PassAnswer } from "../src/Wake.ts";
 import {
   HELD,
+  HELD_BY_BUDGET,
   HELD_FOR_MS,
   LIMIT_UNTOLD_MS,
   type StartAnswer,
@@ -332,24 +333,46 @@ describe("an end due whose reads keep failing", () => {
   );
 
   it.effect(
-    "a spent request budget at its bound and a day past it: never given up; the next wake with its budget concludes it",
+    "the request budget spent at every try for a day: kept before its bound, at it ended failed saying MergeLoop's own budget held it",
     () =>
       Effect.gen(function* () {
         const w = yield* world();
         const r = yield* due(reviewed());
         const bound = T0 + 1 + END_DUE_MS;
-        for (const now of [bound, bound + END_DUE_MS]) {
-          w.fails.set("pull", new GitHubBudgetExceeded(400));
+        w.fails.set("pull", new GitHubBudgetExceeded(400));
+        for (const now of [T0 + 2, bound - 1]) {
           expect(yield* w.c.concludeDue(now), `${now}`).toEqual([
             { kind: "limited", review: r.id, until: Option.none() },
           ]);
           expect(yield* seen(r.id), `${now}`).toMatchObject({ due: true, post: 0, activity: [] });
         }
-        w.fails.delete("pull");
-        expect(yield* w.c.concludeDue(bound + END_DUE_MS + 1)).toEqual([
-          { kind: "concluded", review: r.id, status: "approved" },
+        expect(yield* w.c.concludeDue(bound)).toEqual([
+          { kind: "concluded", review: r.id, status: "failed", limited: Option.none() },
         ]);
+        const why = limitHeld(true, "budget");
+        expect(why).toBe(
+          "The run finished, but its review could not be concluded: MergeLoop's own request budget for one wake held it for 24 hours.",
+        );
+        expect(yield* seen(r.id)).toMatchObject({
+          status: "failed",
+          error: why,
+          post: 1,
+          activity: [`review-failed: ${why}`],
+        });
       }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect("GitHub's limit, then the budget at the bound: the line names the last try's", () =>
+    Effect.gen(function* () {
+      const w = yield* world();
+      const r = yield* due(reviewed());
+      const bound = T0 + 1 + END_DUE_MS;
+      w.fails.set("pull", new GitHubRateLimited({ until: DateTime.makeUnsafe(bound) }));
+      expect((yield* w.c.concludeDue(bound - 1))[0]?.kind).toBe("limited");
+      w.fails.set("pull", new GitHubBudgetExceeded(400));
+      yield* w.c.concludeDue(bound);
+      expect((yield* seen(r.id)).error).toBe(limitHeld(true, "budget"));
+    }).pipe(Effect.provide(stores)),
   );
 
   it.effect("a try at its bound that reads concludes it as any other", () =>
@@ -1113,25 +1136,32 @@ describe("the worker's own end, concluded under its claim", () => {
   );
 
   it.effect(
-    "a spent request budget a day after its review began waiting to start: paused, never ended",
+    "the request budget spent a day after its review began waiting to start: ended failed, saying MergeLoop's own budget held it",
     () =>
       Effect.gen(function* () {
         const store = yield* Store.ReviewStore;
         const w = yield* world();
         w.fails.set("pull", new GitHubBudgetExceeded(400));
         const a = yield* claimed();
+        // Before the day: paused, its claim given back for the next wake's.
+        expect(
+          (yield* w.c.concludeOwn(a, refusedEnd, T0 + HELD_FOR_MS - LIMIT_UNTOLD_MS)).kind,
+        ).toBe("limited");
+        expect(yield* store.claimReview(LEASE, T0 + HELD_FOR_MS - 1)).toEqual(Option.none());
         const b = Option.getOrThrow(yield* store.claimReview(LEASE, T0 + HELD_FOR_MS));
         expect(b.id).toBe(a.id);
         expect(yield* w.c.concludeOwn(b, refusedEnd, T0 + HELD_FOR_MS)).toEqual({
-          kind: "limited",
+          kind: "concluded",
           review: a.id,
-          until: Option.none(),
+          status: "failed",
+          limited: Option.none(),
         });
-        expect(yield* seen(a.id)).toMatchObject({ status: "pending", post: 0, activity: [] });
-        // Its claim given back for the next wake's, as any spent budget's.
-        expect(yield* store.claimReview(LEASE, T0 + HELD_FOR_MS + LIMIT_UNTOLD_MS - 1)).toEqual(
-          Option.none(),
+        const why = limitHeld(false, "budget");
+        expect(why).toBe(
+          "The automatic review could not start: MergeLoop's own request budget for one wake held it for 24 hours.",
         );
+        expect(why).toBe(HELD_BY_BUDGET);
+        expect(yield* seen(a.id)).toMatchObject({ status: "failed", error: why, post: 1 });
       }).pipe(Effect.provide(stores)),
   );
 
@@ -1310,7 +1340,7 @@ describe("a pass of the worker", () => {
       const r = yield* store.startReview(72 as PrNumber, HEAD, Option.none(), Option.none(), T0);
       const sent: ReadonlyArray<PostOutcome> = [
         { kind: "posted", review: 90, skipped: [] },
-        { kind: "limited", review: 91, until: Option.some(T0 + 60_000) },
+        { kind: "limited", review: 91, by: "github", until: Option.some(T0 + 60_000) },
       ];
       const started: Array<string> = [];
       const out = yield* pass(
@@ -1332,7 +1362,7 @@ describe("a pass of the worker", () => {
       const spent = yield* pass(
         workerOf(store, w, { kind: "started" }, started),
         w.c,
-        postsOf(w.reads, [{ kind: "limited", review: 91, until: Option.none() }]),
+        postsOf(w.reads, [{ kind: "limited", review: 91, by: "budget", until: Option.none() }]),
       )(T0 + 3);
       expect([spent.limited, spent.ran]).toEqual([Option.none(), undefined]);
     }).pipe(Effect.provide(stores)),

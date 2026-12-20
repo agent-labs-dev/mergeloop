@@ -143,17 +143,27 @@ export const keepEarlier = (at: number | null, pending: number | null): number |
   at === null ? pending : pending === null ? at : Math.min(at, pending);
 
 /**
- * The alarm to hold once one has run: `at`, or an earlier one pending. A pending alarm set while
- * it ran (`setWhileRunning`) stands, a wake-up due at once included; else one at or before now is
- * the running one's own, and only a later one stands.
+ * The pending alarm that stands, of `pending` as the platform reports it. While an alarm's handler
+ * runs (`running`), the platform reports the firing alarm's own time until a set: one at or before
+ * now is that, none, as the platform drops it when the handler ends, and only a later one, or one
+ * set while it ran (`setWhileRunning`) however soon, stands. Outside a handler an overdue alarm is
+ * pending still, and runs: it stands.
  */
+export const livePending = (
+  pending: number | null,
+  running: boolean,
+  setWhileRunning: boolean,
+  now: number,
+): number | null =>
+  pending !== null && (!running || pending > now || setWhileRunning) ? pending : null;
+
+/** The alarm to hold once one has run: `at`, or an earlier one pending that stands. */
 export const heldAfter = (
   at: number | null,
   pending: number | null,
   setWhileRunning: boolean,
   now: number,
-): number | null =>
-  keepEarlier(at, pending !== null && (pending > now || setWhileRunning) ? pending : null);
+): number | null => keepEarlier(at, livePending(pending, true, setWhileRunning, now));
 
 /** Whether `at` is to be set: only when it differs from the pending alarm. */
 export const setsAlarm = (at: number | null, pending: number | null): at is number =>

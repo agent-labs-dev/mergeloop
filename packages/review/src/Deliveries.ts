@@ -86,8 +86,9 @@ export const endOf = (d: DeliveredEnd): DeliveryEnd => {
 export const reviewDeliveriesOf = (
   store: Pick<ReviewStore["Service"], "attemptDelivered">,
   /**
-   * What a delivery taken as due also does (`also`), in one transaction with it (`inOne`): the
-   * server arms the alarm that concludes it. By default, nothing.
+   * What a delivery that makes work due also does (`also`), in one transaction with it (`inOne`):
+   * taken as due, or its review put back to try again. The server arms the alarm that takes it
+   * up. By default, nothing.
    */
   due: {
     readonly also: Effect.Effect<void, unknown>;
@@ -109,7 +110,7 @@ export const reviewDeliveriesOf = (
       const at = { review: named.review, kind: "review", attempt: named.attempt } as const;
       const taken: DeliveryTaken = yield* due.inOne(
         Effect.tap(store.attemptDelivered(at, head, kept, endOf(d), now), (t) =>
-          t === "due" ? due.also : Effect.void,
+          t === "due" || t === "retried" ? due.also : Effect.void,
         ),
       );
       if (taken === "not awaited") return "not awaited" as const;

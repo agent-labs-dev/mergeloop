@@ -111,6 +111,68 @@ describe("what a review's delivery comes to", () => {
     }).pipe(Effect.provide(stores)),
   );
 
+  it.effect(
+    "the caller's hook runs, in one with the take, only where the take makes work due: taken as due, or put back to try again",
+    () =>
+      Effect.gen(function* () {
+        const reviewed: DeliveredEnd = { kind: "reviewed", output: { summary: "s", findings: [] } };
+        for (const [what, d, head, attempt, twice, hooked] of [
+          ["not awaited", reviewed, HEAD, 9, false, 0],
+          ["of another head", reviewed, "x".repeat(40), 0, false, 0],
+          ["outdated", { kind: "outdated" }, HEAD, 0, false, 0],
+          ["failed, tried again", { kind: "failed", why: "502" }, HEAD, 0, false, 1],
+          ["reviewed", reviewed, HEAD, 0, false, 1],
+          ["reviewed, told again", reviewed, HEAD, 0, true, 1],
+        ] as const)
+          yield* Effect.gen(function* () {
+            const store = yield* Store.ReviewStore;
+            const calls: Array<string> = [];
+            const deliveries = reviewDeliveriesOf(store, {
+              also: Effect.sync(() => void calls.push("also")),
+              inOne: (self) =>
+                Effect.andThen(
+                  Effect.sync(() => void calls.push("in one")),
+                  self,
+                ),
+            });
+            const r = yield* store.startReview(
+              7 as PrNumber,
+              HEAD,
+              Option.none(),
+              Option.none(),
+              0,
+            );
+            const c = Option.getOrThrow(yield* store.claimReview(600_000, 0));
+            yield* store.attemptAwaited({ review: r.id, kind: "review", attempt: c.claim }, 0);
+            const named = { review: r.id, attempt: attempt === 0 ? c.claim : attempt };
+            yield* deliveries.reviewed(named, d, head, keptOf(d, "main", null, []));
+            if (twice) yield* deliveries.reviewed(named, d, head, keptOf(d, "main", null, []));
+            expect(calls.filter((x) => x === "also").length, what).toBe(hooked);
+            // Each take in one with its hook, whether it ran.
+            expect(calls.filter((x) => x === "in one").length, what).toBe(twice ? 2 : 1);
+          }).pipe(Effect.provide(stores));
+      }),
+  );
+
+  it.effect("with no hook given, a delivery made due is taken as ever", () =>
+    Effect.gen(function* () {
+      const store = yield* Store.ReviewStore;
+      const r = yield* store.startReview(7 as PrNumber, HEAD, Option.none(), Option.none(), 0);
+      const c = Option.getOrThrow(yield* store.claimReview(600_000, 0));
+      yield* store.attemptAwaited({ review: r.id, kind: "review", attempt: c.claim }, 0);
+      const d: DeliveredEnd = { kind: "reviewed", output: { summary: "s", findings: [] } };
+      expect(
+        yield* reviewDeliveriesOf(store).reviewed(
+          { review: r.id, attempt: c.claim },
+          d,
+          HEAD,
+          keptOf(d, "main", null, []),
+        ),
+      ).toBe("concluded");
+      expect(yield* store.endsDue(1)).toHaveLength(1);
+    }).pipe(Effect.provide(stores)),
+  );
+
   it.effect("taken, it does to the review what its end comes to, and logs nothing", () =>
     Effect.gen(function* () {
       const store = yield* Store.ReviewStore;

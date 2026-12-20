@@ -32,6 +32,7 @@ import {
   carried,
   type Earlier,
   ended,
+  heldLine,
   refused,
   sentBackBefore,
 } from "./Decide.ts";
@@ -47,6 +48,12 @@ export const LEASE_MS = 45 * 60_000;
 export const NO_KEY = "No model API key";
 /** What a review that could not start says, once its attempts are spent. */
 export const NOT_STARTED = "The automatic review could not start after the retry limit.";
+
+/** How long a review may wait to start, paused by limits: past it, the next pause ends it. */
+export const HELD_FOR_MS = 24 * 60 * 60 * 1000;
+
+/** A review ended for limits that held it, waiting to start, past `HELD_FOR_MS`. */
+export const HELD = heldLine({ ran: false, by: "limits", hours: HELD_FOR_MS / 3_600_000 });
 
 /** Whether a review failing with `why` outside the PR is tried again, on its `attempts`. */
 export const retries = (attempts: number, why: string): boolean =>
@@ -103,6 +110,7 @@ export interface WorkerDeps {
     | "waitReview"
     | "attemptsAwaiting"
     | "deliveryDue"
+    | "waitingSince"
   >;
   /** MergeLoop's threads on the PR. */
   readonly threads: (pr: PrNumber) => Effect.Effect<ReadonlyArray<ThreadRead>, unknown>;
@@ -219,6 +227,8 @@ export type Taken =
       /** `lost`: its claim over, nothing written. `waiting`: taken again later, no attempt spent. */
       readonly kind: "stale" | "retried" | "failed" | "lost" | "waiting";
       readonly review: ReviewRecord;
+      /** Ended, or lost, on a limit that still holds: when it lifts, for the pass to wait it out. */
+      readonly limited?: Option.Option<number>;
     }
   | {
       readonly kind: "unreviewed";
@@ -386,14 +396,23 @@ export const worker = (deps: WorkerDeps) => {
   /**
    * A read that met a limit (`limitOf`): the review's claim given back until it lifts
    * (`limitWait`), no attempt spent. Limited whether or not the claim was still its own: the
-   * limit is the installation's, not the review's.
+   * limit is the installation's, not the review's. A review waiting to start `HELD_FOR_MS` or
+   * longer ends failed instead, saying so, under its claim, the limit still told; never while a
+   * run of it may be in flight (`mayRun`), whose delivery is its end.
    */
   const paused = (r: ReviewRecord, until: Option.Option<number>, now: number) =>
-    Effect.as(store.waitReview(r.id, r.claim, limitWait(until, now), now), {
-      kind: "limited",
-      review: r,
-      until,
-    } as const);
+    Effect.gen(function* () {
+      const since = yield* store.waitingSince(r.id);
+      const held = Option.isSome(since) && now - since.value >= HELD_FOR_MS;
+      if (held && !mayRun(yield* newestAwaited(r), now)) {
+        const done = failedEnd(HELD, HELD);
+        return (yield* deps.failed(r, done, endSaid(r, ended(done, done.status)), now))
+          ? ({ kind: "failed", review: r, limited: until } as const)
+          : ({ kind: "lost", review: r, limited: until } as const);
+      }
+      yield* store.waitReview(r.id, r.claim, limitWait(until, now), now);
+      return { kind: "limited", review: r, until } as const;
+    });
 
   /** A step outside the PR, its failure taken as `afterError` takes it, or paused on a limit. */
   const outside = <A>(r: ReviewRecord, now: number, step: Effect.Effect<A, unknown>) =>

@@ -76,6 +76,7 @@ export const TABLE_COLUMNS = {
     "post_due",
     "ends",
     "post_tried_at",
+    "waiting_since",
   ],
   review_findings: ["review", "position", "finding"],
   review_attempts: [
@@ -87,6 +88,8 @@ export const TABLE_COLUMNS = {
     "concluded_at",
     "delivery",
     "conclusion_due",
+    "conclusion_wait",
+    "conclusion_next_at",
   ],
   review_questions: [
     "seq",

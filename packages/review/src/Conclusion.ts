@@ -17,6 +17,7 @@ import { GitHubNotFound, GitHubRateLimited, isBudgetExceeded } from "@mergeloop/
 import type {
   ConcludeBy,
   ConcludeEnd,
+  EndSaid,
   ReviewDone,
   ReviewRecord,
   ReviewStore,
@@ -26,6 +27,8 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import { ended, judge, type Output } from "./Decide.ts";
 import { type DeliveredEnd, keptEnd } from "./Deliveries.ts";
+import { endSaid } from "./Keys.ts";
+import type { PostOutcome } from "./Sending.ts";
 import {
   earlierOf,
   type PullNow,
@@ -77,16 +80,16 @@ export interface ConclusionDeps {
     findings: ReadonlyArray<Review.Judged>,
   ) => Effect.Effect<ReadonlyArray<string>, unknown>;
   /**
-   * Concludes review `r` (`concludeSaying`): its end and, where it ended, `line` on the PR's
+   * Concludes review `r` (`concludeSaying`): its end and, where it ended, `said` on the PR's
    * activity, in one commit. Whether it concluded it. The line's key names this end by its count
-   * (`r.ends + 1`), never the claim, as `EndSaid.key` says: the PR's events keep one line by key,
+   * (`r.ends + 1`, built by `endSaid`), never the claim: the PR's events keep one line by key,
    * so a second end after an author's retry would otherwise say nothing.
    */
   readonly concluded: (
     r: ReviewRecord,
     by: ConcludeBy,
     end: ConcludeEnd,
-    line: readonly [string, string] | undefined,
+    said: EndSaid | undefined,
     now: number,
   ) => Effect.Effect<boolean, unknown>;
 }
@@ -108,7 +111,7 @@ export const outputOf = (e: DeliveredEnd): Output => {
 };
 
 /** Where the read failed on GitHub's rate limit, or the calls' budget spent: when it lifts. */
-const limitOf = (e: unknown): Option.Option<Option.Option<number>> =>
+export const limitOf = (e: unknown): Option.Option<Option.Option<number>> =>
   e instanceof GitHubRateLimited
     ? Option.some(Option.some(DateTime.toEpochMillis(e.until)))
     : isBudgetExceeded(e)
@@ -177,7 +180,7 @@ export const conclusion = (deps: ConclusionDeps) => {
         .map((e) => [e.id, Review.settledBy(e.findings, e.answers, found)] as const)
         .filter(([, outcomes]) => outcomes.length > 0);
       const end: ConcludeEnd = { kind: "done", done, settles };
-      return (yield* deps.concluded(r, by, end, ended(done, done.status), now))
+      return (yield* deps.concluded(r, by, end, endSaid(r, ended(done, done.status)), now))
         ? ({ kind: "concluded", review: r.id, status: done.status } as const)
         : ({ kind: "lost", review: r.id } as const);
     });
@@ -255,19 +258,30 @@ export const conclusion = (deps: ConclusionDeps) => {
 
 /**
  * One pass of the worker: every end due concluded first, so that a later review of the same PR
- * reads what they came to; then the next review taken, prepared and started, and concluded under
- * its claim where any of those ends it unreviewed. A rate limit, or the calls' budget spent,
- * answers `limited`, saying when the limit lifts where GitHub said, from either part of the pass:
- * on an end due it stops the pass before it takes a review, so no attempt is spent against it;
- * on the worker's own end its claim is given back. A read that fails otherwise answers none.
+ * reads what they came to; then every post owed sent (`sendDue`), so a review's post goes before
+ * the next review of its PR is taken; then the next review taken, prepared and started, and
+ * concluded under its claim where any of those ends it unreviewed. A rate limit, or the calls'
+ * budget spent, answers `limited`, saying when the limit lifts where GitHub said, from whichever
+ * part met it, and nothing after that part runs: on an end due or a post it stops the pass before
+ * it takes a review, so no attempt is spent against it; on the worker's own end its claim is given
+ * back. A read that fails otherwise answers none. Each part's outcomes are answered as they came.
  */
 export const pass =
-  (w: ReturnType<typeof worker>, c: ReturnType<typeof conclusion>) => (now: number) =>
+  (
+    w: ReturnType<typeof worker>,
+    c: ReturnType<typeof conclusion>,
+    posts: (now: number) => Effect.Effect<ReadonlyArray<PostOutcome>, unknown>,
+  ) =>
+  (now: number) =>
     Effect.gen(function* () {
       const due = yield* c.concludeDue(now);
       const stopped = due.find((d) => d.kind === "limited");
       if (stopped !== undefined)
-        return { due, limited: stopped.until, ran: undefined, own: undefined };
+        return { due, posts: [], limited: stopped.until, ran: undefined, own: undefined };
+      const sent = yield* posts(now);
+      const held = sent.find((p) => p.kind === "limited");
+      if (held !== undefined && held.kind === "limited")
+        return { due, posts: sent, limited: held.until, ran: undefined, own: undefined };
       const taken: Taken = yield* w.take(now);
       const prepared = taken.kind === "ready" ? yield* w.prepare(taken, now) : taken;
       const ran = prepared.kind === "asking" ? yield* w.start(prepared, now) : prepared;
@@ -276,5 +290,11 @@ export const pass =
           ? yield* c.concludeOwn(ran.review, ran.unreviewed, now)
           : undefined;
       // The worker's own end on a limit says so too, for the wake to wait it out.
-      return { due, limited: own?.kind === "limited" ? own.until : undefined, ran, own };
+      return {
+        due,
+        posts: sent,
+        limited: own?.kind === "limited" ? own.until : undefined,
+        ran,
+        own,
+      };
     });

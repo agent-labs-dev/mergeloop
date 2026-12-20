@@ -21,6 +21,7 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import { budgetOf } from "../src/Decide.ts";
+import { endKey } from "../src/Keys.ts";
 import {
   ATTEMPTS,
   earlierOf,
@@ -127,8 +128,7 @@ const world = (
             read("start", o.started ?? ({ kind: "started" } as StartAnswer)),
           ),
         filesChanged: (base, head) => read(`files ${base}..${head}`, o.files ?? 3),
-        failed: (r, done, [kind, message], now) =>
-          end(r.id, r.claim, done, now, { pr: r.number, kind, message, key: `review:${r.id}` }),
+        failed: (r, done, said, now) => end(r.id, r.claim, done, now, said),
       });
     });
   return { fails, failing, reads, starts, deps };
@@ -255,6 +255,11 @@ describe("the worker's take of a review", () => {
         NOT_STARTED,
       ]);
       expect(yield* saidOn).toEqual([`${PR} review-failed pull failed`]);
+      // Said under its own end's key, which a post owed for it reads its time from.
+      expect(yield* exec("SELECT effect_key FROM events")).toEqual([
+        { effect_key: endKey(r.id, 1) },
+      ]);
+      expect(done.ends).toBe(1);
     }).pipe(Effect.provide(stores)),
   );
 

@@ -118,6 +118,14 @@ export const isBudgetExceeded = (e: unknown): e is GitHubBudgetExceeded =>
   e instanceof GitHubBudgetExceeded;
 
 /**
+ * A write GitHub refused for what it asked (422): sent again, it is refused again. A
+ * `GitHubFailed`, as `GitHubBudgetExceeded` is; `isRefused` tells it apart.
+ */
+export class GitHubRefused extends GitHubFailed {}
+
+export const isRefused = (e: unknown): e is GitHubRefused => e instanceof GitHubRefused;
+
+/**
  * Handles a call's own failure, `GitHubFailed` or `GitHubNotFound`, with `f`, and passes on
  * everything else as it is: a rate limit, and a spent budget, which has `GitHubFailed`'s tag but
  * is the caller's limit, never an answer to fold into another. Every handler of a `GitHubFailed`

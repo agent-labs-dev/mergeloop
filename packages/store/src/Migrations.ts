@@ -426,6 +426,16 @@ const REVIEW_ENDS_DDL = [
   "ALTER TABLE reviews ADD COLUMN ends INTEGER NOT NULL DEFAULT 0 CHECK (ends >= 0)",
 ];
 
+/**
+ * When the post owed was last tried and left owed (`post_tried_at`): written in its own small
+ * write when a try leaves it owed (`postTried`, only while it is owed), and cleared by the doors
+ * that settle or replace the post (`postDone`, an author's retry), which clear `post_due`. A
+ * review comes to an end only owing no post, so its time is none then.
+ */
+const REVIEW_POST_TRIED_DDL = [
+  "ALTER TABLE reviews ADD COLUMN post_tried_at INTEGER CHECK (post_tried_at IS NULL OR post_tried_at >= 0)",
+];
+
 /** By `<id>_<name>`, as `Migrator.fromRecord` reads them: no files, so a Durable Object can run them. */
 export const migrations = {
   "1_repo_store": statements(...REPO_STORE_DDL),
@@ -440,6 +450,7 @@ export const migrations = {
   "10_attempt_delivery": statements(...ATTEMPT_DELIVERY_DDL),
   "11_review_post": statements(...REVIEW_POST_DDL),
   "12_review_ends": statements(...REVIEW_ENDS_DDL),
+  "13_review_post_tried": statements(...REVIEW_POST_TRIED_DDL),
 };
 
 /**

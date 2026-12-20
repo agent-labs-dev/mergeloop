@@ -6,6 +6,7 @@
 import { describe, expect, it } from "@effect/vitest";
 import { type PrNumber, Review } from "@mergeloop/core";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { RepoStore } from "../src/RepoStore.ts";
@@ -508,6 +509,56 @@ describe("the review's other doors, kept to what they do", () => {
         posts: [],
         activity: [],
       });
+    }).pipe(Effect.provide(Stores)),
+  );
+});
+
+describe("a post's last try", () => {
+  it.effect("is kept for the end it is owed for, while it is owed, and listed with it", () =>
+    Effect.gen(function* () {
+      const store = yield* ReviewStore;
+      const id = yield* owed();
+      expect(yield* store.postTried(id, 1, T0 + 5)).toBe(true);
+      expect(yield* store.postsDue).toEqual([{ review: id, end: 1, triedAt: T0 + 5 }]);
+      expect(yield* store.postTried(id, 1, T0 + 9)).toBe(true);
+      expect(yield* store.postsDue).toEqual([{ review: id, end: 1, triedAt: T0 + 9 }]);
+      // Another end's, or once settled: nothing written.
+      expect(yield* store.postTried(id, 2, T0 + 10)).toBe(false);
+      expect(yield* store.postDone(id, 1, T0 + 11)).toBe(true);
+      expect(yield* store.postTried(id, 1, T0 + 12)).toBe(false);
+      expect(yield* exec("SELECT post_tried_at FROM reviews WHERE id = ?", id)).toEqual([
+        { post_tried_at: null },
+      ]);
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("goes with an author's retry", () =>
+    Effect.gen(function* () {
+      const store = yield* ReviewStore;
+      const id = yield* owed();
+      expect(yield* store.postTried(id, 1, T0 + 5)).toBe(true);
+      expect(yield* store.retryAuthorReview(id, HEAD, 5, T0 + 6)).toBe(true);
+      expect(yield* exec("SELECT post_due, post_tried_at FROM reviews WHERE id = ?", id)).toEqual([
+        { post_due: 0, post_tried_at: null },
+      ]);
+      expect(yield* store.postsDue).toEqual([]);
+      expect(
+        Exit.isFailure(
+          yield* Effect.exit(exec("UPDATE reviews SET post_tried_at = -1 WHERE id = ?", id)),
+        ),
+      ).toBe(true);
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("refuses a review id, a time or an end that is none", () =>
+    Effect.gen(function* () {
+      const store = yield* ReviewStore;
+      for (const call of [
+        store.postTried(-1, 1, T0),
+        store.postTried(1, 0, T0),
+        store.postTried(1, 1, -1),
+      ])
+        expect(yield* Effect.flip(call)).toBeInstanceOf(StoreError);
     }).pipe(Effect.provide(Stores)),
   );
 });

@@ -366,6 +366,8 @@ export type ConcludeEnd =
 export interface PostDue {
   readonly review: number;
   readonly end: number;
+  /** When it was last tried and left owed: absent where it never was. */
+  readonly triedAt?: number;
 }
 
 /** An end due, as the conclusion lists them: its review, its attempt, and what it brought. */
@@ -547,6 +549,15 @@ export class ReviewStore extends Context.Service<
      * answered or released, which moves the review's claim, moves no end. Whether it was owed.
      */
     readonly postDone: (id: number, end: number, now: number) => Effect.Effect<boolean, StoreError>;
+    /**
+     * The post owed for review `id`'s end `end` tried at `now` and left owed: the time its next
+     * try is reckoned from. Only for that end, while it is owed. Whether it was owed.
+     */
+    readonly postTried: (
+      id: number,
+      end: number,
+      now: number,
+    ) => Effect.Effect<boolean, StoreError>;
     /** The ends a delivery handed to the conclusion, oldest first: what the conclusion drains. */
     readonly endsDue: Effect.Effect<ReadonlyArray<EndDue>, StoreError>;
     /**
@@ -965,7 +976,8 @@ export class ReviewStore extends Context.Service<
             return one(
               yield* sql`UPDATE reviews
                 SET status = 'pending', error = NULL, author_attempts = author_attempts + 1,
-                    claimed_at = NULL, retry_at = NULL, updated_at = ${now}, post_due = 0
+                    claimed_at = NULL, retry_at = NULL, updated_at = ${now}, post_due = 0,
+                    post_tried_at = NULL
                 WHERE id = ${id} AND head_sha = ${head} AND status = 'failed' AND refused = 0
                   AND ran_out IS NULL AND author_attempts < ${maxAttempts}
                 RETURNING id`,
@@ -1012,9 +1024,17 @@ export class ReviewStore extends Context.Service<
             );
           }).pipe(wrap("finish a review")),
 
-        postsDue: sql<{ id: number; ends: number }>`SELECT id, ends FROM reviews
-          WHERE post_due = 1 ORDER BY id`.pipe(
-          Effect.map((rows) => rows.map((row): PostDue => ({ review: row.id, end: row.ends }))),
+        postsDue: sql<{ id: number; ends: number; post_tried_at: number | null }>`
+          SELECT id, ends, post_tried_at FROM reviews WHERE post_due = 1 ORDER BY id`.pipe(
+          Effect.map((rows) =>
+            rows.map(
+              (row): PostDue => ({
+                review: row.id,
+                end: row.ends,
+                ...(row.post_tried_at === null ? {} : { triedAt: row.post_tried_at }),
+              }),
+            ),
+          ),
           wrap("list the posts owed"),
         ),
 
@@ -1023,11 +1043,22 @@ export class ReviewStore extends Context.Service<
             yield* naturals({ id, now });
             yield* integers({ end }, 1);
             return one(
-              yield* sql`UPDATE reviews SET post_due = 0, updated_at = ${now}
+              yield* sql`UPDATE reviews SET post_due = 0, post_tried_at = NULL, updated_at = ${now}
                 WHERE id = ${id} AND ends = ${end} AND post_due = 1
                 RETURNING id`,
             );
           }).pipe(wrap("settle a post owed")),
+
+        postTried: (id, end, now) =>
+          Effect.gen(function* () {
+            yield* naturals({ id, now });
+            yield* integers({ end }, 1);
+            return one(
+              yield* sql`UPDATE reviews SET post_tried_at = ${now}
+                WHERE id = ${id} AND ends = ${end} AND post_due = 1
+                RETURNING id`,
+            );
+          }).pipe(wrap("record a post's try")),
 
         endsDue: sql<{ review: number; attempt: number; delivery: string; concluded_at: number }>`
           SELECT d.review, d.attempt, d.delivery, d.concluded_at

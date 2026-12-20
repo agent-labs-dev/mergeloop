@@ -243,6 +243,7 @@ describe("the review's tables", () => {
       "      yield* reviews.attemptDelivered(at, head, kept, end, now);",
       "      yield* reviews.concludeReview(id, by, end, now);",
       "      yield* reviews.postDone(id, claim, now);",
+      "      yield* reviews.postTried(id, end, now);",
     ];
     for (const probe of probes) {
       expect(reviewWritersIn(`// a file of the ReviewStore\n${probe}\n`), probe).toEqual([2]);

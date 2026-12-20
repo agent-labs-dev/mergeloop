@@ -13,7 +13,6 @@
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
-import * as Fiber from "effect/Fiber";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { ALARM_FLOOR_MS, detail, type Ran, RETRY_FIRST_MS, RETRY_MAX_MS } from "./Hosted.ts";
@@ -69,8 +68,7 @@ export const runReviewWake = (
     const run = Effect.flatMap(repoId, (id) =>
       Option.match(id, { onNone: () => Effect.succeed(Option.none<number>()), onSome: given }),
     ).pipe(Effect.timeoutOrElse({ duration: REVIEW_WALL_MS, orElse: () => Effect.die(SLOW) }));
-    // In a fiber of its own: an interruption of the wake ends it, not the alarm.
-    const exit = yield* Effect.exit(Fiber.join(yield* Effect.forkChild(run)));
+    const exit = yield* Effect.exit(run);
     return Exit.isSuccess(exit)
       ? ({ kind: "woke", next: exit.value } as ReviewWoke)
       : ({ kind: "failed", detail: detail(exit.cause) } as ReviewWoke);

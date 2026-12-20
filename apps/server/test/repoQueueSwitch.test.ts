@@ -692,13 +692,17 @@ describe("the review's wake in a repository's alarm", () => {
   const given = (wake: (repoId: number) => Effect.Effect<Option.Option<number>, unknown>) =>
     Effect.provideService(ReviewWake, { wake: Option.some(wake) });
   /** One alarm at 1 000, `around` the object's alarm: the alarm set, the sets made, `meta` after. */
-  const alarmed = (around: (alarm: Effect.Effect<void>) => Effect.Effect<void>) =>
+  const alarmed = (
+    around: (alarm: Effect.Effect<void>) => Effect.Effect<void>,
+    seeded: Effect.Effect<void, unknown> = Effect.void,
+  ) =>
     Effect.gen(function* () {
       yield* TestClock.setTime(1_000);
       fixture.alarm = null;
       return yield* objectWith(ALARMED, (obj: Obj) =>
         Effect.gen(function* () {
           yield* queueNext(obj);
+          yield* Effect.orDie(seeded);
           const before = yield* meta;
           fixture.sets = [];
           yield* around(obj.alarm());
@@ -712,12 +716,21 @@ describe("the review's wake in a repository's alarm", () => {
 
   it.effect("off by default: the alarm the queue's alone, and no row written for the review", () =>
     Effect.gen(function* () {
-      const r = yield* alarmed((alarm) => alarm);
+      // A count left from a wake that ran before is not the seam's to touch while it is off.
+      const r = yield* alarmed(
+        (alarm) => alarm,
+        Effect.suspend(() =>
+          (fixture.store as { store: Store.RepoStore["Service"] }).store.setMeta(
+            REVIEW_FAILING,
+            JSON.stringify({ since: 1, count: 3 }),
+          ),
+        ),
+      );
       // The delivery set the queue's minute before the alarm; the alarm leaves it as it is.
       expect([r.at, r.sets]).toEqual([60_000, []]);
       // Held by the rate limit, the queue writes no row; with the seam off, nor does the review.
       expect(changed(r)).toEqual([]);
-      expect(r.after[REVIEW_FAILING]).toBeUndefined();
+      expect(JSON.parse(r.after[REVIEW_FAILING] ?? "")).toEqual({ since: 1, count: 3 });
     }),
   );
 

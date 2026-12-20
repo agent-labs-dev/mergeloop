@@ -639,6 +639,8 @@ describe("a fix or a re-check of a stack's layer, the sandbox switched off", () 
       w.switched(false);
       yield* begin(w, recheckOf(1));
       expect(w.made.size).toBe(0);
+      // Ended at the re-checked layer, #2, as the PR is told.
+      expect(JSON.stringify(w.finished[0])).toContain(`#2: ${SWITCHED_OFF}`);
       expect(w.restacks()).toEqual([]);
       expect(w.runner.calls.filter((c) => c.startsWith("start"))).toEqual([]);
       expect(w.finished).toHaveLength(1);

@@ -719,3 +719,35 @@ describe("a reply answers only a review that asked before it was given", () => {
       }).pipe(Effect.provide(stores)),
   );
 });
+
+describe("a review of the PR answers only as it stands on GitHub", () => {
+  it.effect(
+    "an approval since followed by a request for changes answers nothing; one standing answers",
+    () =>
+      Effect.gen(function* () {
+        const world = makeWorld({ writers: ["maint"] });
+        const { store, r, run } = yield* delivered(world, {
+          kind: "failed",
+          why: "the run failed",
+        });
+        yield* wake(run, store);
+        const heard = yield* Store.Heard;
+        const latest = () => Effect.map(store.review(r.id), Option.getOrThrow);
+        const approval = { kind: "approved", pr: PR, by: "maint", commit: HEAD } as const;
+        // GitHub has their request for changes since.
+        world.opinions.push({ state: "CHANGES_REQUESTED", login: "maint", commit: HEAD });
+        yield* heard.keep("d1", [approval], 2_000);
+        expect((yield* run(2_000)).replies).toEqual([
+          { kind: "dropped", pr: PR, why: "no longer stands" },
+        ]);
+        expect((yield* latest()).status).toBe("failed");
+        // Approved again, standing: it answers.
+        world.opinions.splice(0, 1, { state: "APPROVED", login: "Maint", commit: HEAD });
+        yield* heard.keep("d2", [approval], 3_000);
+        expect((yield* run(3_000)).replies).toEqual([
+          { kind: "answered", pr: PR, status: "approved" },
+        ]);
+        expect(Option.getOrUndefined((yield* latest()).answeredBy)).toBe("maint");
+      }).pipe(Effect.provide(stores)),
+  );
+});

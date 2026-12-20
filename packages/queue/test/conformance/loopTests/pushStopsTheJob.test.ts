@@ -25,6 +25,8 @@ describe("loop_tests: a push while the lane's job runs", () => {
         // The job on the old head stopped by its id, at the tick the webhook brought on.
         const [first, second] = ofPr1(run);
         expect(run.rebase.cancelled).toEqual([first]);
+        // The stopped run's end starts the unit over within its run: its next job, not a failure.
+        expect([first, second]).toEqual(["R/main/1/1/0", "R/main/1/1/1"]);
         expect(stops).toHaveLength(1);
         expect(stops[0]).toBeGreaterThanOrEqual(5 * MIN);
         expect(stops[0]).toBeLessThan(6 * MIN);

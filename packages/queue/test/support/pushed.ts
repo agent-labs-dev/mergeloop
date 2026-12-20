@@ -50,3 +50,19 @@ export const stopsOf = (run: Run) => {
     );
   return at;
 };
+
+/** When each job was asked of the sandbox, in ms, by its id. */
+export const startsOf = (run: Run) => {
+  const at = new Map<string, number>();
+  const start = run.rebase.start.bind(run.rebase);
+  run.rebase.start = (job, o) =>
+    Effect.andThen(
+      Effect.flatMap(Clock.currentTimeMillis, (t) =>
+        Effect.sync(() => {
+          if (!at.has(job.id)) at.set(job.id, t);
+        }),
+      ),
+      start(job, o),
+    );
+  return at;
+};

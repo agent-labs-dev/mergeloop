@@ -109,6 +109,8 @@ export class Scripted {
    * error, not the script's. Only of a job not past its publish (`stoppable`).
    */
   stopEnds = false;
+  /** The stacks' jobs started. */
+  private readonly stacked = new Set<string>();
   /** The jobs whose script moved a branch: past their publish, as a runner would be. */
   readonly published = new Set<string>();
   /**
@@ -200,6 +202,7 @@ export class Scripted {
       const now = yield* Clock.currentTimeMillis;
       const before = job.layers.map((l) => self.gh.state.head(l.number)).join();
       self.running = job.id;
+      if (job.stacked) self.stacked.add(job.id);
       const scripted =
         self.custom === undefined ? { result: self.run(job) } : self.custom(job, self.gh);
       self.running = undefined;
@@ -246,6 +249,8 @@ export class Scripted {
       const now = yield* Clock.currentTimeMillis;
       const was = self.completions.find((c) => c.id === id);
       self.completions = self.completions.filter((c) => c.id !== id);
+      // A stack's run, stopped, tells the queue nothing: its run is cancelled, its layers stopped.
+      if (self.stacked.has(id)) return;
       self.completions.push({
         id,
         at: now,

@@ -6,7 +6,7 @@ import { describe, expect, it } from "@effect/vitest";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import { Fake, type State } from "./support/FakeGitHub.ts";
-import { ofPr1, slow, stopsOf, until } from "./support/pushed.ts";
+import { ofPr1, slow, startsOf, stopsOf, until } from "./support/pushed.ts";
 import { Run } from "./support/Run.ts";
 
 const MIN = 60_000;
@@ -20,6 +20,7 @@ describe("a push while the lane's job runs", () => {
       s.behind.push("pr-1-v0", "pr-2-v0", "pr-2-v1");
     });
     const stops = stopsOf(run);
+    const starts = startsOf(run);
     run.at(5 * MIN, (s) => {
       s.push(2, "pr-2-v1");
       return run.webhook();
@@ -30,8 +31,9 @@ describe("a push while the lane's job runs", () => {
         const [first, second] = run.rebase.started;
         expect(run.rebase.cancelled).toEqual([first]);
         expect(stops[0]).toBeLessThan(6 * MIN);
-        // Started over at the stop, not at the stopped run's end.
-        expect(second).toBeDefined();
+        // Started over at the stop, within its run: a stack's run, stopped, tells nothing to wait for.
+        expect([first, second]).toEqual(["R/main/10/1/0", "R/main/10/1/1"]);
+        expect(starts.get(second ?? "")).toBe(stops[0]);
         expect(run.rebase.publishedFrom.get("pr-2-r2")).toBe("pr-2-v1");
         expect(run.merged()).toEqual([1, 2]);
       }),

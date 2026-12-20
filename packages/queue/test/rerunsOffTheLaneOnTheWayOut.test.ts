@@ -1,7 +1,6 @@
 // A rerun's row whose unit is on its way out of its lane this tick, though the lane keeps its entry:
 // a stack whose label's removal the read could not finish (a removal GitHub refuses, a layer
-// another lane holds), and entries the sync set aside, while a job runs too, more than one, each
-// lane's its own. Out of its lane: nothing asked, nothing refused. A stack the read leaves for a
+// another lane holds), and entries the sync set aside, while a job runs too, two in one tick. Out of its lane: nothing asked, nothing refused. A stack the read leaves for a
 // later tick for another reason (a label it could not add, a listing behind a merge) stays in its
 // lane: its row is refused at its deadline, as any in its lane.
 import { describe, expect, it } from "@effect/vitest";
@@ -13,7 +12,7 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import { TestClock } from "effect/testing";
 import { Fake, type State } from "./support/FakeGitHub.ts";
-import { Run } from "./support/Run.ts";
+import { Run, seed } from "./support/Run.ts";
 
 const pr = (n: number) => n as PrNumber;
 
@@ -176,11 +175,16 @@ describe("a rerun's stack left by the read for a later tick, staying", () => {
         yield* run.tick();
         expect(asks(run)).toHaveLength(1);
         const s = run.gh.state;
-        // PR 29 merged outside the queue; the stack's listing still shows it.
+        // PR 29 merged, as the queue remembers; the stack's listing still shows it for two reads,
+        // so the read leaves the stack for a later tick, its entry as it was.
+        const now = yield* Effect.clockWith((c) => c.currentTimeMillis);
+        yield* seed(Effect.flatMap(QueueStore, (q) => q.rememberMerged(pr(29), now + 600_000)));
         s.pr(pr(29)).state = "MERGED";
         s.merged.push(pr(29));
+        s.staleStacks.set(pr(20), [[pr(29), pr(30)], 2]);
         s.pr(pr(30)).baseRefName = "main";
         yield* later(run, "2 minutes");
+        expect(yield* layersOf("main", 20)).toEqual([29, 30]);
         expect(yield* rerunRows).toEqual([]);
         expect(yield* refusals(run)).toEqual([30]);
         expect(yield* run.messages(30, "rerun-failed")).toEqual([NEVER_STARTED]);
@@ -190,7 +194,7 @@ describe("a rerun's stack left by the read for a later tick, staying", () => {
   });
 });
 
-describe("a rerun's entry set aside by the sync, while a job runs, more than one, each lane's", () => {
+describe("a rerun's entry set aside by the sync, while a job runs, two in one tick", () => {
   /** PR 1's job runs on main for 15 minutes. */
   const running = (also: (s: State) => void) => {
     const run = Run.new(

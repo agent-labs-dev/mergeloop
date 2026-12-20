@@ -208,8 +208,16 @@ export const sending = (deps: PostSends) => {
       const r = still.value;
       const input = { ...got.input, review: r };
       const steps = planPost(input);
+      // Posted already, on an earlier pass whose answer was lost: where its comments went is read
+      // from what GitHub shows. Where that cannot be told, nothing is settled.
+      if (Option.contains(got.placed, "unknown"))
+        return {
+          kind: "left owed",
+          review: r.id,
+          why: "where the posted review's comments went cannot be told",
+        } as const;
       const skipped: Array<string> = [];
-      let lines = false;
+      let lines = Option.contains(got.placed, "lines");
       for (const s of steps) {
         const out = yield* Effect.result(send(r, s, got.author));
         if (out._tag === "Success") {

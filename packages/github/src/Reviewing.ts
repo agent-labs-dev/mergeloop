@@ -409,16 +409,26 @@ export const marksOf = (body: string): string => {
 };
 
 /**
+ * The mark of a review whose comments went into its body, put just before the body's last mark:
+ * so the lines that end it, which only MergeLoop writes, say where its comments went.
+ */
+export const COMMENTS_IN_BODY = "<!-- mergeloop-comments-in-body -->";
+
+/**
  * The review's body with each comment's thread in it, as one that GitHub would not take on its
  * line goes: whole while it fits, else saying where it is; then fitted. The body's marks stay at
- * its end, after the comments, so the review is found by them.
+ * its end, after the comments, so the review is found by them; `COMMENTS_IN_BODY` goes just
+ * before the last of them.
  */
 export const withComments = (body: string, comments: ReadonlyArray<ThreadComment>): string => {
   const trimmed = Str.trim(body);
   const found = marksOf(trimmed);
+  const last = found.lastIndexOf("<!--");
+  const marked =
+    last < 0 ? found : `${found.slice(0, last)}${COMMENTS_IN_BODY}\n${found.slice(last)}`;
   // Marks longer than GitHub takes are no marks: the body is fitted whole.
-  const tail = charCount(found) <= COMMENT_CHARS ? found : "";
-  let all = trimmed.slice(0, trimmed.length - tail.length);
+  const tail = charCount(marked) <= COMMENT_CHARS ? marked : "";
+  let all = tail === "" ? trimmed : trimmed.slice(0, trimmed.length - found.length);
   const room = COMMENT_CHARS - charCount(tail);
   for (const c of comments) {
     const place = Option.match(c.line, { onNone: () => c.path, onSome: (l) => `${c.path}:${l}` });

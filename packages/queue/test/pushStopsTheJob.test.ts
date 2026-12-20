@@ -183,6 +183,8 @@ describe("a push while the lane's job runs", () => {
       s.push(1, "pr-1-v1");
       return run.webhook();
     });
+    // Told again while its stop is refused: the stop is still asked a poll apart.
+    run.at(5 * MIN + 20_000, () => run.webhook());
     return Effect.provide(
       Effect.gen(function* () {
         yield* until(run, 70);

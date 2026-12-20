@@ -19,13 +19,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import { App } from "./auth/Tokens.ts";
 import * as CodeOwners from "./codeOwners.ts";
-import {
-  catchFailure,
-  type GitHubError,
-  GitHubFailed,
-  GitHubNotFound,
-  GitHubRefused,
-} from "./errors.ts";
+import { type GitHubError, GitHubFailed, GitHubNotFound, GitHubRefused } from "./errors.ts";
 import { defaultBranchFile, isOurBot } from "./files.ts";
 import { Api, type Response, statusError } from "./http/Api.ts";
 import { Cursors } from "./http/paging.ts";
@@ -336,8 +330,9 @@ export const canWrite = (
 
 /**
  * The repo's code owners on its default branch, from the first of `CODEOWNERS` that has a file
- * there, empty or not; none when none does. A path GitHub cannot read is passed over, as the
- * Rust's; its rate limit and the caller's spent budget are not: the read fails at once with them.
+ * there, empty or not; none when none does. Unlike the Rust, which passed over a path GitHub
+ * could not read: any failure is the read's, so a later path's file never stands in for an
+ * earlier one GitHub did not say was absent, and the caller decides what a failure means.
  *
  * Requests: 1 to 3.
  */
@@ -347,12 +342,9 @@ export const codeOwners = (
 ): Effect.Effect<Option.Option<CodeOwners.CodeOwners>, GitHubError> =>
   Effect.gen(function* () {
     for (const path of CODEOWNERS) {
-      const file = yield* defaultBranchFile(api, repo, path).pipe(
-        Effect.map(Option.some),
-        catchFailure(() => Effect.succeed(Option.none())),
-      );
-      if (Option.isSome(file) && Option.isSome(file.value.text))
-        return Option.some(CodeOwners.parse(file.value.branch, file.value.text.value));
+      const file = yield* defaultBranchFile(api, repo, path);
+      if (Option.isSome(file.text))
+        return Option.some(CodeOwners.parse(file.branch, file.text.value));
     }
     return Option.none();
   });

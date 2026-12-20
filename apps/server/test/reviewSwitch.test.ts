@@ -59,6 +59,8 @@ const fixture = vi.hoisted(() => ({
   secretRows: undefined as unknown,
   /** Each runner's start, by its key; what it answers. */
   started: [] as Array<string>,
+  /** Whether setting the alarm fails. */
+  setFails: false,
   /** The store a review's delivery is taken through, as the last port was built. */
   deliveries: undefined as unknown,
   /** The request ceiling each wake was handed. */
@@ -243,9 +245,11 @@ const objectWith = <A>(
         alarms: {
           get: Effect.sync(() => fixture.alarm),
           set: (at: number) =>
-            Effect.sync(() => {
-              fixture.alarm = at;
-            }),
+            fixture.setFails
+              ? Effect.fail(new Store.StoreError({ message: "the alarm could not be set" }))
+              : Effect.sync(() => {
+                  fixture.alarm = at;
+                }),
         },
       };
       fixture.app = { creds: { id: 1, pem: Redacted.make("a private key") }, webhookSecret: true };
@@ -697,6 +701,43 @@ describe("arming the alarm for review work that appears outside it", () => {
             }),
           );
       }),
+  );
+
+  it.effect(
+    "a delivery made due and its alarm in one transaction: the alarm failing, the delivery is not taken",
+    () =>
+      objectWith(ON, (obj, stores) =>
+        Effect.gen(function* () {
+          const store = Context.get(stores, Store.ReviewStore);
+          fixture.deliveries = undefined;
+          yield* Effect.ignore(obj.notice("{}"));
+          yield* TestClock.setTime(NOW);
+          const r = yield* store.startReview(7 as PrNumber, HEAD, Option.none(), Option.none(), 0);
+          const c = Option.getOrThrow(yield* store.claimReview(LEASE_MS, NOW - 10));
+          yield* store.attemptAwaited({ review: r.id, kind: "review", attempt: c.claim }, NOW - 5);
+          const deliveries = fixture.deliveries as ReturnType<typeof reviewDeliveriesOf>;
+          const delivery = {
+            kind: "reviewed",
+            output: { summary: "it reads well", findings: [] },
+          } as const;
+          fixture.setFails = true;
+          const taken = yield* Effect.exit(
+            deliveries.reviewed(
+              { review: r.id, attempt: c.claim },
+              delivery,
+              HEAD,
+              keptOf(delivery, "main", null, []),
+            ),
+          );
+          fixture.setFails = false;
+          // Failed whole: the runner is not acked and tells it again; nothing of it kept.
+          expect(taken._tag).toBe("Failure");
+          expect(yield* store.endsDue(NOW)).toEqual([]);
+          expect(
+            yield* store.isAttemptAwaited({ review: r.id, kind: "review", attempt: c.claim }),
+          ).toBe(true);
+        }),
+      ),
   );
 
   it.effect("start brings a later alarm to the review work due sooner, a post owed among it", () =>

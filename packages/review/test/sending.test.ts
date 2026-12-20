@@ -14,6 +14,7 @@ import {
   GitHubNotFound,
   GitHubRateLimited,
   GitHubRefused,
+  RequestCount,
   type ThreadComment,
   withComments,
 } from "@mergeloop/github";
@@ -93,6 +94,13 @@ interface Thread {
  * says whether that changed what GitHub shows. `errors` fails a call by its name, or by its first
  * words; `settles` fails the store's settle that many times first.
  */
+/** One request sent, as GitHub's client counts it on the wake's counter. */
+const counted = RequestCount.use((c) =>
+  Effect.sync(() => {
+    c.count++;
+  }),
+);
+
 const github = (o: {
   head?: string;
   fork?: boolean;
@@ -106,6 +114,8 @@ const github = (o: {
   author?: Option.Option<string>;
   /** Those already asked for a review on the PR, as its read shows them. */
   requested?: ReadonlyArray<string>;
+  /** Those who reviewed the PR, as its reviews' read lists them. */
+  reviewedBy?: ReadonlyArray<string>;
 }) => {
   const state = {
     threads: o.threads ?? [],
@@ -121,22 +131,30 @@ const github = (o: {
   /** Call `name`: a read answers `f`'s; a write does what `f` does, which may fail. */
   const call = <A>(name: string, f: () => Effect.Effect<A, unknown>, write = false) =>
     Effect.suspend(() => {
+      const sent = answering(f, write);
       calls.push(name);
       const failing = Object.entries(o.errors ?? {}).find(
         ([n]) => name === n || name.startsWith(`${n} `),
       );
       if (failing !== undefined) return Effect.fail(failing[1]);
-      if (!write) return f();
-      writes++;
-      if (writes !== cut.at) return f();
-      const lost = Effect.fail(new GitHubFailed({ reason: `write ${writes}: 502` }));
-      if (cut.taken !== true) return lost;
-      const was = shown();
-      return Effect.flatMap(Effect.ignore(f()), () => {
-        cut.changed = shown() !== was;
-        return lost;
-      });
+      return Effect.andThen(counted, sent());
     });
+  /** Its answer, once the request is counted. */
+  const answering =
+    <A>(f: () => Effect.Effect<A, unknown>, write: boolean) =>
+    () =>
+      Effect.suspend(() => {
+        if (!write) return f();
+        writes++;
+        if (writes !== cut.at) return f();
+        const lost = Effect.fail(new GitHubFailed({ reason: `write ${writes}: 502` }));
+        if (cut.taken !== true) return lost;
+        const was = shown();
+        return Effect.flatMap(Effect.ignore(f()), () => {
+          cut.changed = shown() !== was;
+          return lost;
+        });
+      });
   const copy = (pr: number): ReadonlyArray<CommentedThread> =>
     state.threads
       .filter((t) => (t.pr ?? PR) === pr)
@@ -177,7 +195,10 @@ const github = (o: {
             return before;
           }),
         ),
-      ourReviews: (pr: PrNumber) => call(`reviews ${pr}`, () => Effect.succeed([...state.reviews])),
+      ourReviews: (pr: PrNumber) =>
+        call(`reviews ${pr}`, () =>
+          Effect.succeed({ ours: [...state.reviews], others: [...(o.reviewedBy ?? [])] }),
+        ),
       firstFile: (pr: PrNumber) =>
         call(`first file ${pr}`, () =>
           Effect.succeed(o.noFiles === true ? Option.none() : Option.some("src/a.rs")),
@@ -1049,7 +1070,19 @@ describe("whom a post asks for their review", () => {
           refuses: ["u3"],
           errors: { dismiss: new GitHubFailed({ reason: "x" }) },
         });
-        const out = yield* (yield* sender(gh)).sendPost({ review: r.id, end: 1 }, T0 + 1);
+        const logs: Array<string> = [];
+        const out = yield* (yield* sender(gh))
+          .sendPost({ review: r.id, end: 1 }, T0 + 1)
+          .pipe(
+            Effect.provide(
+              Logger.layer([Logger.make((l) => void logs.push(Logger.formatLogFmt.log(l)))]),
+            ),
+          );
+        // Said once, with how many and no names.
+        const capped = logs.filter((l) => l.includes("asks fewer reviewers than its review named"));
+        expect(capped).toHaveLength(1);
+        expect(capped[0]).toContain("notAsked=3");
+        expect(capped[0]).toContain("level=WARN");
         // Seventeen and a team named: fifteen asked, three not, no name said.
         expect(out).toEqual({
           kind: "posted",
@@ -1072,6 +1105,18 @@ describe("whom a post asks for their review", () => {
         expect(gh.calls.filter((c) => c.startsWith("request")).length).toBe(1 + REVIEWERS_PER_POST);
         expect(gh.state.asked).toEqual(first.filter((l) => l !== "u3"));
       }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect("those who reviewed the PR already are not asked again, in any case", () =>
+    Effect.gen(function* () {
+      const r = yield* ended([ask], { status: "asks", asked: ["mona", "lisa", "octo/team"] });
+      // Mona reviewed: GitHub no longer shows her as asked.
+      const gh = github({ reviewedBy: ["Mona"] });
+      expect((yield* (yield* sender(gh)).sendPost({ review: r.id, end: 1 }, T0 + 1)).kind).toBe(
+        "posted",
+      );
+      expect(gh.calls.filter((c) => c.startsWith("request"))).toEqual(["request 7 lisa,octo/team"]);
+    }).pipe(Effect.provide(stores)),
   );
 
   it.effect("those the PR already asks for a review are not asked again", () =>
@@ -1530,6 +1575,21 @@ describe("the posts owed, in a pass", () => {
         expect(said?.kind).toBe("review-post-given-up");
         expect(said?.message).toContain("MergeLoop's own request budget for one wake");
         expect(said?.message).not.toContain("GitHub's rate limits");
+      }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect(
+    "the budget spent by the work before it in the wake, at its bound: owed still, not given up",
+    () =>
+      Effect.gen(function* () {
+        const r = yield* ended([of(7)], { pr: 7 as PrNumber, said: NOW - POST_OWED_MS });
+        // Its first request already past the wake's budget: none of its own sent.
+        const gh = github({ errors: { "pull 7": new GitHubBudgetExceeded(400) } });
+        expect(yield* (yield* posts(gh))(NOW)).toEqual([
+          { kind: "limited", review: r.id, by: "budget", until: Option.none(), onGitHub: false },
+        ]);
+        expect((yield* activity).map((e) => e.kind)).not.toContain("review-post-given-up");
+        expect((yield* (yield* Store.ReviewStore).postsDue).map((p) => p.review)).toEqual([r.id]);
       }).pipe(Effect.provide(stores)),
   );
 

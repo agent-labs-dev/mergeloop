@@ -240,9 +240,17 @@ export const threadComments = (
 /** The most pages of a PR's reviews read: 5000 reviews. */
 const REVIEW_PAGES = 50;
 
+/** A PR's reviews as a post reads them: this App's bot's, and who else reviewed. */
+export interface ReviewsRead {
+  /** The bodies of the reviews this App's bot wrote, oldest first. */
+  readonly ours: ReadonlyArray<string>;
+  /** The logins of everyone else who submitted a review, once each, as GitHub names them. */
+  readonly others: ReadonlyArray<string>;
+}
+
 /**
- * The bodies of the PR's reviews this App's bot wrote, oldest first, 100 a page. The bot's login
- * costs one request, once, where a bot wrote a review.
+ * The PR's reviews, 100 a page: the bodies of those this App's bot wrote, oldest first, and who
+ * else reviewed. The bot's login costs one request, once, where a bot wrote a review.
  *
  * Requests: 1 a page, and the bot's login.
  */
@@ -251,17 +259,21 @@ export const ourReviews = (
   app: App["Service"],
   repo: RepoName,
   number: PrNumber,
-): Effect.Effect<ReadonlyArray<string>, GitHubError> =>
+): Effect.Effect<ReviewsRead, GitHubError> =>
   Effect.gen(function* () {
     const bodies: Array<string> = [];
+    const others = new Set<string>();
     for (let page = 1; ; page++) {
       const path = `/repos/${repo.toString()}/pulls/${number}/reviews?per_page=100&page=${page}`;
       const listed = arr(yield* api.rest("GET", path));
       if (listed === undefined) return yield* failed(`GET ${path}`, "reviews");
-      for (const r of listed)
-        if (yield* isOurBot(app, at(r, "user", "type"), at(r, "user", "login"), false))
+      for (const r of listed) {
+        const login = at(r, "user", "login");
+        if (yield* isOurBot(app, at(r, "user", "type"), login, false))
           bodies.push(str(at(r, "body")) ?? "");
-      if (listed.length < 100) return bodies;
+        else if (str(login) !== undefined) others.add(str(login) ?? "");
+      }
+      if (listed.length < 100) return { ours: bodies, others: [...others] };
       if (page >= REVIEW_PAGES)
         return yield* failed(`GET ${path}`, `more than ${REVIEW_PAGES} pages`);
     }
@@ -640,7 +652,7 @@ export class Reviewing extends Context.Service<
     readonly ourReviews: (
       repo: RepoName,
       number: PrNumber,
-    ) => Effect.Effect<ReadonlyArray<string>, GitHubError>;
+    ) => Effect.Effect<ReviewsRead, GitHubError>;
     readonly firstFile: (
       repo: RepoName,
       number: PrNumber,

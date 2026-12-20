@@ -16,7 +16,12 @@
 // MergeLoop's bot ends in its mark, or a thread MergeLoop started does: the threads a review opens
 // go out with it, so a lag of the reviews' read behind the threads' never posts it twice.
 import type { PrNumber, RepoName, ReviewStatus } from "@mergeloop/core";
-import { COMMENTS_IN_BODY, type CommentedThread, GitHubNotFound } from "@mergeloop/github";
+import {
+  COMMENTS_IN_BODY,
+  type CommentedThread,
+  GitHubNotFound,
+  type ReviewsRead,
+} from "@mergeloop/github";
 import type { PostDue, ReviewRecord, ReviewStore } from "@mergeloop/store";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -52,7 +57,8 @@ export interface PostReads {
   /** The PR's review threads, each comment with whether MergeLoop's bot wrote it. */
   readonly threads: (pr: PrNumber) => Effect.Effect<ReadonlyArray<CommentedThread>, unknown>;
   /** The bodies of the PR's reviews MergeLoop's bot wrote. */
-  readonly ourReviews: (pr: PrNumber) => Effect.Effect<ReadonlyArray<string>, unknown>;
+  /** The PR's reviews: the bodies of MergeLoop's own, and who else reviewed. */
+  readonly ourReviews: (pr: PrNumber) => Effect.Effect<ReviewsRead, unknown>;
   readonly firstFile: (pr: PrNumber) => Effect.Effect<Option.Option<string>, unknown>;
 }
 
@@ -75,6 +81,8 @@ export type PostRead =
       readonly placed: Option.Option<Placed>;
       readonly author: Option.Option<string>;
       readonly requested: ReadonlyArray<string>;
+      /** Those who reviewed the PR already: GitHub no longer shows them as asked. */
+      readonly reviewed: ReadonlyArray<string>;
     };
 
 /** The statuses of a review that ended: what a post is owed for. */
@@ -171,7 +179,7 @@ export const readPost =
       const threads = yield* deps.threads(r.number);
       const reviews = yield* deps.ourReviews(r.number);
       const firstFile = yield* deps.firstFile(r.number);
-      const placed = placedBy(postMark(r.id, due.end), threads, reviews);
+      const placed = placedBy(postMark(r.id, due.end), threads, reviews.ours);
       const input: PostInput = {
         review: r,
         end: due.end,
@@ -190,5 +198,6 @@ export const readPost =
         placed,
         author: pull.author,
         requested: pull.requested ?? [],
+        reviewed: reviews.others,
       } as const;
     });

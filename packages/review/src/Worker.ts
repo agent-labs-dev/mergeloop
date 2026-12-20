@@ -20,6 +20,7 @@ import {
   isBudgetExceeded,
   isGitHubError,
   LIMIT_UNTOLD_SECS,
+  RequestCount,
 } from "@mergeloop/github";
 import type { EndSaid, ReviewDone, ReviewRecord, ReviewStore } from "@mergeloop/store";
 import * as DateTime from "effect/DateTime";
@@ -219,6 +220,23 @@ export const limitOf = (e: unknown): Option.Option<Limit> =>
       ? Option.some({ by: "budget", until: Option.none() })
       : Option.none();
 
+/**
+ * How many requests the wake has sent so far, as its counter in the fiber says. A unit reads it as
+ * it begins and again where MergeLoop's own budget stops it: none sent of its own, the budget was
+ * spent by the units before it in the wake, and that try is not its last (`spentBefore`).
+ */
+export const requestsSoFar: Effect.Effect<number> = RequestCount.use((c) =>
+  Effect.succeed(c.count),
+);
+
+/**
+ * Whether `limit`, met by a unit that began at request `from`, is MergeLoop's own budget spent
+ * before the unit sent a request of its own: then the unit waits for the next wake, where it is
+ * earlier in line, and is not ended or given up for it, past its bound or not.
+ */
+export const spentBefore = (limit: Limit, from: number): Effect.Effect<boolean> =>
+  limit.by === "budget" ? Effect.map(requestsSoFar, (now) => now <= from) : Effect.succeed(false);
+
 /** How long a spent budget, a limit with no time, is waited out: the next wake's. */
 export const LIMIT_UNTOLD_MS = LIMIT_UNTOLD_SECS * 1000;
 
@@ -416,6 +434,9 @@ export const worker = (deps: WorkerDeps) => {
    * never while a run of it may be in flight (`mayRun`), whose delivery is its end. Where the store
    * fails, the review stays as it was, and the limit is still told.
    */
+  /** Where the wake's requests stood as the review now taken was: its take, its prep, its start. */
+  let takenFrom = 0;
+
   const paused = (r: ReviewRecord, limit: Limit, now: number) =>
     Effect.catch(pausing(r, limit, now), (e) =>
       Effect.as(
@@ -431,7 +452,11 @@ export const worker = (deps: WorkerDeps) => {
       const until = limit.until;
       const since = yield* store.waitingSince(r.id);
       const held = Option.isSome(since) && now - since.value >= HELD_FOR_MS;
-      if (held && !mayRun(yield* newestAwaited(r), now)) {
+      if (
+        held &&
+        !(yield* spentBefore(limit, takenFrom)) &&
+        !mayRun(yield* newestAwaited(r), now)
+      ) {
         const line = limit.by === "github" ? HELD : HELD_BY_BUDGET;
         const done = failedEnd(line, line);
         return (yield* deps.failed(r, done, endSaid(r, ended(done, done.status)), now))
@@ -485,6 +510,7 @@ export const worker = (deps: WorkerDeps) => {
   /** Claims the next review due at `now`, and takes it as far as its run. */
   const take = (now: number): Effect.Effect<Taken, unknown> =>
     Effect.gen(function* () {
+      takenFrom = yield* requestsSoFar;
       const claimed = yield* store.claimReview(LEASE_MS, now);
       if (Option.isNone(claimed)) return { kind: "none" } as const;
       const r = claimed.value;

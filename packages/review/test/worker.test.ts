@@ -10,6 +10,7 @@ import {
   GitHubFailed,
   GitHubNotFound,
   GitHubRateLimited,
+  RequestCount,
 } from "@mergeloop/github";
 import { defaultSettings } from "@mergeloop/queue";
 import * as Store from "@mergeloop/store";
@@ -61,6 +62,13 @@ const BARS = ReviewSettings.DEFAULT_SETTINGS;
 const PLACE = { installationId: 7, repoId: 42, publicUrl: "https://mergeloop.example.com" };
 const ONTO = "o".repeat(40);
 
+/** One request sent, as GitHub's client counts it on the wake's counter. */
+const counted = RequestCount.use((c) =>
+  Effect.sync(() => {
+    c.count++;
+  }),
+);
+
 /** GitHub and the repo as the worker reads them, each read failing while `fails` names it. */
 const world = (
   o: {
@@ -91,7 +99,7 @@ const world = (
         reads.push(name);
         return fails.has(name)
           ? Effect.fail(failing.get(name) ?? new Error(`${name} failed`))
-          : Effect.succeed(a);
+          : Effect.as(counted, a);
       }),
     );
   /** The worker over the review's store, its failed end said through the repo's in one commit. */
@@ -849,8 +857,9 @@ describe("what a ready review's run is asked from", () => {
     () =>
       Effect.gen(function* () {
         const w = world();
-        w.fails.add("pull");
-        w.failing.set("pull", new GitHubBudgetExceeded(400));
+        // Met after the PR is read: a request of its own sent in the wake.
+        w.fails.add("told");
+        w.failing.set("told", new GitHubBudgetExceeded(400));
         const { store, r } = yield* started();
         const now = T0 + HELD_FOR_MS - LIMIT_UNTOLD_MS;
         expect(yield* prepared(w, store, now)).toMatchObject({
@@ -876,6 +885,24 @@ describe("what a ready review's run is asked from", () => {
         expect(HELD_BY_BUDGET).toBe(
           "The automatic review could not start: MergeLoop's own request budget for one wake held it for 24 hours.",
         );
+      }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect(
+    "a review waiting to start a day, the budget spent before its first read: paused, not ended",
+    () =>
+      Effect.gen(function* () {
+        const w = world();
+        w.fails.add("pull");
+        w.failing.set("pull", new GitHubBudgetExceeded(400));
+        const { store, r } = yield* started();
+        expect(yield* prepared(w, store, T0 + HELD_FOR_MS)).toMatchObject({
+          kind: "limited",
+          review: { id: r.id },
+          until: Option.none(),
+        });
+        const back = Option.getOrThrow(yield* store.review(r.id));
+        expect([back.status, back.attempts, back.error]).toEqual(["pending", 0, Option.none()]);
       }).pipe(Effect.provide(stores)),
   );
 
@@ -936,6 +963,28 @@ describe("what a ready review's run is asked from", () => {
         yield* store.attemptDelivered(attempt, HEAD, "{}", { kind: "conclude" }, now + 1),
       ).toBe("due");
     }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect(
+    "a day on, a run of it may be in flight, the budget met: paused till the next wake, not taken again before",
+    () =>
+      Effect.gen(function* () {
+        const w = world();
+        const { store, r } = yield* started();
+        const asked = T0 + HELD_FOR_MS - 30 * 60_000;
+        const c = Option.getOrThrow(yield* store.claimReview(LEASE_MS, asked));
+        yield* store.attemptAwaited({ review: r.id, kind: "review", attempt: c.claim }, asked);
+        const now = asked + LEASE_MS;
+        w.fails.add("told");
+        w.failing.set("told", new GitHubBudgetExceeded(400));
+        expect(yield* prepared(w, store, now)).toMatchObject({
+          kind: "limited",
+          until: Option.none(),
+        });
+        expect(yield* store.claimReview(LEASE_MS, now + LIMIT_UNTOLD_MS - 1)).toEqual(
+          Option.none(),
+        );
+      }).pipe(Effect.provide(stores)),
   );
 
   it.effect("a day on, its claim lost while the PR was read: lost, the limit still told", () =>

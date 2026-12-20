@@ -30,7 +30,7 @@ import { held } from "./Decide.ts";
 import { postKey } from "./Keys.ts";
 import { opening, type PostStep, planPost, threadedAmong } from "./Post.ts";
 import { ENDED, type PostReads, readPost } from "./Posting.ts";
-import { type Limit, said } from "./Worker.ts";
+import { type Limit, requestsSoFar, said, spentBefore } from "./Worker.ts";
 
 /** The most logins and teams asked in one request for reviewers. */
 export const REVIEWERS_PER_REQUEST = 15;
@@ -125,6 +125,8 @@ type GivenUp = Extract<Sent, { readonly kind: "given up" | "not owed" }>;
 interface Asking {
   readonly author: Option.Option<string>;
   readonly requested: ReadonlyArray<string>;
+  /** Those who reviewed the PR already: none read, none. */
+  readonly reviewed?: ReadonlyArray<string>;
 }
 
 /** A step that can never succeed, by GitHub's answer: a thread or comment gone, or refused. */
@@ -192,18 +194,22 @@ export const sending = (deps: PostSends) => {
   };
 
   /**
-   * Asks `asked` for their review, less the PR's author and those it already asks, as many as
-   * `REVIEWERS_PER_POST` leaves beside those; the ones GitHub refuses, skipped; and how many were
-   * not asked.
+   * Asks `asked` for their review, less the PR's author, those it already asks and those who
+   * reviewed it already (GitHub no longer shows them as asked: asked, they are pinged again), as
+   * many as `REVIEWERS_PER_POST` leaves beside those; the ones GitHub refuses, skipped; and how
+   * many were not asked.
    */
   const ask = (r: ReviewRecord, asked: ReadonlyArray<string>, pull: Asking) =>
     Effect.gen(function* () {
       const by = Option.map(pull.author, (a) => a.toLowerCase());
       const already = new Set(pull.requested.map((l) => l.toLowerCase()));
+      const reviewed = new Set((pull.reviewed ?? []).map((l) => l.toLowerCase()));
       const left = asked.filter(
         (l) =>
           l.includes("/") ||
-          (!Option.contains(by, l.toLowerCase()) && !already.has(l.toLowerCase())),
+          (!Option.contains(by, l.toLowerCase()) &&
+            !already.has(l.toLowerCase()) &&
+            !reviewed.has(l.toLowerCase())),
       );
       // GitHub counts those it asks already among its fifteen.
       const who = left.slice(0, Math.max(0, REVIEWERS_PER_POST - already.size));
@@ -483,6 +489,7 @@ export const sendDue =
           yield* Effect.logWarning(
             "a post owed has no line of its end: it is tried as owed since now",
           ).pipe(Effect.annotateLogs({ review: due.review, end: due.end }));
+        const sentFrom = yield* requestsSoFar;
         const one = yield* Effect.result(s.sendPost(due, now));
         let why: string;
         let stored = false;
@@ -499,7 +506,7 @@ export const sendDue =
           // meanwhile is not owed, limited.
           const limit = one.success;
           const gave =
-            now - from >= POST_OWED_MS
+            now - from >= POST_OWED_MS && !(yield* spentBefore(limit, sentFrom))
               ? yield* Effect.result(
                   s.abandon(
                     due,

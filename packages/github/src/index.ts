@@ -58,6 +58,7 @@ export {
   fitBefore,
   fitComment,
   Reviewing,
+  type ReviewsRead,
   type ReviewThread,
   type ThreadComment,
   type Verdict,

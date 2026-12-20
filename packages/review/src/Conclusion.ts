@@ -39,7 +39,9 @@ import {
   limitWait,
   type PullNow,
   RETRY_AFTER_MS,
+  requestsSoFar,
   said,
+  spentBefore,
   type Taken,
   type Told,
   type Unreviewed,
@@ -197,6 +199,7 @@ export const conclusion = (deps: ConclusionDeps) => {
     trunk?: string,
   ): Effect.Effect<Concluded, unknown> =>
     Effect.gen(function* () {
+      const from = yield* requestsSoFar;
       const read = yield* Effect.result(
         Effect.gen(function* () {
           const pull = yield* deps.pull(r.number);
@@ -228,7 +231,7 @@ export const conclusion = (deps: ConclusionDeps) => {
         const limit = limitOf(read.failure);
         const past = bound !== undefined && now >= bound;
         const ranOut = ranOutOf(output);
-        if (Option.isSome(limit) && past) {
+        if (Option.isSome(limit) && past && !(yield* spentBefore(limit.value, from))) {
           const gave = yield* Effect.result(
             giveUp(
               r,
@@ -248,7 +251,7 @@ export const conclusion = (deps: ConclusionDeps) => {
           return { kind: "limited", review: r.id, until: limit.value.until } as const;
         }
         // The worker's own end: its own reason stands, and that GitHub could not be read.
-        if (by.kind === "claim" && past)
+        if (Option.isNone(limit) && by.kind === "claim" && past)
           return yield* giveUp(
             r,
             by,

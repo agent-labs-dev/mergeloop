@@ -143,6 +143,10 @@ const concludedFully = () =>
     const id = yield* owed();
     expect(yield* store.retryAuthorReview(id, HEAD, 5, T0 + 2)).toBe(true);
     const c = Option.getOrThrow(yield* store.claimReview(LEASE, T0 + 2));
+    // Its run awaited, and still awaited when its review ends by its claim.
+    expect(
+      yield* store.attemptAwaited({ review: id, kind: "review", attempt: c.claim }, T0 + 2),
+    ).toBe(true);
     const done = ending("asks", {
       summary: "it reads badly",
       refused: true,
@@ -157,6 +161,14 @@ const concludedFully = () =>
       ),
     ).toBe(true);
     yield* store.addQuestion(id, "f1", "why?", "mona", T0 + 4);
+    // Its question's answer run claimed and awaited, never told.
+    const [held, q] = Option.getOrThrow(yield* store.claimQuestion(LEASE, T0 + 4));
+    expect(
+      yield* store.attemptAwaited(
+        { review: id, kind: "answer", question: q.id, attempt: held.claim },
+        T0 + 4,
+      ),
+    ).toBe(true);
     expect(yield* store.nudgeReview(id, T0 + 5)).toBe(true);
     const answers = {
       answers: new Map([["f1", { call: "change", note: "do it" }]]),
@@ -1179,13 +1191,19 @@ describe("a review revived", () => {
         const store = yield* ReviewStore;
         const id = yield* concludedFully();
         expect(yield* store.postDone(id, 2, T0 + 9, true)).toBe(true);
+        expect(yield* exec("SELECT updated_at FROM reviews WHERE id = ?", id)).toEqual([
+          { updated_at: T0 + 9 },
+        ]);
         const r = yield* store.startReview(PR, HEAD, Option.none(), Option.none(), T0 + 10);
         expect(r.id).toBe(id);
+        expect(yield* exec("SELECT updated_at FROM reviews WHERE id = ?", id)).toEqual([
+          { updated_at: T0 + 10 },
+        ]);
         expect(yield* rowOf(id)).toEqual(yield* newlyStarted);
         expect(yield* childrenOf(id)).toEqual({ findings: 0, questions: 0 });
         // Its counts go on, never back: its next claim and its next end are new.
         expect(yield* exec("SELECT claim, ends FROM reviews WHERE id = ?", id)).toEqual([
-          { claim: 4, ends: 2 },
+          { claim: 5, ends: 2 },
         ]);
       }).pipe(Effect.provide(Stores)),
   );
@@ -1234,6 +1252,153 @@ describe("a review revived", () => {
       expect(yield* exec("SELECT diff_id, status FROM reviews WHERE id = ?", r.id)).toEqual([
         { diff_id: "d2", status: "pending" },
       ]);
+    }).pipe(Effect.provide(Stores)),
+  );
+});
+
+/**
+ * Every table whose rows refer to a review, and what a drop does to the dropped review's rows:
+ * - `review_findings`, its findings: deleted, as a review newly started has none.
+ * - `review_questions`, its questions: deleted. Their ids start again at `q1` on the review revived.
+ * - `review_attempts`, the runs it asked, a review's and its answers': concluded, never deleted.
+ *   Each is keyed by its claim, which never repeats, so a run of the revived review is a row of its
+ *   own; and a run of the dropped review told later finds its row concluded, a replay.
+ */
+const AT_A_DROP: Readonly<Record<string, "deleted" | "concluded">> = {
+  review_findings: "deleted",
+  review_questions: "deleted",
+  review_attempts: "concluded",
+};
+
+/** The tables whose rows refer to a review, from the schema: by a column named for it, or a key. */
+const referringToAReview = Effect.gen(function* () {
+  const tables = (yield* exec(
+    "SELECT name FROM sqlite_master WHERE type = 'table' AND name <> 'reviews' ORDER BY name",
+  )) as Array<{ name: string }>;
+  const out: Array<string> = [];
+  for (const { name } of tables) {
+    const columns = (yield* exec("SELECT name FROM pragma_table_info(?)", name)) as Array<{
+      name: string;
+    }>;
+    const keys = (yield* exec(
+      'SELECT "table" AS t FROM pragma_foreign_key_list(?)',
+      name,
+    )) as Array<{
+      t: string;
+    }>;
+    if (columns.some((c) => /^review(_id)?$/.test(c.name)) || keys.some((k) => k.t === "reviews"))
+      out.push(name);
+  }
+  return out;
+});
+
+describe("a drop leaves nothing of the dropped review open", () => {
+  it.effect(
+    "every table that refers to a review is named with what a drop does to it, and the drop does it",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* ReviewStore;
+        expect(yield* referringToAReview).toEqual(Object.keys(AT_A_DROP).sort());
+        const id = yield* concludedFully();
+        expect(
+          yield* exec(
+            "SELECT count(*) AS n FROM review_attempts WHERE review = ? AND concluded_at IS NULL",
+            id,
+          ),
+        ).toEqual([{ n: 2 }]);
+        expect(yield* store.postDone(id, 2, T0 + 9, true)).toBe(true);
+        for (const [table, does] of Object.entries(AT_A_DROP)) {
+          const [left] = (yield* exec(
+            `SELECT count(*) AS n FROM ${table} WHERE review = ?${does === "concluded" ? " AND concluded_at IS NULL" : ""}`,
+            id,
+          )) as Array<{ n: number }>;
+          expect(left?.n, table).toBe(0);
+        }
+        // Concluded, not gone: each run keeps its row, under its claim.
+        expect(
+          yield* exec(
+            "SELECT kind, concluded_at FROM review_attempts WHERE review = ? ORDER BY kind",
+            id,
+          ),
+        ).toEqual([
+          { kind: "answer", concluded_at: T0 + 9 },
+          { kind: "review", concluded_at: T0 + 9 },
+        ]);
+        expect(yield* store.attemptsAwaiting(id)).toEqual([]);
+      }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect(
+    "a run of the dropped review still going, told later: a replay, nothing of it reaching the review revived",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* ReviewStore;
+        const id = yield* concludedFully();
+        const [run] = (yield* exec(
+          "SELECT attempt FROM review_attempts WHERE review = ? AND kind = 'review'",
+          id,
+        )) as Array<{ attempt: number }>;
+        expect(yield* store.postDone(id, 2, T0 + 9, true)).toBe(true);
+        yield* store.startReview(PR, HEAD, Option.none(), Option.none(), T0 + 10);
+        const at = { review: id, kind: "review", attempt: run?.attempt ?? 0 } as const;
+        expect(yield* store.attemptDelivered(at, HEAD, "{}", { kind: "conclude" }, T0 + 11)).toBe(
+          "replayed",
+        );
+        expect(yield* store.endsDue(10)).toEqual([]);
+        expect(yield* exec("SELECT status FROM reviews WHERE id = ?", id)).toEqual([
+          { status: "pending" },
+        ]);
+      }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("its deletes are its own: another review's findings and questions are kept", () =>
+    Effect.gen(function* () {
+      const store = yield* ReviewStore;
+      const id = yield* concludedFully();
+      const other = yield* owed(8 as PrNumber, HEAD, ending("asks"));
+      yield* store.addQuestion(other, "f1", "and this?", "mona", T0 + 2);
+      expect(yield* store.postDone(id, 2, T0 + 9, true)).toBe(true);
+      yield* store.startReview(PR, HEAD, Option.none(), Option.none(), T0 + 10);
+      expect(yield* childrenOf(other)).toEqual({ findings: 1, questions: 1 });
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect(
+    "a revival is of its own PR: another PR's stale review of the same head stays stale",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* ReviewStore;
+        const other = yield* owed(8 as PrNumber, HEAD, ending("asks"));
+        expect(yield* store.postDone(other, 1, T0 + 2, true)).toBe(true);
+        // PR 7's review of the head stands: started again, it is not revived, nor is PR 8's.
+        const mine = yield* store.startReview(PR, HEAD, Option.none(), Option.none(), T0 + 3);
+        yield* store.startReview(PR, HEAD, Option.none(), Option.none(), T0 + 4);
+        expect(yield* exec("SELECT number, status FROM reviews ORDER BY id")).toEqual([
+          { number: 8, status: "stale" },
+          { number: 7, status: "pending" },
+        ]);
+        expect(mine.status).toBe("pending");
+      }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("a plain start revives nothing: no statement of it updates a review", () =>
+    Effect.gen(function* () {
+      const store = yield* ReviewStore;
+      const texts: Array<string> = [];
+      const traced = <A, E, R>(self: Effect.Effect<A, E, R>) =>
+        Effect.provideService(self, Statement.CurrentTransformer, (st) =>
+          Effect.sync(() => {
+            texts.push(st.compile()[0]);
+            return st;
+          }),
+        );
+      yield* traced(store.startReview(PR, HEAD, Option.none(), Option.none(), T0));
+      expect(texts.filter((t) => /UPDATE reviews/.test(t))).toEqual([]);
+      // A revival is one: the review stale, started again.
+      const c = Option.getOrThrow(yield* store.claimReview(LEASE, T0 + 1));
+      expect(yield* store.staleReview(c.id, c.claim, T0 + 2)).toBe(true);
+      yield* traced(store.startReview(PR, HEAD, Option.none(), Option.none(), T0 + 3));
+      expect(texts.filter((t) => /UPDATE reviews/.test(t))).toHaveLength(1);
     }).pipe(Effect.provide(Stores)),
   );
 });

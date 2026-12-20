@@ -1152,8 +1152,17 @@ export class ReviewStore extends Context.Service<
             yield* naturals({ id, now });
             yield* integers({ end }, 1);
             const owed = sql`id = ${id} AND ends = ${end} AND post_due = 1`;
-            // Left stale, it keeps nothing of the end that was never posted.
-            if (stale) return yield* sql.withTransaction(fresh(owed, sql`status = 'stale'`, now));
+            // Left stale, it keeps nothing of the end that was never posted, and awaits no run: a
+            // run of it told later is a replay, taken and changing nothing.
+            if (stale)
+              return yield* sql.withTransaction(
+                Effect.gen(function* () {
+                  if (!(yield* fresh(owed, sql`status = 'stale'`, now))) return false;
+                  yield* sql`UPDATE review_attempts SET concluded_at = max(${now}, awaited_at)
+                    WHERE review = ${id} AND concluded_at IS NULL`;
+                  return true;
+                }),
+              );
             return one(
               yield* sql`UPDATE reviews SET post_due = 0, post_tried_at = NULL, updated_at = ${now}
                 WHERE ${owed} RETURNING id`,

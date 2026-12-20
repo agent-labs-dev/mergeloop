@@ -16,7 +16,13 @@
 // MergeLoop's bot ends in its mark, or a thread MergeLoop started does: the threads a review opens
 // go out with it, so a lag of the reviews' read behind the threads' never posts it twice.
 import type { PrNumber, RepoName, ReviewStatus } from "@mergeloop/core";
-import { COMMENTS_IN_BODY, type CommentedThread, GitHubNotFound } from "@mergeloop/github";
+import {
+  COMMENTS_IN_BODY,
+  type CommentedThread,
+  GitHubNotFound,
+  type OtherReview,
+  type ReviewsRead,
+} from "@mergeloop/github";
 import type { PostDue, ReviewRecord, ReviewStore } from "@mergeloop/store";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -51,8 +57,8 @@ export interface PostReads {
   readonly pullHead: (pr: PrNumber) => Effect.Effect<string, unknown>;
   /** The PR's review threads, each comment with whether MergeLoop's bot wrote it. */
   readonly threads: (pr: PrNumber) => Effect.Effect<ReadonlyArray<CommentedThread>, unknown>;
-  /** The bodies of the PR's reviews MergeLoop's bot wrote. */
-  readonly ourReviews: (pr: PrNumber) => Effect.Effect<ReadonlyArray<string>, unknown>;
+  /** The PR's reviews: the bodies of MergeLoop's own, and everyone else's. */
+  readonly ourReviews: (pr: PrNumber) => Effect.Effect<ReviewsRead, unknown>;
   readonly firstFile: (pr: PrNumber) => Effect.Effect<Option.Option<string>, unknown>;
 }
 
@@ -66,7 +72,8 @@ export type PostRead =
   | { readonly kind: "superseded"; readonly review: ReviewRecord }
   /**
    * The PR's newest: the plan's input; where its review is posted already, where its comments
-   * went; the PR's author, never asked for a review; and those already asked, not asked again.
+   * went; the PR's author, never asked for a review; those already asked, not asked again; and
+   * those who reviewed this head, whom GitHub no longer shows as asked, not asked again either.
    */
   | {
       readonly kind: "ready";
@@ -75,7 +82,19 @@ export type PostRead =
       readonly placed: Option.Option<Placed>;
       readonly author: Option.Option<string>;
       readonly requested: ReadonlyArray<string>;
+      /** Those who reviewed this head, the review neither pending nor dismissed. */
+      readonly reviewed: ReadonlyArray<string>;
     };
+
+/**
+ * Who reviewed `head`: a review of that commit neither pending (not yet submitted) nor dismissed.
+ * GitHub no longer shows them as asked for a review; asked again, they are pinged again. One who
+ * reviewed an earlier head only is asked as anyone else.
+ */
+export const reviewedHead = (others: ReadonlyArray<OtherReview>, head: string) =>
+  others
+    .filter((o) => o.commitId === head && o.state !== "PENDING" && o.state !== "DISMISSED")
+    .map((o) => o.login);
 
 /** The statuses of a review that ended: what a post is owed for. */
 export const ENDED: ReadonlySet<ReviewStatus.ReviewStatus> = new Set([
@@ -171,7 +190,7 @@ export const readPost =
       const threads = yield* deps.threads(r.number);
       const reviews = yield* deps.ourReviews(r.number);
       const firstFile = yield* deps.firstFile(r.number);
-      const placed = placedBy(postMark(r.id, due.end), threads, reviews);
+      const placed = placedBy(postMark(r.id, due.end), threads, reviews.ours);
       const input: PostInput = {
         review: r,
         end: due.end,
@@ -190,5 +209,6 @@ export const readPost =
         placed,
         author: pull.author,
         requested: pull.requested ?? [],
+        reviewed: reviewedHead(reviews.others, r.headSha),
       } as const;
     });

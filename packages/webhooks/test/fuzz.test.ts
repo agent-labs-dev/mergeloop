@@ -123,7 +123,7 @@ const reference = (body: Uint8Array): Payload | undefined => {
     commentLogin: slotOf(at(root, "comment", "user", "login")),
     commentUserType: slotOf(at(root, "comment", "user", "type")),
     issueNumber: numberSlotOf(at(root, "issue", "number")),
-    issuePrUrl: slotOf(at(root, "issue", "pull_request", "url")),
+    issuePr: numberSlotOf(at(root, "issue", "pull_request")),
     senderLogin: slotOf(at(root, "sender", "login")),
     senderType: slotOf(at(root, "sender", "type")),
   };

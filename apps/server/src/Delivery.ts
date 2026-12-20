@@ -4,8 +4,8 @@
 // loop to take, and wakes, all in one transaction (`deliver`).
 //
 // - A person's word on a PR (`replied`) goes to `Heard` too, for the agent's review to take, only
-//   where the deployment runs reviews (`replies`): elsewhere nothing of it is kept, and the
-//   delivery is as it was before reviews heard replies.
+//   where the deployment runs reviews and the queue runs (`replies`), and for a PR reviewed here:
+//   elsewhere nothing of it is kept, and the delivery is as it was before reviews heard replies.
 // - The facts the queue acts on go to `Heard`; a fork's labelling, every unlabelling and a label
 //   renamed or deleted are handed to the queue (`hand`, `Hosted.handOver`) in the same
 //   transaction, so a delivery is applied whole or not at all. The queue alone writes its pins.
@@ -198,7 +198,7 @@ export const view = <R>(alarm: DoorAlarm<R>) =>
         values: values.map((v) => [v.key, v.changes] as const),
         prefixes: prefixes.map((p) => p.prefix),
       },
-      facts: yield* heard.facts,
+      facts: yield* heard.all,
       forkHeads: (yield* sql<{ pr: number; label: string; head_sha: string }>`SELECT pr, label,
         head_sha FROM label_heads ORDER BY pr, label`).map(
         (r) => [r.pr, r.label, r.head_sha] as const,

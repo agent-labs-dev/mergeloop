@@ -916,25 +916,30 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
             ),
           ),
         deliver: (message: unknown) =>
-          withDoorQueue((queue) =>
-            provideStore(
-              deliver(
-                store,
-                alarms,
-                message,
-                (m) => handOver(queue, m),
-                Effect.gen(function* () {
-                  const next = yield* queue.nextAlarm;
-                  const now = yield* Clock.currentTimeMillis;
-                  const pending = yield* alarms.pending(now);
-                  const at = alarmForFact(yield* switchOn, next, pending.at, now, pending.live);
-                  if (setsAlarm(at, pending.at)) yield* alarms.set(at);
-                }),
-                // A person's word on a PR, kept only where the deployment runs reviews. The wake
-                // this delivery sets for the queue is the alarm the review's wake takes it in.
-                Option.isSome(reviewRunners),
+          // A person's word on a PR, kept only where the deployment runs reviews and the queue
+          // runs; with reviews off the switch is not read for it. The wake this delivery sets
+          // for the queue is the alarm the review's wake takes it in.
+          Effect.flatMap(
+            Option.isSome(reviewRunners) ? switchOn : Effect.succeed(false),
+            (replies) =>
+              withDoorQueue((queue) =>
+                provideStore(
+                  deliver(
+                    store,
+                    alarms,
+                    message,
+                    (m) => handOver(queue, m),
+                    Effect.gen(function* () {
+                      const next = yield* queue.nextAlarm;
+                      const now = yield* Clock.currentTimeMillis;
+                      const pending = yield* alarms.pending(now);
+                      const at = alarmForFact(yield* switchOn, next, pending.at, now, pending.live);
+                      if (setsAlarm(at, pending.at)) yield* alarms.set(at);
+                    }),
+                    replies,
+                  ),
+                ),
               ),
-            ),
           ).pipe(
             Effect.tapCause((cause) =>
               Effect.logError(`a delivery failed in its object: ${Cause.pretty(cause)}`),

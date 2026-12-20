@@ -91,7 +91,8 @@ const COMMENT_BODY = scalar(CAPS.body);
 const COMMENT_LOGIN = scalar(CAPS.login);
 const COMMENT_USER_TYPE = scalar(CAPS.state);
 const ISSUE_NUMBER = num();
-const ISSUE_PR_URL = scalar(CAPS.ref);
+// Only whether it is there: an object, or anything but `null`, is `OTHER`.
+const ISSUE_PR = num();
 const SENDER_LOGIN = scalar(CAPS.login);
 const SENDER_TYPE = scalar(CAPS.state);
 
@@ -139,7 +140,7 @@ const ROOT = L.object({
     body: COMMENT_BODY,
     user: L.object({ login: COMMENT_LOGIN, type: COMMENT_USER_TYPE }),
   }),
-  issue: L.object({ number: ISSUE_NUMBER, pull_request: L.object({ url: ISSUE_PR_URL }) }),
+  issue: L.object({ number: ISSUE_NUMBER, pull_request: ISSUE_PR }),
   sender: L.object({ login: SENDER_LOGIN, type: SENDER_TYPE }),
 });
 
@@ -179,9 +180,12 @@ export interface Payload {
   readonly commentBody: Slot;
   readonly commentLogin: Slot;
   readonly commentUserType: Slot;
-  /** An `issue_comment`'s issue, and its PR's link: none where the issue is no PR. */
+  /**
+   * An `issue_comment`'s issue, and whether it is a PR: its `pull_request` there and not `null`,
+   * whatever it holds, as the Rust tells it.
+   */
   readonly issueNumber: Slot;
-  readonly issuePrUrl: Slot;
+  readonly issuePr: Slot;
   /** Who did what the delivery tells, as a thread resolved. */
   readonly senderLogin: Slot;
   readonly senderType: Slot;
@@ -222,7 +226,7 @@ export const readPayload = (body: Uint8Array): Payload | undefined => {
     commentLogin: at(s, COMMENT_LOGIN),
     commentUserType: at(s, COMMENT_USER_TYPE),
     issueNumber: at(s, ISSUE_NUMBER),
-    issuePrUrl: at(s, ISSUE_PR_URL),
+    issuePr: at(s, ISSUE_PR),
     senderLogin: at(s, SENDER_LOGIN),
     senderType: at(s, SENDER_TYPE),
   };

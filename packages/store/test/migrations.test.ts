@@ -573,6 +573,12 @@ describe("Migrations", () => {
           "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'heard_facts' AND name LIKE 'heard_facts_by_%' ORDER BY name",
         ),
       ).toEqual([{ name: "heard_facts_by_age" }, { name: "heard_facts_by_kind" }]);
+      const columns = (index: string) =>
+        Effect.map(exec(`PRAGMA index_info('${index}')`), (rows) =>
+          (rows as ReadonlyArray<{ name: string }>).map((r) => r.name),
+        );
+      expect(yield* columns("heard_facts_by_kind")).toEqual(["kind", "gen"]);
+      expect(yield* columns("heard_facts_by_age")).toEqual(["heard_at"]);
     }).pipe(Effect.provide(Sqlite)),
   );
 

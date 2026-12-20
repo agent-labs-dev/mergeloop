@@ -3,19 +3,20 @@
 // cut short between the two is whole once GitHub sends it again.
 import * as SqliteClient from "@effect/sql-sqlite-node/SqliteClient";
 import { describe, expect, it } from "@effect/vitest";
-import { RepoName } from "@mergeloop/core";
+import { type PrNumber, RepoName } from "@mergeloop/core";
 import * as Store from "@mergeloop/store";
 import { DoorMessage } from "@mergeloop/webhooks";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-import { type DoorAlarm, deliver } from "../src/Delivery.ts";
+import * as SqlClient from "effect/sql/SqlClient";
+import { applyMessage, type DoorAlarm, deliver } from "../src/Delivery.ts";
 
 const Stores = Store.layer.pipe(Layer.provideMerge(SqliteClient.layer({ filename: ":memory:" })));
 
-const encoded = (delivery: string, repoId = 42) =>
-  Schema.encodeSync(DoorMessage)({
+const message = (delivery: string, repoId = 42): DoorMessage =>
+  ({
     delivery,
     repoId,
     repo: Option.getOrThrow(RepoName.parse("o/r")),
@@ -27,7 +28,10 @@ const encoded = (delivery: string, repoId = 42) =>
     unlabeled: Option.none(),
     labelChanged: [],
     replied: Option.none(),
-  } as DoorMessage);
+  }) as DoorMessage;
+
+const encoded = (delivery: string, repoId = 42) =>
+  Schema.encodeSync(DoorMessage)(message(delivery, repoId));
 
 const NO_ALARM: DoorAlarm<never> = { get: Effect.succeed(null), set: () => Effect.void };
 
@@ -88,6 +92,31 @@ describe("a delivery in its object", () => {
       seen.length = 0;
       yield* run("d2", seen, false, 43);
       expect(seen).toEqual([]);
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("keepsAPersonsWordOnlyWhenToldTo", () =>
+    Effect.gen(function* () {
+      const sql = yield* SqlClient.SqlClient;
+      yield* sql`INSERT INTO reviews (number, head_sha, created_at, updated_at)
+        VALUES (12, 'h', 0, 0)`;
+      const heard = yield* Store.Heard;
+      const said = (delivery: string): DoorMessage => ({
+        ...message(delivery),
+        replied: Option.some({ pr: 12 as PrNumber, by: "ann", kind: "said" }),
+      });
+      // Not told: nothing of it kept, by the object's apply or by its delivery.
+      yield* applyMessage(said("d1"), 1, NO_ALARM);
+      yield* deliver(
+        yield* Store.RepoStore,
+        NO_ALARM,
+        Schema.encodeSync(DoorMessage)(said("d2")),
+        () => Effect.void,
+        Effect.void,
+      );
+      expect(yield* heard.all).toEqual([]);
+      yield* applyMessage(said("d3"), 2, NO_ALARM, true);
+      expect((yield* heard.replies(12 as PrNumber)).map((r) => r.delivery)).toEqual(["d3"]);
     }).pipe(Effect.provide(Stores)),
   );
 });

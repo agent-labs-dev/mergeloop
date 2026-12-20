@@ -7,7 +7,7 @@
 // A dismissed review is no reply, as in the Rust: it changes the PR, which its row marks.
 
 import type { PrNumber } from "@mergeloop/core";
-import { Review } from "@mergeloop/core";
+import { Review, Str } from "@mergeloop/core";
 import { type Slot, str, u64 } from "./json.ts";
 import type { Payload } from "./payload.ts";
 
@@ -37,7 +37,7 @@ const MARKS: ReadonlyArray<string> = [
 ];
 
 /** `note` cut to `MAX_NOTE_CHARS` characters, never inside one. */
-const noteOf = (body: string): string => [...body.trim()].slice(0, MAX_NOTE_CHARS).join("");
+const noteOf = (body: string): string => [...Str.trim(body)].slice(0, MAX_NOTE_CHARS).join("");
 
 /** The person's word `event` brings, by `payload`, if it brings one. */
 export const replyOf = (event: string | undefined, p: Payload): Reply | undefined => {
@@ -58,7 +58,7 @@ export const replyOf = (event: string | undefined, p: Payload): Reply | undefine
     if (state === "approved") kind = "approved";
     else if (state === "changes_requested") kind = "changes_requested";
     // A review of replies in threads only: each reply's own delivery reads it.
-    else if (body === undefined || body.trim() === "") return undefined;
+    else if (body === undefined || Str.trim(body) === "") return undefined;
     else kind = "said";
     if (kind !== "said" && commit === undefined) return undefined;
   } else if (event === "pull_request_review_comment" && action === "created") {
@@ -71,7 +71,7 @@ export const replyOf = (event: string | undefined, p: Payload): Reply | undefine
   ) {
     said = { pr: p.prNumber, login: p.senderLogin, type: p.senderType, body: "" };
     kind = "thread";
-  } else if (event === "issue_comment" && action === "created" && p.issuePrUrl !== null) {
+  } else if (event === "issue_comment" && action === "created" && p.issuePr !== null) {
     const body = bodyOf(p.commentBody);
     said = { pr: p.issueNumber, login: p.commentLogin, type: p.commentUserType, body };
     kind = "said";

@@ -124,10 +124,12 @@ describe("a person's word on a PR, as a delivery brings it", () => {
   });
 
   it("is none, of a verdict with no commit", () => {
-    const r = review("approved", "");
-    expect(
-      read("pull_request_review", { ...r, review: { ...r.review, commit_id: null } }),
-    ).toBeUndefined();
+    for (const state of ["approved", "changes_requested"]) {
+      const r = review(state, "");
+      expect(
+        read("pull_request_review", { ...r, review: { ...r.review, commit_id: null } }),
+      ).toBeUndefined();
+    }
   });
 
   it("is a thread's, of a reply in a review thread and of a thread resolved or unresolved", () => {
@@ -145,6 +147,7 @@ describe("a person's word on a PR, as a delivery brings it", () => {
     expect(
       read("pull_request_review_comment", reviewComment("x", user("bo"), "edited")),
     ).toBeUndefined();
+    expect(read("pull_request_review_thread", thread("edited"))).toBeUndefined();
   });
 
   it("is something said, of a comment on a PR, and none of one on an issue", () => {
@@ -154,6 +157,15 @@ describe("a person's word on a PR, as a delivery brings it", () => {
       kind: "said",
     });
     expect(read("issue_comment", issueComment("please merge", false))).toBeUndefined();
+    // A PR's issue is told by its `pull_request` there and not null, whatever it holds.
+    const c = issueComment("please merge", false);
+    for (const pull_request of [{}, { url: null }, "", 1])
+      expect(read("issue_comment", { ...c, issue: { ...c.issue, pull_request } })).toMatchObject({
+        kind: "said",
+      });
+    expect(
+      read("issue_comment", { ...c, issue: { ...c.issue, pull_request: null } }),
+    ).toBeUndefined();
     expect(read("issue_comment", issueComment("x", true, user("di"), "edited"))).toBeUndefined();
   });
 
@@ -183,6 +195,41 @@ describe("a person's word on a PR, as a delivery brings it", () => {
   it("is none of a body past its cap, which could hide a mark", () => {
     const long = "x".repeat(65_536 * 12 + 1);
     expect(read("pull_request_review_comment", reviewComment(long))).toBeUndefined();
+    expect(read("issue_comment", issueComment(long))).toBeUndefined();
+    for (const state of ["changes_requested", "commented"])
+      expect(read("pull_request_review", review(state, long))).toBeUndefined();
+    // At the cap, a body is read.
+    const at = "x".repeat(65_536 * 12);
+    expect(read("pull_request_review", review("commented", at))).toMatchObject({ kind: "said" });
+  });
+
+  it("is none of a login past 256 bytes, and is of one at it", () => {
+    const at = "a".repeat(256);
+    expect(read("pull_request_review", review("approved", "", user(at)))).toMatchObject({
+      by: at,
+    });
+    expect(read("pull_request_review", review("approved", "", user(`${at}a`)))).toBeUndefined();
+    expect(read("pull_request_review_thread", thread("resolved", user(`${at}a`)))).toBeUndefined();
+  });
+
+  it("is the comment's author's, not of whoever the delivery names as its sender", () => {
+    const bot = user("ci[bot]", "Bot");
+    const onLine = (by: ReturnType<typeof user>, sender: ReturnType<typeof user>) => ({
+      ...reviewComment("x", by),
+      sender,
+    });
+    const onPr = (by: ReturnType<typeof user>, sender: ReturnType<typeof user>) => ({
+      ...issueComment("x", true, by),
+      sender,
+    });
+    for (const [event, of] of [
+      ["pull_request_review_comment", onLine],
+      ["issue_comment", onPr],
+    ] as const) {
+      expect(read(event, of(user("bo"), user("cy"))), event).toMatchObject({ by: "bo" });
+      expect(read(event, of(user("bo"), bot)), event).toMatchObject({ by: "bo" });
+      expect(read(event, of(bot, user("cy"))), event).toBeUndefined();
+    }
   });
 
   it("is none without who said it, or of what PR", () => {

@@ -25,7 +25,11 @@ import { type appClients, type Held, onPlanOf } from "./QueueEnv.ts";
 /** Why the repository's privacy cannot be told: no workspace has it, or none read it yet. */
 export class PrivacyUnknown extends Data.TaggedError("PrivacyUnknown")<{
   readonly reason: string;
-}> {}
+}> {
+  override get message(): string {
+    return this.reason;
+  }
+}
 
 /** What one alarm hands the review's inputs. */
 export interface ReviewInputsOf {

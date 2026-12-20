@@ -7,7 +7,7 @@ import * as SqliteClient from "@effect/sql-sqlite-node/SqliteClient";
 import { describe, expect, it } from "@effect/vitest";
 import { Lane, type PrNumber, RepoConfig, RepoName, ReviewSettings } from "@mergeloop/core";
 import { InstanceDefaults, RUST_DEFAULTS } from "@mergeloop/handlers";
-import type { PassAnswer, Woke } from "@mergeloop/review";
+import { failed, type PassAnswer, type Woke, worker } from "@mergeloop/review";
 import * as Store from "@mergeloop/store";
 import { apiKeySecret, CHATGPT_LOGIN, Scope, SecretRowsError, Vault } from "@mergeloop/vault";
 import { Batch, migrate, primaryServices, Settings, Workspaces } from "@mergeloop/workspace";
@@ -143,7 +143,9 @@ describe("the review's inputs for one repository", () => {
       const w = yield* Workspaces;
       const { i } = yield* inputs();
       // No workspace has it.
-      expect(yield* Effect.flip(i.isPrivate)).toBeInstanceOf(PrivacyUnknown);
+      expect(yield* Effect.flip(i.isPrivate)).toEqual(
+        new PrivacyUnknown({ reason: "no workspace has the repository" }),
+      );
       yield* w.setEnabled(7, { repoId: 42, name: REPO }, Option.some(true), T0);
       // Its row, its visibility not read yet.
       expect(yield* Effect.flip(i.isPrivate)).toEqual(
@@ -180,7 +182,11 @@ describe("the review's inputs for one repository", () => {
       Effect.gen(function* () {
         const { i, o } = yield* inputs();
         expect(yield* i.inLane(pr(8))).toBe(false);
-        yield* o.repoStore.saveLane("main", { ...Lane.emptyLane, entries: [entry(8, [])] });
+        // Behind another PR in its lane.
+        yield* o.repoStore.saveLane("main", {
+          ...Lane.emptyLane,
+          entries: [entry(1, []), entry(8, [])],
+        });
         yield* o.repoStore.saveLane("release", { ...Lane.emptyLane, entries: [entry(10, [2, 3])] });
         expect(yield* i.inLane(pr(8))).toBe(true);
         // A layer of a stack in the second lane.
@@ -243,12 +249,52 @@ describe("the review's inputs for one repository", () => {
         publicUrl: "https://mergeloop.example.com",
       });
       expect([i.repo, i.store, i.repoStore]).toEqual([REPO, o.store, o.repoStore]);
+      expect(i.github).toBe(fakeClients.github);
+      expect(i.reviewing).toBe(fakeClients.reviewing);
       expect(yield* i.botLogin).toBe("mergeloop[bot]");
       expect(yield* started.start({} as never, true)).toEqual({
         kind: "not yet",
         why: "the runner is busy",
       });
       expect(asks).toEqual([true]);
+    }).pipe(Effect.scoped, Effect.provide(workspace)),
+  );
+
+  it.effect("a privacy it cannot tell: the worker records its reason, as a person reads it", () =>
+    Effect.gen(function* () {
+      const w = yield* Workspaces;
+      const { i, o } = yield* inputs();
+      const recorded = (n: number) =>
+        Effect.gen(function* () {
+          const r = yield* o.store.startReview(
+            pr(n),
+            "h".repeat(40),
+            Option.none(),
+            Option.none(),
+            T0,
+          );
+          const take = worker({
+            place: i.place,
+            repo: i.repo.toString(),
+            store: o.store,
+            // As the review reads a PR: the privacy with it.
+            pull: () => Effect.andThen(i.isPrivate, Effect.die("nothing read past the privacy")),
+            told: () => Effect.die("not told"),
+            filesChanged: () => Effect.die("no files"),
+            threads: () => Effect.die("no threads"),
+            headOf: () => Effect.die("no head"),
+            credential: () => Effect.die("no credential"),
+            start: () => Effect.die("no start"),
+            failed: failed(o.store, o.repoStore),
+          }).take(T0);
+          yield* take;
+          return Option.getOrThrow(yield* o.store.review(r.id)).error;
+        });
+      expect(yield* recorded(7)).toEqual(Option.some("no workspace has the repository"));
+      yield* w.setEnabled(7, { repoId: 42, name: REPO }, Option.some(true), T0);
+      expect(yield* recorded(8)).toEqual(
+        Option.some("the repository's visibility is not read yet"),
+      );
     }).pipe(Effect.scoped, Effect.provide(workspace)),
   );
 

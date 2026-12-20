@@ -179,6 +179,7 @@ const REVIEW_STORE_READS = new Set([
   "endsDue",
   "postsDue",
   "dueAt",
+  "workDueAt",
   "waitingSince",
 ]);
 

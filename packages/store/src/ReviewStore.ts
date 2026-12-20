@@ -432,6 +432,15 @@ export class ReviewStore extends Context.Service<
      */
     readonly dueAt: (stale: number) => Effect.Effect<Option.Option<number>, StoreError>;
     /**
+     * The earliest time any of the repo's review work falls due: `dueAt`'s, and each post owed when
+     * it may next be tried, `postRetry` milliseconds after its last try at the soonest (never
+     * tried: now, 0). One read. None where nothing will.
+     */
+    readonly workDueAt: (
+      stale: number,
+      postRetry: number,
+    ) => Effect.Effect<Option.Option<number>, StoreError>;
+    /**
      * Takes the next review to run: a pending one due by `now`, or one a worker took `stale`
      * milliseconds ago or more, as a restart leaves it. It is running once taken, and is returned
      * as the claim wrote it.
@@ -892,6 +901,17 @@ export class ReviewStore extends Context.Service<
         JOIN review_attempts d ON d.review = o.id
         WHERE o.number = reviews.number AND o.status IN ('pending', 'running')
           AND d.conclusion_due = 1)`;
+      /** When each review and each end due falls due, as rows of `at`: `dueAt`'s. */
+      const reviewsDue = (
+        stale: number,
+      ) => sql`SELECT CASE status WHEN 'pending' THEN coalesce(retry_at, 0)
+          ELSE claimed_at + ${stale} END AS at
+        FROM reviews
+        WHERE status IN ('pending', 'running') AND ${noEndDueOnItsPr}
+        UNION ALL
+        SELECT coalesce(d.conclusion_next_at, 0)
+          FROM review_attempts d JOIN reviews r ON r.id = d.review
+          WHERE d.conclusion_due = 1 AND r.status IN ('pending', 'running')`;
       /** A review (as `reviews`) has no end a delivery handed to the conclusion still due. */
       const noEndDue = sql`NOT EXISTS (SELECT 1 FROM review_attempts d
         WHERE d.review = reviews.id AND d.conclusion_due = 1)`;
@@ -1015,17 +1035,21 @@ export class ReviewStore extends Context.Service<
           Effect.gen(function* () {
             yield* naturals({ stale });
             const [row] = yield* sql<{ at: number | null }>`SELECT min(at) AS at FROM (
-                SELECT CASE status WHEN 'pending' THEN coalesce(retry_at, 0)
-                  ELSE claimed_at + ${stale} END AS at
-                FROM reviews
-                WHERE status IN ('pending', 'running') AND ${noEndDueOnItsPr}
-                UNION ALL
-                SELECT coalesce(d.conclusion_next_at, 0)
-                  FROM review_attempts d JOIN reviews r ON r.id = d.review
-                  WHERE d.conclusion_due = 1 AND r.status IN ('pending', 'running')
+                ${reviewsDue(stale)}
               )`;
             return Option.fromNullishOr(row?.at);
           }).pipe(wrap("read when the reviews fall due")),
+
+        workDueAt: (stale, postRetry) =>
+          Effect.gen(function* () {
+            yield* naturals({ stale, postRetry });
+            const [row] = yield* sql<{ at: number | null }>`SELECT min(at) AS at FROM (
+                ${reviewsDue(stale)}
+                UNION ALL
+                SELECT coalesce(post_tried_at + ${postRetry}, 0) FROM reviews WHERE post_due = 1
+              )`;
+            return Option.fromNullishOr(row?.at);
+          }).pipe(wrap("read when the review work falls due")),
 
         // One transaction: the claim returns the very row it wrote. A run claimed `stale` ms ago
         // or more is taken again, so 0 takes every one, even at the same instant.

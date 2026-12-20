@@ -10,6 +10,7 @@ import {
   FIRST,
   memoryJobLock,
   NO_MERGE_RETRY,
+  OFF,
   REQUESTER_TAG,
   ReviewRequests,
   RunnerUnavailable,
@@ -19,6 +20,7 @@ import {
   runKeyOf,
   type StackRecord,
   StartUnanswered,
+  SWITCHED_OFF,
 } from "@mergeloop/requester";
 import {
   AttemptClaimOver,
@@ -168,7 +170,7 @@ const portWith = (
     ...(o.refuses === undefined ? {} : { refuses: o.refuses }),
   });
   const github = githubOf(o.behind ?? true);
-  const port = portOf({
+  const deps: Parameters<typeof portOf>[0] = {
     ...(o.starts === undefined ? {} : { starts: o.starts }),
     place: PLACE,
     repo: REPO,
@@ -232,7 +234,10 @@ const portWith = (
     finished: () => Effect.die("not asked here"),
     extended: () => Effect.die("not asked here"),
     lock: memoryJobLock(),
-  });
+  };
+  const port = portOf(deps);
+  /** The same port over the same runners and rows, the switch as `starts` says: a later alarm's. */
+  const switched = (starts: boolean) => portOf({ ...deps, starts });
   /** The counts that stand: each counted, less those taken back. */
   const standing = () => {
     const now = new Set<string>();
@@ -243,7 +248,7 @@ const portWith = (
     }
     return [...now];
   };
-  return { port, counted, privately, standing, marks, keys: r.keys, made: r.made };
+  return { port, switched, counted, privately, standing, marks, keys: r.keys, made: r.made };
 };
 
 describe("a review's run, over the object's port", () => {
@@ -1333,19 +1338,22 @@ describe("a runner's notice, read over the port", () => {
     }).pipe(Effect.provide(jobStores)),
   );
 
-  it.effect("the switch off, starts nothing new: no runner asked, nothing counted", () =>
-    Effect.gen(function* () {
-      const t = yield* realOver(false);
-      const before = [...t.r.keys];
-      const counts = t.counted.filter((c) => !c.startsWith("back")).length;
-      const other = { ...rebaseJob(), id: "R/main/2/1/0", number: 2 } as typeof job;
-      const e = yield* Effect.flip(t.port.sandbox.start(other));
-      expect(e._tag).toBe("SandboxError");
-      expect(t.counted.filter((c) => !c.startsWith("back"))).toHaveLength(counts);
-      // Looked at, maybe (whether it holds the job), but never asked to start it.
-      for (const k of t.r.keys.slice(before.length))
-        expect(yield* t.r.real.get(k)?.status ?? Effect.succeed(undefined)).toBeUndefined();
-    }).pipe(Effect.provide(jobStores)),
+  it.effect(
+    "the switch off, starts nothing new: no runner asked, nothing counted, the PR told",
+    () =>
+      Effect.gen(function* () {
+        const t = yield* realOver(false);
+        const before = [...t.r.keys];
+        const counts = t.counted.filter((c) => !c.startsWith("back")).length;
+        const other = { ...rebaseJob(), id: "R/main/2/1/0", number: 2 } as typeof job;
+        const e = yield* Effect.flip(t.port.sandbox.start(other));
+        // Not retried as a failure for now: the PR leaves once, told why.
+        expect([e._tag, "feature" in e ? e.feature : ""]).toEqual(["NotPorted", OFF]);
+        expect(t.counted.filter((c) => !c.startsWith("back"))).toHaveLength(counts);
+        // Looked at, maybe (whether it holds the job), but never asked to start it.
+        for (const k of t.r.keys.slice(before.length))
+          expect(yield* t.r.real.get(k)?.status ?? Effect.succeed(undefined)).toBeUndefined();
+      }).pipe(Effect.provide(jobStores)),
   );
 });
 
@@ -1781,8 +1789,9 @@ describe("a stack's run over the object's port, its layers to their end", () => 
             for (const m of moves) refs.set(`refs/heads/${m.branch}`, m.after);
           }),
       } as unknown as GitData["Service"];
-      const portOver = () =>
+      const portOver = (starts = true) =>
         portOf({
+          starts,
           place: PLACE,
           repo: REPO,
           runners,
@@ -1977,6 +1986,77 @@ describe("a stack's run over the object's port, its layers to their end", () => 
       ).toBe(true);
     }).pipe(Effect.provide(jobStores)),
   );
+
+  describe("the switch turned off while it runs", () => {
+    const off = (e: unknown) => [
+      (e as { _tag?: string })._tag,
+      (e as { feature?: string }).feature,
+    ];
+
+    it.effect("begins none: no record, nothing asked, nothing counted, the PR told why", () =>
+      Effect.gen(function* () {
+        const w = yield* world();
+        expect(off(yield* Effect.flip(w.portOver(false).sandbox.start(job)))).toEqual([
+          "NotPorted",
+          OFF,
+        ]);
+        expect([yield* w.record, w.counted, w.log]).toEqual([undefined, [], []]);
+      }).pipe(Effect.provide(jobStores)),
+    );
+
+    it.effect(
+      "ends a run between its layers: the next not asked, its ref gone, the queue told once",
+      () =>
+        Effect.gen(function* () {
+          const w = yield* world();
+          expect(yield* w.portOver().sandbox.start(job)).toBeUndefined();
+          // Switched off as layer 1 runs: its end is taken by the next alarm's port.
+          const port = w.portOver(false);
+          const one = yield* w.ends(1, { _tag: "Clean", created: C1 });
+          expect(yield* noticeOver(port)(one)).toBe("acked");
+          expect(w.counted).toEqual([runKey(1)]);
+          const told = w.log.filter((l) => l.startsWith("finished"));
+          expect(told).toHaveLength(1);
+          expect(told[0]).toContain(SWITCHED_OFF);
+          expect(w.log.filter((l) => l.startsWith("updateBranches"))).toEqual([]);
+          expect([(yield* w.record)?.phase, yield* w.store.unsettledStacks]).toEqual(["done", []]);
+          expect(w.refs.has(restackRef(ID, 1))).toBe(false);
+          // Its start asked again, the switch on or off: nothing asked, nothing counted again.
+          for (const starts of [false, true])
+            yield* Effect.exit(w.portOver(starts).sandbox.start(job));
+          expect(w.counted).toEqual([runKey(1)]);
+        }).pipe(Effect.provide(jobStores)),
+    );
+
+    it.effect("stops a layer as it runs, on the queue's cancel", () =>
+      Effect.gen(function* () {
+        const w = yield* world();
+        expect(yield* w.portOver().sandbox.start(job)).toBeUndefined();
+        yield* w.portOver(false).sandbox.cancel(ID);
+        const runner = yield* w.runnerOf(1);
+        yield* runner.settled;
+        const now = yield* runner.status;
+        expect(
+          now === undefined || ["Notifying", "Delivered", "Undeliverable"].includes(now.state),
+        ).toBe(true);
+        expect((yield* w.record)?.phase).toBe("cancelled");
+      }).pipe(Effect.provide(jobStores)),
+    );
+
+    it.effect("stops a layer as it runs, on a push's stop, and takes it", () =>
+      Effect.gen(function* () {
+        const w = yield* world();
+        expect(yield* w.portOver().sandbox.start(job)).toBeUndefined();
+        const port = w.portOver(false);
+        if (port.sandbox.stop === undefined || port.sandbox.stoppable === undefined)
+          throw new Error("the port's sandbox takes no stop");
+        expect(yield* port.sandbox.stoppable(ID)).toBe(true);
+        expect(yield* port.sandbox.stop(ID)).toBe(false);
+        yield* (yield* w.runnerOf(1)).settled;
+        expect(yield* port.sandbox.stop(ID)).toBe(true);
+      }).pipe(Effect.provide(jobStores)),
+    );
+  });
 });
 
 describe("a late notice of a layer of a stack's run that settled", () => {
@@ -2081,5 +2161,72 @@ describe("a late notice of a layer of a stack's run that settled", () => {
       expect([t.asked, t.finished]).toEqual([["result 1", "ack 1"], []]);
       expect(Option.isSome(yield* t.store.stackRecord(ID))).toBe(true);
     }).pipe(Effect.provide(jobStores)),
+  );
+});
+
+describe("one PR's job, the switch turned off while it runs", () => {
+  const off = (e: unknown) => [(e as { _tag?: string })._tag, (e as { feature?: string }).feature];
+
+  it.effect("starts none not begun: nothing asked, nothing counted, the PR told why", () =>
+    Effect.gen(function* () {
+      const t = portWith();
+      expect(off(yield* Effect.flip(t.switched(false).sandbox.start(rebaseJob())))).toEqual([
+        "NotPorted",
+        OFF,
+      ]);
+      expect(t.counted).toEqual([]);
+      // Looked at (whether one holds the job), but none asked to start it.
+      for (const runner of t.made.values())
+        expect(
+          yield* Effect.orDie(runner.status() as Effect.Effect<unknown, unknown>),
+        ).toBeUndefined();
+    }),
+  );
+
+  it.effect("goes on with a job the runner holds: nothing asked or counted again", () =>
+    Effect.gen(function* () {
+      const t = portWith();
+      const job = rebaseJob();
+      expect(yield* t.port.sandbox.start(job)).toBeUndefined();
+      expect(yield* t.switched(false).sandbox.start(job)).toBeUndefined();
+      expect(t.counted).toHaveLength(1);
+    }),
+  );
+
+  it.effect(
+    "takes back the count of a job asked that the runner never held, then starts it once, switched on",
+    () =>
+      Effect.gen(function* () {
+        const t = portWith({ startsLost: { n: 1 } });
+        const job = rebaseJob();
+        expect((yield* Effect.flip(t.port.sandbox.start(job)))._tag).toBe("SandboxNotYet");
+        expect(t.standing()).toHaveLength(1);
+        expect(off(yield* Effect.flip(t.switched(false).sandbox.start(job)))).toEqual([
+          "NotPorted",
+          OFF,
+        ]);
+        expect([t.standing(), t.marks.get(job.id)]).toEqual([[], undefined]);
+        // Switched on again, its start asked again: started once, counted once.
+        expect(yield* t.switched(true).sandbox.start(job)).toBeUndefined();
+        expect(t.standing()).toHaveLength(1);
+      }),
+  );
+
+  it.effect("stops a job as it runs, on the queue's cancel", () =>
+    Effect.gen(function* () {
+      const t = portWith();
+      const job = rebaseJob();
+      expect(yield* t.port.sandbox.start(job)).toBeUndefined();
+      yield* t.switched(false).sandbox.cancel(job.id);
+      const states: Array<string> = [];
+      for (const runner of t.made.values()) {
+        const now = (yield* Effect.orDie(runner.status() as Effect.Effect<unknown, unknown>)) as
+          | { readonly state: string }
+          | undefined;
+        if (now !== undefined) states.push(now.state);
+      }
+      expect(states.every((st) => !st.startsWith("Running"))).toBe(true);
+      expect(states.length).toBeGreaterThan(0);
+    }),
   );
 });

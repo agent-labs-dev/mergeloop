@@ -581,13 +581,20 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
                 : yield* forwardedSandbox(seams.value, held.repoId),
             }
           : undefined;
-        // The runners' sandbox, where the switch lets it and the stack binds them: never beside a
-        // dev stack's fakes. The App's clients are this alarm's.
-        const asked = runnersFor(sandboxOn, runners, fakes !== undefined);
-        // The vault and the projection are read only for a port: with the switch off, nothing new.
+        // The runners' sandbox, where the stack binds them: never beside a dev stack's fakes. With
+        // the switch off it starts no job, but stops, settles and ends the ones already started,
+        // as their notices are taken. The App's clients are this alarm's.
+        const asked = runnersFor(true, runners, fakes !== undefined);
         let port: ((runs: RunCounts) => Sandbox["Service"]) | undefined;
         if (Option.isSome(asked)) {
-          const of = portFor(held, github.success, asked.value, yield* Vault, yield* Projection);
+          const of = portFor(
+            held,
+            github.success,
+            asked.value,
+            yield* Vault,
+            yield* Projection,
+            sandboxOn,
+          );
           port = (runs) => of(runs).sandbox;
         }
         const given = {

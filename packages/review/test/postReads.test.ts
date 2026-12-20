@@ -5,14 +5,15 @@
 import * as SqliteClient from "@effect/sql-sqlite-node/SqliteClient";
 import { describe, expect, it } from "@effect/vitest";
 import { type PrNumber, RepoName } from "@mergeloop/core";
-import type { CommentedThread } from "@mergeloop/github";
+import { COMMENTS_IN_BODY, type CommentedThread, GitHubNotFound } from "@mergeloop/github";
 import * as Store from "@mergeloop/store";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
+import { REVIEW_MARKS } from "../src/Pass.ts";
 import { postMark } from "../src/Post.ts";
-import { postedAlready, readPost } from "../src/Posting.ts";
+import { placedBy, postedAlready, readPost } from "../src/Posting.ts";
 
 const stores = Store.layer.pipe(Layer.provideMerge(SqliteClient.layer({ filename: ":memory:" })));
 const T0 = 1_000_000;
@@ -28,7 +29,7 @@ const B = "b".repeat(40);
 const world = (o: {
   head: string;
   fork?: boolean;
-  ref?: string;
+  ref?: string | GitHubNotFound;
   threads?: ReadonlyArray<CommentedThread>;
   reviews?: ReadonlyArray<string>;
 }) =>
@@ -52,8 +53,12 @@ const world = (o: {
           trunk: "main",
           private: false,
           changedFiles: 1,
+          author: Option.some("ada"),
         }),
-      pullHead: (pr) => read(`pull head ${pr}`, o.ref ?? o.head),
+      pullHead: (pr) =>
+        Effect.flatMap(read(`pull head ${pr}`, o.ref ?? o.head), (ref) =>
+          typeof ref === "string" ? Effect.succeed(ref) : Effect.fail(ref),
+        ),
       threads: (pr) => read(`threads ${pr}`, o.threads ?? []),
       ourReviews: (pr) => read(`reviews ${pr}`, o.reviews ?? []),
       firstFile: (pr) => read(`first file ${pr}`, Option.some("src/a.rs")),
@@ -125,6 +130,9 @@ describe("the post of the PR's newest review", () => {
           newest: true,
           firstFile: Option.some("src/a.rs"),
         },
+        // A thread its review opened: on its line.
+        placed: Option.some("lines"),
+        author: Option.some("ada"),
       });
     }).pipe(Effect.provide(stores)),
   );
@@ -233,6 +241,38 @@ describe("a fork's PR", () => {
     }).pipe(Effect.provide(stores)),
   );
 
+  it.effect("its pull ref gone: the head GitHub gave for the PR; the PR gone: a failure", () =>
+    Effect.gen(function* () {
+      const r = yield* ended(A);
+      const gone = yield* world({
+        head: A,
+        fork: true,
+        ref: new GitHubNotFound({ what: "ref pull/7/head" }),
+      });
+      expect((yield* gone.read({ review: r.id, end: 1 })).kind).toBe("ready");
+      expect(gone.reads).toEqual([
+        "pull 7",
+        "pull head 7",
+        "threads 7",
+        "reviews 7",
+        "first file 7",
+      ]);
+      const moved = yield* world({
+        head: B,
+        fork: true,
+        ref: new GitHubNotFound({ what: "ref pull/7/head" }),
+      });
+      expect((yield* moved.read({ review: r.id, end: 1 })).kind).toBe("superseded");
+      const prGone = yield* world({
+        head: A,
+        fork: true,
+        ref: new GitHubNotFound({ what: "pull 7", pr: 7 }),
+      });
+      const failed = yield* Effect.flip(prGone.read({ review: r.id, end: 1 }));
+      expect(failed instanceof GitHubNotFound && failed.pr).toBe(7);
+    }).pipe(Effect.provide(stores)),
+  );
+
   it.effect("not a fork: the pull ref is not read", () =>
     Effect.gen(function* () {
       const r = yield* ended(A);
@@ -268,6 +308,55 @@ describe("whether this end's review is posted", () => {
     expect(postedAlready(mark, [thread(`a finding\n${mark}`, false)], [])).toBe(false);
     expect(postedAlready(mark, [thread("a finding", true, `still holds\n${mark}`)], [])).toBe(
       false,
+    );
+  });
+});
+
+describe("where a posted review's comments went", () => {
+  const mark = postMark(12, 2);
+  const END = `\n\n${REVIEW_MARKS[0]}\n${mark}`;
+  const opened: CommentedThread = {
+    id: "T",
+    resolved: false,
+    commentId: 1,
+    comments: [{ body: `a finding\n${mark}`, ours: true }],
+  };
+
+  it("on their lines: a thread it opened, or its body ending as planned", () => {
+    expect(placedBy(mark, [opened], [])).toEqual(Option.some("lines"));
+    expect(placedBy(mark, [], [`said${END}\n`])).toEqual(Option.some("lines"));
+  });
+
+  it("in its body: the mark saying so just before its own", () => {
+    expect(
+      placedBy(
+        mark,
+        [],
+        [`said\n\n**\`a.rs:1\`**\nx\n\n${REVIEW_MARKS[0]}\n${COMMENTS_IN_BODY}\n${mark}`],
+      ),
+    ).toEqual(Option.some("body"));
+  });
+
+  it("text a run wrote cannot make one read as the other: the lines that end it are MergeLoop's", () => {
+    // A summary ending in the mark of a body that holds its comments, before MergeLoop's own.
+    expect(placedBy(mark, [], [`said ${COMMENTS_IN_BODY}${END}`])).toEqual(Option.some("lines"));
+    // A comment in the body quoting the review's mark.
+    expect(
+      placedBy(
+        mark,
+        [],
+        [`x ${REVIEW_MARKS[0]}\n${mark} y\n\n${REVIEW_MARKS[0]}\n${COMMENTS_IN_BODY}\n${mark}`],
+      ),
+    ).toEqual(Option.some("body"));
+  });
+
+  it("not posted: none; ending in its mark otherwise: unknown", () => {
+    expect(placedBy(mark, [], [])).toEqual(Option.none());
+    expect(placedBy(mark, [], [`said\n${postMark(12, 1)}`])).toEqual(Option.none());
+    expect(placedBy(mark, [], [`edited\n${mark}`])).toEqual(Option.some("unknown"));
+    // The review's mark earlier in it is not the line before its own.
+    expect(placedBy(mark, [], [`x ${REVIEW_MARKS[0]} y\nedited\n${mark}`])).toEqual(
+      Option.some("unknown"),
     );
   });
 });

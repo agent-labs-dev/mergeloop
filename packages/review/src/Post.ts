@@ -124,6 +124,19 @@ export const threadedAmong = (
 ): ReadonlyArray<string> =>
   findings.filter((f) => threadOf(f, threads) !== undefined).map((f) => f.finding.id);
 
+/**
+ * The ids of the findings the plan's review opens a thread for: held, with no thread among
+ * `i.threads`, and on a file (its own, or the PR's first).
+ */
+export const opening = (i: PostInput): ReadonlyArray<string> =>
+  held(i.review.findings)
+    .filter(
+      (f) =>
+        threadOf(f, i.threads) === undefined &&
+        Option.isSome(Option.orElse(f.finding.file, () => i.firstFile)),
+    )
+    .map((f) => f.finding.id);
+
 const chars = (s: string) => [...s].length;
 
 /** `text` less `end`, the marks it ends in. */

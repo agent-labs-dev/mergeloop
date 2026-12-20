@@ -108,7 +108,7 @@ export const outputOf = (e: DeliveredEnd): Output => {
 };
 
 /** Where the read failed on GitHub's rate limit, or the calls' budget spent: when it lifts. */
-const limitOf = (e: unknown): Option.Option<Option.Option<number>> =>
+export const limitOf = (e: unknown): Option.Option<Option.Option<number>> =>
   e instanceof GitHubRateLimited
     ? Option.some(Option.some(DateTime.toEpochMillis(e.until)))
     : isBudgetExceeded(e)

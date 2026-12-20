@@ -6,5 +6,6 @@ export * from "./Pass.ts";
 export * from "./Post.ts";
 export * from "./Posting.ts";
 export * from "./Retry.ts";
+export * from "./Sending.ts";
 export * from "./Service.ts";
 export * from "./Worker.ts";

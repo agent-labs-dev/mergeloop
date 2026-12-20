@@ -8,8 +8,10 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import { TestClock } from "effect/testing";
 import { Tokens } from "../src/auth/Tokens.ts";
+import { isRefused } from "../src/errors.ts";
 import {
   COMMENT_CHARS,
+  COMMENTS_IN_BODY,
   fitBefore,
   fitComment,
   marksOf,
@@ -102,6 +104,9 @@ describe("a comment GitHub takes", () => {
 
   it("aReviewBodysMarksStayAtItsEndAfterTheCommentsItHolds", () => {
     const MARKS = "\n\n<!-- mergeloop-review -->\n<!-- mergeloop-post 12:2 -->";
+    // In the body that holds its comments, the mark saying so goes just before the last mark.
+    const HELD = `\n\n<!-- mergeloop-review -->\n${COMMENTS_IN_BODY}\n<!-- mergeloop-post 12:2 -->`;
+    expect(COMMENTS_IN_BODY).toBe("<!-- mergeloop-comments-in-body -->");
     expect(marksOf(`**MergeLoop's review**${MARKS}`)).toBe(MARKS);
     expect(marksOf("**MergeLoop's review**")).toBe("");
     // A comment mid-body is not a mark; nor one left open.
@@ -114,22 +119,26 @@ describe("a comment GitHub takes", () => {
       line("b.rs", 2, "x".repeat(COMMENT_CHARS)),
     ]);
     expect(all).toBe(
-      `**MergeLoop's review**\n\n**\`a.rs:1\`**\na finding\n\n**\`b.rs:2\`**\nToo long to show here with the rest: the PR's review in MergeLoop shows it whole, with its test to download.${MARKS}`,
+      `**MergeLoop's review**\n\n**\`a.rs:1\`**\na finding\n\n**\`b.rs:2\`**\nToo long to show here with the rest: the PR's review in MergeLoop shows it whole, with its test to download.${HELD}`,
     );
     // A comment that fits only where the marks would be: pointed at, the marks whole after it.
     const fills = (n: number) => line("c.rs", 3, "z".repeat(n));
     const head = "**MergeLoop's review**\n\n**`c.rs:3`**\n";
-    const over = COMMENT_CHARS - [...head].length - [...MARKS].length + 1;
+    const over = COMMENT_CHARS - [...head].length - [...HELD].length + 1;
     expect(withComments(`**MergeLoop's review**${MARKS}`, [fills(over)])).toBe(
-      `**MergeLoop's review**\n\n**\`c.rs:3\`**\nToo long to show here with the rest: the PR's review in MergeLoop shows it whole, with its test to download.${MARKS}`,
+      `**MergeLoop's review**\n\n**\`c.rs:3\`**\nToo long to show here with the rest: the PR's review in MergeLoop shows it whole, with its test to download.${HELD}`,
     );
     expect(withComments(`**MergeLoop's review**${MARKS}`, [fills(over - 1)])).toBe(
-      `${head}${"z".repeat(over - 1)}${MARKS}`,
+      `${head}${"z".repeat(over - 1)}${HELD}`,
     );
     // A body too long with them: it is cut, its marks kept.
     const cut = withComments(`${"y".repeat(COMMENT_CHARS)}${MARKS}`, [line("a.rs", 1, "a")]);
     expect([...cut].length).toBe(COMMENT_CHARS);
-    expect(cut.endsWith(`too long for GitHub)${MARKS}`)).toBe(true);
+    expect(cut.endsWith(`too long for GitHub)${HELD}`)).toBe(true);
+    // A body with no marks: nothing added.
+    expect(withComments("**MergeLoop's review**", [line("a.rs", 1, "a")])).toBe(
+      "**MergeLoop's review**\n\n**`a.rs:1`**\na",
+    );
   });
 
   it("aReviewBodyHoldsWholeCommentsWhileTheyFitAndPointsAtTheRest", () => {
@@ -232,6 +241,72 @@ describe("a review of a head", () => {
       );
       expect(yield* down.effect).toMatchObject({ reason: expect.stringContaining("sent once") });
       expect(down.lines()).toHaveLength(1);
+    }),
+  );
+});
+
+describe("where a review went, and a write GitHub refuses", () => {
+  it.effect("its comments as threads on their lines, as with none; or in its body", () =>
+    Effect.gen(function* () {
+      const onLines = withReviewing([ok], (r) =>
+        r.reviewLines(repo(), 7, "abc", "COMMENT", "body", [line("a.rs", 1, "x")]),
+      );
+      expect(yield* onLines.effect).toBe("lines");
+      const none = withReviewing([ok], (r) =>
+        r.reviewLines(repo(), 7, "abc", "COMMENT", "body", []),
+      );
+      expect(yield* none.effect).toBe("lines");
+      const inBody = withReviewing([turnedDown, ok], (r) =>
+        r.reviewLines(repo(), 7, "abc", "COMMENT", "body", [line("a.rs", 1, "x")]),
+      );
+      expect(yield* inBody.effect).toBe("body");
+      // Refused as a request for changes, taken on its lines as a comment.
+      const asComment = withReviewing([turnedDown, turnedDown, ok], (r) =>
+        r.reviewLines(repo(), 7, "abc", "REQUEST_CHANGES", "body", [line("a.rs", 1, "x")]),
+      );
+      expect(yield* asComment.effect).toBe("lines");
+    }),
+  );
+
+  it.effect(
+    "refused (422) after every way, or a reply refused: GitHubRefused; any other answer is not",
+    () =>
+      Effect.gen(function* () {
+        const review = withReviewing([turnedDown, turnedDown], (r) =>
+          Effect.flip(r.reviewLines(repo(), 7, "abc", "COMMENT", "body", [line("a.rs", 1, "x")])),
+        );
+        expect(isRefused(yield* review.effect)).toBe(true);
+        const reply = withReviewing([turnedDown], (r) =>
+          Effect.flip(r.replyInThread(repo(), 7, 11, "x")),
+        );
+        expect(isRefused(yield* reply.effect)).toBe(true);
+        const forbidden = withReviewing([[403, "", "{}"]], (r) =>
+          Effect.flip(r.replyInThread(repo(), 7, 11, "x")),
+        );
+        expect(isRefused(yield* forbidden.effect)).toBe(false);
+      }),
+  );
+
+  it.effect("reviewers refused (422): GitHubRefused, sent once; gone (404): not found", () =>
+    Effect.gen(function* () {
+      const refused = withReviewing([turnedDown], (r) =>
+        Effect.flip(r.requestReviewers(repo(), 7, ["alice"])),
+      );
+      expect(isRefused(yield* refused.effect)).toBe(true);
+      expect(refused.lines()).toHaveLength(1);
+      const gone = withReviewing([[404, "", "{}"]], (r) =>
+        Effect.flip(r.requestReviewers(repo(), 7, ["alice"])),
+      );
+      expect((yield* gone.effect)._tag).toBe("GitHubNotFound");
+      // Retried, as it sets who is asked: never said to have been sent once.
+      const down = withReviewing(
+        Array.from({ length: 5 }, () => [502, "", "{}"] as Scripted),
+        (r) => Effect.flip(r.requestReviewers(repo(), 7, ["alice"])),
+      );
+      const failed = yield* passingTime(down.effect);
+      expect(failed._tag).toBe("Success");
+      if (failed._tag === "Success")
+        expect(failed.value).toMatchObject({ reason: expect.not.stringContaining("sent once") });
     }),
   );
 });

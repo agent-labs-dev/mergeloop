@@ -608,6 +608,27 @@ describe("a review, end to end", () => {
     }).pipe(Effect.provide(stores)),
   );
 
+  it.effect("its PR's read failing at every try: ended failed by its worker, said on the PR", () =>
+    Effect.gen(function* () {
+      const world = makeWorld({ fail403On: new Set(["graphql pull"]) });
+      const store = yield* Store.ReviewStore;
+      const repoStore = yield* Store.RepoStore;
+      const r = yield* store.startReview(PR, HEAD, Option.none(), Option.none(), 0);
+      const run = yield* makeRun(world);
+      for (let i = 0; i < 3; i++) {
+        yield* wake(run, store);
+        yield* TestClock.adjust(61_000);
+      }
+      const ended = Option.getOrThrow(yield* store.review(r.id));
+      expect([ended.status, ended.attempts]).toEqual(["failed", 2]);
+      expect((yield* repoStore.events(Option.some(PR), 10)).map((e) => e.kind)).toEqual([
+        "review-failed",
+      ]);
+      // Never a post: the worker's own failed end owes none.
+      expect(yield* store.postsDue).toEqual([]);
+    }).pipe(Effect.provide(stores)),
+  );
+
   it.effect("a run that cannot start, after its attempts: ended failed, said on the PR", () =>
     Effect.gen(function* () {
       const world = makeWorld();

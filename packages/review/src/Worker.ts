@@ -221,21 +221,22 @@ export const limitOf = (e: unknown): Option.Option<Limit> =>
       : Option.none();
 
 /**
- * How many requests the wake has sent so far, as its counter in the fiber says. A unit reads it as
- * it begins and again where MergeLoop's own budget stops it: none sent of its own, the budget was
- * spent by the units before it in the wake, and that try is not its last (`spentBefore`).
+ * How many requests the wake has sent so far, as its counter in the fiber says: what a unit reads
+ * as it begins (`spared`).
  */
 export const requestsSoFar: Effect.Effect<number> = RequestCount.use((c) =>
   Effect.succeed(c.count),
 );
 
 /**
- * Whether `limit`, met by a unit that began at request `from`, is MergeLoop's own budget spent
- * before the unit sent a request of its own: then the unit waits for the next wake, where it is
- * earlier in line, and is not ended or given up for it, past its bound or not.
+ * Whether `limit`, met past its unit's day by a unit that began at request `from` of its wake, is
+ * not that unit's last try: MergeLoop's own budget, met by a unit that did not begin on a fresh
+ * budget (earlier work in the wake spent some of it), before twice its day (`twice`). Such a unit
+ * waits for the next wake, where it is earlier in line. A unit that began on a fresh budget had a
+ * whole wake to itself; and past twice its day, every unit met by the budget is ended or given up.
  */
-export const spentBefore = (limit: Limit, from: number): Effect.Effect<boolean> =>
-  limit.by === "budget" ? Effect.map(requestsSoFar, (now) => now <= from) : Effect.succeed(false);
+export const spared = (limit: Limit, from: number, twice: boolean): boolean =>
+  limit.by === "budget" && from > 0 && !twice;
 
 /** How long a spent budget, a limit with no time, is waited out: the next wake's. */
 export const LIMIT_UNTOLD_MS = LIMIT_UNTOLD_SECS * 1000;
@@ -431,14 +432,12 @@ export const worker = (deps: WorkerDeps) => {
    * (`limitWait`), no attempt spent. Limited whether or not the claim was still its own: the
    * limit is the installation's, not the review's. A review waiting to start `HELD_FOR_MS` or
    * longer ends failed instead, saying which limit held it, under its claim, the limit still told;
-   * never while a run of it may be in flight (`mayRun`), whose delivery is its end. Where the store
-   * fails, the review stays as it was, and the limit is still told.
+   * never while a run of it may be in flight (`mayRun`), whose delivery is its end, nor where the
+   * budget spared it (`spared`, the take begun at request `from`). Where the store fails, the
+   * review stays as it was, and the limit is still told.
    */
-  /** Where the wake's requests stood as the review now taken was: its take, its prep, its start. */
-  let takenFrom = 0;
-
-  const paused = (r: ReviewRecord, limit: Limit, now: number) =>
-    Effect.catch(pausing(r, limit, now), (e) =>
+  const paused = (r: ReviewRecord, limit: Limit, now: number, from: number) =>
+    Effect.catch(pausing(r, limit, now, from), (e) =>
       Effect.as(
         Effect.logWarning(
           "a review's pause on a limit could not be kept: the limit still stops the pass",
@@ -447,14 +446,15 @@ export const worker = (deps: WorkerDeps) => {
       ),
     );
 
-  const pausing = (r: ReviewRecord, limit: Limit, now: number) =>
+  const pausing = (r: ReviewRecord, limit: Limit, now: number, from: number) =>
     Effect.gen(function* () {
       const until = limit.until;
       const since = yield* store.waitingSince(r.id);
-      const held = Option.isSome(since) && now - since.value >= HELD_FOR_MS;
+      const waited = Option.isSome(since) ? now - since.value : 0;
+      const held = Option.isSome(since) && waited >= HELD_FOR_MS;
       if (
         held &&
-        !(yield* spentBefore(limit, takenFrom)) &&
+        !spared(limit, from, waited >= 2 * HELD_FOR_MS) &&
         !mayRun(yield* newestAwaited(r), now)
       ) {
         const line = limit.by === "github" ? HELD : HELD_BY_BUDGET;
@@ -468,13 +468,18 @@ export const worker = (deps: WorkerDeps) => {
     });
 
   /** A step outside the PR, its failure taken as `afterError` takes it, or paused on a limit. */
-  const outside = <A>(r: ReviewRecord, now: number, step: Effect.Effect<A, unknown>) =>
+  const outside = <A>(
+    r: ReviewRecord,
+    now: number,
+    step: Effect.Effect<A, unknown>,
+    from: number,
+  ) =>
     Effect.matchEffect(step, {
       onFailure: (e) =>
         Effect.map(
           Option.match(limitOf(e), {
             onNone: (): Effect.Effect<Taken, unknown> => afterError(r, said(e), now),
-            onSome: (limit) => paused(r, limit, now),
+            onSome: (limit) => paused(r, limit, now, from),
           }),
           (t) => ({ ok: false, t }) as const,
         ),
@@ -501,16 +506,18 @@ export const worker = (deps: WorkerDeps) => {
     });
 
   /** A read of the run's failure: paused on a limit, else as `runError` takes it. */
-  const readError = (r: ReviewRecord, e: unknown, now: number) =>
+  const readError = (r: ReviewRecord, e: unknown, now: number, from: number) =>
     Option.match(limitOf(e), {
       onNone: (): Effect.Effect<Taken, unknown> => runError(r, said(e), now),
-      onSome: (limit) => paused(r, limit, now),
+      onSome: (limit) => paused(r, limit, now, from),
     });
 
-  /** Claims the next review due at `now`, and takes it as far as its run. */
-  const take = (now: number): Effect.Effect<Taken, unknown> =>
+  /**
+   * Claims the next review due at `now`, and takes it as far as its run: `from`, where the wake's
+   * requests stood as the pass began it (`spared`), for its prep and start and its own end too.
+   */
+  const take = (now: number, from = 0): Effect.Effect<Taken, unknown> =>
     Effect.gen(function* () {
-      takenFrom = yield* requestsSoFar;
       const claimed = yield* store.claimReview(LEASE_MS, now);
       if (Option.isNone(claimed)) return { kind: "none" } as const;
       const r = claimed.value;
@@ -519,12 +526,12 @@ export const worker = (deps: WorkerDeps) => {
         Effect.map(store.staleReview(r.id, r.claim, now), (wrote) =>
           wrote ? ({ kind: "stale", review: r } as const) : ({ kind: "lost", review: r } as const),
         );
-      const pulled = yield* outside(r, now, deps.pull(r.number));
+      const pulled = yield* outside(r, now, deps.pull(r.number), from);
       if (!pulled.ok) return pulled.t;
       const pull = pulled.a;
       // A fork's head is its pull ref's, which its GraphQL lags behind: it is not checked.
       if (!pull.fork && pull.head !== r.headSha) return yield* stale();
-      const read = yield* outside(r, now, deps.told(r.number, pull));
+      const read = yield* outside(r, now, deps.told(r.number, pull), from);
       if (!read.ok) return read.t;
       // No longer told to merge: dropped, nothing run, nothing posted.
       const told = read.a;
@@ -543,7 +550,7 @@ export const worker = (deps: WorkerDeps) => {
           review: r,
           unreviewed: { why: refusal.value, refused: true },
         } as const;
-      if (counted._tag === "Failure") return yield* readError(r, counted.failure, now);
+      if (counted._tag === "Failure") return yield* readError(r, counted.failure, now, from);
       return { kind: "ready", review: r, pull, told, files: counted.success } as const;
     });
 
@@ -570,7 +577,7 @@ export const worker = (deps: WorkerDeps) => {
    * threads (`threadsOf`), the base's head, and the workspace's credential. No
    * credential, or a limit an earlier head's run reached on this very budget: no run.
    */
-  const prepare = (t: Extract<Taken, { readonly kind: "ready" }>, now: number) =>
+  const prepare = (t: Extract<Taken, { readonly kind: "ready" }>, now: number, from = 0) =>
     Effect.gen(function* () {
       const r = t.review;
       const { settings, bars } = t.told;
@@ -585,7 +592,7 @@ export const worker = (deps: WorkerDeps) => {
           credential: deps.credential(provider),
         }),
       );
-      if (read._tag === "Failure") return yield* readError(r, read.failure, now);
+      if (read._tag === "Failure") return yield* readError(r, read.failure, now, from);
       const { earlier, threads, onto, credential } = read.success;
       const unreviewed = (u: Unreviewed): Prepared => ({
         kind: "unreviewed",
@@ -635,11 +642,11 @@ export const worker = (deps: WorkerDeps) => {
    * the take's reads are, then handed on; a limit pauses it as it pauses them. Refused for good: handed to the conclusion, never tried
    * again.
    */
-  const start = (p: Extract<Prepared, { readonly kind: "asking" }>, now: number) =>
+  const start = (p: Extract<Prepared, { readonly kind: "asking" }>, now: number, from = 0) =>
     Effect.gen(function* () {
       const r = p.review;
       const answered = yield* Effect.result(deps.start(p.ask, p.private));
-      if (answered._tag === "Failure") return yield* readError(r, answered.failure, now);
+      if (answered._tag === "Failure") return yield* readError(r, answered.failure, now, from);
       const a = answered.success;
       switch (a.kind) {
         case "started":

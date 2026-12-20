@@ -497,11 +497,18 @@ describe("what the post of a review reads", () => {
     "the bodies of the reviews this App's bot wrote, and who else reviewed, page by page",
     () =>
       Effect.gen(function* () {
-        const review = (body: string | null, type: string, login: string) => ({
+        const review = (
+          body: string | null,
+          type: string,
+          login: string,
+          extra: { commit_id?: string; state?: string } = {},
+        ) => ({
           id: 1,
           state: "COMMENTED",
+          commit_id: "c1",
           body,
           user: { type, login },
+          ...extra,
         });
         const full = Array.from({ length: 100 }, (_, n) =>
           review(`a person's ${n}`, "User", "ada"),
@@ -511,7 +518,7 @@ describe("what the post of a review reads", () => {
             ok([review("first", "Bot", "mergeloop[bot]"), ...full.slice(1)]),
             APP,
             ok([
-              review("another App's", "Bot", "other[bot]"),
+              review("another App's", "Bot", "other[bot]", { commit_id: "c2", state: "DISMISSED" }),
               review(null, "Bot", "MERGELOOP[bot]"),
               review("by its slug alone", "Bot", "mergeloop"),
             ]),
@@ -519,11 +526,16 @@ describe("what the post of a review reads", () => {
           (r) => r.ourReviews(repo(), 7),
         );
         // REST names the bot `<slug>[bot]`, in any case.
-        // Anyone else who reviewed, once each: a person, another App, a bot named by its slug alone.
-        expect(yield* effect).toEqual({
-          ours: ["first", ""],
-          others: ["ada", "other[bot]", "mergeloop"],
-        });
+        const read = yield* effect;
+        expect(read.ours).toEqual(["first", ""]);
+        // Every other review, by whom, on which commit, in what state: a person's 99, another
+        // App's, a bot named by its slug alone.
+        expect(read.others).toHaveLength(101);
+        expect(read.others[0]).toEqual({ login: "ada", commitId: "c1", state: "COMMENTED" });
+        expect(read.others.slice(-2)).toEqual([
+          { login: "other[bot]", commitId: "c2", state: "DISMISSED" },
+          { login: "mergeloop", commitId: "c1", state: "COMMENTED" },
+        ]);
         expect(lines()).toEqual([
           "GET /repos/o/r/pulls/7/reviews?per_page=100&page=1",
           "GET /app",

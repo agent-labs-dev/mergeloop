@@ -20,6 +20,7 @@ import {
   COMMENTS_IN_BODY,
   type CommentedThread,
   GitHubNotFound,
+  type OtherReview,
   type ReviewsRead,
 } from "@mergeloop/github";
 import type { PostDue, ReviewRecord, ReviewStore } from "@mergeloop/store";
@@ -56,8 +57,7 @@ export interface PostReads {
   readonly pullHead: (pr: PrNumber) => Effect.Effect<string, unknown>;
   /** The PR's review threads, each comment with whether MergeLoop's bot wrote it. */
   readonly threads: (pr: PrNumber) => Effect.Effect<ReadonlyArray<CommentedThread>, unknown>;
-  /** The bodies of the PR's reviews MergeLoop's bot wrote. */
-  /** The PR's reviews: the bodies of MergeLoop's own, and who else reviewed. */
+  /** The PR's reviews: the bodies of MergeLoop's own, and everyone else's. */
   readonly ourReviews: (pr: PrNumber) => Effect.Effect<ReviewsRead, unknown>;
   readonly firstFile: (pr: PrNumber) => Effect.Effect<Option.Option<string>, unknown>;
 }
@@ -72,7 +72,8 @@ export type PostRead =
   | { readonly kind: "superseded"; readonly review: ReviewRecord }
   /**
    * The PR's newest: the plan's input; where its review is posted already, where its comments
-   * went; the PR's author, never asked for a review; and those already asked, not asked again.
+   * went; the PR's author, never asked for a review; those already asked, not asked again; and
+   * those who reviewed this head, whom GitHub no longer shows as asked, not asked again either.
    */
   | {
       readonly kind: "ready";
@@ -81,9 +82,22 @@ export type PostRead =
       readonly placed: Option.Option<Placed>;
       readonly author: Option.Option<string>;
       readonly requested: ReadonlyArray<string>;
-      /** Those who reviewed the PR already: GitHub no longer shows them as asked. */
+      /** Those who reviewed this head, the review neither pending nor dismissed. */
       readonly reviewed: ReadonlyArray<string>;
     };
+
+/**
+ * Who reviewed `head`: a review of that commit neither pending (not yet submitted) nor dismissed.
+ * GitHub no longer shows them as asked for a review; asked again, they are pinged again. One who
+ * reviewed an earlier head only is asked as anyone else.
+ */
+export const reviewedHead = (others: ReadonlyArray<OtherReview>, head: string) => [
+  ...new Set(
+    others
+      .filter((o) => o.commitId === head && o.state !== "PENDING" && o.state !== "DISMISSED")
+      .map((o) => o.login),
+  ),
+];
 
 /** The statuses of a review that ended: what a post is owed for. */
 export const ENDED: ReadonlySet<ReviewStatus.ReviewStatus> = new Set([
@@ -198,6 +212,6 @@ export const readPost =
         placed,
         author: pull.author,
         requested: pull.requested ?? [],
-        reviewed: reviews.others,
+        reviewed: reviewedHead(reviews.others, r.headSha),
       } as const;
     });

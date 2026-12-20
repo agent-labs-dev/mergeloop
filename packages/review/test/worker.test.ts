@@ -53,7 +53,12 @@ import {
 const exec = (statement: string, ...params: ReadonlyArray<string | number>) =>
   Effect.flatMap(SqlClient.SqlClient, (sql) => sql.unsafe(statement, params));
 
-const stores = Store.layer.pipe(Layer.provideMerge(SqliteClient.layer({ filename: ":memory:" })));
+const stores = Store.layer.pipe(
+  Layer.provideMerge(SqliteClient.layer({ filename: ":memory:" })),
+  // The wake's request counter, fresh for each test.
+  Layer.merge(Layer.sync(RequestCount, () => ({ count: 0 }))),
+);
+
 const PR = 7 as PrNumber;
 const HEAD = "h".repeat(40);
 const T0 = 1_000_000;
@@ -523,11 +528,16 @@ const finished = (
   });
 
 /** Takes the next review, and prepares its run where it is ready. */
-const prepared = (w: ReturnType<typeof world>, store: Store.ReviewStore["Service"], now = T0) =>
+const prepared = (
+  w: ReturnType<typeof world>,
+  store: Store.ReviewStore["Service"],
+  now = T0,
+  from = 0,
+) =>
   Effect.gen(function* () {
     const deps = yield* w.deps(store);
-    const t = yield* deps.take(now);
-    return t.kind === "ready" ? yield* deps.prepare(t, now) : t;
+    const t = yield* deps.take(now, from);
+    return t.kind === "ready" ? yield* deps.prepare(t, now, from) : t;
   });
 
 describe("what a ready review's run is asked from", () => {
@@ -889,21 +899,37 @@ describe("what a ready review's run is asked from", () => {
   );
 
   it.effect(
-    "a review waiting to start a day, the budget spent before its first read: paused, not ended",
+    "a review waiting to start a day, its take begun after the wake's earlier work, the budget met: paused until twice the day",
     () =>
       Effect.gen(function* () {
-        const w = world();
-        w.fails.add("pull");
-        w.failing.set("pull", new GitHubBudgetExceeded(400));
-        const { store, r } = yield* started();
-        expect(yield* prepared(w, store, T0 + HELD_FOR_MS)).toMatchObject({
-          kind: "limited",
-          review: { id: r.id },
-          until: Option.none(),
-        });
-        const back = Option.getOrThrow(yield* store.review(r.id));
-        expect([back.status, back.attempts, back.error]).toEqual(["pending", 0, Option.none()]);
-      }).pipe(Effect.provide(stores)),
+        // Its first read already past the budget, or one of its own sent first.
+        for (const fails of ["pull", "told"] as const)
+          yield* Effect.gen(function* () {
+            const w = world();
+            w.fails.add(fails);
+            w.failing.set(fails, new GitHubBudgetExceeded(400));
+            const { store, r } = yield* started();
+            expect(yield* prepared(w, store, T0 + HELD_FOR_MS, 399), fails).toMatchObject({
+              kind: "limited",
+              review: { id: r.id },
+              until: Option.none(),
+            });
+            const back = Option.getOrThrow(yield* store.review(r.id));
+            expect([back.status, back.attempts, back.error], fails).toEqual([
+              "pending",
+              0,
+              Option.none(),
+            ]);
+            // Twice the day: ended, the budget's line, whatever was spent before it.
+            expect(
+              (yield* prepared(w, store, T0 + 2 * HELD_FOR_MS + LIMIT_UNTOLD_MS, 399)).kind,
+              fails,
+            ).toBe("failed");
+            expect(Option.getOrThrow(yield* store.review(r.id)).error, fails).toEqual(
+              Option.some(HELD_BY_BUDGET),
+            );
+          }).pipe(Effect.provide(stores));
+      }),
   );
 
   it.effect("a review waiting to start a day, paused by a limit again, ends failed saying so", () =>

@@ -118,7 +118,10 @@ const world = (
       ),
     threadComments: (_repo, n) => call(`thread comments ${n}`, () => []),
     ourReviews: (_repo, n) =>
-      call(`our reviews ${n}`, () => ({ ours: ["a review"], others: ["ada"] })),
+      call(`our reviews ${n}`, () => ({
+        ours: ["a review"],
+        others: [{ login: "ada", commitId: "c1", state: "APPROVED" }],
+      })),
     firstFile: (_repo, n) => call(`first file ${n}`, () => Option.some("a.ts")),
   } as ReadsOf["reviewing"];
   const server = <A>(name: string, a: () => A) => call(name, a);
@@ -469,7 +472,10 @@ describe("what the posts read", () => {
       expect(p.repo).toBe(REPO);
       expect(yield* p.pullHead(5 as PrNumber)).toBe("ref-5");
       expect(yield* p.threads(5 as PrNumber)).toEqual([]);
-      expect(yield* p.ourReviews(5 as PrNumber)).toEqual({ ours: ["a review"], others: ["ada"] });
+      expect(yield* p.ourReviews(5 as PrNumber)).toEqual({
+        ours: ["a review"],
+        others: [{ login: "ada", commitId: "c1", state: "APPROVED" }],
+      });
       expect(yield* p.firstFile(5 as PrNumber)).toEqual(Option.some("a.ts"));
       expect(w.calls).toEqual([
         "pull head 5",

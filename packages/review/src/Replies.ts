@@ -462,7 +462,7 @@ export const replies = (d: RepliesDeps) => {
           break;
         }
         // Its whole share to itself: nothing spent before it in this step, this wake.
-        const whole = spent === 0 && room === REPLY_REQUESTS_PER_WAKE;
+        const whole = room === REPLY_REQUESTS_PER_WAKE;
         const share: Counter = { count: wake.count, limit: wake.count + room };
         const r = yield* Effect.result(
           Effect.flatMap(d.replies(pr), (kept) =>

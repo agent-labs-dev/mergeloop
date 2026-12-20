@@ -5,7 +5,8 @@ import * as SqliteClient from "@effect/sql-sqlite-node/SqliteClient";
 import { describe, expect, it } from "@effect/vitest";
 import { RepoConfig, RepoName, ReviewSettings } from "@mergeloop/core";
 import { RUST_DEFAULTS } from "@mergeloop/handlers";
-import { apiKeySecret, Scope, Vault } from "@mergeloop/vault";
+import { StoreError } from "@mergeloop/store";
+import { apiKeySecret, Scope, SecretRowsError, Vault } from "@mergeloop/vault";
 import { Batch, migrate, primaryServices, Settings, Workspaces } from "@mergeloop/workspace";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -50,6 +51,11 @@ describe("the agent's tasks a repo runs, as the Rust's read records them", () =>
     expect(on(RUST_DEFAULTS, false)).toEqual(["rebase", "fix"]);
     expect(on(fixOff, true)).toEqual(["rebase", "review"]);
     expect(on(fixOff, false)).toEqual(["rebase"]);
+    // One try left is a fix still.
+    expect(on({ ...RUST_DEFAULTS, fix_ci: { enabled: true, attempts: 1 } }, false)).toEqual([
+      "rebase",
+      "fix",
+    ]);
     // No tries left is no fix, as an off one.
     expect(on({ ...RUST_DEFAULTS, fix_ci: { enabled: true, attempts: 0 } }, false)).toEqual([
       "rebase",
@@ -62,15 +68,22 @@ describe("the agent's tasks a repo runs, as the Rust's read records them", () =>
       agent: {
         ...RUST_DEFAULTS.agent,
         overrides: {
-          ...RepoConfig.NO_MODEL_OVERRIDES,
+          rebase: Option.some({ provider: "openrouter", model: "a-rebase-model" }),
+          fix: Option.some({ provider: "openai", model: "a-fix-model" }),
           review: Option.some({ provider: "openai", model: "gpt-5" }),
         },
       },
     };
     expect(agentTasks(settings, true)).toEqual([
-      { task: "rebase", provider: RUST_DEFAULTS.agent.provider },
-      { task: "fix", provider: RUST_DEFAULTS.agent.provider },
+      { task: "rebase", provider: "openrouter" },
+      { task: "fix", provider: "openai" },
       { task: "review", provider: "openai" },
+    ]);
+    // None overridden: each on the default's.
+    expect(agentTasks(RUST_DEFAULTS, true).map((t) => t.provider)).toEqual([
+      RUST_DEFAULTS.agent.provider,
+      RUST_DEFAULTS.agent.provider,
+      RUST_DEFAULTS.agent.provider,
     ]);
   });
 });
@@ -149,5 +162,48 @@ describe("what a read saw, recorded on the repo's row", () => {
       expect(yield* changes).toBe(before);
       expect(yield* row).toEqual(was);
     }).pipe(Effect.provide(workspace)),
+  );
+
+  it.effect(
+    "each of its three calls failing, or throwing, is the recording's failure, for the read to say",
+    () =>
+      Effect.gen(function* () {
+        const w = yield* Workspaces;
+        yield* w.setEnabled(7, { repoId: 42, name: REPO }, Option.some(true), T0);
+        const settings = yield* Settings;
+        const vault = yield* Vault;
+        const busy = new StoreError({ message: "D1 is busy" });
+        for (const [name, over] of [
+          [
+            "the review's settings",
+            Layer.succeed(Settings, { ...settings, get: () => Effect.fail(busy) }),
+          ],
+          [
+            "the model's key",
+            Layer.succeed(Vault, {
+              ...vault,
+              hasModelKey: () => Effect.fail(new SecretRowsError({ message: "D1 is busy" })),
+            }),
+          ],
+          [
+            "the row's write",
+            Layer.succeed(Workspaces, { ...w, setRepoRead: () => Effect.fail(busy) }),
+          ],
+          [
+            "the row's write throwing",
+            Layer.succeed(Workspaces, {
+              ...w,
+              setRepoRead: () => Effect.die(new Error("the driver threw")),
+            }),
+          ],
+        ] as ReadonlyArray<readonly [string, Layer.Layer<Settings | Vault | Workspaces>]>) {
+          const exit = yield* Effect.exit(
+            repoReadRecorded(held, false, RUST_DEFAULTS).pipe(Effect.provide(over)),
+          );
+          expect(exit._tag, name).toBe("Failure");
+        }
+        // Nothing recorded by any of them.
+        expect((yield* row).private).toEqual(Option.none());
+      }).pipe(Effect.provide(workspace)),
   );
 });

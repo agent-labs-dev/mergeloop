@@ -109,8 +109,10 @@ export class Run {
   configError: Option.Option<string> = Option.none();
   /** What each read of the repo recorded: its visibility, and the trigger label it ran with. */
   repoReads: Array<{ readonly isPrivate: boolean; readonly label: string }> = [];
-  /** Whether recording a read fails in the store. */
-  repoReadFails = false;
+  /** How recording a read goes wrong, where it does: a store's failure, a defect, a hang, an interruption. */
+  repoReadFails: false | "fails" | "dies" | "hangs" | "interrupts" = false;
+  /** How many times a read was recorded, or tried to be. */
+  repoReadCalls = 0;
   /** Every GitHub and sandbox call so far. */
   calls = 0;
   evictions = 0;
@@ -448,11 +450,25 @@ export class Run {
             this.configError = error;
           }),
         setRepoRead: (isPrivate, settings) =>
-          this.repoReadFails
-            ? Effect.fail(new StoreError({ message: "the workspace's store is busy" }))
-            : Effect.sync(() => {
-                this.repoReads.push({ isPrivate, label: settings.label });
-              }),
+          Effect.suspend(() => {
+            this.repoReadCalls++;
+            switch (this.repoReadFails) {
+              case "fails":
+                return Effect.fail(
+                  new StoreError({ message: "save repo read", cause: "D1_OVERLOADED_42" }),
+                );
+              case "dies":
+                return Effect.die(new Error("the store's driver threw"));
+              case "hangs":
+                return Effect.never;
+              case "interrupts":
+                return Effect.interrupt;
+              default:
+                return Effect.sync(() => {
+                  this.repoReads.push({ isPrivate, label: settings.label });
+                });
+            }
+          }),
       }),
     );
     const workspace = Layer.succeed(

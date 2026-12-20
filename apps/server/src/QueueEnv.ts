@@ -9,7 +9,8 @@
 // - Workspace: the workspace's repo defaults over the deployment's (`Settings.inherited`), the
 //   Rust's `inherited`.
 // - RepoStatus: the config file's error on the repo's row (`Workspaces.setConfigError`), which
-//   the dashboard shows: the Rust's `set_config_error`.
+//   the dashboard shows: the Rust's `set_config_error`; and what each read of the repo saw, its
+//   visibility and the agent's tasks (`repoReadRecorded`): the Rust's `set_repo_read`.
 // - ReviewGate: on as the Rust's `read_repo` decides it (the workspace's saved settings, the
 //   repo's over them, on by default only with a key for the review's model), over the object's
 //   own reviews (`@mergeloop/review`). With no sandbox to run a review in, where it is on, the

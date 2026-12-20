@@ -335,8 +335,10 @@ describe("the queue's world in a repository's object", () => {
     Effect.gen(function* () {
       asked.length = 0;
       yield* (yield* RepoStatus).setRepoRead(true, repoWith(Option.some(true)));
+      yield* (yield* RepoStatus).setRepoRead(false, repoWith(Option.some(false)));
       expect(asked.filter((a) => a[0] === "repoRead")).toEqual([
         ["repoRead", 7, 42, true, ["rebase", "fix", "review"]],
+        ["repoRead", 7, 42, false, ["rebase", "fix"]],
       ]);
     }).pipe(Effect.provide(env())),
   );

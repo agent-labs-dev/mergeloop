@@ -18,6 +18,14 @@ import { Run } from "./support/Run.ts";
 
 const pr = (n: number) => n as PrNumber;
 
+/** Up to `turns` turns of the event loop, until `done` holds: whether it held. */
+const settled = (done: () => boolean, turns: number) =>
+  Effect.gen(function* () {
+    for (let i = 0; i < turns && !done(); i++)
+      yield* Effect.promise(() => new Promise<void>((resolve) => setTimeout(resolve, 0)));
+    return done();
+  });
+
 describe("what a read of the repo saw", () => {
   it.effect("is recorded at each tick: made private, then public, each at the next", () => {
     const run = Run.new(new Fake((s) => s.addPr(pr(1))));
@@ -111,11 +119,37 @@ describe("what a read of the repo saw", () => {
           expect(bad.warned.length, fails).toBe(bad.calls);
           expect(bad.calls, fails).toBeGreaterThan(0);
           for (const w of bad.warned) {
+            expect(w, fails).toContain("level=WARN");
             expect(w, fails).toContain("repo=o/r");
             expect(w, fails).toContain(cause);
           }
         }
       }),
+  );
+
+  it.effect(
+    "a record that hangs holds its read for its bound exactly, then the read goes on",
+    () => {
+      const run = Run.new(new Fake((s) => s.addPr(pr(1))));
+      run.repoReadFails = "hangs";
+      return Effect.provide(
+        Effect.gen(function* () {
+          const tick = yield* Effect.forkChild(run.tick());
+          const goneOn = () => run.repoReadCalls > 1 || tick.pollUnsafe() !== undefined;
+          // The tick reaches the first read's record.
+          expect(yield* settled(() => run.repoReadCalls > 0, 2_000)).toBe(true);
+          yield* TestClock.adjust(Duration.subtract(RECORD_READ_WITHIN, Duration.millis(1)));
+          // Still the first read's record: the tick does not go on, however long it is given.
+          expect(yield* settled(goneOn, 200)).toBe(false);
+          expect(run.repoReadCalls).toBe(1);
+          yield* TestClock.adjust(Duration.millis(1));
+          // Cut at its bound: the tick goes on, to its end or the next read's record.
+          expect(yield* settled(goneOn, 2_000)).toBe(true);
+          yield* Fiber.interrupt(tick);
+        }),
+        run.layer,
+      );
+    },
   );
 
   it.effect("an interruption while recording it still interrupts the tick", () => {

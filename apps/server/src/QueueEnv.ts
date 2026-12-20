@@ -78,6 +78,7 @@ import { HttpClient } from "effect/http";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
+import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
 import { failingGitHub } from "./GitHubMethods.ts";
 
@@ -357,11 +358,21 @@ export const runCountsOf = <
 const withCause = (e: StoreError): string =>
   e.cause === undefined ? e.message : `${e.message}: ${String(e.cause)}`;
 
-/** The queue's world for `held`, but its stores, which the object gives from its own SQLite. */
+/** Why a read's record is not tried: one before it in the same alarm hung. */
+export const RECORD_HUNG =
+  "an earlier record of what a read saw hung in this alarm: not tried again until the next";
+
+/**
+ * The queue's world for `held`, but its stores, which the object gives from its own SQLite. The
+ * object builds it once an alarm.
+ */
 export const queueEnv = (held: Held, given: Given) =>
   Layer.unwrap(
     Effect.gen(function* () {
       const context = yield* Effect.context<Settings | Vault | BillingStore | Workspaces>();
+      // A read's record cut off as it hung (`Loop.RECORD_READ_WITHIN`) is the alarm's last: the
+      // reads after it fail at once, so a hung store costs the alarm that bound once, not a read.
+      const hung = yield* Ref.make(false);
       const review = yield* reviewGate({
         repo: held.repo,
         sandbox: given.sandbox !== undefined || given.reviews === true,
@@ -388,7 +399,14 @@ export const queueEnv = (held: Held, given: Given) =>
             setConfigError: (error) =>
               workspaces.setConfigError(held.installationId, held.repoId, error),
             setRepoRead: (isPrivate, repo) =>
-              repoReadRecorded(held, isPrivate, repo).pipe(Effect.provide(context)),
+              Effect.flatMap(Ref.get(hung), (cut) =>
+                cut
+                  ? Effect.fail(new StoreError({ message: RECORD_HUNG }))
+                  : repoReadRecorded(held, isPrivate, repo).pipe(
+                      Effect.provide(context),
+                      Effect.onInterrupt(() => Ref.set(hung, true)),
+                    ),
+              ),
           }),
         ),
         Layer.succeed(ReviewGate, review),

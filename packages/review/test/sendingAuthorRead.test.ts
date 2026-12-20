@@ -63,7 +63,8 @@ it.effect("an author's retry during the author read before the first write sends
       pullHead: () => Effect.succeed(HEAD),
       threads: () => Effect.succeed([]),
       // An earlier pass sent the failed review, then failed before asking or settling.
-      ourReviews: () => Effect.succeed([`the review failed\n${postMark(r.id, 1)}`]),
+      ourReviews: () =>
+        Effect.succeed({ ours: [`the review failed\n${postMark(r.id, 1)}`], others: [] }),
       firstFile: () => Effect.succeed(Option.some("src/a.rs")),
       reviewLines: () => Effect.as(write("review"), "lines" as const),
       reply: () => write("reply"),

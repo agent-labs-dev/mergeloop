@@ -229,7 +229,7 @@ export const askees = (o: {
  */
 export const heldLine = (o: {
   readonly ran: boolean;
-  readonly by: "limits" | "reads";
+  readonly by: "limits" | "budget" | "reads";
   readonly hours: number;
   readonly last?: string;
   readonly reason?: string;
@@ -244,7 +244,9 @@ export const heldLine = (o: {
   }: ${
     o.by === "limits"
       ? `GitHub's rate limits held it for ${o.hours} hours.`
-      : `GitHub could not be read for ${o.hours} hours.`
+      : o.by === "budget"
+        ? `MergeLoop's own request budget for one wake held it for ${o.hours} hours.`
+        : `GitHub could not be read for ${o.hours} hours.`
   }${o.last === undefined ? "" : ` The last failure: ${o.last}`}`;
 };
 

@@ -12,7 +12,13 @@ import { keptOf } from "@mergeloop/review";
 import * as Store from "@mergeloop/store";
 import { apiKeySecret, SecretRows, Vault, Scope as VaultScope } from "@mergeloop/vault";
 import { DoorMessage } from "@mergeloop/webhooks";
-import { Projection, Settings, Workspaces } from "@mergeloop/workspace";
+import {
+  Billing as BillingStore,
+  History,
+  Projection,
+  Settings,
+  Workspaces,
+} from "@mergeloop/workspace";
 import { RuntimeContext } from "alchemy/RuntimeContext";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Context from "effect/Context";
@@ -26,6 +32,7 @@ import * as Statement from "effect/sql/Statement";
 import { TestClock } from "effect/testing";
 import { vi } from "vitest";
 import { HEAD, makeWorld } from "../../../packages/review/test/support/world.ts";
+import { REVIEW_REQUESTS_PER_ALARM } from "../src/LiveReviewWake.ts";
 import type { AppNow } from "../src/QueueEnv.ts";
 
 const KEY = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
@@ -51,6 +58,10 @@ const fixture = vi.hoisted(() => ({
   secretRows: undefined as unknown,
   /** Each runner's start, by its key; what it answers. */
   started: [] as Array<string>,
+  /** The request ceiling each wake was handed. */
+  requests: [] as Array<number>,
+  /** Each fair-use count the workspace's billing store took: its installation and kind. */
+  counted: [] as Array<readonly [number, string]>,
   afterRan: undefined as Effect.Effect<unknown, unknown> | undefined,
 }));
 
@@ -88,6 +99,17 @@ vi.mock("../src/Services.ts", () => ({
     Layer.mergeAll(
       Layer.succeed(SecretRows, (fixture.secretRows ?? {}) as never),
       Layer.succeed(Projection, {} as never),
+      // Where billing is on: the workspace's counts, each recorded; no job's calls in history.
+      Layer.succeed(BillingStore, {
+        countOnce: (installationId: number, kind: string) =>
+          Effect.sync(() => {
+            fixture.counted.push([installationId, kind]);
+            return true;
+          }),
+      } as unknown as BillingStore["Service"]),
+      Layer.succeed(History, {
+        calls: () => Effect.succeed(Option.none()),
+      } as unknown as History["Service"]),
       Layer.succeed(Settings, {
         get: () => Effect.succeed(Option.none()),
         inherited: (_: number, instance: unknown) => Effect.succeed(instance),
@@ -148,6 +170,7 @@ vi.mock("../src/LiveReviewWake.ts", async (original) => {
       (...args: Parameters<typeof actual.liveReviewWake>) =>
       (repoId: number) => {
         fixture.wakes.push(repoId);
+        fixture.requests.push(args[0].requests);
         return (
           (fixture.answer as ReturnType<ReturnType<typeof actual.liveReviewWake>>) ??
           actual.liveReviewWake(...args)(repoId)
@@ -165,7 +188,15 @@ type Obj = {
 
 /** The object, its stores fresh, under the deployment's settings `env`. */
 const objectWith = <A>(
-  env: { readonly sandbox?: string; readonly review?: string; readonly runners: boolean },
+  env: {
+    readonly sandbox?: string;
+    readonly review?: string;
+    readonly runners: boolean;
+    /** Stripe's bindings set: billing on. */
+    readonly billing?: boolean;
+    /** A dev stack's routes and its test's fakes. */
+    readonly dev?: boolean;
+  },
   use: (
     obj: Obj,
     stores: Context.Context<Store.RepoStore | Store.ReviewStore>,
@@ -210,6 +241,8 @@ const objectWith = <A>(
         : undefined;
       fixture.given = [];
       fixture.wakes = [];
+      fixture.requests = [];
+      fixture.counted = [];
       fixture.started = [];
       const initialize = fixture.construct as Effect.Effect<Effect.Effect<Obj>>;
       const outer = yield* initialize.pipe(
@@ -228,6 +261,19 @@ const objectWith = <A>(
             MERGELOOP_SECRET_KEY: KEY,
             ...(env.sandbox === undefined ? {} : { MERGELOOP_SANDBOX: env.sandbox }),
             ...(env.review === undefined ? {} : { MERGELOOP_REVIEW: env.review }),
+            ...(env.billing === true
+              ? {
+                  MERGELOOP_STRIPE_SECRET_KEY: "sk_test_fake_key",
+                  MERGELOOP_STRIPE_WEBHOOK_SECRET: "whsec_fake_secret",
+                  MERGELOOP_STRIPE_PRICE: "price_fake",
+                }
+              : {}),
+            ...(env.dev === true
+              ? {
+                  MERGELOOP_DEV_ROUTES: "true",
+                  MERGELOOP_DEV_SEAMS: "http://fakes.test/",
+                }
+              : {}),
           },
         }),
       ),
@@ -294,6 +340,20 @@ describe("the review's switch, with the sandbox's and the runners", () => {
             }),
         ),
     );
+});
+
+describe("beside a dev stack's fakes", () => {
+  it.effect("both switches on and the runners bound: the gate refuses, and no wake is given", () =>
+    objectWith({ sandbox: "true", review: "true", runners: true, dev: true }, (obj, stores) =>
+      Effect.gen(function* () {
+        fixture.answer = Effect.succeed({ next: Option.none(), limitedUntil: Option.none() });
+        yield* alarmAt(obj, Context.get(stores, Store.RepoStore), 1_000);
+        fixture.answer = undefined;
+        expect(fixture.given).toEqual([{ reviews: false }]);
+        expect(fixture.wakes).toEqual([]);
+      }),
+    ),
+  );
 });
 
 describe("what an alarm with no review work does more with the switch on", () => {
@@ -399,55 +459,63 @@ describe("with the review's switch on", () => {
           vi.importActual<typeof import("../src/QueueEnv.ts")>("../src/QueueEnv.ts"),
         );
         fixture.clients = yield* Effect.provide(real.appClients(app, 7), world.http);
-        yield* objectWith({ sandbox: "true", review: "true", runners: true }, (obj, stores) =>
-          Effect.gen(function* () {
-            const store = Context.get(stores, Store.ReviewStore);
-            const repoStore = Context.get(stores, Store.RepoStore);
-            // As the gate starts one: PR 7 queued, its review pending.
-            yield* repoStore.saveLane("main", {
-              ...Lane.emptyLane,
-              entries: [
-                {
-                  number: 7 as PrNumber,
-                  priority: false,
-                  state: { kind: "waiting" },
-                  summary: Lane.emptyPrSummary,
-                  layers: [],
-                  heads: [],
-                  recheck: Option.none(),
-                  gaveUp: Option.none(),
-                  labeled: [],
-                },
-              ],
-            });
-            const r = yield* store.startReview(
-              7 as PrNumber,
-              HEAD,
-              Option.none(),
-              Option.none(),
-              0,
-            );
-            yield* alarmAt(obj, repoStore, 1_000);
-            expect(fixture.wakes).toEqual([42]);
-            // Over the App's clients for the repo's installation.
-            expect(new Set(fixture.installations)).toEqual(new Set([7]));
-            // The runner asked for the review's run, its attempt awaited.
-            expect(fixture.started).toHaveLength(1);
-            expect(world.seen).toContain("GET /repositories/42");
-            expect(world.seen).not.toContain("POST /repos/o/r/pulls/7/reviews");
-            // Its run delivered failed; the next alarm concludes and posts it.
-            const kept = keptOf({ kind: "failed", why: "the run failed" }, "main", null, []);
-            const at = { review: r.id, kind: "review", attempt: 1 } as const;
-            expect(yield* store.attemptDelivered(at, HEAD, kept, { kind: "conclude" }, 2_000)).toBe(
-              "due",
-            );
-            yield* alarmAt(obj, repoStore, 3_000);
-            expect(world.seen.filter((s) => s === "POST /repos/o/r/pulls/7/reviews")).toHaveLength(
-              1,
-            );
-            expect(Option.getOrThrow(yield* store.review(r.id)).status).toBe("failed");
-            expect(yield* store.postsDue).toEqual([]);
-          }),
+        yield* objectWith(
+          { sandbox: "true", review: "true", runners: true, billing: true },
+          (obj, stores) =>
+            Effect.gen(function* () {
+              const store = Context.get(stores, Store.ReviewStore);
+              const repoStore = Context.get(stores, Store.RepoStore);
+              // As the gate starts one: PR 7 queued, its review pending.
+              yield* repoStore.saveLane("main", {
+                ...Lane.emptyLane,
+                entries: [
+                  {
+                    number: 7 as PrNumber,
+                    priority: false,
+                    state: { kind: "waiting" },
+                    summary: Lane.emptyPrSummary,
+                    layers: [],
+                    heads: [],
+                    recheck: Option.none(),
+                    gaveUp: Option.none(),
+                    labeled: [],
+                  },
+                ],
+              });
+              const r = yield* store.startReview(
+                7 as PrNumber,
+                HEAD,
+                Option.none(),
+                Option.none(),
+                0,
+              );
+              yield* alarmAt(obj, repoStore, 1_000);
+              expect(fixture.wakes).toEqual([42]);
+              // The gate told the same, and the wake its own request budget.
+              expect(fixture.given).toEqual([{ reviews: true }]);
+              expect(fixture.requests).toEqual([REVIEW_REQUESTS_PER_ALARM]);
+              expect(REVIEW_REQUESTS_PER_ALARM).toBe(400);
+              // Over the App's clients for the repo's installation.
+              expect(new Set(fixture.installations)).toEqual(new Set([7]));
+              // The runner asked for the review's run, its attempt awaited.
+              expect(fixture.started).toHaveLength(1);
+              // The run counted on the workspace's billing, once, for the repo's installation.
+              expect(fixture.counted).toEqual([[7, "job"]]);
+              expect(world.seen).toContain("GET /repositories/42");
+              expect(world.seen).not.toContain("POST /repos/o/r/pulls/7/reviews");
+              // Its run delivered failed; the next alarm concludes and posts it.
+              const kept = keptOf({ kind: "failed", why: "the run failed" }, "main", null, []);
+              const at = { review: r.id, kind: "review", attempt: 1 } as const;
+              expect(
+                yield* store.attemptDelivered(at, HEAD, kept, { kind: "conclude" }, 2_000),
+              ).toBe("due");
+              yield* alarmAt(obj, repoStore, 3_000);
+              expect(
+                world.seen.filter((s) => s === "POST /repos/o/r/pulls/7/reviews"),
+              ).toHaveLength(1);
+              expect(Option.getOrThrow(yield* store.review(r.id)).status).toBe("failed");
+              expect(yield* store.postsDue).toEqual([]);
+            }),
         );
         fixture.clients = undefined;
         fixture.secretRows = undefined;

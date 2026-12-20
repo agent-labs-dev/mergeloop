@@ -2,7 +2,8 @@
 // (`ReviewWake`): the repository read live, the App's clients and the run's start for it, the
 // review's inputs (`reviewInputs`), and `wake` over its pass (`reviewRun`), answered as the alarm
 // takes it (`wakeAnswerOf`). Built afresh by every wake: nothing of one alarm's is kept for the
-// next. Nothing provides it to the alarm yet.
+// next. The alarm is given it where the deployment runs reviews (`MERGELOOP_REVIEW`,
+// `RepoQueue.ts`).
 //
 // Its requests to GitHub are counted on a counter of its own (`REVIEW_REQUESTS_PER_ALARM`), set
 // for each wake, whatever counter the fiber that runs it carries: the queue's requests never count

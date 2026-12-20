@@ -5,7 +5,7 @@ import * as Cloudflare from "@alchemy.run/cloudflare";
 import * as SqliteClient from "@effect/sql-sqlite-node/SqliteClient";
 import { describe, expect, it } from "@effect/vitest";
 import { RepoName } from "@mergeloop/core";
-import type { GitHub } from "@mergeloop/github";
+import { type GitHub, MAX_RATE_LIMIT_SECS } from "@mergeloop/github";
 import { Job, Sender } from "@mergeloop/sandbox";
 import * as Store from "@mergeloop/store";
 import { SecretRows } from "@mergeloop/vault";
@@ -32,9 +32,10 @@ import {
   rebaseJob,
   rebaseOf,
 } from "../../../packages/requester/test/support.ts";
-import { ALARM_FLOOR_MS, RETRY_FIRST_MS } from "../src/Hosted.ts";
+import { ALARM_FLOOR_MS, FAILING_AFTER, RETRY_FIRST_MS } from "../src/Hosted.ts";
 import type { AppNow } from "../src/QueueEnv.ts";
 import {
+  MAX_TIME_MS,
   REVIEW_FAILING,
   REVIEW_WALL_MS,
   ReviewWake,
@@ -74,6 +75,8 @@ const fixture = vi.hoisted(() => ({
   afterRan: undefined as Effect.Effect<unknown, unknown> | undefined,
   /** Every time the object set its alarm at, in order. */
   sets: [] as Array<number>,
+  /** Where it says so of a time, setting the alarm at it fails. */
+  setFails: undefined as ((at: number) => boolean) | undefined,
   starts: [] as Array<boolean | undefined>,
 }));
 
@@ -205,10 +208,12 @@ const objectWith = <A>(
         alarms: {
           get: Effect.sync(() => fixture.alarm),
           set: (at: number) =>
-            Effect.sync(() => {
-              fixture.alarm = at;
-              fixture.sets.push(at);
-            }),
+            fixture.setFails?.(at) === true
+              ? Effect.die(new Error("the alarm could not be set"))
+              : Effect.sync(() => {
+                  fixture.alarm = at;
+                  fixture.sets.push(at);
+                }),
         },
       };
       fixture.app = { creds: { id: 1, pem: Redacted.make("a private key") }, webhookSecret: true };
@@ -710,13 +715,19 @@ describe("the review's wake in a repository's alarm", () => {
     around: (alarm: Effect.Effect<void>) => Effect.Effect<void>,
     seeded: Effect.Effect<void, unknown> = Effect.void,
     lifted: string | null = "0",
+    queued = true,
   ) =>
     Effect.gen(function* () {
       yield* TestClock.setTime(1_000);
       fixture.alarm = null;
       return yield* objectWith(ALARMED, (obj: Obj) =>
         Effect.gen(function* () {
-          yield* queueNext(obj);
+          if (queued) yield* queueNext(obj);
+          else
+            yield* (fixture.store as { store: Store.RepoStore["Service"] }).store.setMeta(
+              "rate_limit_until",
+              "60000",
+            );
           yield* Effect.orDie(seeded);
           const before = yield* meta;
           fixture.sets = [];
@@ -770,7 +781,11 @@ describe("the review's wake in a repository's alarm", () => {
               }),
             )(alarm),
           );
-        expect((yield* at(Option.some(30_000))).at).toBe(30_000);
+        const first = yield* at(Option.some(30_000));
+        expect(first.at).toBe(30_000);
+        // A clean wake with no count kept writes none.
+        expect(first.after[REVIEW_FAILING]).toBeUndefined();
+        expect(changed(first)).toEqual([]);
         expect((yield* at(Option.some(90_000))).at).toBe(60_000);
         expect((yield* at(Option.none())).at).toBe(60_000);
         // At once: floored as the queue's is.
@@ -799,9 +814,12 @@ describe("the review's wake in a repository's alarm", () => {
           expect(JSON.parse(r.after[REVIEW_FAILING] ?? "")).toEqual({ since: 1_000, count: 1 });
           expect(r.after["queue.failing"]).toBeUndefined();
           expect(logs.filter((l) => l.includes("a repo's review wake failed"))).toHaveLength(1);
-          expect(logs.find((l) => l.includes("a repo's review wake failed"))).toContain(
-            "repoId=42",
-          );
+          const line = logs.find((l) => l.includes("a repo's review wake failed")) ?? "";
+          expect(line).toContain("repoId=42");
+          expect(line).toContain("since=1000");
+          expect(line).toContain("count=1");
+          if (label === "fails") expect(line).toContain("the store is busy");
+          if (label === "dies") expect(line).toContain("a defect");
         }),
     );
 
@@ -828,18 +846,42 @@ describe("the review's wake in a repository's alarm", () => {
     Effect.gen(function* () {
       yield* TestClock.setTime(1_000);
       fixture.alarm = null;
+      const logs: Array<string> = [];
+      const logged = Logger.layer([Logger.make((l) => void logs.push(Logger.formatLogFmt.log(l)))]);
       const rows = yield* objectWith(ALARMED, (obj: Obj) =>
         Effect.gen(function* () {
           const failing = given(() => Effect.fail(new Error("busy")));
-          yield* failing(obj.alarm());
-          yield* failing(obj.alarm());
-          const twice = (yield* meta)[REVIEW_FAILING];
-          yield* given(() => Effect.succeed(Option.none()))(obj.alarm());
-          return { twice, after: (yield* meta)[REVIEW_FAILING] };
+          // Each alarm as the platform fires it: the one it held is gone.
+          const fired = (a: Effect.Effect<void>) =>
+            Effect.andThen(
+              Effect.sync(() => {
+                fixture.alarm = null;
+              }),
+              a,
+            );
+          const at: Array<number | null> = [];
+          for (let i = 0; i < FAILING_AFTER; i++) {
+            yield* fired(failing(obj.alarm()).pipe(Effect.provide(logged)));
+            at.push(fixture.alarm);
+          }
+          const failed = (yield* meta)[REVIEW_FAILING];
+          yield* fired(given(() => Effect.succeed(Option.none()))(obj.alarm()));
+          return { at, failed, after: (yield* meta)[REVIEW_FAILING] };
         }),
       );
-      expect(JSON.parse(rows.twice ?? "")).toEqual({ since: 1_000, count: 2 });
+      // The queue has no time of its own: the review's retry is the alarm, backed off.
+      expect(rows.at).toEqual([
+        1_000 + RETRY_FIRST_MS,
+        1_000 + 2 * RETRY_FIRST_MS,
+        1_000 + 4 * RETRY_FIRST_MS,
+      ]);
+      expect(JSON.parse(rows.failed ?? "")).toEqual({ since: 1_000, count: FAILING_AFTER });
       expect(rows.after).toBe("");
+      // Said as the queue's failures are: a warning, then that it keeps failing, as errors.
+      const said = logs.filter((l) => l.includes("a repo's review wake"));
+      expect(said.map((l) => l.match(/level=(\w+)/)?.[1])).toEqual(["WARN", "WARN", "ERROR"]);
+      expect(said[FAILING_AFTER - 1]).toContain("a repo's review wake keeps failing");
+      expect(said[FAILING_AFTER - 1]).toContain(`count=${FAILING_AFTER}`);
     }),
   );
 
@@ -885,6 +927,124 @@ describe("the review's wake in a repository's alarm", () => {
       expect(later.at).toBe(60_000);
       // Older than the one the queue keeps: that one stands.
       expect((yield* met(300)).after.rate_limit_until).toBe("500");
+    }),
+  );
+
+  it.effect("held, with no time of the queue's own: the alarm is when the limit lifts", () =>
+    Effect.gen(function* () {
+      const r = yield* alarmed(
+        (alarm) => given(() => Effect.succeed(Option.some(5_000)))(alarm),
+        Effect.void,
+        null,
+        false,
+      );
+      expect(r.at).toBe(60_000);
+    }),
+  );
+
+  it.effect("an answer that is not a time is the wake failing: the queue's commit stands", () =>
+    Effect.gen(function* () {
+      const QUEUE_FAILING = JSON.stringify({ since: 500, count: 1, failure: "unrecorded" });
+      const seedFailing = Effect.suspend(() =>
+        (fixture.store as { store: Store.RepoStore["Service"] }).store.setMeta(
+          "queue.failing",
+          QUEUE_FAILING,
+        ),
+      );
+      for (const answer of [
+        { next: Option.some(Number.NaN), limitedUntil: Option.none() },
+        { next: Option.some(Number.POSITIVE_INFINITY), limitedUntil: Option.none() },
+        { next: Option.some(MAX_TIME_MS + 1), limitedUntil: Option.none() },
+        { next: Option.none(), limitedUntil: Option.some(Number.POSITIVE_INFINITY) },
+      ]) {
+        const logs: Array<string> = [];
+        const logged = Logger.layer([
+          Logger.make((l) => void logs.push(Logger.formatLogFmt.log(l))),
+        ]);
+        const r = yield* alarmed(
+          (alarm) => answering(() => Effect.succeed(answer))(alarm).pipe(Effect.provide(logged)),
+          seedFailing,
+          "500",
+        );
+        const label = JSON.stringify(answer, (_k, v) => (typeof v === "number" ? String(v) : v));
+        // The queue ran clean: its count cleared, its minute the alarm, as without the wake.
+        expect(r.after["queue.failing"], label).toBe("");
+        expect(r.at, label).toBe(60_000);
+        expect(r.after.rate_limit_until, label).toBe("500");
+        expect(JSON.parse(r.after[REVIEW_FAILING] ?? "").count, label).toBe(1);
+        expect(
+          logs.filter((l) => l.includes("a repo's review wake failed")),
+          label,
+        ).toHaveLength(1);
+      }
+      // With no time of the queue's own, a next time that is not one sets no alarm at it.
+      const alone = yield* alarmed(
+        (alarm) =>
+          answering(() =>
+            Effect.succeed({
+              next: Option.some(Number.POSITIVE_INFINITY),
+              limitedUntil: Option.none(),
+            }),
+          )(alarm),
+        Effect.void,
+        "0",
+        false,
+      );
+      expect(alone.at).toBe(1_000 + RETRY_FIRST_MS);
+    }),
+  );
+
+  it.effect(
+    "a limit kept for the queue: a day ahead at most, over a stored one that is not a time",
+    () =>
+      Effect.gen(function* () {
+        const met = (until: number, stored: string) =>
+          alarmed(
+            (alarm) =>
+              answering(() =>
+                Effect.succeed({ next: Option.none(), limitedUntil: Option.some(until) }),
+              )(alarm),
+            Effect.void,
+            stored,
+          );
+        const DAY = MAX_RATE_LIMIT_SECS * 1000;
+        expect((yield* met(1_000 + 10 * DAY, "500")).after.rate_limit_until).toBe(
+          String(1_000 + DAY),
+        );
+        // Read back as no limit: the wake runs, and its limit is kept.
+        for (const stored of ["not a number", "Infinity", "1e300"])
+          expect((yield* met(90_000, stored)).after.rate_limit_until, stored).toBe("90000");
+      }),
+  );
+
+  it.effect("its own commit failing leaves the queue's as it set it", () =>
+    Effect.gen(function* () {
+      const logs: Array<string> = [];
+      const logged = Logger.layer([Logger.make((l) => void logs.push(Logger.formatLogFmt.log(l)))]);
+      fixture.setFails = (at) => at === 30_000;
+      const r = yield* alarmed(
+        (alarm) =>
+          given(() => Effect.succeed(Option.some(30_000)))(alarm).pipe(Effect.provide(logged)),
+        Effect.suspend(() =>
+          Effect.andThen(
+            (fixture.store as { store: Store.RepoStore["Service"] }).store.setMeta(
+              REVIEW_FAILING,
+              JSON.stringify({ since: 1, count: 2 }),
+            ),
+            (fixture.store as { store: Store.RepoStore["Service"] }).store.setMeta(
+              "queue.failing",
+              JSON.stringify({ since: 500, count: 1, failure: "unrecorded" }),
+            ),
+          ),
+        ),
+      );
+      fixture.setFails = undefined;
+      // The queue's commit: its count cleared, its minute the alarm.
+      expect(r.after["queue.failing"]).toBe("");
+      expect(r.at).toBe(60_000);
+      // The review's, rolled back whole: its count as it was.
+      expect(JSON.parse(r.after[REVIEW_FAILING] ?? "")).toEqual({ since: 1, count: 2 });
+      expect(logs.filter((l) => l.includes("could not keep its alarm"))).toHaveLength(1);
     }),
   );
 

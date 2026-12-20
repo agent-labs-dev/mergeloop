@@ -1,6 +1,7 @@
 // The review's wake as a repository's alarm runs it (`ReviewAlarm.ts`): when it runs, what it
 // comes to however it ends, and the alarm and failure count it asks for.
 import { describe, expect, it } from "@effect/vitest";
+import { MAX_RATE_LIMIT_SECS } from "@mergeloop/github";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Option from "effect/Option";
@@ -8,6 +9,10 @@ import { TestClock } from "effect/testing";
 import { ALARM_FLOOR_MS, type Ran, RETRY_FIRST_MS, RETRY_MAX_MS } from "../src/Hosted.ts";
 import {
   decodeReviewFailing,
+  failingRow,
+  finiteOrZero,
+  limitCeiling,
+  MAX_TIME_MS,
   REVIEW_WALL_MS,
   type ReviewFailing,
   ReviewWake,
@@ -162,6 +167,28 @@ describe("a review wake in an alarm", () => {
     }),
   );
 
+  it.effect("answers failed where its answer holds a time that is not one", () =>
+    Effect.gen(function* () {
+      const answered = (next: Option.Option<number>, limitedUntil: Option.Option<number>) =>
+        answering(() => Effect.succeed({ next, limitedUntil }))(runReviewWake(RAN, 0, repo(42)));
+      for (const t of [
+        Number.NaN,
+        Number.POSITIVE_INFINITY,
+        -Number.POSITIVE_INFINITY,
+        MAX_TIME_MS + 1,
+      ]) {
+        const next = yield* answered(Option.some(t), Option.none());
+        expect(next.kind, `next ${t}`).toBe("failed");
+        expect(next.kind === "failed" && next.detail, `next ${t}`).toContain("not one");
+        const limit = yield* answered(Option.none(), Option.some(t));
+        expect(limit.kind, `limit ${t}`).toBe("failed");
+      }
+      // A time past, or before the epoch, or the latest an alarm takes: a time, floored later.
+      for (const t of [-5_000, 0, MAX_TIME_MS])
+        expect((yield* answered(Option.some(t), Option.some(t))).kind, `${t}`).toBe("woke");
+    }),
+  );
+
   it.effect("answers failed when it runs past its time, and not before", () =>
     Effect.gen(function* () {
       const slow = given(() => Effect.as(Effect.sleep(REVIEW_WALL_MS - 1), Option.some(1)));
@@ -236,5 +263,28 @@ describe("the alarm a review wake asks for", () => {
     );
     expect(decodeReviewFailing("")).toEqual(Option.none());
     expect(decodeReviewFailing("{}")).toEqual(Option.none());
+  });
+});
+
+describe("what the alarm keeps of a wake", () => {
+  it("a limit: a day ahead at most, as GitHub's own are", () => {
+    const DAY = MAX_RATE_LIMIT_SECS * 1000;
+    expect(DAY).toBe(86_400_000);
+    expect(limitCeiling(5_000, 1_000)).toBe(5_000);
+    expect(limitCeiling(1_000 + DAY, 1_000)).toBe(1_000 + DAY);
+    expect(limitCeiling(1_000 + DAY + 1, 1_000)).toBe(1_000 + DAY);
+  });
+
+  it("a stored time: 0 for none, or for anything that is not one", () => {
+    expect(finiteOrZero(Option.some("60000"))).toBe(60_000);
+    expect(finiteOrZero(Option.some(String(MAX_TIME_MS)))).toBe(MAX_TIME_MS);
+    for (const v of ["not a number", "Infinity", "NaN", "1e300", String(MAX_TIME_MS + 1)])
+      expect(finiteOrZero(Option.some(v)), v).toBe(0);
+    expect(finiteOrZero(Option.none())).toBe(0);
+  });
+
+  it("its count's row: empty for none", () => {
+    expect(failingRow(Option.none())).toBe("");
+    expect(failingRow(Option.some({ since: 1, count: 2 }))).toBe('{"since":1,"count":2}');
   });
 });

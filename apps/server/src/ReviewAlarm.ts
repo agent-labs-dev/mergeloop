@@ -10,9 +10,12 @@
 // - Not while GitHub's rate limit, as the queue keeps it (`rate_limit_until`), holds the repo: it
 //   is then due when the limit lifts. A limit it meets, where GitHub said when, is kept there for
 //   the queue as the queue keeps its own.
+// - Its answer is checked first: a time that is not one an alarm can take (`MAX_TIME_MS`) is the
+//   wake failing. A limit is kept a day ahead at most, as GitHub's own are (`MAX_RATE_LIMIT_SECS`).
 // - Its next time is floored as the queue's is (`ALARM_FLOOR_MS`), and "none" leaves the queue's
 //   alone. Failing, it is retried from `RETRY_FIRST_MS` to `RETRY_MAX_MS` as the queue is, its
 //   count in a `meta` row of its own (`REVIEW_FAILING`), reset by the first wake that answers.
+import { MAX_RATE_LIMIT_SECS } from "@mergeloop/github";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -61,6 +64,33 @@ export const decodeReviewFailing = Schema.decodeUnknownOption(
 
 const SLOW = `ran past its ${REVIEW_WALL_MS / 60_000} minutes`;
 
+/** The latest time a `Date`, and so an alarm, holds: a time past it, or not finite, is none. */
+export const MAX_TIME_MS = 8.64e15;
+
+const isTime = (t: number) => Number.isFinite(t) && Math.abs(t) <= MAX_TIME_MS;
+
+/** Where `answer` holds a time that is not one, what of it. */
+const unfit = (answer: ReviewWakeAnswer): string | undefined =>
+  Option.exists(answer.next, (t) => !isTime(t))
+    ? `answered a next time that is not one: ${answer.next.pipe(Option.getOrThrow)}`
+    : Option.exists(answer.limitedUntil, (t) => !isTime(t))
+      ? `answered a limit's end that is not a time: ${answer.limitedUntil.pipe(Option.getOrThrow)}`
+      : undefined;
+
+/** A limit the wake met, as kept for the queue: a day after `now` at most. */
+export const limitCeiling = (until: number, now: number): number =>
+  Math.min(until, now + MAX_RATE_LIMIT_SECS * 1000);
+
+/** A stored time: 0 for none, or for anything that is not one. */
+export const finiteOrZero = (v: Option.Option<string>): number => {
+  const n = Number(Option.getOrElse(v, () => "0"));
+  return isTime(n) ? n : 0;
+};
+
+/** The review's failure count as its `meta` row holds it: empty for none. */
+export const failingRow = (f: Option.Option<ReviewFailing>): string =>
+  Option.match(f, { onNone: () => "", onSome: (v) => JSON.stringify(v) });
+
 const NOTHING: ReviewWakeAnswer = { next: Option.none(), limitedUntil: Option.none() };
 
 /**
@@ -86,6 +116,8 @@ export const runReviewWake = (
       if (until > now) return { kind: "held", until } as ReviewWoke;
       const id = yield* reads.repoId;
       const answer = Option.isSome(id) ? yield* given(id.value) : NOTHING;
+      const bad = unfit(answer);
+      if (bad !== undefined) return { kind: "failed", detail: bad } as ReviewWoke;
       return { kind: "woke", ...answer } as ReviewWoke;
     }).pipe(Effect.timeoutOrElse({ duration: REVIEW_WALL_MS, orElse: () => Effect.die(SLOW) }));
     const exit = yield* Effect.exit(run);

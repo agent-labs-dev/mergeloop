@@ -38,7 +38,14 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { askCounted, mayMergeOf, RequestRefused } from "./ask.ts";
 import { dropped } from "./consumer.ts";
-import { type Delivered, ownedBy, type RunnerPort, type Taken, type Who } from "./contract.ts";
+import {
+  ACCEPTING,
+  type Delivered,
+  ownedBy,
+  type RunnerPort,
+  type Taken,
+  type Who,
+} from "./contract.ts";
 import type { JobLock } from "./jobLock.ts";
 import { digestOf, type History, JOB_WAIT_MS, type QueueJob, type RunCounts } from "./queueJob.ts";
 import {
@@ -76,6 +83,7 @@ import {
   owed,
   published,
   REBASE,
+  runOver,
   type StackOutcome,
   type StackRecord,
   type StackTask,
@@ -231,6 +239,8 @@ export const make = (deps: StackDeps) => {
     Effect.gen(function* () {
       /** The refs GitHub would not delete in this step: not asked again until the next. */
       const refused = new Set<string>();
+      /** The asks settled, or tried, in this step: not tried again until the next. */
+      const owing = new Set<string>();
       for (let step = 0; step < STEPS; step++) {
         let r = yield* records.read(id);
         if (r === undefined) return;
@@ -249,20 +259,23 @@ export const make = (deps: StackDeps) => {
           }
         }
         // The run over: each ask the runner never held has its count taken back, as one PR's at
-        // its job's end (`adapter.ts`, `unheldTakenBack`); one it held, that ran, keeps it. One the
-        // runner cannot say of, or whose take-back fails, stays owed, for the run's next step.
-        for (const ask of o.asks) {
-          const now = yield* Effect.result(runner.status(jobOfAsk(ask.requesterId)));
+        // its job's end (`adapter.ts`, `unheldTakenBack`); one it held past its acceptance, that
+        // ran, keeps it. One it is still accepting, or cannot say of, or whose take-back fails,
+        // stays owed, tried once a step.
+        for (const ask of o.asks.filter((a) => !owing.has(a))) {
+          owing.add(ask);
+          const now = yield* Effect.result(runner.status(jobOfAsk(ask)));
           if (now._tag === "Failure") continue;
+          if (now.success !== undefined && ACCEPTING.has(now.success.state)) continue;
           if (now.success === undefined) {
-            const run = runKeyOf(id, ask.requesterId);
-            const back = yield* Effect.result(deps.runs.takenBack(run, ask.private, "not held"));
+            const run = runKeyOf(id, ask);
+            const back = yield* Effect.result(deps.runs.takenBack(run, false, "not held"));
             if (back._tag === "Failure") {
               yield* Effect.logWarning(`a stack layer's count is still owed back: ${run}`);
               continue;
             }
           }
-          r = yield* write(id, r, askSettled(r, ask.requesterId));
+          r = yield* write(id, r, askSettled(r, ask));
         }
         const a = o.action;
         switch (a.kind) {
@@ -300,9 +313,10 @@ export const make = (deps: StackDeps) => {
             // Each layer's run counted as it is asked, as the Rust's `counted` around each of its
             // sandbox calls: one already asked, asked again, counts nothing more. Refused for
             // now, or not yet taken: the step fails, and the next asks again.
-            // Recorded before it is sent, as one PR's ask on its job's row: its count is taken back
-            // once the run is over if the runner never held it.
-            const ask = { requesterId: request.requesterId, private: job.private ?? false };
+            // A public repo's recorded before it is counted, as one PR's ask on its job's row: its
+            // count is taken back once the run is over if the runner never held it. A private
+            // repo counts nothing, and records nothing.
+            const rid = request.requesterId;
             const recorded = (requesterId: string | undefined) =>
               Effect.gen(function* () {
                 const now = yield* records.read(id);
@@ -310,9 +324,7 @@ export const make = (deps: StackDeps) => {
                 yield* write(
                   id,
                   now,
-                  requesterId === undefined
-                    ? askSettled(now, ask.requesterId)
-                    : askRecorded(now, ask),
+                  requesterId === undefined ? askSettled(now, rid) : askRecorded(now, rid),
                 );
               });
             const refused = yield* askCounted(
@@ -321,7 +333,7 @@ export const make = (deps: StackDeps) => {
               id,
               job.private ?? false,
               request,
-              recorded,
+              job.private === true ? undefined : recorded,
             ).pipe(
               Effect.as(null),
               Effect.catchIf(
@@ -559,6 +571,10 @@ export const make = (deps: StackDeps) => {
           // A layer's run whose agent the provider would not run has its own count taken back,
           // no other layer's; one that cannot be is left unacked, to come again.
           if (notRun(d)) yield* deps.runs.takenBack(run, q?.spec.private ?? false, "not run");
+          // Delivered: the runner held its layer's request, which ran. Its ask is settled now, its
+          // count right (or taken back above), and the run's end asks nothing of it.
+          const ran = yield* records.read(id);
+          if (ran !== undefined) yield* write(id, ran, askSettled(ran, d.who.requesterId));
           const spec = yield* stillQueued(id, q);
           if (spec === undefined) return yield* dropped(d, "its stack's job has ended");
           if (!spec.stacked) return yield* dropped(d, "its queue job is not a stack's");
@@ -656,7 +672,7 @@ export const make = (deps: StackDeps) => {
           yield* write(id, r, cancelled(r));
           yield* settle(id, undefined);
           const now = yield* records.read(id);
-          return now === undefined || settled(now);
+          return now === undefined || runOver(now);
         }),
       ),
       { onFailure: () => false, onSuccess: (stopped) => stopped },

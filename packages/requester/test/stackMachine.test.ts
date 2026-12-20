@@ -8,6 +8,8 @@ import {
   again,
   asked,
   asking,
+  askRecorded,
+  askSettled,
   begun,
   cancelled,
   finished,
@@ -296,5 +298,12 @@ describe("a fix's or a re-check's commit, created on its layer", () => {
     expect(published(recheck, F, ref(2))).toBeDefined();
     expect(published(must(asking(recheck, flight(1), null)), F, ref(2))).toBeUndefined();
     expect(published(fresh(), F, ref(2))).toBeUndefined();
+  });
+
+  it("settles one ask of several, the others owed on", () => {
+    const r = must(askRecorded(must(askRecorded(fresh(), "q/1/1/0/1")), "q/1/1/0/2"));
+    expect(askRecorded(r, "q/1/1/0/1")).toBeUndefined();
+    expect(must(askSettled(r, "q/1/1/0/1")).asks).toEqual(["q/1/1/0/2"]);
+    expect(askSettled(r, "q/1/1/0/3")).toBeUndefined();
   });
 });

@@ -3,9 +3,9 @@
 // the attempt (`heldOf`, as a one-PR job's start asks): held, the start attaches to it, counting
 // and sending nothing; still being taken, not yet; and where the runner cannot say while the
 // attempt is already awaited (a start sent before, its answer maybe lost), not yet, its count and
-// its record kept. Only where it holds none is it asked (`askCounted`): counted first, by the run's
-// key; then recorded as awaited by the review worker's store (`awaited`), as a job can be told
-// before its start returns; then sent. A start that certainly never began (the runner refused it,
+// its record kept. Only where it holds none is it asked (`askCounted`): recorded as awaited first,
+// by the review worker's store (`awaited`), as a job can be told before its start returns, so no
+// count stands without its record; then counted, by the run's key; then sent. A start that certainly never began (the runner refused it,
 // for now or for good, or could not be found) has its count taken back and its attempt awaited no
 // more. A request the runner would not take (`Built`) is not made: nothing is counted, recorded
 // or sent.

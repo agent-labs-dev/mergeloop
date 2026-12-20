@@ -53,7 +53,7 @@ describe("a stack's run over, its layers' counts", () => {
       w.counts.backDown = true;
       // Refused for now, its count's take-back failing: the count stands, its ask kept.
       yield* Effect.exit(w.run.begin(stack()));
-      expect(w.records.get(ID)?.asks?.map((a) => a.requesterId)).toEqual([rid(1)]);
+      expect(w.records.get(ID)?.asks).toEqual([rid(1)]);
       w.counts.backDown = false;
       w.runner.refusing = undefined;
       yield* w.run.cancel(ID);
@@ -109,5 +109,88 @@ describe("a stack's run over, its layers' counts", () => {
       yield* ran.deliver(1, out(C1));
       expect(ran.takenBack).toEqual([]);
     }),
+  );
+
+  it.effect("take its stop once the run is over, a count still owed back", () =>
+    Effect.gen(function* () {
+      const w = world();
+      w.runner.startsLost = 1;
+      yield* Effect.exit(w.run.begin(stack()));
+      w.counts.backDown = true;
+      // Nothing runs and nothing is owed on GitHub: the stop is taken, the count owed on.
+      expect(yield* w.run.stop(ID)).toBe(true);
+      expect(w.takenBack).toEqual([]);
+      expect(yield* w.owing).toEqual([ID]);
+    }),
+  );
+
+  it.effect(
+    "record nothing of a private repo's layers, and ask the runner nothing of them at the end",
+    () =>
+      Effect.gen(function* () {
+        const w = world();
+        yield* w.run.begin({ ...stack(), private: true });
+        expect(w.records.get(ID)?.asks ?? []).toEqual([]);
+        yield* w.run.cancel(ID);
+        w.runner.delivery(rid(1), failure("Cancelled"));
+        yield* w.run.sweep(ID);
+        // Settled with no ask to settle: a sweep asks the runner nothing more.
+        const calls = w.runner.calls.length;
+        yield* w.run.sweep(ID);
+        expect([w.runner.calls.length, w.takenBack, yield* w.owing]).toEqual([calls, [], []]);
+      }),
+  );
+
+  it.effect(
+    "keep a layer's ask owed while the runner is still accepting it, until it rolls back",
+    () =>
+      Effect.gen(function* () {
+        const w = world();
+        w.runner.startsIn = "Accepting";
+        yield* Effect.exit(w.run.begin(stack()));
+        yield* w.run.cancel(ID);
+        // Still being accepted: it may roll back, so its count is neither kept nor taken back yet.
+        expect([w.takenBack, w.records.get(ID)?.asks]).toEqual([[], [rid(1)]]);
+        w.runner.rollsBack(rid(1));
+        yield* w.run.sweep(ID);
+        expect([w.takenBack, yield* w.owing]).toEqual([[[key(1), "not held"]], []]);
+      }),
+  );
+
+  it.effect("record a layer's ask once, however often its start is asked again", () =>
+    Effect.gen(function* () {
+      const w = world();
+      w.runner.startsLost = 1;
+      yield* Effect.exit(w.run.begin(stack()));
+      yield* Effect.exit(w.run.begin(stack()));
+      expect(w.records.get(ID)?.asks).toEqual([rid(1)]);
+    }),
+  );
+
+  it.effect("settle a delivered layer's ask as its delivery is taken, not at the run's end", () =>
+    Effect.gen(function* () {
+      const w = world();
+      yield* w.run.begin(stack());
+      expect(w.records.get(ID)?.asks).toEqual([rid(1)]);
+      yield* w.deliver(1, out(C1));
+      // Layer 1 ran: its ask settled; layer 2 asked now, its own recorded.
+      expect(w.records.get(ID)?.asks).toEqual([rid(2)]);
+    }),
+  );
+
+  it.effect(
+    "take back the count of a run refused for good once over, though the store was down",
+    () =>
+      Effect.gen(function* () {
+        const w = world();
+        w.runner.invalid = true;
+        w.counts.backDown = true;
+        // Refused for good, its take-back failing: the run is done, its count owed.
+        yield* Effect.exit(w.run.begin(stack()));
+        expect([w.records.get(ID)?.phase, yield* w.owing]).toEqual(["done", [ID]]);
+        w.counts.backDown = false;
+        yield* w.run.sweep(ID);
+        expect([w.takenBack, yield* w.owing]).toEqual([[[key(1), "not held"]], []]);
+      }),
   );
 });

@@ -47,11 +47,8 @@ export const soonest = (p: RepliesPace, now: number): number | undefined => {
   return held.length === 0 ? undefined : Math.min(...held);
 };
 
-/** The pace with the step held to the window's end: its share spent. */
-export const cooled = (p: RepliesPace): RepliesPace => ({
-  ...p,
-  hold: Math.max(p.hold, p.start + REPLY_WINDOW_MS),
-});
+/** The pace with the step held to the window's end: its share spent. Never while it is held. */
+export const cooled = (p: RepliesPace): RepliesPace => ({ ...p, hold: p.start + REPLY_WINDOW_MS });
 
 /** The pace with `pr` no longer backing off: its replies taken, or none kept. */
 export const released = (p: RepliesPace, prs: (pr: PrNumber) => boolean): RepliesPace => ({

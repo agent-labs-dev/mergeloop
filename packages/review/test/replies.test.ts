@@ -21,6 +21,7 @@ import {
 } from "@mergeloop/store";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
 import {
   BACKOFF_ENTRIES,
@@ -1802,6 +1803,78 @@ describe("the replies' pace, kept with the repo", () => {
     );
 
   it.effect(
+    "a flood heard every 15 s for ten minutes: at most a share in each minute's window, and near it",
+    () =>
+      Effect.gen(function* () {
+        const r = repo(() => 100, [1 as PrNumber]);
+        let next = 2;
+        for (let t = NOW; t < NOW + 10 * 60_000; t += 15_000) {
+          r.kept.push(next++ as PrNumber);
+          yield* r.wake(t);
+        }
+        expect(r.sent.length).toBeLessThanOrEqual(10 * REPLY_REQUESTS_PER_WAKE);
+        // Each window takes one PR whole at the least.
+        expect(r.done.size).toBeGreaterThanOrEqual(10);
+      }),
+  );
+
+  it.effect(
+    "the window's share spent to the last request by PRs taken: held to its end, not a gap on",
+    () =>
+      Effect.gen(function* () {
+        const r = repo(
+          (pr) => (pr === 1 ? REPLY_REQUESTS_PER_WAKE : 10),
+          [1 as PrNumber, 2 as PrNumber],
+        );
+        const [out] = yield* r.wake(NOW);
+        expect(out).toEqual([
+          { kind: "unanswered", pr: 1 },
+          { kind: "spent", pr: 2, until: NOW + REPLY_WINDOW_MS },
+        ]);
+        yield* r.wake(NOW + 15_000);
+        expect(r.sent.length).toBe(REPLY_REQUESTS_PER_WAKE);
+      }),
+  );
+
+  it.effect(
+    "a PR that ran out before, behind one read first: not read on what is left, taken with the next window whole",
+    () =>
+      Effect.gen(function* () {
+        const r = repo((pr) => (pr === 1 ? 160 : 50), [1 as PrNumber, 2 as PrNumber]);
+        // PR 1's back-off ended: read after PR 2, which never ran out so.
+        r.box.value = {
+          start: NOW - REPLY_WINDOW_MS,
+          spent: 0,
+          hold: 0,
+          backoff: [{ pr: 1 as PrNumber, n: 1, until: NOW - 1 }],
+        };
+        const [out] = yield* r.wake(NOW);
+        expect(out).toEqual([
+          { kind: "unanswered", pr: 2 },
+          { kind: "spent", pr: 1, until: NOW + REPLY_WINDOW_MS },
+        ]);
+        expect(r.sent.filter((s) => s.pr === 1)).toEqual([]);
+        yield* r.wake(NOW + REPLY_WINDOW_MS);
+        expect(r.kept).toEqual([]);
+        expect(r.box.value?.backoff).toEqual([]);
+      }),
+  );
+
+  it.effect("a hold is said once, as it begins: not by each pass or wake it holds", () =>
+    Effect.gen(function* () {
+      const logs: Array<string> = [];
+      const logged = Logger.layer([Logger.make((l) => void logs.push(Logger.formatLogFmt.log(l)))]);
+      const r = repo(() => 100, [1 as PrNumber, 2 as PrNumber, 3 as PrNumber]);
+      yield* r.wake(NOW, 3).pipe(Effect.provide(logged));
+      yield* r.wake(NOW + 15_000, 3).pipe(Effect.provide(logged));
+      const held = logs.filter((l) => l.includes("are held"));
+      expect(held.length).toBe(1);
+      expect(held[0]).toContain("repo=o/r");
+      expect(held[0]).toContain(`until=${NOW + REPLY_WINDOW_MS}`);
+    }),
+  );
+
+  it.effect(
     "a PR run out on less than the whole share is taken whole at the next window, never again part way",
     () =>
       Effect.gen(function* () {
@@ -1954,7 +2027,8 @@ describe("the replies' pace, kept with the repo", () => {
   it.effect("a PR whose back-off ended, taken: no longer backing off", () =>
     Effect.gen(function* () {
       const w = world({ review: ONE_ASK, prs: [PR], writers: ["ann"] });
-      w.kept.value = { start: NOW, spent: 0, hold: 0, backoff: [{ pr: PR, n: 4, until: NOW - 1 }] };
+      // Its back-off ends as the wake comes: read.
+      w.kept.value = { start: NOW, spent: 0, hold: 0, backoff: [{ pr: PR, n: 4, until: NOW }] };
       expect((yield* replies(w.d)(NOW))[0]?.kind).not.toBe("held");
       expect(w.kept.value?.backoff).toEqual([]);
     }),

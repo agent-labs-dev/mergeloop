@@ -339,6 +339,10 @@ describe("where a posted review's comments went", () => {
     expect(placedBy(mark, [], [`said${END}`])).toEqual(
       Option.some({ kind: "lines", opened: Option.none() }),
     );
+    // A line of text with a list in it is not the list: MergeLoop's starts its own line.
+    expect(placedBy(mark, [], [`said ${openedMark([1])}${END}`])).toEqual(
+      Option.some({ kind: "lines", opened: Option.none() }),
+    );
   });
 
   it("seen by a thread of its own, its review not read yet: behind", () => {

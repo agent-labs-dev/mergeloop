@@ -32,6 +32,7 @@ import {
   carried,
   type Earlier,
   ended,
+  heldLine,
   refused,
   sentBackBefore,
 } from "./Decide.ts";
@@ -51,8 +52,8 @@ export const NOT_STARTED = "The automatic review could not start after the retry
 /** How long a review may wait to start, paused by limits: past it, the next pause ends it. */
 export const HELD_FOR_MS = 24 * 60 * 60 * 1000;
 
-/** A review ended for limits that held it past `HELD_FOR_MS`. */
-export const HELD = `GitHub's rate limits held the automatic review for ${HELD_FOR_MS / 3_600_000} hours before it could start. A human should review this PR.`;
+/** A review ended for limits that held it, waiting to start, past `HELD_FOR_MS`. */
+export const HELD = heldLine({ ran: false, by: "limits", hours: HELD_FOR_MS / 3_600_000 });
 
 /** Whether a review failing with `why` outside the PR is tried again, on its `attempts`. */
 export const retries = (attempts: number, why: string): boolean =>

@@ -19,6 +19,7 @@ import {
   conclusion,
   END_DUE_MS,
   END_RETRY_MS,
+  limitHeld,
   outputOf,
   pass,
   UNREADABLE,
@@ -26,7 +27,24 @@ import {
 } from "../src/Conclusion.ts";
 import { type DeliveredEnd, keptOf } from "../src/Deliveries.ts";
 import type { PostOutcome } from "../src/Sending.ts";
-import { LIMIT_UNTOLD_MS, type StartAnswer, type WorkerDeps, worker } from "../src/Worker.ts";
+import { nextPass, type PassAnswer } from "../src/Wake.ts";
+import {
+  HELD,
+  HELD_FOR_MS,
+  LIMIT_UNTOLD_MS,
+  type StartAnswer,
+  type WorkerDeps,
+  worker,
+} from "../src/Worker.ts";
+
+/** A pass that did nothing: what a later pass answers with nothing left to it. */
+const idle = {
+  due: [],
+  posts: [],
+  limited: undefined,
+  ran: { kind: "none" },
+  own: undefined,
+} as unknown as PassAnswer;
 
 /** A pass's posts where none is owed. */
 const NO_POSTS = () => Effect.succeed<ReadonlyArray<PostOutcome>>([]);
@@ -264,6 +282,51 @@ describe("an end due whose reads keep failing", () => {
       expect(why).toBe(
         "The run finished, but its review could not be concluded: GitHub could not be read for 24 hours. The last failure: still unavailable",
       );
+    }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect("limited at every try: nothing kept before its bound, at it ended failed", () =>
+    Effect.gen(function* () {
+      const store = yield* Store.ReviewStore;
+      const w = yield* world();
+      const r = yield* due(reviewed());
+      const bound = T0 + 1 + END_DUE_MS;
+      const limited = (now: number) => {
+        w.fails.set("pull", new GitHubRateLimited({ until: DateTime.makeUnsafe(now + 1) }));
+        return w.c.concludeDue(now);
+      };
+      for (const now of [T0 + 2, T0 + 3_600_000, bound - 1]) {
+        expect((yield* limited(now))[0]?.kind, `${now}`).toBe("limited");
+        // A limit is no failed try: nothing of the end's schedule is kept.
+        const [row] = yield* exec(
+          "SELECT conclusion_wait, conclusion_next_at FROM review_attempts WHERE review = ?",
+          r.id,
+        );
+        expect(row, `${now}`).toEqual({ conclusion_wait: null, conclusion_next_at: null });
+      }
+      expect(yield* limited(bound)).toEqual([
+        { kind: "concluded", review: r.id, status: "failed" },
+      ]);
+      const why = limitHeld(true);
+      expect(why).toBe(
+        "The run finished, but its review could not be concluded: GitHub's rate limits held it for 24 hours.",
+      );
+      // The conclusion's end, as `concludeReview` takes one: its post owed.
+      expect(yield* seen(r.id)).toMatchObject({
+        status: "failed",
+        error: why,
+        asked: [],
+        due: false,
+        post: 1,
+        activity: [`review-failed: ${why}`],
+      });
+      // Each try read the PR, met the limit, and read nothing more.
+      expect(w.reads).toEqual(["pull", "pull", "pull", "pull"]);
+      // Nothing left for a later pass: no time, and none at once.
+      const stored = yield* store.dueAt(LEASE);
+      expect(stored).toEqual(Option.none());
+      expect(yield* store.endsDue(bound + END_DUE_MS)).toEqual([]);
+      expect(nextPass(idle, stored, bound)).toEqual({ kind: "none" });
     }).pipe(Effect.provide(stores)),
   );
 
@@ -1025,6 +1088,50 @@ describe("the worker's own end, concluded under its claim", () => {
       expect(gone.reads).toEqual(["pull"]);
       expect(yield* seen(b.id)).toMatchObject({ status: "stale", post: 0, activity: [] });
     }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect(
+    "limited a day after its review began waiting to start: ended failed, before it paused",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* Store.ReviewStore;
+        const limit = (now: number) =>
+          new GitHubRateLimited({ until: DateTime.makeUnsafe(now + 1) });
+        // Before the day: paused, as any limited end.
+        const before = yield* world();
+        before.fails.set("pull", limit(T0 + HELD_FOR_MS - 1));
+        const a = yield* claimed();
+        expect((yield* before.c.concludeOwn(a, refusedEnd, T0 + HELD_FOR_MS - 1)).kind).toBe(
+          "limited",
+        );
+        expect(yield* seen(a.id)).toMatchObject({ status: "pending", post: 0, activity: [] });
+        // At the day: ended failed, nothing more read.
+        const at = yield* world();
+        at.fails.set("pull", limit(T0 + HELD_FOR_MS));
+        const b = Option.getOrThrow(yield* store.claimReview(LEASE, T0 + HELD_FOR_MS));
+        expect(b.id).toBe(a.id);
+        expect(yield* at.c.concludeOwn(b, refusedEnd, T0 + HELD_FOR_MS)).toEqual({
+          kind: "concluded",
+          review: a.id,
+          status: "failed",
+        });
+        const why = limitHeld(false);
+        expect(why).toBe(
+          "The automatic review could not start: GitHub's rate limits held it for 24 hours.",
+        );
+        expect(why).toBe(HELD);
+        expect(at.reads).toEqual(["pull"]);
+        expect(yield* seen(a.id)).toMatchObject({
+          status: "failed",
+          error: why,
+          asked: [],
+          post: 1,
+          activity: [`review-failed: ${why}`],
+        });
+        const stored = yield* store.dueAt(LEASE);
+        expect(stored).toEqual(Option.none());
+        expect(nextPass(idle, stored, T0 + HELD_FOR_MS)).toEqual({ kind: "none" });
+      }).pipe(Effect.provide(stores)),
   );
 
   it.effect("is limited by GitHub's rate limit: its claim given back, nothing spent", () =>

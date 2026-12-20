@@ -26,12 +26,13 @@ import type {
 } from "@mergeloop/store";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
-import { ended, judge, type Output } from "./Decide.ts";
+import { ended, heldLine, judge, type Output } from "./Decide.ts";
 import { type DeliveredEnd, keptEnd } from "./Deliveries.ts";
 import { endSaid } from "./Keys.ts";
 import type { PostOutcome } from "./Sending.ts";
 import {
   earlierOf,
+  HELD_FOR_MS,
   limitOf,
   limitWait,
   type PullNow,
@@ -72,19 +73,26 @@ export type Concluded =
 /** What the delivery kept came to was not one the conclusion can read. */
 export const UNREADABLE = "The run's result could not be read.";
 
-/** How long an end due is tried: past it, its next failed try is its last. */
-export const END_DUE_MS = 24 * 60 * 60 * 1000;
+/**
+ * How long an end due is tried: past it, its next failed or limited try is its last. The same
+ * day as a review's wait to start (`HELD_FOR_MS`): no wait on GitHub's limits is longer.
+ */
+export const END_DUE_MS = HELD_FOR_MS;
 /** The wait after an end due's first failed try; each later one doubles the one before. */
 export const END_RETRY_MS = 60 * 1000;
 
-/** An end due given up, past `END_DUE_MS`: what is known of it, and its last failure. */
+/** An end due given up, its reads failing past `END_DUE_MS`: and its last failure. */
 export const unconcluded = (why: string): string =>
-  `The run finished, but its review could not be concluded: GitHub could not be read for ${END_DUE_MS / 3_600_000} hours. The last failure: ${why}`;
+  heldLine({ ran: true, by: "reads", hours: END_DUE_MS / 3_600_000, last: why });
+
+/** An end given up, held by GitHub's limits past its bound: its run finished (`ran`), or not. */
+export const limitHeld = (ran: boolean): string =>
+  heldLine({ ran, by: "limits", hours: END_DUE_MS / 3_600_000 });
 
 export interface ConclusionDeps {
   readonly store: Pick<
     ReviewStore["Service"],
-    "endsDue" | "endTried" | "review" | "reviewsOf" | "waitReview"
+    "endsDue" | "endTried" | "review" | "reviewsOf" | "waitReview" | "waitingSince"
   >;
   readonly pull: (pr: ReviewRecord["number"]) => Effect.Effect<PullNow, unknown>;
   readonly told: (pr: ReviewRecord["number"], now: PullNow) => Effect.Effect<Told, unknown>;
@@ -129,8 +137,28 @@ export { limitOf };
 
 export const conclusion = (deps: ConclusionDeps) => {
   /**
+   * Review `r` ended failed for `by`, saying `why`, with nothing read: given up past its bound.
+   */
+  const giveUp = (r: ReviewRecord, by: ConcludeBy, why: string, now: number) =>
+    Effect.gen(function* () {
+      const done: ReviewDone = {
+        refused: false,
+        ranOut: Option.none(),
+        status: "failed",
+        error: Option.some(why),
+        summary: "",
+        findings: [],
+        asked: [],
+      };
+      const end: ConcludeEnd = { kind: "done", done, settles: [] };
+      return (yield* deps.concluded(r, by, end, endSaid(r, ended(done, "failed")), now))
+        ? ({ kind: "concluded", review: r.id, status: "failed" } as const)
+        : ({ kind: "lost", review: r.id } as const);
+    });
+
+  /**
    * Review `r` concluded for `by` with `output`, the PR read as it is now first; `trunk`, the
-   * one its run was asked against, where it ran.
+   * one its run was asked against, where it ran. A limit at or past `bound` is its last: given up.
    */
   const conclude = (
     r: ReviewRecord,
@@ -138,6 +166,7 @@ export const conclusion = (deps: ConclusionDeps) => {
     output: Output,
     refused: boolean,
     now: number,
+    bound: number | undefined,
     trunk?: string,
   ): Effect.Effect<Concluded, unknown> =>
     Effect.gen(function* () {
@@ -168,6 +197,8 @@ export const conclusion = (deps: ConclusionDeps) => {
       if (read._tag === "Failure" && !gone) {
         const why = said(read.failure);
         const limit = limitOf(read.failure);
+        if (Option.isSome(limit) && bound !== undefined && now >= bound)
+          return yield* giveUp(r, by, limitHeld(by.kind === "due"), now);
         // The worker's own end waits a minute, or out the limit as the worker's pause does.
         const wait = Option.match(limit, {
           onNone: () => RETRY_AFTER_MS,
@@ -212,22 +243,8 @@ export const conclusion = (deps: ConclusionDeps) => {
   ) =>
     Effect.gen(function* () {
       const bound = e.concludedAt + END_DUE_MS;
-      if (now >= bound) {
-        const done: ReviewDone = {
-          refused: false,
-          ranOut: Option.none(),
-          status: "failed",
-          error: Option.some(unconcluded(out.why)),
-          summary: "",
-          findings: [],
-          asked: [],
-        };
-        const end: ConcludeEnd = { kind: "done", done, settles: [] };
-        const by: ConcludeBy = { kind: "due", attempt: e.attempt };
-        return (yield* deps.concluded(r, by, end, endSaid(r, ended(done, "failed")), now))
-          ? ({ kind: "concluded", review: r.id, status: "failed" } as const)
-          : ({ kind: "lost", review: r.id } as const);
-      }
+      if (now >= bound)
+        return yield* giveUp(r, { kind: "due", attempt: e.attempt }, unconcluded(out.why), now);
       const wait = Option.match(e.wait, {
         onNone: () => END_RETRY_MS,
         onSome: (w) => Math.min(2 * w, END_DUE_MS),
@@ -252,6 +269,7 @@ export const conclusion = (deps: ConclusionDeps) => {
         output,
         false,
         now,
+        e.concludedAt + END_DUE_MS,
         trunk,
       );
       if (out.kind === "left due") return yield* leftDue(r, e, out, now);
@@ -292,14 +310,22 @@ export const conclusion = (deps: ConclusionDeps) => {
     });
 
   /** The worker's own end of review `r`, under its claim. */
+  /**
+   * The worker's own end of review `r`, under its claim. Its run never started: a limit a day
+   * after the review last began waiting to start (`waitingSince`) is its last, as at the start.
+   */
   const concludeOwn = (r: ReviewRecord, u: Unreviewed, now: number) =>
-    conclude(
-      r,
-      { kind: "claim", claim: r.claim },
-      { kind: "unreviewed", why: u.why, ranOut: Option.fromNullishOr(u.ranOut) },
-      u.refused,
-      now,
-    );
+    Effect.gen(function* () {
+      const since = yield* deps.store.waitingSince(r.id);
+      return yield* conclude(
+        r,
+        { kind: "claim", claim: r.claim },
+        { kind: "unreviewed", why: u.why, ranOut: Option.fromNullishOr(u.ranOut) },
+        u.refused,
+        now,
+        Option.getOrUndefined(Option.map(since, (t) => t + HELD_FOR_MS)),
+      );
+    });
 
   return { concludeDue, concludeOwn };
 };

@@ -222,6 +222,23 @@ export const askees = (o: {
 };
 
 /** How the review ended, as the PR's activity says it: its kind, and its message. */
+/**
+ * A review given up on, as its line says it: whether its run had finished, what held it (GitHub's
+ * rate limits, or GitHub not read), for how many hours, and the last failure where there is one.
+ * What is known, and no more.
+ */
+export const heldLine = (o: {
+  readonly ran: boolean;
+  readonly by: "limits" | "reads";
+  readonly hours: number;
+  readonly last?: string;
+}): string =>
+  `${o.ran ? "The run finished, but its review could not be concluded" : "The automatic review could not start"}: ${
+    o.by === "limits"
+      ? `GitHub's rate limits held it for ${o.hours} hours.`
+      : `GitHub could not be read for ${o.hours} hours.`
+  }${o.last === undefined ? "" : ` The last failure: ${o.last}`}`;
+
 export const ended = (
   done: Pick<Judgement, "error" | "findings">,
   status: ReviewStatus.ReviewStatus,

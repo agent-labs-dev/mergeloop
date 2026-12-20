@@ -820,7 +820,7 @@ describe("what a ready review's run is asked from", () => {
       expect(row).toEqual({ post_due: 0 });
       expect(yield* saidOn).toEqual([`${PR} review-failed ${HELD}`]);
       expect(HELD).toBe(
-        "GitHub's rate limits held the automatic review for 24 hours before it could start. A human should review this PR.",
+        "The automatic review could not start: GitHub's rate limits held it for 24 hours.",
       );
     }).pipe(Effect.provide(stores)),
   );

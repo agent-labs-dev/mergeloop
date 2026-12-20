@@ -73,14 +73,16 @@ export const PULL_REQUEST_NODE = `query($owner: String!, $name: String!, $number
               repository(owner: $owner, name: $name) { pullRequest(number: $number) { ${PR_FIELDS} } }
             }`;
 
+/** The most standing reviews the single PR's read lists: the last of them. */
+export const STANDING_REVIEWS_READ = 20;
+
 /**
  * The latest review that approves or asks for changes of each person who may write to the repo,
  * the last 20 of them, with the commit each is of and its author's type: what a review's answer
  * is checked against. A review counts only from a person.
  * Only on the single-PR read, and not the Rust's.
  */
-export const STANDING_REVIEWS =
-  "standingReviews: latestOpinionatedReviews(last: 20, writersOnly: true) { nodes { state author { __typename login } commit { oid } } }";
+export const STANDING_REVIEWS = `standingReviews: latestOpinionatedReviews(last: ${STANDING_REVIEWS_READ}, writersOnly: true) { nodes { state author { __typename login } commit { oid } } }`;
 
 /** `Installation::pull_request` in `repo.rs`, and the standing reviews (`STANDING_REVIEWS`). */
 export const PULL_REQUEST = `query($owner: String!, $name: String!, $number: Int!) {

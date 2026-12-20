@@ -34,6 +34,7 @@ import {
   isLogin,
   RequestCount,
   type ReviewThread,
+  STANDING_REVIEWS_READ,
   THREAD_PAGES,
 } from "@mergeloop/github";
 import {
@@ -54,14 +55,15 @@ export const REPLY_PRS_PER_PASS = 10;
 
 /**
  * The most GitHub requests one PR's replies cost, each term bounded by a cap the code keeps:
- * whether each of their people may write (three kinds that ask it, `MAX_REPLIES_PER_PR` each), and
- * each who answered in a thread (one a finding, `FINDINGS_MAX`); its threads (`THREAD_PAGES`
- * pages); the PR and its settings; its stack's listing; the App's login; a token; one comment.
- * Not bounded by a constant: a stack layer's read, one each where the PR's own label is not
- * there, and the transport's retries.
+ * whether a reviewer of the PR may write, for each whose review still stands
+ * (`STANDING_REVIEWS_READ`) and for one whose review does not; whether each who replied in a
+ * thread may (`MAX_REPLIES_PER_PR`), and each who answered in one (one a finding,
+ * `FINDINGS_MAX`); its threads (`THREAD_PAGES` pages); the PR and its settings; its stack's
+ * listing; the App's login; a token; one comment. Not bounded by a constant: a stack layer's
+ * read, one each where the PR's own label is not there, and the transport's retries.
  */
 export const REPLY_REQUESTS_PER_PR =
-  3 * MAX_REPLIES_PER_PR + FINDINGS_MAX + THREAD_PAGES + 2 + 1 + 1 + 1 + 1;
+  STANDING_REVIEWS_READ + 1 + MAX_REPLIES_PER_PR + FINDINGS_MAX + THREAD_PAGES + 2 + 1 + 1 + 1 + 1;
 
 /** Room past one PR's bound, for a few stack layers. */
 export const REPLY_REQUESTS_MARGIN = 19;
@@ -343,7 +345,9 @@ export const replies = (d: RepliesDeps) => {
       const told = Effect.gen(function* () {
         if (read !== undefined) return read;
         const pull = yield* d.pull(pr);
-        read = { ...pull, told: (yield* d.told(pr, pull.now)).requested };
+        // The last of the standing reviews, as many as GitHub's read lists: each asks one check.
+        const standing = pull.standing.slice(-STANDING_REVIEWS_READ);
+        read = { ...pull, standing, told: (yield* d.told(pr, pull.now)).requested };
         return read;
       });
       const settle = (answer: ReviewAnswers) =>
@@ -356,9 +360,11 @@ export const replies = (d: RepliesDeps) => {
           return { kind: "answered", pr, status: answer.status } as ReplyOutcome;
         });
 
-      // A review of the PR, or something said on it, the earliest heard first.
+      // A review of the PR, or something said on it, the earliest heard first. Whether the review
+      // still stands is read before whether its reviewer may write: only one that stands answers.
       let missed: { readonly by: string; readonly missed: Missed } | undefined;
       let gone = false;
+      let classified = false;
       for (const k of ofPr) {
         const f = k.fact;
         if (f.kind === "thread") continue;
@@ -370,18 +376,24 @@ export const replies = (d: RepliesDeps) => {
           missed ??= { by: f.by, missed: { kind: "other commit", commit: f.commit } };
           continue;
         }
-        if (!(yield* may(f.by))) {
+        const pulled = yield* told;
+        if (!pulled.told) return dropped("not told to merge");
+        // Still that person's review on GitHub, of that commit, in that state, and they may write.
+        if (stands(pulled, f)) {
+          if (yield* may(f.by)) return yield* settle(reviewedAnswer(review, f));
           missed ??= { by: f.by, missed: { kind: "no write" } };
           continue;
         }
-        const pulled = yield* told;
-        if (!pulled.told) return dropped("not told to merge");
-        // Still that person's review on GitHub, of that commit, in that state: else no answer.
-        if (!stands(pulled, f)) {
-          gone = true;
-          continue;
+        // One that no longer stands answers nothing. Only the first, and only while nothing else
+        // missed, is asked whether its reviewer may write, to tell them why it did not count.
+        if (missed === undefined && !classified) {
+          classified = true;
+          if (!(yield* may(f.by))) {
+            missed = { by: f.by, missed: { kind: "no write" } };
+            continue;
+          }
         }
-        return yield* settle(reviewedAnswer(review, f));
+        gone = true;
       }
 
       // Its threads, read once however many replied in them.

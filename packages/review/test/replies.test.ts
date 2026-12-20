@@ -10,6 +10,7 @@ import {
   isLogin,
   RequestCount,
   type ReviewThread,
+  STANDING_REVIEWS_READ,
 } from "@mergeloop/github";
 import type { KeptReply, ReviewAnswers, ReviewRecord } from "@mergeloop/store";
 import * as DateTime from "effect/DateTime";
@@ -941,7 +942,7 @@ describe("the step's share of the wake's requests", () => {
   const under = <A, E>(run: Effect.Effect<A, E>, wake: { count: number; limit?: number }) =>
     Effect.provideService(run, RequestCount, wake);
 
-  it.effect("spends 250 of a wake's 400 at most: the PR past it kept, the take's turn left", () =>
+  it.effect("spends 171 of a wake's 400 at most: the PR past it kept, the take's turn left", () =>
     Effect.gen(function* () {
       const w = world({
         review: ONE_ASK,
@@ -953,16 +954,9 @@ describe("the step's share of the wake's requests", () => {
       const wake = { count: 0, limit: 400 };
       const step = replies(w.d);
       const out = yield* under(step(NOW), wake);
-      expect(out.map((r) => r.kind)).toEqual([
-        "dropped",
-        "dropped",
-        "dropped",
-        "dropped",
-        "dropped",
-        "spent",
-      ]);
-      expect(out.at(-1)).toEqual({ kind: "spent", pr: 6 });
-      expect([wake.count, w.cleared.length]).toEqual([250, 5]);
+      expect(out.map((r) => r.kind)).toEqual(["dropped", "dropped", "dropped", "spent"]);
+      expect(out.at(-1)).toEqual({ kind: "spent", pr: 4 });
+      expect([wake.count, w.cleared.length]).toEqual([171, 3]);
       // A later pass of the same wake: its share spent, nothing more read of GitHub.
       const seen = w.seen.length;
       expect(yield* under(step(NOW), wake)).toEqual([{ kind: "spent", pr: 1 }]);
@@ -1005,10 +999,11 @@ describe("the step's share of the wake's requests", () => {
     }),
   );
 
-  it.effect("the heaviest PR, 50 people of each kind a writer check reads, fits one share", () =>
+  it.effect("the heaviest PR, every writer check its replies may ask, fits one share", () =>
     Effect.gen(function* () {
-      // 50 approvals, 50 requests for changes and 50 thread replies, none by a writer: 150
-      // writer checks, the PR's read, and one comment.
+      // 50 approvals, 50 requests for changes and 50 thread replies, none by a writer, 20 of the
+      // reviews standing: a writer check for each that stands and for the first that does not,
+      // 50 for the threads' people, and one comment.
       const heaviest = [
         ...Array.from({ length: 50 }, (_, i) => approval(`a${i}`)),
         ...Array.from({ length: 50 }, (_, i) => changes(`c${i}`, "n")),
@@ -1019,20 +1014,25 @@ describe("the step's share of the wake's requests", () => {
         replies: heaviest,
         prs: nine,
         counted: true,
-        perPr: true,
         writers: [],
+        standing: Array.from({ length: 20 }, (_, i) => ({
+          login: `a${i + 1}`,
+          state: "APPROVED",
+          commit: Option.some(HEAD_SHA),
+        })),
       });
       const wake = { count: 0, limit: 400 };
       const out = yield* under(w.run, wake);
-      // The first PR taken whole: its 150 checks within the share; the next PR's not.
-      expect(out).toEqual([
+      // The first PR taken whole: its 71 checks within the share; the next PR's people are the
+      // same, so asked no more, and its review is told already.
+      expect(out.slice(0, 2)).toEqual([
         { kind: "nudged", pr: 1 },
-        { kind: "spent", pr: 2 },
+        { kind: "dropped", pr: 2, why: "by no one who may write" },
       ]);
-      expect(wake.count).toBe(250);
-      expect(w.cleared.length).toBe(1);
-      // What the share leaves the take.
-      expect(wake.limit - wake.count).toBe(150);
+      expect(w.seen.filter((s) => s.startsWith("canWrite")).length).toBe(1 + 20 + 50);
+      expect(wake.count).toBe(71);
+      // What the share leaves the take, at the least.
+      expect(wake.limit - REPLY_REQUESTS_PER_WAKE).toBe(229);
     }),
   );
 
@@ -1074,12 +1074,13 @@ describe("the step's share of the wake's requests", () => {
   );
 
   it("the share covers one PR's bound by construction, and the take's reserve", () => {
-    // Three kinds of 50 people asked whether they may write, a finding's answerer each of 25,
-    // 50 pages of threads, the PR and its settings, its stack's listing, the App's login, a
-    // token, a comment.
-    expect(REPLY_REQUESTS_PER_PR).toBe(3 * 50 + 25 + 50 + 2 + 1 + 1 + 1 + 1);
+    // Whether a reviewer may write, for the 20 whose reviews stand and one whose does not; for 50
+    // people in its threads; a finding's answerer each of 25; 50 pages of threads, the PR and its
+    // settings, its stack's listing, the App's login, a token, a comment.
+    expect(STANDING_REVIEWS_READ).toBe(20);
+    expect(REPLY_REQUESTS_PER_PR).toBe(20 + 1 + 50 + 25 + 50 + 2 + 1 + 1 + 1 + 1);
     expect(REPLY_REQUESTS_PER_WAKE).toBeGreaterThanOrEqual(REPLY_REQUESTS_PER_PR);
-    expect(REPLY_REQUESTS_PER_WAKE).toBe(250);
+    expect(REPLY_REQUESTS_PER_WAKE).toBe(171);
     expect(REPLY_REQUESTS_PER_WAKE + TAKE_RESERVE_REQUESTS).toBeLessThanOrEqual(400);
   });
 
@@ -1109,8 +1110,9 @@ describe("the step's share of the wake's requests", () => {
           { kind: "answered", pr: PR, status: "approved" },
           { kind: "answered", pr: 8, status: "approved" },
         ]);
-        // 150 writer checks, the PR, its settings, 50 pages; then the next PR's two reads.
-        expect(wake.count).toBe(150 + 2 + 50 + 2);
+        // One writer check of the reviews that no longer stand, 50 of the threads' people, the PR,
+        // its settings, 50 pages; then the next PR's two reads, its writer known.
+        expect(wake.count).toBe(1 + 50 + 2 + 50 + 2);
       }),
   );
 
@@ -1132,7 +1134,7 @@ describe("the step's share of the wake's requests", () => {
         const out = yield* under(step(NOW), wake);
         // No outcome, and no request, for the PR behind it this wake.
         expect(out).toEqual([failed]);
-        expect([wake.count, w.cleared]).toEqual([250, []]);
+        expect([wake.count, w.cleared]).toEqual([171, []]);
         expect(w.seen.filter((s) => s.endsWith(" 8"))).toEqual([]);
         expect(nextPass(answer(out), Option.none(), NOW)).toEqual({
           kind: "at",
@@ -1182,7 +1184,7 @@ describe("the step's share of the wake's requests", () => {
     "a PR past what is left of the share, not the whole of it: spent, for the next wake",
     () =>
       Effect.gen(function* () {
-        for (const count of [200, 51]) {
+        for (const count of [200, 130]) {
           const w = world({
             review: ONE_ASK,
             prs: [PR],
@@ -1191,7 +1193,7 @@ describe("the step's share of the wake's requests", () => {
             counted: true,
             costs: () => ({ pull: 1, told: 1, threads: 300 }),
           });
-          // The wake's earlier steps spent `count`: 51 leaves one short of the whole share.
+          // The wake's earlier steps spent `count`: 130 leaves one short of the whole share.
           const wake = { count, limit: 400 };
           const step = replies(w.d);
           const out = yield* under(step(NOW), wake);
@@ -1444,6 +1446,163 @@ describe("each reply held to its own standing and its own time", () => {
         threads: [thread("f1")],
       });
       expect(yield* w.run).toEqual([{ kind: "unanswered", pr: PR }]);
+    }),
+  );
+});
+
+describe("a review of the PR: whether it stands is read before whether its reviewer may write", () => {
+  /** The step over `replies`, each read and writer check one request on a wake of 400. */
+  const checked = (
+    replies: ReadonlyArray<KeptReply>,
+    o: { standing?: ReadonlyArray<Standing>; nudged?: boolean; told?: boolean } = {},
+  ) =>
+    Effect.gen(function* () {
+      const w = world({
+        review: ONE_ASK,
+        replies,
+        writers: ["bo", "maint"],
+        counted: true,
+        costs: () => ({ pull: 1, told: 1, threads: 1 }),
+        standing: o.standing ?? [],
+        ...(o.nudged === undefined ? {} : { nudged: o.nudged }),
+        ...(o.told === undefined ? {} : { told: o.told }),
+      });
+      const wake = { count: 0, limit: 400 };
+      const out = yield* Effect.provideService(w.run, RequestCount, wake);
+      return { out, w, requests: wake.count };
+    });
+  const stood = (login: string): Standing => ({
+    login,
+    state: "APPROVED",
+    commit: Option.some(HEAD_SHA),
+  });
+
+  it.effect("a writer's review that stands: the PR read, then its writer checked, answered", () =>
+    Effect.gen(function* () {
+      const { out, w, requests } = yield* checked([approval("bo")], { standing: [stood("bo")] });
+      expect(out).toEqual([{ kind: "answered", pr: PR, status: "approved" }]);
+      expect(w.seen.slice(2, 5)).toEqual(["pull 7", "told", "canWrite bo"]);
+      expect(requests).toBe(3);
+    }),
+  );
+
+  it.effect("a writer's review dismissed, or not among the 20 read: no answer, one check", () =>
+    Effect.gen(function* () {
+      for (const standing of [
+        [],
+        Array.from({ length: 20 }, (_, i) => stood(`w${i}`)),
+      ] satisfies ReadonlyArray<ReadonlyArray<Standing>>) {
+        const { out, w, requests } = yield* checked([approval("bo")], { standing });
+        expect(out).toEqual([{ kind: "dropped", pr: PR, why: "no longer stands" }]);
+        expect(w.seen.filter((s) => s.startsWith("canWrite"))).toEqual(["canWrite bo"]);
+        expect([requests, w.comments]).toEqual([3, []]);
+      }
+    }),
+  );
+
+  it.effect("only the last 20 standing reviews are read: an earlier one does not stand", () =>
+    Effect.gen(function* () {
+      const standing = [stood("bo"), ...Array.from({ length: 20 }, (_, i) => stood(`w${i}`))];
+      const { out } = yield* checked([approval("bo")], { standing });
+      expect(out).toEqual([{ kind: "dropped", pr: PR, why: "no longer stands" }]);
+    }),
+  );
+
+  it.effect("one by someone who may not write, alone: told only a writer may, as before", () =>
+    Effect.gen(function* () {
+      const { out, w, requests } = yield* checked([approval("cy")]);
+      expect(out).toEqual([{ kind: "nudged", pr: PR }]);
+      expect(w.comments[0]).toContain("only someone who can push to the repo may");
+      expect(w.comments[0]).toMatch(/^@cy,/);
+      // The PR, whether told, the writer check: as many as before, in another order.
+      expect(requests).toBe(3);
+    }),
+  );
+
+  it.effect("one by someone who may not write, the PR told already: the PR read first", () =>
+    Effect.gen(function* () {
+      const { out, w, requests } = yield* checked([approval("cy")], { nudged: true });
+      expect(out).toEqual([{ kind: "dropped", pr: PR, why: "told already" }]);
+      expect(w.seen.slice(2)).toEqual(["pull 7", "told", "canWrite cy", "nudgeReview"]);
+      expect(requests).toBe(3);
+      // Not told to merge: dropped before the fence is taken.
+      const unlabeled = yield* checked([approval("cy")], { told: false });
+      expect(unlabeled.out).toEqual([{ kind: "dropped", pr: PR, why: "not told to merge" }]);
+      expect(unlabeled.w.seen.includes("nudgeReview")).toBe(false);
+      expect(unlabeled.requests).toBe(2);
+    }),
+  );
+
+  it.effect(
+    "after a writer's review that no longer stands, a later one by someone who may not write is not told why",
+    () =>
+      Effect.gen(function* () {
+        const { out, w, requests } = yield* checked([approval("bo"), approval("cy")]);
+        expect(out).toEqual([{ kind: "dropped", pr: PR, why: "no longer stands" }]);
+        expect(w.seen.filter((s) => s.startsWith("canWrite"))).toEqual(["canWrite bo"]);
+        expect([requests, w.comments]).toEqual([3, []]);
+      }),
+  );
+
+  it.effect(
+    "after a writer's review that no longer stands, the next reply that could not answer is the one told",
+    () =>
+      Effect.gen(function* () {
+        for (const [last, said] of [
+          [kept("dee", "said"), "Comments here don't answer it."],
+          [approval("dee", "c".repeat(40)), "Your review is of `ccccccc`"],
+        ] as const) {
+          const { out, w } = yield* checked([approval("bo"), approval("cy"), last]);
+          expect(out).toEqual([{ kind: "nudged", pr: PR }]);
+          expect(w.comments[0]).toMatch(/^@dee,/);
+          expect(w.comments[0]).toContain(said);
+          expect(w.seen.filter((s) => s.startsWith("canWrite"))).toEqual(["canWrite bo"]);
+        }
+      }),
+  );
+
+  it.effect(
+    "a standing review whose reviewer may not write: no answer, told only a writer may",
+    () =>
+      Effect.gen(function* () {
+        const { out, w } = yield* checked([approval("cy")], { standing: [stood("cy")] });
+        expect(out).toEqual([{ kind: "nudged", pr: PR }]);
+        expect(w.comments[0]).toMatch(/^@cy,/);
+        expect(w.answers).toEqual([]);
+      }),
+  );
+
+  it.effect(
+    "at most a writer check for each review that stands and one for one that does not: 21, reached",
+    () =>
+      Effect.gen(function* () {
+        // A writer's review that no longer stands first, then 20 that stand by people GitHub's
+        // permission read says may not write, then 79 more that do not stand.
+        const standing = Array.from({ length: 20 }, (_, i) => stood(`s${i}`));
+        const { out, w, requests } = yield* checked(
+          [
+            approval("bo"),
+            ...standing.map((s) => approval(s.login)),
+            ...Array.from({ length: 29 }, (_, i) => approval(`x${i}`)),
+            ...Array.from({ length: 50 }, (_, i) => changes(`y${i}`, "n")),
+          ],
+          { standing },
+        );
+        expect(w.seen.filter((s) => s.startsWith("canWrite")).length).toBe(
+          STANDING_REVIEWS_READ + 1,
+        );
+        expect(out).toEqual([{ kind: "nudged", pr: PR }]);
+        expect(w.comments[0]).toMatch(/^@s0,/);
+        expect(requests).toBe(2 + STANDING_REVIEWS_READ + 1);
+      }),
+  );
+
+  it.effect("a bot's review: no writer check sent, no answer, no one told", () =>
+    Effect.gen(function* () {
+      const { out, w } = yield* checked([approval("ci[bot]")], { standing: [stood("ci[bot]")] });
+      expect(out).toEqual([{ kind: "dropped", pr: PR, why: "by no one named" }]);
+      expect(w.seen.filter((s) => s.startsWith("canWrite"))).toEqual([]);
+      expect(w.comments).toEqual([]);
     }),
   );
 });

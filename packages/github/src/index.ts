@@ -22,7 +22,7 @@ export * as Files from "./files.ts";
 export { LedgerFailed, NotMergeLoops, PushRefused, RepoFiles } from "./files.ts";
 export { type BranchMove, GitData, type GitTreeEntry } from "./GitData.ts";
 export { type Commit, GitHub } from "./GitHub.ts";
-export { LABEL_EVENTS, LABEL_HISTORY_MOST } from "./graphql/queries.ts";
+export { LABEL_EVENTS, LABEL_HISTORY_MOST, STANDING_REVIEWS_READ } from "./graphql/queries.ts";
 export {
   delivered,
   type HookDelivery,

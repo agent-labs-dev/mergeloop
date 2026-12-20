@@ -57,6 +57,25 @@ describe("RepoQueues", () => {
     expect(names.at(-1)).toBe(PROBE_OBJECT);
   });
 
+  it("hands an author's post retry to the repository's object as asked", async () => {
+    const asked: Array<unknown> = [];
+    const ns = {
+      getByName: () => ({
+        retryPostForAuthor: (...args: ReadonlyArray<unknown>) => {
+          asked.push(args);
+          return Effect.succeed("done");
+        },
+      }),
+    } as unknown as Cloudflare.DurableObject<RepoQueue>;
+    const queues = Effect.runSync(
+      Effect.service(RepoQueues).pipe(Effect.provide(RepoQueues.durable(ns))),
+    );
+    expect(await Effect.runPromise(queues.retryPostForAuthor(42, 7, "a".repeat(40), 3))).toBe(
+      "done",
+    );
+    expect(asked).toEqual([[42, 7, "a".repeat(40), 3]]);
+  });
+
   it("takes only a repository id: a number, never a string", () => {
     expectTypeOf<Parameters<RepoQueues["Service"]["wake"]>>().toEqualTypeOf<[repoId: number]>();
     expectTypeOf<Parameters<RepoQueues["Service"]["status"]>>().toEqualTypeOf<[repoId: number]>();

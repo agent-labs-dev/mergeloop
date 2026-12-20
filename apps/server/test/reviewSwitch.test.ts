@@ -681,6 +681,11 @@ describe("arming the alarm for review work that appears outside it", () => {
               },
             ],
           });
+          // Another repository's id: refused, nothing owed.
+          expect(yield* Effect.flip(obj.retryPostForAuthor(43, 7, HEAD, 5))).toMatchObject({
+            message: "the object holds repository 42, not 43",
+          });
+          expect(Option.getOrThrow(yield* store.review(c.id)).postDue).toBeUndefined();
           expect(yield* obj.retryPostForAuthor(42, 7, HEAD, 5)).toBe("done");
           expect(fixture.alarm).toBe(NOW + ALARM_FLOOR_MS);
           expect(Option.getOrThrow(yield* store.review(c.id)).postDue).toBe(true);

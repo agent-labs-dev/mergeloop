@@ -36,8 +36,11 @@ export type PostPull = PullNow & { readonly author: Option.Option<string> };
 
 export interface PostReads {
   readonly repo: RepoName;
-  /** How the summary calls the App into a thread: `@` and its login. */
-  readonly mention: string;
+  /**
+   * How the summary calls the App into a thread: `@` and its login. Read with the post's other
+   * reads, only where a post is to be made, its failure theirs.
+   */
+  readonly mention: Effect.Effect<string, unknown>;
   readonly store: Pick<ReviewStore["Service"], "review" | "reviewAtHead">;
   readonly pull: (pr: PrNumber) => Effect.Effect<PostPull, unknown>;
   /** The PR's head from its pull ref, `refs/pull/<n>/head`: a fork's real head. */
@@ -169,7 +172,7 @@ export const readPost =
         end: due.end,
         repo: deps.repo,
         number: r.number,
-        mention: deps.mention,
+        mention: yield* deps.mention,
         threads,
         posted: Option.isSome(placed),
         newest: true,

@@ -2,6 +2,7 @@
 // comes to however it ends, and the alarm and failure count it asks for.
 import { describe, expect, it } from "@effect/vitest";
 import { MAX_RATE_LIMIT_SECS } from "@mergeloop/github";
+import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Option from "effect/Option";
@@ -46,9 +47,24 @@ const wokeAt = (next: Option.Option<number>) => ({
 });
 
 describe("a review wake in an alarm", () => {
-  it.effect("is off by default, and runs no read of the repository", () =>
+  it.effect("is off by default, and runs no read of the repository, nor of the clock", () =>
     Effect.gen(function* () {
       let read = 0;
+      let ticks = 0;
+      const base = yield* Clock.Clock;
+      const counted = <A>(a: () => A) => {
+        ticks++;
+        return a();
+      };
+      const clock: Clock.Clock = {
+        currentTimeMillisUnsafe: () => counted(() => base.currentTimeMillisUnsafe()),
+        currentTimeMillis: Effect.sync(() => counted(() => base.currentTimeMillisUnsafe())),
+        currentTimeNanosUnsafe: () => counted(() => base.currentTimeNanosUnsafe()),
+        currentTimeNanos: Effect.sync(() => counted(() => base.currentTimeNanosUnsafe())),
+        monotonicTimeNanosUnsafe: () => counted(() => base.monotonicTimeNanosUnsafe()),
+        monotonicTimeNanos: Effect.sync(() => counted(() => base.monotonicTimeNanosUnsafe())),
+        sleep: (d) => base.sleep(d),
+      };
       const woke = yield* runReviewWake(RAN, {
         repoId: Effect.sync(() => {
           read++;
@@ -58,9 +74,15 @@ describe("a review wake in an alarm", () => {
           read++;
           return 0;
         }),
-      });
+      }).pipe(Effect.provideService(Clock.Clock, clock));
       expect(woke).toEqual({ kind: "off" });
       expect(read).toBe(0);
+      expect(ticks).toBe(0);
+      // The same clock, read once the wake runs: it counts.
+      yield* given(() => Effect.succeed(Option.none()))(runReviewWake(RAN, repo(42))).pipe(
+        Effect.provideService(Clock.Clock, clock),
+      );
+      expect(ticks).toBeGreaterThan(0);
     }),
   );
 

@@ -655,7 +655,8 @@ describe("a fix or a re-check of a stack's layer, the sandbox switched off", () 
         yield* begin(w, stack());
         w.switched(false);
         yield* w.deliver(1, out(C1));
-        expect(w.log.filter((l) => l.startsWith("create"))).toEqual([]);
+        // Nothing made, so nothing asked to go either.
+      expect(w.log.filter((l) => l.startsWith("create") || l.startsWith("delete"))).toEqual([]);
         expect(w.runner.calls.filter((c) => c.startsWith(`start ${rid(2)}`))).toEqual([]);
         expect(JSON.stringify(w.finished[0])).toContain(SWITCHED_OFF);
         expect([w.restacks(), yield* w.owing]).toEqual([[], []]);

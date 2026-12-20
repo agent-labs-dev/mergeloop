@@ -39,7 +39,11 @@ export interface ReviewThread {
   /** The comment that starts it, to reply to. */
   readonly commentId: number;
   readonly body: string;
-  /** The last reply, if any: who wrote it, and what. */
+  /**
+   * The last reply, if any: who wrote it, and what. Its writer is named only where a person
+   * wrote it: GitHub names an App's bot here by its bare slug, which a person's login may equal,
+   * so a reply that is not a person's has no one's name (`""`).
+   */
   readonly reply: Option.Option<{ readonly login: string; readonly body: string }>;
 }
 
@@ -48,7 +52,7 @@ export const THREADS = `query($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) { pullRequest(number: $number) {
     reviewThreads(first: 100) { nodes { id isResolved resolvedBy { login }
       first: comments(first: 1) { nodes { databaseId body author { __typename login } } }
-      last: comments(last: 1) { nodes { databaseId body author { login } } } } } } }
+      last: comments(last: 1) { nodes { databaseId body author { __typename login } } } } } } }
 }`;
 
 /** Where a repo keeps its code owners, in the order GitHub looks. */
@@ -122,7 +126,10 @@ export const threadsMarked = (
             reply:
               last === undefined || last.id === first.id
                 ? Option.none()
-                : Option.some({ login: last.login ?? "", body: last.body }),
+                : Option.some({
+                    login: last.type === "User" ? (last.login ?? "") : "",
+                    body: last.body,
+                  }),
           };
           return [{ thread, type: first.type, login: first.login ?? null }];
         });

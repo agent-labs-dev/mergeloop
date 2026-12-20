@@ -251,7 +251,12 @@ export const world = (o: Options = {}) => {
   /** Whether each count and take-back was told of a private repo. */
   const privately: Array<[string, boolean]> = [];
   const end = ending(endDeps);
+  /** Whether a layer may be asked: the deployment's switch, which a test may turn off. */
+  let switchOn = true;
   const runDeps: StackDeps = {
+    get starts() {
+      return switchOn;
+    },
     place: PLACE,
     repo: REPO,
     repoNodeId: Effect.succeed("R"),
@@ -483,6 +488,10 @@ export const world = (o: Options = {}) => {
     },
     closeWhen: (f: (what: string) => boolean) => {
       closeWhen = f;
+    },
+    /** The deployment's sandbox switched off, or on: as each alarm's port is built. */
+    switched: (on: boolean) => {
+      switchOn = on;
     },
     killWhen: (f: (what: string) => boolean) => {
       killWhen = f;

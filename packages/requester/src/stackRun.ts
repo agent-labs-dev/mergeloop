@@ -86,6 +86,7 @@ import {
   owed,
   published,
   REBASE,
+  refusedAt,
   runOver,
   type StackOutcome,
   type StackRecord,
@@ -256,6 +257,12 @@ export const make = (deps: StackDeps) => {
       return false;
     });
 
+  /** The index of the layer the run still has to do on `job`, if any: its re-check's, or the next. */
+  const leftOf = (r: StackRecord, job: SandboxJob): number | undefined =>
+    r.task.kind === "recheck" && r.fixed === null
+      ? r.task.index
+      : nextLayer(job, r.heads, r.progress, r.trunkSha)?.index;
+
   /** Makes what the record of queue job `id` owes true, in order; `job` to ask a layer. */
   const settle = (id: string, job: SandboxJob | undefined): Effect.Effect<void, unknown> =>
     Effect.gen(function* () {
@@ -267,6 +274,13 @@ export const make = (deps: StackDeps) => {
         let r = yield* records.read(id);
         if (r === undefined) return;
         const o = owed(r);
+        // Switched off, a run with a layer still to do ends before anything is made for it: a
+        // re-check's commit, a ref the next layer would go onto, an ask the runner would refuse.
+        const left = job === undefined ? undefined : leftOf(r, job);
+        if (deps.starts === false && o.action.kind === "next" && left !== undefined) {
+          r = yield* write(id, r, refusedAt(r, left, SWITCHED_OFF));
+          continue;
+        }
         for (const m of o.make) {
           yield* refs.createRef(repo, m.ref, m.sha);
           r = yield* write(id, r, made(r, m.ref));

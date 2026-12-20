@@ -372,6 +372,27 @@ export const finished = (r: StackRecord): StackRecord | undefined =>
     : undefined;
 
 /**
+ * The run's next layer, at `index`, cannot be asked: the runner may start none now. The run ends
+ * there, failed, saying why, nothing made for that layer; what it made before goes.
+ */
+export const refusedAt = (
+  r: StackRecord,
+  index: number,
+  reason: string,
+): StackRecord | undefined =>
+  r.phase === "running" && r.inFlight === null
+    ? next(r, {
+        phase: "ending",
+        // A ref never made is not asked to go.
+        refs: {
+          owed: [],
+          gone: [...r.refs.gone, ...r.refs.owed.filter((o) => o.made).map((o) => o.ref)],
+        },
+        outcome: { kind: "failed", index, heads: r.heads, delivery: null, reason, fixed: r.fixed },
+      })
+    : undefined;
+
+/**
  * The layer in flight, `layer`, cannot be had: the runner holds another request under its name,
  * ours from an earlier asking, or refuses its request for good. Its job is owed a stop (one never
  * taken is confirmed at once); the run ends, failed, saying why.

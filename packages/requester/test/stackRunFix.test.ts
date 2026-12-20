@@ -9,15 +9,17 @@
 // of the restack (a cancel, a failure, a push above) left that layer moved under layers that do not
 // sit on it, which the next rebase of the stack refuses. Here nothing moves until every layer is
 // ready, and an ending short of that moves nothing, the fix's work included.
+
 import { describe, expect, it } from "@effect/vitest";
 import { Trailers } from "@mergeloop/core";
 import type { SandboxJob } from "@mergeloop/queue";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import { SWITCHED_OFF } from "../src/contract.ts";
 import { requesterIdOf } from "../src/request.ts";
 import { GAVE_UP, RETITLED } from "../src/result.ts";
 import { restackRef } from "../src/stack.ts";
-import { C2, C3, H1, H2, H3, ID, METERED, out, rid, stack, world } from "./stackWorld.ts";
+import { C1, C2, C3, H1, H2, H3, ID, METERED, out, rid, stack, world } from "./stackWorld.ts";
 import { failure, settings, TRUNK_SHA } from "./support.ts";
 
 type World = ReturnType<typeof world>;
@@ -626,6 +628,47 @@ describe("a stack's fix beside the lane", () => {
       yield* w.deliver(3, out(C3));
       expect(w.updates).toHaveLength(1);
       expect(told(w)).toEqual([{ kind: "Fixed", head: C3 }]);
+    }),
+  );
+});
+
+describe("a fix or a re-check of a stack's layer, the sandbox switched off", () => {
+  it.effect("makes no re-check commit, nor any ref, and ends the run saying why", () =>
+    Effect.gen(function* () {
+      const w = world();
+      w.switched(false);
+      yield* begin(w, recheckOf(1));
+      expect(w.made.size).toBe(0);
+      expect(w.restacks()).toEqual([]);
+      expect(w.runner.calls.filter((c) => c.startsWith("start"))).toEqual([]);
+      expect(w.finished).toHaveLength(1);
+      expect(JSON.stringify(w.finished[0])).toContain(SWITCHED_OFF);
+      expect(yield* w.owing).toEqual([]);
+    }),
+  );
+
+  it.effect(
+    "between a rebase's layers: no ref made for the next, which is not asked; the run ends",
+    () =>
+      Effect.gen(function* () {
+        const w = world();
+        yield* begin(w, stack());
+        w.switched(false);
+        yield* w.deliver(1, out(C1));
+        expect(w.log.filter((l) => l.startsWith("create"))).toEqual([]);
+        expect(w.runner.calls.filter((c) => c.startsWith(`start ${rid(2)}`))).toEqual([]);
+        expect(JSON.stringify(w.finished[0])).toContain(SWITCHED_OFF);
+        expect([w.restacks(), yield* w.owing]).toEqual([[], []]);
+      }),
+  );
+
+  it.effect("asks no fix of its layer, and ends the run saying why", () =>
+    Effect.gen(function* () {
+      const w = world(ON_TRUNK);
+      w.switched(false);
+      yield* begin(w, fixOf(0));
+      expect([w.runner.calls.filter((c) => c.startsWith("start")), w.restacks()]).toEqual([[], []]);
+      expect(JSON.stringify(w.finished[0])).toContain(SWITCHED_OFF);
     }),
   );
 });

@@ -8,6 +8,8 @@ import {
   again,
   asked,
   asking,
+  askRecorded,
+  askSettled,
   begun,
   cancelled,
   finished,
@@ -76,7 +78,7 @@ const through = (r: StackRecord, index: number, created: string, resolved = fals
 describe("a stack's run, layer by layer, on its record", () => {
   it("asks each layer once the ref below is made, each completion written, and ends created", () => {
     let r = fresh();
-    expect(owed(r)).toEqual({ make: [], gone: [], action: { kind: "next" } });
+    expect(owed(r)).toEqual({ make: [], gone: [], action: { kind: "next" }, asks: [] });
     r = must(askingOf(r, 0));
     expect(owed(r).action).toEqual({ kind: "ask", inFlight: { ...flight(0), asked: false } });
     expect(owed(must(asked(r))).action).toEqual({ kind: "wait" });
@@ -96,6 +98,7 @@ describe("a stack's run, layer by layer, on its record", () => {
       make: [{ ref: ref(1), sha: C1, made: false }],
       gone: [],
       action: { kind: "next" },
+      asks: [],
     });
     r = must(made(r, ref(1)));
     expect(owed(r).make).toEqual([]);
@@ -172,6 +175,30 @@ describe("a stack's run, layer by layer, on its record", () => {
     expect([f.phase, f.refs]).toEqual(["ending", { owed: [], gone: [ref(1)] }]);
   });
 
+  it("a failed run keeps its delivery until it is told, and drops it once told or cancelled", () => {
+    const r = must(askingOf(through(fresh(), 0, C1), 1));
+    const d = delivery("d1", failure("Unfinished", "out of turns"));
+    const f = must(taken(must(asked(r)), d, 2, FIRST, null, ref(2)));
+    // The telling reads it: owed until told, it is kept whole.
+    expect(owed(f).action).toMatchObject({ kind: "tell", outcome: { delivery: d } });
+    const done = must(told(f));
+    expect(done.phase).toBe("done");
+    expect(done.outcome).toEqual({
+      kind: "failed",
+      index: 1,
+      heads: [H1, H2, H3],
+      delivery: null,
+      reason: "out of turns",
+      fixed: null,
+    });
+    // Cancelled before it was told: never told now, its delivery dropped too.
+    const off = must(cancelled(f));
+    expect(off.outcome).toMatchObject({ kind: "failed", delivery: null, reason: "out of turns" });
+    // A run that ended any other way keeps its outcome as it was.
+    const created = must(finished(through(through(through(fresh(), 0, C1), 1, C2), 2, C3)));
+    expect(must(told(created)).outcome).toEqual(created.outcome);
+  });
+
   it("another request under the layer's name: that job owed a stop, confirmed before the ending is told", () => {
     const r = must(askingOf(through(fresh(), 0, C1), 1));
     expect(stopped(r, 3, "x")).toBeUndefined();
@@ -193,6 +220,7 @@ describe("a stack's run, layer by layer, on its record", () => {
       make: [],
       gone: [ref(1)],
       action: { kind: "halt", stop: { layer: 2, variant: FIRST } },
+      asks: [],
     });
     expect(settled(r)).toBe(false);
     const h = must(halted(r));
@@ -294,5 +322,12 @@ describe("a fix's or a re-check's commit, created on its layer", () => {
     expect(published(recheck, F, ref(2))).toBeDefined();
     expect(published(must(asking(recheck, flight(1), null)), F, ref(2))).toBeUndefined();
     expect(published(fresh(), F, ref(2))).toBeUndefined();
+  });
+
+  it("settles one ask of several, the others owed on", () => {
+    const r = must(askRecorded(must(askRecorded(fresh(), "q/1/1/0/1")), "q/1/1/0/2"));
+    expect(askRecorded(r, "q/1/1/0/1")).toBeUndefined();
+    expect(must(askSettled(r, "q/1/1/0/1")).asks).toEqual(["q/1/1/0/2"]);
+    expect(askSettled(r, "q/1/1/0/3")).toBeUndefined();
   });
 });

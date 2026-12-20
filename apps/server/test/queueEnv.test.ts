@@ -154,6 +154,22 @@ const around = (w: World = {}) =>
     Layer.succeed(Workspaces, {
       setConfigError: (installationId: number, repoId: number, error: Option.Option<string>) =>
         Effect.sync(() => void asked.push(["configError", installationId, repoId, error])),
+      setRepoRead: (
+        installationId: number,
+        repoId: number,
+        isPrivate: boolean,
+        agent: ReadonlyArray<{ readonly task: string }>,
+      ) =>
+        Effect.sync(
+          () =>
+            void asked.push([
+              "repoRead",
+              installationId,
+              repoId,
+              isPrivate,
+              agent.map((t) => t.task),
+            ]),
+        ),
     } as unknown as Workspaces["Service"]),
     Layer.succeed(BillingStore, w.plans ?? plansOf(w)),
     // A job's record of its calls, as `w.calls` gives it: else none, and it counts as run.
@@ -317,6 +333,18 @@ describe("the queue's world in a repository's object", () => {
       expect(asked).toEqual([
         ["inherited", 7, true],
         ["configError", 7, 42, Option.some("bad yaml")],
+      ]);
+    }).pipe(Effect.provide(env())),
+  );
+
+  it.effect("recordsWhatAReadSawOnTheRowOfTheRepoItHolds", () =>
+    Effect.gen(function* () {
+      asked.length = 0;
+      yield* (yield* RepoStatus).setRepoRead(true, repoWith(Option.some(true)));
+      yield* (yield* RepoStatus).setRepoRead(false, repoWith(Option.some(false)));
+      expect(asked.filter((a) => a[0] === "repoRead")).toEqual([
+        ["repoRead", 7, 42, true, ["rebase", "fix", "review"]],
+        ["repoRead", 7, 42, false, ["rebase", "fix"]],
       ]);
     }).pipe(Effect.provide(env())),
   );

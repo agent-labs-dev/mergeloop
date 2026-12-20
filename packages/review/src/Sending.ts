@@ -544,14 +544,14 @@ export const sendDue =
               kind: "failed",
               review: due.review,
               why: said(gave.failure),
-              next: nextTry(owedFrom, now),
+              next: now + POST_RETRY_MS,
             });
           }
           continue;
         }
         if (!begun) {
-          // Marked before anything is sent: a mark not kept sends nothing, and the post is owed
-          // still, its next try as a try left owed.
+          // Marked before anything is sent: a mark the store fails to keep sends nothing, the post
+          // owed still and tried a minute on; one it answers not kept, another pass settled.
           const marked = yield* Effect.result(p.begun(due));
           if (marked._tag === "Failure") {
             yield* Effect.logWarning(
@@ -563,8 +563,12 @@ export const sendDue =
               kind: "failed",
               review: due.review,
               why: said(marked.failure),
-              next: nextTry(owedFrom, now),
+              next: now + POST_RETRY_MS,
             });
+            continue;
+          }
+          if (!marked.success) {
+            out.push({ kind: "not owed", review: due.review });
             continue;
           }
         }

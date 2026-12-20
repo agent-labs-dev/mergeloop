@@ -160,9 +160,13 @@ describe("repo reads", () => {
   it.effect("theSinglePrReadAsksEachWritersStandingReviewWithItsCommit", () =>
     Effect.gen(function* () {
       const standing = `"standingReviews":{"nodes":[${[
-        '{"state":"APPROVED","author":{"login":"ann"},"commit":{"oid":"c1"}}',
+        '{"state":"APPROVED","author":{"__typename":"User","login":"ann"},"commit":{"oid":"c1"}}',
         '{"state":"CHANGES_REQUESTED","author":null,"commit":{"oid":"c2"}}',
-        '{"state":"CHANGES_REQUESTED","author":{"login":"bo"},"commit":null}',
+        '{"state":"CHANGES_REQUESTED","author":{"__typename":"User","login":"bo"},"commit":null}',
+        // A review counts only from a person: an App's, or any other kind of author's, is none.
+        '{"state":"APPROVED","author":{"__typename":"Bot","login":"ann"},"commit":{"oid":"c3"}}',
+        '{"state":"APPROVED","author":{"__typename":"Mannequin","login":"bo"},"commit":{"oid":"c4"}}',
+        '{"state":"APPROVED","author":{"login":"cy"},"commit":{"oid":"c5"}}',
       ].join(",")}]}`;
       const body = UNREVIEWED.replace(
         '"latestOpinionatedReviews":{"nodes":[]}',
@@ -185,9 +189,18 @@ describe("repo reads", () => {
         Effect.flip(gh.pullRequest(repo(), 11186)),
       );
       expect((yield* bad.effect)._tag).toBe("GitHubFailed");
+      // Nor a node that is none.
+      const nothing = UNREVIEWED.replace(
+        '"latestOpinionatedReviews":{"nodes":[]}',
+        '"latestOpinionatedReviews":{"nodes":[]},"standingReviews":{"nodes":[null]}',
+      );
+      const none = withGitHub([[200, "", nothing]], (gh) =>
+        Effect.flip(gh.pullRequest(repo(), 11186)),
+      );
+      expect((yield* none.effect)._tag).toBe("GitHubFailed");
       // Asked of writers, the last 20, on this read.
       expect(JSON.parse(calls[0]?.body ?? "{}").query).toContain(
-        "standingReviews: latestOpinionatedReviews(last: 20, writersOnly: true) { nodes { state author { login } commit { oid } } }",
+        "standingReviews: latestOpinionatedReviews(last: 20, writersOnly: true) { nodes { state author { __typename login } commit { oid } } }",
       );
     }),
   );

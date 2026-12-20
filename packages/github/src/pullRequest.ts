@@ -30,7 +30,7 @@ export interface ReviewNode {
   readonly viewerDidAuthor: boolean;
 }
 
-/** A writer's standing review of a PR: their latest that approves or asks for changes. */
+/** A person's standing review of a PR: their latest that approves or asks for changes. */
 export interface StandingReview {
   readonly login: string;
   /** `APPROVED` or `CHANGES_REQUESTED`. */

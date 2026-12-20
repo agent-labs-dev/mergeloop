@@ -18,6 +18,7 @@ import { GitHubNotFound } from "@mergeloop/github";
 import type {
   ConcludeBy,
   ConcludeEnd,
+  EndDue,
   EndSaid,
   ReviewDone,
   ReviewRecord,
@@ -71,8 +72,20 @@ export type Concluded =
 /** What the delivery kept came to was not one the conclusion can read. */
 export const UNREADABLE = "The run's result could not be read.";
 
+/** How long an end due is tried: past it, its next failed try is its last. */
+export const END_DUE_MS = 24 * 60 * 60 * 1000;
+/** The wait after an end due's first failed try; each later one doubles the one before. */
+export const END_RETRY_MS = 60 * 1000;
+
+/** An end due given up, past `END_DUE_MS`: what is known of it, and its last failure. */
+export const unconcluded = (why: string): string =>
+  `The run finished, but its review could not be concluded: GitHub could not be read for ${END_DUE_MS / 3_600_000} hours. The last failure: ${why}`;
+
 export interface ConclusionDeps {
-  readonly store: Pick<ReviewStore["Service"], "endsDue" | "review" | "reviewsOf" | "waitReview">;
+  readonly store: Pick<
+    ReviewStore["Service"],
+    "endsDue" | "endTried" | "review" | "reviewsOf" | "waitReview"
+  >;
   readonly pull: (pr: ReviewRecord["number"]) => Effect.Effect<PullNow, unknown>;
   readonly told: (pr: ReviewRecord["number"], now: PullNow) => Effect.Effect<Told, unknown>;
   /** Whom the review asks: the code owners of what it asks about, else the reviewers requested. */
@@ -186,12 +199,45 @@ export const conclusion = (deps: ConclusionDeps) => {
         : ({ kind: "lost", review: r.id } as const);
     });
 
-  /** End due `e` of review `r`, concluded; one whose kept delivery cannot be read, warned of. */
-  const concludeEnd = (
+  /**
+   * End due `e` of review `r`, left due by a failed try at `now`: tried again after a minute, each
+   * later wait double the one before, never past `END_DUE_MS` from when it became due; a try at
+   * or past that bound was its last, and the review ends failed, saying so.
+   */
+  const leftDue = (
     r: ReviewRecord,
-    e: { readonly attempt: number; readonly delivery: string },
+    e: EndDue,
+    out: Extract<Concluded, { readonly kind: "left due" }>,
     now: number,
   ) =>
+    Effect.gen(function* () {
+      const bound = e.concludedAt + END_DUE_MS;
+      if (now >= bound) {
+        const done: ReviewDone = {
+          refused: false,
+          ranOut: Option.none(),
+          status: "failed",
+          error: Option.some(unconcluded(out.why)),
+          summary: "",
+          findings: [],
+          asked: [],
+        };
+        const end: ConcludeEnd = { kind: "done", done, settles: [] };
+        const by: ConcludeBy = { kind: "due", attempt: e.attempt };
+        return (yield* deps.concluded(r, by, end, endSaid(r, ended(done, "failed")), now))
+          ? ({ kind: "concluded", review: r.id, status: "failed" } as const)
+          : ({ kind: "lost", review: r.id } as const);
+      }
+      const wait = Option.match(e.wait, {
+        onNone: () => END_RETRY_MS,
+        onSome: (w) => Math.min(2 * w, END_DUE_MS),
+      });
+      yield* deps.store.endTried(r.id, e.attempt, wait, Math.min(now + wait, bound));
+      return out;
+    });
+
+  /** End due `e` of review `r`, concluded; one whose kept delivery cannot be read, warned of. */
+  const concludeEnd = (r: ReviewRecord, e: EndDue, now: number) =>
     Effect.gen(function* () {
       const kept = keptEnd(e.delivery);
       const output: Output = Option.match(kept, {
@@ -208,6 +254,7 @@ export const conclusion = (deps: ConclusionDeps) => {
         now,
         trunk,
       );
+      if (out.kind === "left due") return yield* leftDue(r, e, out, now);
       // Said once, where the store took the failed end it came to.
       if (Option.isNone(kept) && out.kind === "concluded")
         yield* Effect.logWarning(
@@ -223,7 +270,7 @@ export const conclusion = (deps: ConclusionDeps) => {
   const concludeDue = (now: number): Effect.Effect<ReadonlyArray<Concluded>, unknown> =>
     Effect.gen(function* () {
       const out: Array<Concluded> = [];
-      for (const e of yield* deps.store.endsDue) {
+      for (const e of yield* deps.store.endsDue(now)) {
         const one = yield* Effect.result(
           Effect.flatMap(deps.store.review(e.review), (r) =>
             Option.isNone(r) ? Effect.succeed(undefined) : concludeEnd(r.value, e, now),

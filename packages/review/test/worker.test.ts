@@ -25,6 +25,8 @@ import { endKey } from "../src/Keys.ts";
 import {
   ATTEMPTS,
   earlierOf,
+  HELD,
+  HELD_FOR_MS,
   LEASE_MS,
   LIMIT_UNTOLD_MS,
   NO_KEY,
@@ -788,6 +790,63 @@ describe("what a ready review's run is asked from", () => {
             expect([back.status, back.attempts], read).toEqual(["pending", 0]);
           }).pipe(Effect.provide(stores));
       }),
+  );
+
+  it.effect(
+    "a review waiting to start a day, paused by a limit again, ends failed saying so",
+    () =>
+      Effect.gen(function* () {
+        const w = world();
+        w.fails.add("pull");
+        const { store, r } = yield* started();
+        // Each pause until the limit lifts at once: taken again at the next pass.
+        const pause = (now: number) => {
+          w.failing.set("pull", new GitHubRateLimited({ until: DateTime.makeUnsafe(now) }));
+          return prepared(w, store, now);
+        };
+        expect((yield* pause(T0 + HELD_FOR_MS - 1)).kind).toBe("limited");
+        expect(Option.getOrThrow(yield* store.review(r.id)).status).toBe("pending");
+        expect(yield* pause(T0 + HELD_FOR_MS)).toMatchObject({
+          kind: "failed",
+          review: { id: r.id },
+        });
+        const back = Option.getOrThrow(yield* store.review(r.id));
+        expect([back.status, back.attempts, back.error, back.summary]).toEqual([
+          "failed",
+          0,
+          Option.some(HELD),
+          HELD,
+        ]);
+        // Said on the PR's activity, as the worker's other ends before a run are: no post owed.
+        const [row] = yield* exec("SELECT post_due FROM reviews WHERE id = ?", r.id);
+        expect(row).toEqual({ post_due: 0 });
+        expect(yield* saidOn).toEqual([`${PR} review-failed ${HELD}`]);
+        expect(HELD).toBe(
+          "GitHub's rate limits held the automatic review for 24 hours before it could start. A human should review this PR.",
+        );
+      }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect(
+    "the day counts from when it last began waiting: an author's retry starts it again",
+    () =>
+      Effect.gen(function* () {
+        const w = world();
+        const { store, r } = yield* started();
+        // Ended failed, then retried by its author a day and more after it was asked for.
+        const c = Option.getOrThrow(yield* store.claimReview(LEASE_MS, T0));
+        yield* exec(
+          "UPDATE reviews SET status = 'failed', claimed_at = NULL, error = 'x' WHERE id = ?",
+          c.id,
+        );
+        expect(yield* store.retryAuthorReview(r.id, HEAD, 5, T0 + HELD_FOR_MS)).toBe(true);
+        w.fails.add("pull");
+        w.failing.set(
+          "pull",
+          new GitHubRateLimited({ until: DateTime.makeUnsafe(T0 + HELD_FOR_MS + 1) }),
+        );
+        expect((yield* prepared(w, store, T0 + HELD_FOR_MS + 1)).kind).toBe("limited");
+      }).pipe(Effect.provide(stores)),
   );
 
   it.effect(

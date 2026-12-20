@@ -48,6 +48,12 @@ export const NO_KEY = "No model API key";
 /** What a review that could not start says, once its attempts are spent. */
 export const NOT_STARTED = "The automatic review could not start after the retry limit.";
 
+/** How long a review may wait to start, paused by limits: past it, the next pause ends it. */
+export const HELD_FOR_MS = 24 * 60 * 60 * 1000;
+
+/** A review ended for limits that held it past `HELD_FOR_MS`. */
+export const HELD = `GitHub's rate limits held the automatic review for ${HELD_FOR_MS / 3_600_000} hours before it could start. A human should review this PR.`;
+
 /** Whether a review failing with `why` outside the PR is tried again, on its `attempts`. */
 export const retries = (attempts: number, why: string): boolean =>
   attempts + 1 < ATTEMPTS && !why.startsWith(NO_KEY);
@@ -103,6 +109,7 @@ export interface WorkerDeps {
     | "waitReview"
     | "attemptsAwaiting"
     | "deliveryDue"
+    | "waitingSince"
   >;
   /** MergeLoop's threads on the PR. */
   readonly threads: (pr: PrNumber) => Effect.Effect<ReadonlyArray<ThreadRead>, unknown>;
@@ -386,14 +393,21 @@ export const worker = (deps: WorkerDeps) => {
   /**
    * A read that met a limit (`limitOf`): the review's claim given back until it lifts
    * (`limitWait`), no attempt spent. Limited whether or not the claim was still its own: the
-   * limit is the installation's, not the review's.
+   * limit is the installation's, not the review's. A review waiting to start `HELD_FOR_MS` or
+   * longer ends failed instead, saying so, under its claim.
    */
   const paused = (r: ReviewRecord, until: Option.Option<number>, now: number) =>
-    Effect.as(store.waitReview(r.id, r.claim, limitWait(until, now), now), {
-      kind: "limited",
-      review: r,
-      until,
-    } as const);
+    Effect.gen(function* () {
+      const since = yield* store.waitingSince(r.id);
+      if (Option.isSome(since) && now - since.value >= HELD_FOR_MS) {
+        const done = failedEnd(HELD, HELD);
+        return (yield* deps.failed(r, done, endSaid(r, ended(done, done.status)), now))
+          ? ({ kind: "failed", review: r } as const)
+          : ({ kind: "lost", review: r } as const);
+      }
+      yield* store.waitReview(r.id, r.claim, limitWait(until, now), now);
+      return { kind: "limited", review: r, until } as const;
+    });
 
   /** A step outside the PR, its failure taken as `afterError` takes it, or paused on a limit. */
   const outside = <A>(r: ReviewRecord, now: number, step: Effect.Effect<A, unknown>) =>

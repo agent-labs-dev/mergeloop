@@ -373,6 +373,8 @@ export interface PostDue {
 /** An end due, as the conclusion lists them: its review, its attempt, and what it brought. */
 export interface EndDue extends DeliveryDue {
   readonly review: number;
+  /** The wait after its last failed try: none where none has failed. */
+  readonly wait: Option.Option<number>;
 }
 
 /** A review's end a delivery handed to the conclusion: its attempt, and what it brought. */
@@ -424,7 +426,8 @@ export class ReviewStore extends Context.Service<
     /**
      * The earliest time anything of the repo's reviews falls due, for the next pass to take it:
      * a pending review's retry time (none: now, 0), a running one's claim `stale` milliseconds on,
-     * an end a delivery handed to the conclusion (now, 0). None where nothing will.
+     * an end a delivery handed to the conclusion when it is next tried (never tried: now, 0).
+     * None where nothing will.
      */
     readonly dueAt: (stale: number) => Effect.Effect<Option.Option<number>, StoreError>;
     /**
@@ -565,7 +568,19 @@ export class ReviewStore extends Context.Service<
       now: number,
     ) => Effect.Effect<boolean, StoreError>;
     /** The ends a delivery handed to the conclusion, oldest first: what the conclusion drains. */
-    readonly endsDue: Effect.Effect<ReadonlyArray<EndDue>, StoreError>;
+    readonly endsDue: (now: number) => Effect.Effect<ReadonlyArray<EndDue>, StoreError>;
+    /**
+     * A try of end due `attempt` of review `id` failed: it waits `wait`, next due `nextAt`. Only
+     * while that end is still due, and its review open.
+     */
+    readonly endTried: (
+      id: number,
+      attempt: number,
+      wait: number,
+      nextAt: number,
+    ) => Effect.Effect<boolean, StoreError>;
+    /** When review `id` last began waiting to start: none for no such review. */
+    readonly waitingSince: (id: number) => Effect.Effect<Option.Option<number>, StoreError>;
     /**
      * Concludes review `id` in one transaction: only while it is pending or running and holds for
      * `by` (the end due of that very attempt, the one the conclusion read; or the worker's claim,
@@ -963,6 +978,7 @@ export class ReviewStore extends Context.Service<
                   VALUES (${pr}, ${head}, ${nullable(diffId)}, ${nullable(since)}, ${now}, ${now})
                   ON CONFLICT (number, head_sha) DO UPDATE
                   SET status = 'pending', claimed_at = NULL, updated_at = ${now},
+                    waiting_since = ${now},
                       diff_id = COALESCE(excluded.diff_id, reviews.diff_id)
                   WHERE reviews.status = 'stale'`;
                 const found = yield* select(sql`number = ${pr} AND head_sha = ${head}`, "id").pipe(
@@ -983,6 +999,7 @@ export class ReviewStore extends Context.Service<
               yield* sql`UPDATE reviews
                 SET status = 'pending', error = NULL, author_attempts = author_attempts + 1,
                     claimed_at = NULL, retry_at = NULL, updated_at = ${now}, post_due = 0,
+                    waiting_since = ${now},
                     post_tried_at = NULL
                 WHERE id = ${id} AND head_sha = ${head} AND status = 'failed' AND refused = 0
                   AND ran_out IS NULL AND author_attempts < ${maxAttempts}
@@ -1001,7 +1018,8 @@ export class ReviewStore extends Context.Service<
                 FROM reviews
                 WHERE status IN ('pending', 'running')
                 UNION ALL
-                SELECT 0 FROM review_attempts d JOIN reviews r ON r.id = d.review
+                SELECT coalesce(d.conclusion_next_at, 0)
+                  FROM review_attempts d JOIN reviews r ON r.id = d.review
                   WHERE d.conclusion_due = 1 AND r.status IN ('pending', 'running')
               )`;
             return Option.fromNullishOr(row?.at);
@@ -1083,23 +1101,60 @@ export class ReviewStore extends Context.Service<
             );
           }).pipe(wrap("record a post's try")),
 
-        endsDue: sql<{ review: number; attempt: number; delivery: string; concluded_at: number }>`
-          SELECT d.review, d.attempt, d.delivery, d.concluded_at
-          FROM review_attempts d JOIN reviews r ON r.id = d.review
-          WHERE d.conclusion_due = 1 AND r.status IN ('pending', 'running')
-          ORDER BY d.concluded_at, d.review`.pipe(
-          Effect.map((rows) =>
-            rows.map(
-              (row): EndDue => ({
-                review: row.review,
-                attempt: row.attempt,
-                delivery: row.delivery,
-                concludedAt: row.concluded_at,
-              }),
+        endsDue: (now) =>
+          Effect.andThen(
+            naturals({ now }),
+            sql<{
+              review: number;
+              attempt: number;
+              delivery: string;
+              concluded_at: number;
+              conclusion_wait: number | null;
+            }>`
+              SELECT d.review, d.attempt, d.delivery, d.concluded_at, d.conclusion_wait
+              FROM review_attempts d JOIN reviews r ON r.id = d.review
+              WHERE d.conclusion_due = 1 AND r.status IN ('pending', 'running')
+                AND (d.conclusion_next_at IS NULL OR d.conclusion_next_at <= ${now})
+              ORDER BY d.concluded_at, d.review`,
+          ).pipe(
+            Effect.map((rows) =>
+              rows.map(
+                (row): EndDue => ({
+                  review: row.review,
+                  attempt: row.attempt,
+                  delivery: row.delivery,
+                  concludedAt: row.concluded_at,
+                  wait: Option.fromNullishOr(row.conclusion_wait),
+                }),
+              ),
             ),
+            wrap("list the ends due"),
           ),
-          wrap("list the ends due"),
-        ),
+
+        endTried: (id, attempt, wait, nextAt) =>
+          Effect.gen(function* () {
+            yield* naturals({ id, nextAt });
+            yield* integers({ attempt, wait }, 1);
+            return one(
+              yield* sql`UPDATE review_attempts
+                SET conclusion_wait = ${wait}, conclusion_next_at = ${nextAt}
+                WHERE review = ${id} AND kind = 'review' AND question = ''
+                  AND attempt = ${attempt} AND conclusion_due = 1
+                  AND EXISTS (SELECT 1 FROM reviews r
+                    WHERE r.id = ${id} AND r.status IN ('pending', 'running'))
+                RETURNING review`,
+            );
+          }).pipe(wrap("keep an end due's try")),
+
+        waitingSince: (id) =>
+          Effect.andThen(
+            naturals({ id }),
+            sql<{ at: number }>`SELECT coalesce(waiting_since, created_at) AS at
+              FROM reviews WHERE id = ${id}`,
+          ).pipe(
+            Effect.map(([row]) => Option.fromNullishOr(row?.at)),
+            wrap("read when a review began waiting"),
+          ),
 
         concludeReview: (id, by, end, now) =>
           Effect.gen(function* () {
@@ -1322,7 +1377,7 @@ export class ReviewStore extends Context.Service<
                   yield* fits("reviews", { error: end.error }, review(at.review));
                   yield* sql`UPDATE reviews SET status = 'pending', error = ${end.error},
                       attempts = attempts + 1, claimed_at = NULL,
-                      retry_at = ${now + end.after}, updated_at = ${now}
+                      retry_at = ${now + end.after}, updated_at = ${now}, waiting_since = ${now}
                     WHERE id = ${at.review}`;
                 }
                 yield* sql`UPDATE review_attempts
@@ -1521,8 +1576,9 @@ export class ReviewStore extends Context.Service<
             if (failed !== null) yield* cappedText("question's error", failed, QUESTION_CAPS.error);
             return yield* sql.withTransaction(
               Effect.gen(function* () {
+                // Only on a review that takes questions, as the claim of one is taken.
                 const [held] = yield* sql`SELECT 1 FROM reviews
-                  WHERE id = ${id} AND claim = ${claim}`;
+                  WHERE id = ${id} AND claim = ${claim} AND status IN ('asks', 'changes')`;
                 if (held === undefined) return false;
                 // The first question by that id, as Rust's `find`.
                 const question = sql`review = ${id} AND position = (SELECT min(position)

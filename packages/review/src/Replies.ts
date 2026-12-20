@@ -55,10 +55,13 @@ export interface RepliesDeps {
     ReviewStore["Service"],
     "latestReview" | "answerReview" | "nudgeReview" | "releaseNudge"
   >;
-  /** The PR now, and its author's login. */
-  readonly pull: (
-    pr: PrNumber,
-  ) => Effect.Effect<{ readonly now: PullNow; readonly author: Option.Option<string> }, unknown>;
+  /** The PR now, its author's login, and the reviews that stand on it. */
+  readonly pull: (pr: PrNumber) => Effect.Effect<PrRead, unknown>;
+  /**
+   * When `review` came to wait on a human: the time its latest end was said on the PR (`endKey`
+   * of its `ends`). None where it was said nothing.
+   */
+  readonly askedAt: (review: ReviewRecord) => Effect.Effect<Option.Option<number>, unknown>;
   readonly told: (pr: PrNumber, now: PullNow) => Effect.Effect<Told, unknown>;
   /** MergeLoop's threads on the PR, as GitHub has them now. */
   readonly threads: (pr: PrNumber) => Effect.Effect<ReadonlyArray<ReviewThread>, unknown>;
@@ -67,6 +70,22 @@ export interface RepliesDeps {
   readonly mention: Effect.Effect<string, unknown>;
   /** A comment on the PR, as the App's. */
   readonly comment: (pr: PrNumber, body: string) => Effect.Effect<void, unknown>;
+}
+
+/** A person's latest review of the PR that approves or asks for changes, as GitHub has it now. */
+export interface Standing {
+  readonly login: string;
+  /** `APPROVED` or `CHANGES_REQUESTED`. */
+  readonly state: string;
+  readonly commit: Option.Option<string>;
+}
+
+/** The PR as the step reads it. */
+export interface PrRead {
+  readonly now: PullNow;
+  readonly author: Option.Option<string>;
+  /** Each person's standing review, of the first 20 GitHub lists (`latestOpinionatedReviews`). */
+  readonly standing: ReadonlyArray<Standing>;
 }
 
 /** What the step came to for one PR. */
@@ -233,6 +252,22 @@ export const nudgeText = (
 
 const sameLogin = (a: string, b: string): boolean => a.toLowerCase() === b.toLowerCase();
 
+/**
+ * Whether `reply` is still its author's standing review of the PR: their latest that approves or
+ * asks for changes, of the same commit, in the same state. One dismissed, or since followed by
+ * another, does not stand. Where GitHub has more than the 20 read and theirs is not among them,
+ * it is not known to stand: no answer, and the reply is dropped.
+ */
+export const stands = (
+  read: Pick<PrRead, "standing">,
+  reply: Extract<Replied, { kind: "approved" | "changes_requested" }>,
+): boolean => {
+  const mine = read.standing.find((s) => sameLogin(s.login, reply.by));
+  if (mine === undefined) return false;
+  const state = reply.kind === "approved" ? "APPROVED" : "CHANGES_REQUESTED";
+  return mine.state === state && Option.contains(mine.commit, reply.commit);
+};
+
 /** The step, for one wake: who may write is asked of GitHub once per login in it. */
 export const replies = (d: RepliesDeps) => {
   const writers = new Map<string, boolean>();
@@ -255,16 +290,20 @@ export const replies = (d: RepliesDeps) => {
       const review = latest.value;
       // Only a review that waits on a human is answered or nudged; threads answer only asks.
       if (review.status !== "asks" && review.status !== "failed") return dropped("asks no one");
-      const ofPr = kept.filter((k) => k.fact.kind !== "thread");
+      // A reply heard before the review came to ask answers nothing of it: the person never saw it.
+      const asked = yield* d.askedAt(review);
+      const heard = kept.filter((k) => Option.exists(asked, (t) => k.heardAt >= t));
+      if (heard.length === 0 && kept.length > 0) return dropped("heard before it asked");
+      const ofPr = heard.filter((k) => k.fact.kind !== "thread");
       const inThreads =
-        review.status === "asks" ? kept.filter((k) => k.fact.kind === "thread") : [];
+        review.status === "asks" ? heard.filter((k) => k.fact.kind === "thread") : [];
       if (ofPr.length === 0 && inThreads.length === 0)
         return dropped(review.status === "asks" ? "no thread replied in" : "asks no one");
-      let read: { readonly told: boolean; readonly author: Option.Option<string> } | undefined;
+      let read: (PrRead & { readonly told: boolean }) | undefined;
       const told = Effect.gen(function* () {
         if (read !== undefined) return read;
-        const { now: pull, author } = yield* d.pull(pr);
-        read = { told: (yield* d.told(pr, pull)).requested, author };
+        const pull = yield* d.pull(pr);
+        read = { ...pull, told: (yield* d.told(pr, pull.now)).requested };
         return read;
       });
       const settle = (answer: ReviewAnswers) =>
@@ -279,6 +318,7 @@ export const replies = (d: RepliesDeps) => {
 
       // A review of the PR, or something said on it, the earliest heard first.
       let missed: { readonly by: string; readonly missed: Missed } | undefined;
+      let gone = false;
       for (const k of ofPr) {
         const f = k.fact;
         if (f.kind === "thread") continue;
@@ -294,7 +334,13 @@ export const replies = (d: RepliesDeps) => {
           missed ??= { by: f.by, missed: { kind: "no write" } };
           continue;
         }
-        if (!(yield* told).told) return dropped("not told to merge");
+        const pulled = yield* told;
+        if (!pulled.told) return dropped("not told to merge");
+        // Still that person's review on GitHub, of that commit, in that state: else no answer.
+        if (!stands(pulled, f)) {
+          gone = true;
+          continue;
+        }
         return yield* settle(reviewedAnswer(review, f));
       }
 
@@ -328,7 +374,8 @@ export const replies = (d: RepliesDeps) => {
       }
 
       // Told how to answer, once for the review, where nothing answered it.
-      if (missed === undefined || !isLogin(missed.by)) return threads ?? dropped("by no one named");
+      if (missed === undefined || !isLogin(missed.by))
+        return threads ?? dropped(gone ? "no longer stands" : "by no one named");
       if (!(yield* d.store.nudgeReview(review.id, now))) return threads ?? dropped("told already");
       const nudge = Effect.gen(function* () {
         if (!(yield* told).told) return dropped("not told to merge");

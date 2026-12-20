@@ -13,7 +13,14 @@ import type { KeptReply, ReviewAnswers, ReviewRecord } from "@mergeloop/store";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
-import { mentions, plain, type RepliesDeps, replies, threadAnswers } from "../src/Replies.ts";
+import {
+  mentions,
+  plain,
+  type RepliesDeps,
+  replies,
+  type Standing,
+  threadAnswers,
+} from "../src/Replies.ts";
 import { RETRY_AFTER_MS } from "../src/Worker.ts";
 import { finding } from "./support/world.ts";
 
@@ -85,9 +92,14 @@ const world = (o: {
   commentFails?: Error;
   /** What the PR's own read fails with, if it fails. */
   pullFails?: Error;
+  /** The reviews that stand on GitHub; unless given, each review of the PR kept, as kept. */
+  standing?: ReadonlyArray<Standing>;
+  /** When the review came to ask: none for never said; 0 unless given. */
+  askedAt?: number | null;
 }) => {
   const seen: Array<string> = [];
   const comments: Array<string> = [];
+  const fencedAt: Array<number> = [];
   let nudged = o.nudged ?? false;
   const answers: Array<ReviewAnswers> = [];
   const cleared: Array<ReadonlyArray<KeptReply>> = [];
@@ -120,9 +132,10 @@ const world = (o: {
           answers.push(a);
           return o.answered ?? true;
         }),
-      nudgeReview: () =>
+      nudgeReview: (_id: number, at: number) =>
         Effect.sync(() => {
           seen.push("nudgeReview");
+          fencedAt.push(at);
           if (nudged) return false;
           nudged = true;
           return true;
@@ -136,9 +149,26 @@ const world = (o: {
     pull: (pr) =>
       Effect.suspend(() => {
         seen.push(`pull ${pr}`);
+        const standing =
+          o.standing ??
+          (o.replies ?? []).flatMap((k) =>
+            k.fact.kind === "approved" || k.fact.kind === "changes_requested"
+              ? [
+                  {
+                    login: k.fact.by,
+                    state: k.fact.kind === "approved" ? "APPROVED" : "CHANGES_REQUESTED",
+                    commit: Option.some(k.fact.commit),
+                  },
+                ]
+              : [],
+          );
         return o.pullFails !== undefined
           ? Effect.fail(o.pullFails)
-          : Effect.succeed({ now: {} as never, author: Option.fromNullishOr(o.author ?? "ada") });
+          : Effect.succeed({
+              now: {} as never,
+              author: Option.fromNullishOr(o.author ?? "ada"),
+              standing,
+            });
       }),
     told: () =>
       Effect.sync(() => {
@@ -158,6 +188,7 @@ const world = (o: {
         return (o.writers ?? ["ann", "bo"]).includes(login.toLowerCase());
       }),
     mention: Effect.succeed(MENTION),
+    askedAt: () => Effect.succeed(o.askedAt === null ? Option.none() : Option.some(o.askedAt ?? 0)),
     comment: (_pr, body) =>
       Effect.suspend(() => {
         seen.push("comment");
@@ -172,6 +203,7 @@ const world = (o: {
     answers,
     cleared,
     comments,
+    fencedAt,
     nudged: () => nudged,
     run: replies(d)(NOW),
   };
@@ -826,6 +858,172 @@ describe("a reply that does not answer the review: the PR told how, once for the
       expect(yield* w.run).toEqual([{ kind: "nudged", pr: PR }]);
       // Read once: the PR and whether it is told.
       expect(w.seen.filter((s) => s === "told")).toEqual(["told"]);
+    }),
+  );
+});
+
+describe("a review of the PR answers only as it stands, and only a review that asked before it", () => {
+  it.effect("an approval no longer its author's standing review: no answer", () =>
+    Effect.gen(function* () {
+      for (const [why, standing] of [
+        [
+          "since asked for changes",
+          [{ login: "bo", state: "CHANGES_REQUESTED", commit: Option.some(HEAD_SHA) }],
+        ],
+        ["dismissed, or not among those GitHub lists", []],
+        [
+          "of another commit since",
+          [{ login: "bo", state: "APPROVED", commit: Option.some("c".repeat(40)) }],
+        ],
+        ["its commit not read", [{ login: "bo", state: "APPROVED", commit: Option.none() }]],
+      ] as const) {
+        const w = world({ review: FAILED, replies: [approval("bo")], standing });
+        expect(yield* w.run, why).toEqual([{ kind: "dropped", pr: PR, why: "no longer stands" }]);
+        expect([w.answers, w.comments], why).toEqual([[], []]);
+        expect(w.cleared.length, why).toBe(1);
+      }
+      // Its author named in any case: it stands.
+      const cased = world({
+        review: FAILED,
+        replies: [approval("bo")],
+        standing: [{ login: "BO", state: "APPROVED", commit: Option.some(HEAD_SHA) }],
+      });
+      expect(yield* cased.run).toEqual([{ kind: "answered", pr: PR, status: "approved" }]);
+    }),
+  );
+
+  it.effect("an approval and then a request for changes by one person: the request answers", () =>
+    Effect.gen(function* () {
+      const w = world({
+        review: ONE_ASK,
+        replies: [approval("bo"), changes("bo", "rename it")],
+        standing: [{ login: "bo", state: "CHANGES_REQUESTED", commit: Option.some(HEAD_SHA) }],
+      });
+      expect(yield* w.run).toEqual([{ kind: "answered", pr: PR, status: "changes" }]);
+      expect(w.answers[0]?.note).toBe("rename it");
+    }),
+  );
+
+  it.effect("a reply heard before the review came to ask answers nothing, nor is told", () =>
+    Effect.gen(function* () {
+      for (const replies_ of [[approval("bo")], [kept("cy", "said")], [kept("bo")]]) {
+        const w = world({
+          review: ONE_ASK,
+          replies: replies_,
+          askedAt: 5,
+          threads: [thread("f1", { resolvedBy: "bo" })],
+        });
+        expect(yield* w.run).toEqual([{ kind: "dropped", pr: PR, why: "heard before it asked" }]);
+        expect([w.answers, w.comments, w.cleared.length]).toEqual([[], [], 1]);
+        expect(w.seen).toEqual(["replied 10", "replies 7"]);
+      }
+      // A review that said nothing of when it asked: none answers it.
+      const unsaid = world({ review: ONE_ASK, replies: [approval("bo")], askedAt: null });
+      expect(yield* unsaid.run).toEqual([
+        { kind: "dropped", pr: PR, why: "heard before it asked" },
+      ]);
+      // Heard as it asked: it answers.
+      const at = world({ review: ONE_ASK, replies: [approval("bo")], askedAt: 0 });
+      expect(yield* at.run).toEqual([{ kind: "answered", pr: PR, status: "approved" }]);
+    }),
+  );
+});
+
+describe("what a review of the PR, and the PR told how, are held to", () => {
+  it.effect("a commit shown only where it is one, whole: hex of 7 to 64, in any case", () =>
+    Effect.gen(function* () {
+      for (const [commit, shown] of [
+        ["<b>x</b>abcdef0", "another commit"],
+        ["abcdef0`<b>x</b>", "another commit"],
+        ["abcdef", "another commit"],
+        ["a".repeat(65), "another commit"],
+        ["1234567", "`1234567`"],
+        ["A".repeat(40), "`AAAAAAA`"],
+      ] as const) {
+        const w = world({ review: ONE_ASK, replies: [approval("bo", commit)] });
+        yield* w.run;
+        expect(w.comments[0], commit).toContain(`Your review is of ${shown}, but`);
+      }
+    }),
+  );
+
+  it.effect("the reviewed commit matched exactly: another case is another commit", () =>
+    Effect.gen(function* () {
+      const w = world({ review: ONE_ASK, replies: [approval("bo", HEAD_SHA.toUpperCase())] });
+      expect(yield* w.run).toEqual([{ kind: "nudged", pr: PR }]);
+      expect(w.answers).toEqual([]);
+    }),
+  );
+
+  it.effect(
+    "who may write, for a review of the PR too: logins checked, asked once in any case",
+    () =>
+      Effect.gen(function* () {
+        const odd = world({
+          review: ONE_ASK,
+          replies: [approval("ann\u202e")],
+          writers: ["ann\u202e"],
+        });
+        expect(yield* odd.run).toEqual([{ kind: "dropped", pr: PR, why: "by no one named" }]);
+        expect(odd.seen.some((s) => s.startsWith("canWrite"))).toBe(false);
+        const twice = world({
+          review: ONE_ASK,
+          replies: [approval("Ann"), approval("ANN")],
+          writers: ["ann"],
+          prs: [PR, 8 as PrNumber],
+        });
+        yield* twice.run;
+        expect(twice.seen.filter((s) => s.startsWith("canWrite"))).toEqual(["canWrite Ann"]);
+      }),
+  );
+
+  it.effect("an approval answers the asked findings alone", () =>
+    Effect.gen(function* () {
+      const w = world({
+        review: record([judged("f1"), judged("s1", { asked: false, sentBack: true })]),
+        replies: [approval("bo")],
+      });
+      yield* w.run;
+      expect([...(w.answers[0]?.answers.keys() ?? [])]).toEqual(["f1"]);
+      const failedOwed = world({
+        review: record([judged("s1", { asked: false, sentBack: true })], "failed"),
+        replies: [approval("bo")],
+      });
+      yield* failedOwed.run;
+      expect(failedOwed.answers[0]?.answers).toEqual(new Map());
+    }),
+  );
+
+  it.effect("a request's note trimmed before its cut and after its stripping", () =>
+    Effect.gen(function* () {
+      const long = world({ review: ONE_ASK, replies: [changes("bo", `   ${"x".repeat(4_001)}`)] });
+      yield* long.run;
+      expect(long.answers[0]?.note).toBe("x".repeat(4_000));
+      const marked = world({ review: ONE_ASK, replies: [changes("bo", "\u200e  fix  \u200f")] });
+      yield* marked.run;
+      expect(marked.answers[0]?.note).toBe("fix");
+    }),
+  );
+
+  it.effect("told already: the threads' outcome stands; the fence taken at the wake's time", () =>
+    Effect.gen(function* () {
+      const told = world({
+        review: ONE_ASK,
+        replies: [kept("bo"), kept("cy", "said")],
+        threads: [thread("f1")],
+        nudged: true,
+      });
+      expect(yield* told.run).toEqual([{ kind: "unanswered", pr: PR }]);
+      const fresh = world({ review: ONE_ASK, replies: [kept("cy", "said")] });
+      yield* fresh.run;
+      expect(fresh.fencedAt).toEqual([NOW]);
+    }),
+  );
+
+  it.effect("a review that asks, with no reply kept: no thread replied in", () =>
+    Effect.gen(function* () {
+      const w = world({ review: ONE_ASK, replies: [] });
+      expect(yield* w.run).toEqual([{ kind: "dropped", pr: PR, why: "no thread replied in" }]);
     }),
   );
 });

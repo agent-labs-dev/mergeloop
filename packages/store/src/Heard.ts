@@ -59,11 +59,18 @@ export const MAX_NOTE = 16_000;
 export const REPLY_KINDS = ["approved", "changes_requested", "thread", "said"] as const;
 
 /**
- * The states of a PR's latest review a reply is kept for, as the Rust's `heard` acts: one that
- * waits on a human (`asks`, `failed`), or that sent findings back (`changes`). Every other is
- * running, answered or ended for good, and a reply to it is dropped as it comes.
+ * The states of a PR's latest review a reply in a thread is kept for, as the Rust's `heard` acts:
+ * one that waits on a human (`asks`, `failed`), or that sent findings back (`changes`). Every
+ * other is running, answered or ended for good, and a reply to it is dropped as it comes.
  */
 export const ANSWERABLE: ReadonlyArray<string> = ["asks", "failed", "changes"];
+
+/**
+ * The states a review of the PR, or something said on it, is kept for: only one that waits on a
+ * human. Kept under a review that sent findings back, it could answer a later review of the PR
+ * that asked after it was given.
+ */
+export const ASKING: ReadonlyArray<string> = ["asks", "failed"];
 
 /** The kinds of fact the queue takes. */
 export const QUEUE_KINDS = ["pushed", "labeled"] as const;
@@ -261,13 +268,15 @@ export class Heard extends Context.Service<
                 }
                 for (const f of facts) {
                   const c = columns(f);
-                  // A reply is kept only for a PR whose latest review may still be answered
-                  // (`ANSWERABLE`): only the agent's review takes one, and a word on any other
-                  // PR, as one long reviewed, is none of the object's to hold.
+                  // A reply is kept only for a PR whose latest review may still be answered by it
+                  // (`ANSWERABLE` for a thread's, `ASKING` for the rest): only the agent's review
+                  // takes one, and a word on any other PR, as one long reviewed, is none of the
+                  // object's to hold.
                   if (isReply(f)) {
                     const [latest] = yield* sql<{ status: string }>`SELECT status FROM reviews
                       WHERE number = ${c.pr} ORDER BY id DESC LIMIT 1`;
-                    if (latest === undefined || !ANSWERABLE.includes(latest.status)) continue;
+                    const keeps = f.kind === "thread" ? ANSWERABLE : ASKING;
+                    if (latest === undefined || !keeps.includes(latest.status)) continue;
                   }
                   // A new row, so a new generation: the one before it of its key goes.
                   yield* sql`DELETE FROM heard_facts

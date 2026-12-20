@@ -115,7 +115,15 @@ export const reads = (r: ReadsOf) => {
   const pullAuthor = (n: PrNumber) =>
     Effect.map(read(n), ({ pr, now }) => {
       readOf.set(now, { n, pr });
-      return { now, author: Option.map(pr.details.author, (a) => a.login) };
+      return {
+        now,
+        author: Option.map(pr.details.author, (a) => a.login),
+        standing: pr.details.latestOpinionatedReviews.flatMap((r) =>
+          Option.isSome(r.author)
+            ? [{ login: r.author.value.login, state: r.state, commit: r.commit }]
+            : [],
+        ),
+      };
     });
 
   /** The PR as the posts read it: and its author, none for one gone. */

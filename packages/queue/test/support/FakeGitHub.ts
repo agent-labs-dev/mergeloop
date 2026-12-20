@@ -1377,7 +1377,12 @@ export class Fake {
           pr.details = {
             ...PullRequest.emptyPrDetails,
             latestOpinionatedReviews: [
-              { state: "APPROVED", viewerDidAuthor: true, author: Option.none() },
+              {
+                state: "APPROVED",
+                viewerDidAuthor: true,
+                author: Option.none(),
+                commit: Option.some(head),
+              },
             ],
           };
         }),

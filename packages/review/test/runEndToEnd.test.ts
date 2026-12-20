@@ -27,6 +27,7 @@ import * as Client from "../../github/src/Client.ts";
 import { appLayer } from "../../github/test/support/app.ts";
 import { INSTALLATION_TOKEN, repo } from "../../github/test/support/fake.ts";
 import { keptOf } from "../src/Deliveries.ts";
+import { endSaid } from "../src/Keys.ts";
 import { REVIEW_MARKS } from "../src/Pass.ts";
 import { openedMark, postMark } from "../src/Post.ts";
 import { type RunOf, reviewRun } from "../src/Run.ts";
@@ -667,6 +668,54 @@ describe("a thread counts as the review's only where the App wrote its first com
         expect((yield* run(3_000)).replies).toEqual([
           { kind: "answered", pr: PR, status: "approved" },
         ]);
+      }).pipe(Effect.provide(stores)),
+  );
+});
+
+describe("a reply answers only a review that asked before it was given", () => {
+  it.effect(
+    "an approval kept across an author's retry that failed again: heard before the review's latest end, it answers nothing",
+    () =>
+      Effect.gen(function* () {
+        const world = makeWorld({ writers: ["maint"] });
+        const { store, r, run } = yield* delivered(world, {
+          kind: "failed",
+          why: "the run failed",
+        });
+        yield* wake(run, store);
+        const latest = () => Effect.map(store.review(r.id), Option.getOrThrow);
+        expect((yield* latest()).status).toBe("failed");
+        const heard = yield* Store.Heard;
+        const repo = yield* Store.RepoStore;
+        yield* heard.keep("d1", [{ kind: "approved", pr: PR, by: "maint", commit: HEAD }], 2_000);
+        // The author's retry, its run failed again, said at its own end.
+        expect(yield* store.retryAuthorReview(r.id, HEAD, 3, 3_000)).toBe(true);
+        const claimed = Option.getOrThrow(yield* store.claimReview(LEASE_MS, 4_000));
+        const failed: Store.ReviewDone = {
+          status: "failed",
+          error: Option.some("the run failed again"),
+          refused: false,
+          ranOut: Option.none(),
+          summary: "",
+          findings: [],
+          asked: [],
+        };
+        expect(
+          yield* Store.finishReviewSaying(store, repo)(
+            r.id,
+            claimed.claim,
+            failed,
+            5_000,
+            endSaid(claimed, ["review-failed", "the agent's review failed"]),
+          ),
+        ).toBe(true);
+        const out = yield* run(6_000);
+        expect(out.replies).toEqual([{ kind: "dropped", pr: PR, why: "heard before it asked" }]);
+        expect([
+          (yield* latest()).status,
+          Option.getOrUndefined((yield* latest()).answeredBy),
+        ]).toEqual(["failed", undefined]);
+        expect(yield* heard.replied(10)).toEqual([]);
       }).pipe(Effect.provide(stores)),
   );
 });

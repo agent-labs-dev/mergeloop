@@ -332,22 +332,48 @@ describe("a person's word on a PR, kept for the agent's review", () => {
       }).pipe(Effect.provide(Stores)),
   );
 
-  it.effect("keeps a reply only for a PR whose latest review asks, failed or sent back", () =>
-    Effect.gen(function* () {
-      const heard = yield* Heard;
-      const states = ["pending", "running", "asks", "failed", "approved", "changes", "stale"];
-      for (const [i, status] of states.entries()) yield* reviewed(10 + i, status);
-      yield* heard.keep("d-1", [pushed(4, "h"), thread(4, "ann"), said(4, "ann")], T0);
-      for (const [i] of states.entries()) yield* heard.keep("", [said(10 + i, "bo")], T0 + 1);
-      expect(yield* replies(4)).toEqual([]);
-      expect((yield* all).map((f) => f.fact)).toEqual([
-        pushed(4, "h"),
-        said(12, "bo"),
-        said(13, "bo"),
-        said(15, "bo"),
-      ]);
-      expect(yield* heard.applied("d-1")).toBe(true);
-    }).pipe(Effect.provide(Stores)),
+  it.effect(
+    "keeps a reply in a thread only for a PR whose latest review asks, failed or sent back",
+    () =>
+      Effect.gen(function* () {
+        const heard = yield* Heard;
+        const states = ["pending", "running", "asks", "failed", "approved", "changes", "stale"];
+        for (const [i, status] of states.entries()) yield* reviewed(10 + i, status);
+        yield* heard.keep("d-1", [pushed(4, "h"), thread(4, "ann"), said(4, "ann")], T0);
+        for (const [i] of states.entries()) yield* heard.keep("", [thread(10 + i, "bo")], T0 + 1);
+        expect(yield* replies(4)).toEqual([]);
+        expect((yield* all).map((f) => f.fact)).toEqual([
+          pushed(4, "h"),
+          thread(12, "bo"),
+          thread(13, "bo"),
+          thread(15, "bo"),
+        ]);
+        expect(yield* heard.applied("d-1")).toBe(true);
+      }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect(
+    "keeps a review of the PR, or something said, only while the latest review asks or failed",
+    () =>
+      Effect.gen(function* () {
+        const heard = yield* Heard;
+        const states = ["pending", "running", "asks", "failed", "approved", "changes", "stale"];
+        for (const [i, status] of states.entries()) yield* reviewed(30 + i, status);
+        for (const [i] of states.entries())
+          yield* heard.keep(
+            "",
+            [said(30 + i, "bo"), approved(30 + i, "bo", "c"), asked(30 + i, "cy", "c", "n")],
+            T0,
+          );
+        expect((yield* all).map((f) => [f.fact.pr, f.fact.kind])).toEqual([
+          [32, "said"],
+          [32, "approved"],
+          [32, "changes_requested"],
+          [33, "said"],
+          [33, "approved"],
+          [33, "changes_requested"],
+        ]);
+      }).pipe(Effect.provide(Stores)),
   );
 
   it.effect("reads the PR's latest review alone, whatever an earlier one was", () =>

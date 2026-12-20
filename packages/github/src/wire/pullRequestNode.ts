@@ -64,6 +64,7 @@ const reviewNode = (v: Json): ReviewNode | undefined =>
         state: field(v, "state", str),
         author: defaulted(v, "author", option(actor), Option.none()),
         viewerDidAuthor: defaulted(v, "viewerDidAuthor", bool, false),
+        commit: Option.fromUndefinedOr(str(at(v, "commit", "oid"))),
       };
 
 /** `serde_json::from_value::<Actor>(...).ok()`: a team, which comes back as `{}`, is none. */
@@ -202,6 +203,9 @@ export const readPullRequest = (node: Json, bot?: string): PullRequest => {
       changedFiles: field(node, "changedFiles", u64),
       author: defaulted(node, "author", option(actor), Option.none()),
       latestOpinionatedReviews: field(node, "latestOpinionatedReviews", nodes(reviewNode)),
+      opinionatedReviewsTotal: Option.fromUndefinedOr(
+        u64(at(node, "latestOpinionatedReviews", "totalCount")),
+      ),
       requestedReviewers: field(
         node,
         "reviewRequests",

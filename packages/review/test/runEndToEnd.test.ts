@@ -153,10 +153,7 @@ const github = (limit: ReadonlySet<string> = new Set()) => {
         return [404, "", JSON.stringify({ message: `no answer for ${name}` })];
     }
   };
-  const { http, calls } = answeredBy(answer) as unknown as {
-    http: Layer.Layer<never>;
-    calls: Array<Call>;
-  };
+  const { http, calls } = answeredBy(answer);
   return { http, calls, seen };
 };
 
@@ -166,11 +163,11 @@ const stores = Store.layer.pipe(Layer.provideMerge(SqliteClient.layer({ filename
 const runOver = (gh: ReturnType<typeof github>, started: Array<string>) =>
   Effect.gen(function* () {
     const layer = Layer.mergeAll(
-      clientLayer(gh.http as never),
+      clientLayer(gh.http),
       Reviewing.layer.pipe(
         Layer.provide(Tokens.layerFixed(1, INSTALLATION_TOKEN)),
-        Layer.provide(appLayer(gh.http as never)),
-        Layer.provide(gh.http as never),
+        Layer.provide(appLayer(gh.http)),
+        Layer.provide(gh.http),
       ),
     );
     const store = yield* Store.ReviewStore;

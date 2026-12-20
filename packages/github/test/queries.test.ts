@@ -16,15 +16,7 @@ const match = (text: string, re: RegExp): string => {
 
 describe("queries", () => {
   it("theQueriesAreTheRusts", () => {
-    // Differs from the Rust on purpose: each opinionated review's commit.
-    const opinions = (q: string) =>
-      q.replace(
-        "latestOpinionatedReviews(first: 20) { nodes { state viewerDidAuthor author { login avatarUrl } } }",
-        "latestOpinionatedReviews(first: 20) { nodes { state viewerDidAuthor author { login avatarUrl } commit { oid } } }",
-      );
-    const summary = opinions(
-      match(repoRs, /macro_rules! summary_fields \{\n\s*\(\) => \{\n\s*"([^"]*)"/),
-    );
+    const summary = match(repoRs, /macro_rules! summary_fields \{\n\s*\(\) => \{\n\s*"([^"]*)"/);
     const prTail = match(repoRs, /summary_fields!\(\),\n\s*"([^"]*)"/);
     // Differs from the Rust on purpose: the PR's label events follow its fields.
     expect(Q.PR_FIELDS).toBe(summary + prTail + Q.LABEL_EVENTS_FIELDS);
@@ -44,7 +36,8 @@ describe("queries", () => {
     for (const [name, query] of Object.entries({
       SNAPSHOT: Q.SNAPSHOT,
       PULL_REQUEST_NODE: Q.PULL_REQUEST_NODE,
-      PULL_REQUEST: Q.PULL_REQUEST,
+      // Differs from the Rust on purpose: the standing reviews, on the single-PR read alone.
+      PULL_REQUEST: Q.PULL_REQUEST.replace(` ${Q.STANDING_REVIEWS}`, ""),
       UNRESOLVED_THREADS: Q.UNRESOLVED_THREADS,
       COMMIT_MESSAGES: Q.COMMIT_MESSAGES,
     })) {

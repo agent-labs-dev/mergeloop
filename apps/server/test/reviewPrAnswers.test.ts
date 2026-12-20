@@ -417,14 +417,7 @@ const standsOnGitHub = (w: World, by: string, commit: string) =>
     if (pr === undefined) throw new Error("no PR 7");
     pr.details = {
       ...pr.details,
-      latestOpinionatedReviews: [
-        {
-          state: "APPROVED",
-          viewerDidAuthor: false,
-          author: Option.some({ login: by, avatarUrl: "", typename: "User" }),
-          commit: Option.some(commit),
-        },
-      ],
+      standingReviews: [{ login: by, state: "APPROVED", commit: Option.some(commit) }],
     };
   });
 

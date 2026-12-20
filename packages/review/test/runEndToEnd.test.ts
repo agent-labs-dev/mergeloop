@@ -741,6 +741,12 @@ describe("a review of the PR answers only as it stands on GitHub", () => {
           { kind: "dropped", pr: PR, why: "no longer stands" },
         ]);
         expect((yield* latest()).status).toBe("failed");
+        // Approved, but of another commit than the one reviewed: it does not stand.
+        world.opinions.splice(0, 1, { state: "APPROVED", login: "maint", commit: "c".repeat(40) });
+        yield* heard.keep("d1b", [approval], 2_500);
+        expect((yield* run(2_500)).replies).toEqual([
+          { kind: "dropped", pr: PR, why: "no longer stands" },
+        ]);
         // Approved again, standing: it answers.
         world.opinions.splice(0, 1, { state: "APPROVED", login: "Maint", commit: HEAD });
         yield* heard.keep("d2", [approval], 3_000);

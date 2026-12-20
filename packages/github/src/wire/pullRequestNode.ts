@@ -14,6 +14,7 @@ import {
   type PullRequest,
   type RepoSnapshot,
   type ReviewNode,
+  type StandingReview,
 } from "../pullRequest.ts";
 import { arr, at, bool, isNull, type Json, need, obj, str, u64, WireError } from "./json.ts";
 
@@ -64,8 +65,18 @@ const reviewNode = (v: Json): ReviewNode | undefined =>
         state: field(v, "state", str),
         author: defaulted(v, "author", option(actor), Option.none()),
         viewerDidAuthor: defaulted(v, "viewerDidAuthor", bool, false),
-        commit: Option.fromUndefinedOr(str(at(v, "commit", "oid"))),
       };
+
+/** A writer's standing review: none of a deleted account, which names no one. */
+const standingReview = (v: Json): ReadonlyArray<StandingReview> | undefined => {
+  if (obj(v) === undefined) return undefined;
+  const login = str(at(v, "author", "login"));
+  const state = str(at(v, "state"));
+  if (state === undefined) return undefined;
+  return login === undefined
+    ? []
+    : [{ login, state, commit: Option.fromUndefinedOr(str(at(v, "commit", "oid"))) }];
+};
 
 /** `serde_json::from_value::<Actor>(...).ok()`: a team, which comes back as `{}`, is none. */
 const tryActor = (v: Json): Actor | undefined => {
@@ -203,6 +214,7 @@ export const readPullRequest = (node: Json, bot?: string): PullRequest => {
       changedFiles: field(node, "changedFiles", u64),
       author: defaulted(node, "author", option(actor), Option.none()),
       latestOpinionatedReviews: field(node, "latestOpinionatedReviews", nodes(reviewNode)),
+      standingReviews: defaulted(node, "standingReviews", nodes(standingReview), []).flat(),
       requestedReviewers: field(
         node,
         "reviewRequests",

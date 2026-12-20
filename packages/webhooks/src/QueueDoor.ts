@@ -17,6 +17,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import type * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import type { Reply } from "./reply.ts";
 
 /** `Change` of `@mergeloop/store`, on the wire as it is in memory. */
 export const ChangeSchema: Schema.Codec<Change, Change> = Schema.Union([
@@ -77,6 +78,11 @@ export interface DoorMessage {
   readonly unlabeled: Option.Option<Unlabeled>;
   /** The labels a repo renamed or deleted, by every name each had: no pin of them stands. */
   readonly labelChanged: ReadonlyArray<string>;
+  /**
+   * A person's word on a PR, for the agent's review: kept where the deployment runs reviews, a
+   * fact as `pushed` is. Absent on the wire, as from a sender before it, it is none.
+   */
+  readonly replied: Option.Option<Reply>;
 }
 
 export interface DoorMessageEncoded {
@@ -99,7 +105,27 @@ export interface DoorMessageEncoded {
     readonly at: number | null;
   } | null;
   readonly labelChanged: ReadonlyArray<string>;
+  readonly replied?: Reply | null;
 }
+
+/** `Reply` of `replyOf`, on the wire as it is in memory. */
+export const ReplySchema: Schema.Codec<Reply, Reply> = Schema.Union([
+  Schema.Struct({
+    pr: PrNumber,
+    by: Schema.String,
+    kind: Schema.Literal("approved"),
+    commit: Schema.String,
+  }),
+  Schema.Struct({
+    pr: PrNumber,
+    by: Schema.String,
+    kind: Schema.Literal("changes_requested"),
+    commit: Schema.String,
+    note: Schema.String,
+  }),
+  Schema.Struct({ pr: PrNumber, by: Schema.String, kind: Schema.Literal("thread") }),
+  Schema.Struct({ pr: PrNumber, by: Schema.String, kind: Schema.Literal("said") }),
+]);
 
 const Id = Schema.Int.check(Schema.isGreaterThan(0));
 
@@ -127,6 +153,7 @@ export const DoorMessage: Schema.Codec<DoorMessage, DoorMessageEncoded> = Schema
     }),
   ),
   labelChanged: Schema.Array(Schema.String),
+  replied: Schema.OptionFromOptionalNullOr(ReplySchema, { onNoneEncoding: null }),
 });
 
 /** The queue's object did not take the message: unreachable, or it failed. */

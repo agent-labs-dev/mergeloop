@@ -41,7 +41,7 @@ export const TABLE_COLUMNS = {
     "joined_seq",
   ],
   label_heads: ["pr", "label", "head_sha", "labelled_at"],
-  heard_facts: ["gen", "pr", "kind", "label", "head", "delivery", "heard_at"],
+  heard_facts: ["gen", "pr", "kind", "label", "head", "note", "delivery", "heard_at"],
   heard_deliveries: ["delivery", "heard_at"],
   gh_repo: ["id", "changes", "changed_at", "pruned_below"],
   gh_repo_reads: ["part", "read", "read_at", "value"],

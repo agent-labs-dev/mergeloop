@@ -663,6 +663,13 @@ export const displayRanOut = (ranOut: RanOut): string => {
 export const FINDING_MARKS = ["<!-- mergeloop-finding: ", "<!-- mergepatrol-finding: "] as const;
 /** Ends each of MergeLoop's replies in a thread, so a reply is not taken for a human's. */
 export const REPLY_MARKS = ["<!-- mergeloop-reply -->", "<!-- mergepatrol-reply -->"] as const;
+/**
+ * In MergeLoop's own answers on a PR, as the dashboard posts them, so their deliveries are not
+ * read as a human's: the Rust's `ANSWERED_MARKS` and `LINE_MARKS`, each after the first as
+ * MergeLoop wrote it as Mergepatrol.
+ */
+export const ANSWERED_MARKS = ["mergeloop:answered", "Answered Mergepatrol's review."] as const;
+export const LINE_MARKS = ["mergeloop:line-answer", "<sub>On Mergepatrol's review:"] as const;
 
 /** The most characters (Unicode scalar values) a comment shows of a finding's title. */
 export const TITLE_CHARS = 300;

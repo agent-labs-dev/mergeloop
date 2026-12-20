@@ -38,6 +38,17 @@ export const CAPS = {
   /** `open` or `closed`. Over: not open, so no `labeled`. */
   state: 64,
   /**
+   * A review's or a comment's body: GitHub keeps at most 65,536 characters, each at most 12 bytes
+   * written. Over: no reply is read of it, as one past what GitHub takes is none of a person's.
+   */
+  body: 65_536 * 12,
+  /**
+   * A user's login: at most 39 characters. Over: no reply is read of it. Its type (`User`, `Bot`,
+   * `Organization`) and a review's state (`approved`, `changes_requested`, `commented`, ...) are
+   * short words: over `state`'s cap, neither a bot nor a verdict.
+   */
+  login: 256,
+  /**
    * A time as GitHub writes it, ISO 8601 (`2026-12-02T15:49:56Z`, 20 bytes). Over: no time, so a
    * fork's labelling pins nothing and an unlabelling clears nothing by time.
    */
@@ -71,6 +82,19 @@ const LABEL_FROM = scalar(CAPS.label);
 const CHECK_RUN_SHA = scalar(CAPS.sha);
 const SUITE_SHA = scalar(CAPS.sha);
 const WORKFLOW_SHA = scalar(CAPS.sha);
+const REVIEW_STATE = scalar(CAPS.state);
+const REVIEW_COMMIT = scalar(CAPS.sha);
+const REVIEW_BODY = scalar(CAPS.body);
+const REVIEW_LOGIN = scalar(CAPS.login);
+const REVIEW_USER_TYPE = scalar(CAPS.state);
+const COMMENT_BODY = scalar(CAPS.body);
+const COMMENT_LOGIN = scalar(CAPS.login);
+const COMMENT_USER_TYPE = scalar(CAPS.state);
+const ISSUE_NUMBER = num();
+// Only whether it is there: an object, or anything but `null`, is `OTHER`.
+const ISSUE_PR = num();
+const SENDER_LOGIN = scalar(CAPS.login);
+const SENDER_TYPE = scalar(CAPS.state);
 
 // A check suite's PRs, folded: how many, and the first `MAX_SUITE_PRS` numbers.
 const SUITE_PR = num();
@@ -106,6 +130,18 @@ const ROOT = L.object({
   check_run: L.object({ head_sha: CHECK_RUN_SHA }),
   check_suite: L.object({ head_sha: SUITE_SHA, pull_requests: suitePrs }),
   workflow_run: L.object({ head_sha: WORKFLOW_SHA }),
+  review: L.object({
+    state: REVIEW_STATE,
+    commit_id: REVIEW_COMMIT,
+    body: REVIEW_BODY,
+    user: L.object({ login: REVIEW_LOGIN, type: REVIEW_USER_TYPE }),
+  }),
+  comment: L.object({
+    body: COMMENT_BODY,
+    user: L.object({ login: COMMENT_LOGIN, type: COMMENT_USER_TYPE }),
+  }),
+  issue: L.object({ number: ISSUE_NUMBER, pull_request: ISSUE_PR }),
+  sender: L.object({ login: SENDER_LOGIN, type: SENDER_TYPE }),
 });
 
 /** How many slots a scan holds: fixed, whatever the body. */
@@ -134,6 +170,25 @@ export interface Payload {
   /** The suite's PR numbers, in order, at most `MAX_SUITE_PRS`. */
   readonly suitePrs: ReadonlyArray<number>;
   readonly workflowSha: Slot;
+  /** A review's: its state, the commit it reviewed, its body, and who wrote it. */
+  readonly reviewState: Slot;
+  readonly reviewCommit: Slot;
+  readonly reviewBody: Slot;
+  readonly reviewLogin: Slot;
+  readonly reviewUserType: Slot;
+  /** A comment's, in a review thread or on the PR: its body and who wrote it. */
+  readonly commentBody: Slot;
+  readonly commentLogin: Slot;
+  readonly commentUserType: Slot;
+  /**
+   * An `issue_comment`'s issue, and whether it is a PR: its `pull_request` there and not `null`,
+   * whatever it holds, as the Rust tells it.
+   */
+  readonly issueNumber: Slot;
+  readonly issuePr: Slot;
+  /** Who did what the delivery tells, as a thread resolved. */
+  readonly senderLogin: Slot;
+  readonly senderType: Slot;
 }
 
 const at = (s: ReadonlyArray<Slot>, n: ScalarNode): Slot => s[n.slot] ?? null;
@@ -162,5 +217,17 @@ export const readPayload = (body: Uint8Array): Payload | undefined => {
     suiteSha: at(s, SUITE_SHA),
     suitePrs: SUITE_PRS.slice(0, typeof count === "number" ? count : 0).map((p) => s[p] as number),
     workflowSha: at(s, WORKFLOW_SHA),
+    reviewState: at(s, REVIEW_STATE),
+    reviewCommit: at(s, REVIEW_COMMIT),
+    reviewBody: at(s, REVIEW_BODY),
+    reviewLogin: at(s, REVIEW_LOGIN),
+    reviewUserType: at(s, REVIEW_USER_TYPE),
+    commentBody: at(s, COMMENT_BODY),
+    commentLogin: at(s, COMMENT_LOGIN),
+    commentUserType: at(s, COMMENT_USER_TYPE),
+    issueNumber: at(s, ISSUE_NUMBER),
+    issuePr: at(s, ISSUE_PR),
+    senderLogin: at(s, SENDER_LOGIN),
+    senderType: at(s, SENDER_TYPE),
   };
 };

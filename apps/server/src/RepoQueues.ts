@@ -376,6 +376,7 @@ export class RepoQueues extends Context.Service<
               forkLabeled: Option.none(),
               unlabeled: Option.none(),
               labelChanged: [],
+              replied: Option.none(),
             });
             yield* queues.deliver(repoId, message);
           }).pipe(

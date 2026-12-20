@@ -83,7 +83,18 @@ export const endOf = (d: DeliveredEnd): DeliveryEnd => {
 };
 
 /** The review's deliveries, as the review's requester hands them over. */
-export const reviewDeliveriesOf = (store: Pick<ReviewStore["Service"], "attemptDelivered">) => ({
+export const reviewDeliveriesOf = (
+  store: Pick<ReviewStore["Service"], "attemptDelivered">,
+  /**
+   * What a delivery that makes work due also does (`also`), in one transaction with it (`inOne`):
+   * taken as due, or its review put back to try again. The server arms the alarm that takes it
+   * up. By default, nothing.
+   */
+  due: {
+    readonly also: Effect.Effect<void, unknown>;
+    readonly inOne: <A, E>(self: Effect.Effect<A, E>) => Effect.Effect<A, unknown>;
+  } = { also: Effect.void, inOne: (self) => self },
+) => ({
   /**
    * Review `review`'s attempt `attempt`, of `head`, delivered: concluded, `kept` (the delivery,
    * JSON) on its row. Not awaited where the store records no such attempt: then nothing is written.
@@ -97,7 +108,11 @@ export const reviewDeliveriesOf = (store: Pick<ReviewStore["Service"], "attemptD
     Effect.gen(function* () {
       const now = yield* Clock.currentTimeMillis;
       const at = { review: named.review, kind: "review", attempt: named.attempt } as const;
-      const taken: DeliveryTaken = yield* store.attemptDelivered(at, head, kept, endOf(d), now);
+      const taken: DeliveryTaken = yield* due.inOne(
+        Effect.tap(store.attemptDelivered(at, head, kept, endOf(d), now), (t) =>
+          t === "due" || t === "retried" ? due.also : Effect.void,
+        ),
+      );
       if (taken === "not awaited") return "not awaited" as const;
       if (taken === "unchanged")
         yield* Effect.logInfo(

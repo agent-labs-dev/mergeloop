@@ -65,6 +65,7 @@ const message = (over: Partial<DoorMessage>): DoorMessage => ({
   forkLabeled: Option.none(),
   unlabeled: Option.none(),
   labelChanged: [],
+  replied: Option.none(),
   ...over,
 });
 

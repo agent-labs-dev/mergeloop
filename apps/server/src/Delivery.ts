@@ -3,6 +3,9 @@
 // GitHub's id; it marks each change in `ReadCache`, keeps the facts in `Heard` for the queue's
 // loop to take, and wakes, all in one transaction (`deliver`).
 //
+// - A person's word on a PR (`replied`) goes to `Heard` too, for the agent's review to take, only
+//   where the deployment runs reviews (`replies`): elsewhere nothing of it is kept, and the
+//   delivery is as it was before reviews heard replies.
 // - The facts the queue acts on go to `Heard`; a fork's labelling, every unlabelling and a label
 //   renamed or deleted are handed to the queue (`hand`, `Hosted.handOver`) in the same
 //   transaction, so a delivery is applied whole or not at all. The queue alone writes its pins.
@@ -54,21 +57,30 @@ export interface DoorAlarm<R> {
   readonly set: (at: number) => Effect.Effect<void, Store.StoreError, R>;
 }
 
-/** The facts of a message the queue acts on, as `Heard` keeps them. */
-export const factsOf = (m: DoorMessage): ReadonlyArray<Store.Fact> => [
+/**
+ * The facts of a message the queue acts on, as `Heard` keeps them, and its reply where `replies`
+ * says the review takes one.
+ */
+export const factsOf = (m: DoorMessage, replies: boolean): ReadonlyArray<Store.Fact> => [
   ...Option.toArray(
     Option.map(m.pushed, (p) => ({ kind: "pushed" as const, pr: p.number, head: p.head })),
   ),
   ...Option.toArray(
     Option.map(m.labeled, (l) => ({ kind: "labeled" as const, pr: l.number, label: l.label })),
   ),
+  ...(replies ? Option.toArray(m.replied) : []),
 ];
 
 /**
  * `message` applied at `now`, with no transaction of its own: `deliver` runs it in one. Exported
  * for the tests, which show what it does without one.
  */
-export const applyMessage = <R>(message: DoorMessage, now: number, alarm: DoorAlarm<R>) =>
+export const applyMessage = <R>(
+  message: DoorMessage,
+  now: number,
+  alarm: DoorAlarm<R>,
+  replies = false,
+) =>
   Effect.gen(function* () {
     const store = yield* Store.RepoStore;
     const cache = yield* Store.ReadCache;
@@ -86,7 +98,7 @@ export const applyMessage = <R>(message: DoorMessage, now: number, alarm: DoorAl
     yield* store.setMeta(INSTALLATION, String(message.installationId));
     yield* store.setMeta(REPO_NAME, `${message.repo.owner}/${message.repo.name}`);
     for (const change of message.changes) yield* cache.githubChanged(change, now);
-    yield* heard.keep(message.delivery, factsOf(message), now);
+    yield* heard.keep(message.delivery, factsOf(message, replies), now);
     yield* store.setMeta(WOKE_AT, String(now));
     // The wake: an alarm for the queue that holds the object, and none where none does, which
     // would only fire and find nothing to do.
@@ -103,7 +115,8 @@ const decode = Schema.decodeUnknownEffect(DoorMessageSchema);
 /**
  * The object's `deliver`: the message, as it crossed the RPC, decoded and applied in one
  * transaction at the time read once here, handed to the queue (`hand`) in it, and the queue's
- * alarm set (`rearm`) in it, for a delivery applied before as well. A refusal is logged.
+ * alarm set (`rearm`) in it, for a delivery applied before as well. Its reply is kept only where
+ * `replies` says the deployment runs reviews. A refusal is logged.
  */
 export const deliver = <R, R2, R3>(
   store: Store.RepoStore["Service"],
@@ -111,6 +124,7 @@ export const deliver = <R, R2, R3>(
   encoded: unknown,
   hand: (message: DoorMessage) => Effect.Effect<void, Store.StoreError, R2>,
   rearm: Effect.Effect<void, Store.StoreError, R3>,
+  replies = false,
 ) =>
   Effect.gen(function* () {
     const now = yield* Clock.currentTimeMillis;
@@ -120,7 +134,7 @@ export const deliver = <R, R2, R3>(
     );
     const applied = yield* store.transaction(
       Effect.gen(function* () {
-        const outcome = yield* applyMessage(message, now, alarm);
+        const outcome = yield* applyMessage(message, now, alarm, replies);
         if (outcome.outcome === "applied") yield* hand(message);
         // Applied now or before: the queue's alarm is set with the facts, or found set.
         if (outcome.outcome !== "refused") yield* rearm;

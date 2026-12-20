@@ -26,6 +26,7 @@ const encoded = (delivery: string, repoId = 42) =>
     forkLabeled: Option.none(),
     unlabeled: Option.none(),
     labelChanged: [],
+    replied: Option.none(),
   } as DoorMessage);
 
 const NO_ALARM: DoorAlarm<never> = { get: Effect.succeed(null), set: () => Effect.void };

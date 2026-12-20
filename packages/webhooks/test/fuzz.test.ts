@@ -114,6 +114,18 @@ const reference = (body: Uint8Array): Payload | undefined => {
           .slice(0, MAX_SUITE_PRS)
       : [],
     workflowSha: slotOf(at(root, "workflow_run", "head_sha")),
+    reviewState: slotOf(at(root, "review", "state")),
+    reviewCommit: slotOf(at(root, "review", "commit_id")),
+    reviewBody: slotOf(at(root, "review", "body")),
+    reviewLogin: slotOf(at(root, "review", "user", "login")),
+    reviewUserType: slotOf(at(root, "review", "user", "type")),
+    commentBody: slotOf(at(root, "comment", "body")),
+    commentLogin: slotOf(at(root, "comment", "user", "login")),
+    commentUserType: slotOf(at(root, "comment", "user", "type")),
+    issueNumber: numberSlotOf(at(root, "issue", "number")),
+    issuePrUrl: slotOf(at(root, "issue", "pull_request", "url")),
+    senderLogin: slotOf(at(root, "sender", "login")),
+    senderType: slotOf(at(root, "sender", "type")),
   };
 };
 

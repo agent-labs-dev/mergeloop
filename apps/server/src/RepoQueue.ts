@@ -930,6 +930,9 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
                   const at = alarmForFact(yield* switchOn, next, pending.at, now, pending.live);
                   if (setsAlarm(at, pending.at)) yield* alarms.set(at);
                 }),
+                // A person's word on a PR, kept only where the deployment runs reviews. The wake
+                // this delivery sets for the queue is the alarm the review's wake takes it in.
+                Option.isSome(reviewRunners),
               ),
             ),
           ).pipe(

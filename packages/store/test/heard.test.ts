@@ -268,6 +268,101 @@ describe("Heard", () => {
   );
 });
 
+describe("a person's word on a PR, kept for the agent's review", () => {
+  const approved = (pr: number, by: string, commit: string): Fact => ({
+    kind: "approved",
+    pr,
+    by,
+    commit,
+  });
+  const asked = (pr: number, by: string, commit: string, note: string): Fact => ({
+    kind: "changes_requested",
+    pr,
+    by,
+    commit,
+    note,
+  });
+  const thread = (pr: number, by: string): Fact => ({ kind: "thread", pr, by });
+  const said = (pr: number, by: string): Fact => ({ kind: "said", pr, by });
+  const replies = Effect.flatMap(Heard, (h) => h.replies);
+
+  it.effect(
+    "keeps each kind, with who, the commit and the note, apart from the queue's facts",
+    () =>
+      Effect.gen(function* () {
+        const heard = yield* Heard;
+        yield* heard.keep("d-1", [pushed(5, "a1")], T0);
+        yield* heard.keep("d-2", [approved(5, "ann", "c1")], T0 + 1);
+        yield* heard.keep("d-3", [asked(5, "bo", "c1", "rename it")], T0 + 2);
+        yield* heard.keep("d-4", [thread(5, "cy"), said(6, "di")], T0 + 3);
+        expect((yield* replies).map((r) => [r.fact, r.delivery, r.heardAt])).toEqual([
+          [approved(5, "ann", "c1"), "d-2", T0 + 1],
+          [asked(5, "bo", "c1", "rename it"), "d-3", T0 + 2],
+          [thread(5, "cy"), "d-4", T0 + 3],
+          [said(6, "di"), "d-4", T0 + 3],
+        ]);
+        // The queue's own facts read as they did; the replies are among every fact kept.
+        expect((yield* facts).map((f) => f.fact.kind)).toEqual([
+          "pushed",
+          "approved",
+          "changes_requested",
+          "thread",
+          "said",
+        ]);
+      }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("keeps one of a kind per PR and person, the latest, and one person's kinds apart", () =>
+    Effect.gen(function* () {
+      const heard = yield* Heard;
+      yield* heard.keep("d-1", [approved(5, "ann", "c1")], T0);
+      yield* heard.keep("d-2", [approved(5, "bo", "c1")], T0 + 1);
+      yield* heard.keep("d-3", [approved(5, "ann", "c2")], T0 + 2);
+      yield* heard.keep("d-4", [thread(5, "ann")], T0 + 3);
+      expect((yield* replies).map((r) => r.fact)).toEqual([
+        approved(5, "bo", "c1"),
+        approved(5, "ann", "c2"),
+        thread(5, "ann"),
+      ]);
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("drops a reply once the review clears it, and not one heard again since", () =>
+    Effect.gen(function* () {
+      const heard = yield* Heard;
+      yield* heard.keep("d-1", [thread(5, "ann"), said(5, "ann")], T0);
+      const read = yield* replies;
+      yield* heard.keep("d-2", [said(5, "ann")], T0 + 1);
+      expect(yield* heard.clear(read)).toBe(1);
+      expect((yield* replies).map((r) => [r.fact, r.delivery])).toEqual([[said(5, "ann"), "d-2"]]);
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("keeps at most 1,000 of each kind of reply, which make no room among the others", () =>
+    Effect.gen(function* () {
+      const heard = yield* Heard;
+      yield* heard.keep("p", [pushed(1, "h"), approved(1, "ann", "c")], T0);
+      for (let i = 1; i <= 1001; i++) yield* heard.keep("", [thread(i, "bo")], T0 + i);
+      const kinds = (yield* facts).map((f) => f.fact.kind);
+      expect(kinds.filter((k) => k === "thread").length).toBe(1000);
+      expect(kinds.filter((k) => k !== "thread")).toEqual(["pushed", "approved"]);
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("refuses a note past 16,000 bytes, keeping nothing of its delivery", () =>
+    Effect.gen(function* () {
+      const heard = yield* Heard;
+      const exit = yield* Effect.exit(
+        heard.keep("d-1", [pushed(5, "a"), asked(5, "bo", "c", "x".repeat(16_001))], T0),
+      );
+      expect(exit._tag).toBe("Failure");
+      expect([yield* facts, yield* heard.applied("d-1")]).toEqual([[], false]);
+      yield* heard.keep("d-2", [asked(5, "bo", "c", "x".repeat(16_000))], T0);
+      expect((yield* replies).length).toBe(1);
+    }).pipe(Effect.provide(Stores)),
+  );
+});
+
 describe("a fork PR's head when labeled", () => {
   it.effect("is never dropped to make room for facts the queue can read back", () =>
     Effect.gen(function* () {

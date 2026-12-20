@@ -489,6 +489,18 @@ export const HEARD_REPLIES_DDL = [
   "CREATE INDEX heard_facts_by_age ON heard_facts (heard_at)",
 ];
 
+/**
+ * The end whose post owed has had a try begun (`post_begun`): marked before a try sends anything
+ * (`postBegun`), so a post whose mark is not its review's end has never been tried. A post owed
+ * when the column arrives is marked begun: a try GitHub's limits held left no record of itself
+ * before, so whether one was made is not known, and only a post known never to have begun is
+ * given up without a try.
+ */
+const REVIEW_POST_BEGUN_DDL = [
+  "ALTER TABLE reviews ADD COLUMN post_begun INTEGER CHECK (post_begun IS NULL OR post_begun >= 1)",
+  "UPDATE reviews SET post_begun = ends WHERE post_due = 1 AND ends >= 1",
+];
+
 /** By `<id>_<name>`, as `Migrator.fromRecord` reads them: no files, so a Durable Object can run them. */
 export const migrations = {
   "1_repo_store": statements(...REPO_STORE_DDL),
@@ -507,6 +519,7 @@ export const migrations = {
   "14_review_backoff": statements(...REVIEW_BACKOFF_DDL),
   "15_stack_unsettled": statements(...STACK_UNSETTLED_DDL),
   "16_heard_replies": statements(...HEARD_REPLIES_DDL),
+  "17_review_post_begun": statements(...REVIEW_POST_BEGUN_DDL),
 };
 
 /**

@@ -148,6 +148,7 @@ describe("a review, end to end", () => {
         "graphql codeowners CODEOWNERS",
         "graphql codeowners docs/CODEOWNERS",
         "graphql pull",
+        "graphql config",
         "graphql thread comments",
         "GET /repos/o/r/pulls/7/reviews?per_page=100&page=1",
         "GET /repos/o/r/pulls/7/files?per_page=1",
@@ -196,6 +197,7 @@ describe("a review, end to end", () => {
           "graphql config",
           "graphql codeowners .github/CODEOWNERS",
           "graphql pull",
+          "graphql config",
           "graphql thread comments",
           // Which of the PR's reviews are MergeLoop's own: the App's login, read once, for the
           // mention too.

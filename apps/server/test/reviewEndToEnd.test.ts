@@ -835,7 +835,7 @@ describe("the review end to end, the switch flipped mid-flight", () => {
   );
 
   it.effect(
-    "on to off with a post owed: ejected; the post stays owed while off, and goes out to the ejected PR once back on",
+    "on to off with a post owed: ejected; the post stays owed while off, and is dropped once back on, nothing sent to the ejected PR",
     () =>
       Effect.scoped(
         Effect.gen(function* () {
@@ -861,12 +861,16 @@ describe("the review end to end, the switch flipped mid-flight", () => {
           expect(off.flatMap((f) => f.reviewHttp)).toEqual([]);
           expect(yield* owed(w)).toMatchObject({ posts: 1 });
           expect(yield* status(w)).toBe("changes");
-          // Back on: the owed post goes out to the ejected PR.
+          // Back on: its PR no longer in the queue, the owed post is dropped, said once, and
+          // nothing is written to it.
           w.obj = yield* objectOf({ review: "true" });
           yield* w.obj.start(42, 0);
           const on = yield* until(w, () => false, 2);
-          expect(on.flatMap((f) => f.reviewHttp)).toContain("POST /repos/o/r/pulls/7/reviews");
+          expect(on.flatMap((f) => f.reviewHttp)).not.toContain("POST /repos/o/r/pulls/7/reviews");
+          expect(lines(on)).toEqual([]);
           expect(yield* owed(w)).toEqual(NOTHING_OWED);
+          const said = yield* Context.get(w.context, Store.RepoStore).events(Option.some(PR), 20);
+          expect(said.filter((e) => e.kind === "review-post-dropped")).toHaveLength(1);
         }),
       ),
   );
@@ -922,7 +926,7 @@ describe("the review end to end: what an alarm costs", () => {
           expect(per).toEqual([
             { at: 1, queue: 0, review: 0, statements: 42 },
             { at: 10_000, queue: 7, review: 6, statements: 108 },
-            { at: 11_000, queue: 0, review: 9, statements: 43 },
+            { at: 11_000, queue: 0, review: 10, statements: 47 },
             { at: 70_000, queue: 22, review: 0, statements: 186 },
             { at: 85_000, queue: 5, review: 0, statements: 43 },
             { at: 100_000, queue: 5, review: 0, statements: 43 },

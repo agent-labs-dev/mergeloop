@@ -534,6 +534,56 @@ describe("a post's last try", () => {
     }).pipe(Effect.provide(Stores)),
   );
 
+  it.effect(
+    "its begun mark kept for the end it is owed for, while owed; a later end owed unbegun",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* ReviewStore;
+        const id = yield* owed();
+        expect(yield* store.postsDue).toEqual([{ review: id, end: 1 }]);
+        // Another end's: nothing marked.
+        expect(yield* store.postBegun(id, 2)).toBe(false);
+        expect(yield* store.postBegun(id, 1)).toBe(true);
+        expect(yield* store.postsDue).toEqual([{ review: id, end: 1, begun: true }]);
+        // Retried by its author and ended again: its later end's post owed, never begun.
+        expect(yield* store.retryAuthorReview(id, HEAD, 5, T0 + 6)).toBe(true);
+        const c = Option.getOrThrow(yield* store.claimReview(LEASE, T0 + 7));
+        expect(
+          yield* store.concludeReview(
+            c.id,
+            { kind: "claim", claim: c.claim },
+            { kind: "done", done: ending("failed"), settles: [] },
+            T0 + 8,
+          ),
+        ).toBe(true);
+        expect(yield* store.postsDue).toEqual([{ review: id, end: 2 }]);
+        expect(yield* store.postBegun(id, 2)).toBe(true);
+        expect(yield* store.postsDue).toEqual([{ review: id, end: 2, begun: true }]);
+        expect(yield* store.postDone(id, 2, T0 + 9)).toBe(true);
+        expect(yield* store.postBegun(id, 2)).toBe(false);
+        expect(
+          Exit.isFailure(
+            yield* Effect.exit(exec("UPDATE reviews SET post_begun = 0 WHERE id = ?", id)),
+          ),
+        ).toBe(true);
+      }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect(
+    "its begun mark kept for its own review alone, another's of the same end unmarked",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* ReviewStore;
+        const a = yield* owed();
+        const b = yield* owed(8 as PrNumber);
+        expect(yield* store.postBegun(a, 1)).toBe(true);
+        expect(yield* store.postsDue).toEqual([
+          { review: a, end: 1, begun: true },
+          { review: b, end: 1 },
+        ]);
+      }).pipe(Effect.provide(Stores)),
+  );
+
   it.effect("goes with an author's retry", () =>
     Effect.gen(function* () {
       const store = yield* ReviewStore;
@@ -555,6 +605,10 @@ describe("a post's last try", () => {
   it.effect("refuses a review id, a time or an end that is none", () =>
     Effect.gen(function* () {
       const store = yield* ReviewStore;
+      const id = yield* owed();
+      for (const call of [store.postBegun(-1, 1), store.postBegun(id, 0), store.postBegun(id, -1)])
+        expect(yield* Effect.flip(call)).toBeInstanceOf(StoreError);
+      expect(yield* store.postsDue).toEqual([{ review: id, end: 1 }]);
       for (const call of [
         store.postTried(-1, 1, T0),
         store.postTried(1, 0, T0),

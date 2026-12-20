@@ -764,6 +764,8 @@ export const probe: Effect.Effect<
           Option.none(),
           now,
         );
+        // A review that takes questions, as only one asking a human does.
+        yield* run("UPDATE reviews SET status = 'asks' WHERE id = ?", started.id);
         // Control characters: JSON writes each as 6 bytes, the most any byte becomes.
         const worst = (n: number) => "\u0001".repeat(n);
         for (let i = 0; i < QUESTIONS_MAX; i++) {
@@ -774,13 +776,14 @@ export const probe: Effect.Effect<
             worst(QUESTION_CAPS.askedBy),
             now,
           );
-          yield* reviews.answerQuestion(
+          const answered = yield* reviews.answerQuestion(
             started.id,
             0,
             q.id,
             { answer: worst(QUESTION_CAPS.answer) },
             now,
           );
+          yield* expectThat(answered, `question ${i} not answered`);
           yield* reviews.answerQuestion(
             started.id,
             0,

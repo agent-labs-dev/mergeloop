@@ -234,7 +234,7 @@ const objectWith = <A>(
   },
   use: (
     obj: Obj,
-    stores: Context.Context<Store.RepoStore | Store.ReviewStore>,
+    stores: Context.Context<Store.RepoStore | Store.ReviewStore | Store.QueueStore>,
   ) => Effect.Effect<A, unknown>,
 ) =>
   Effect.scoped(
@@ -1178,6 +1178,107 @@ describe("arming the alarm for review work that appears outside it", () => {
           yield* obj.alarm();
           fixture.answer = undefined;
           expect(fixture.alarm).toBe(NOW + 5_000 + ALARM_FLOOR_MS);
+        }),
+      ),
+  );
+
+  /** The queue's next wake-up alone at `at`: its lane's, no other. */
+  const queueNextAt = (stores: Context.Context<Store.QueueStore>, at: number) =>
+    Effect.gen(function* () {
+      const queue = Context.get(stores, Store.QueueStore);
+      yield* queue.disarm("wake");
+      yield* queue.disarm("lane:main");
+      yield* queue.armBy("lane:main", at);
+    });
+  /** A webhook the object has heard already: it hands the queue nothing new. */
+  const again = (obj: Obj) => Effect.orDie(obj.deliver(Schema.encodeSync(DoorMessage)(QUIET)));
+
+  it.effect(
+    "a webhook's wake-up keeps a review's alarm that stands: overdue outside the alarm, or armed while it runs and since passed",
+    () =>
+      Effect.gen(function* () {
+        // Outside the alarm: a review's alarm overdue, the webhook told again.
+        yield* objectWith(ON, (obj, stores) =>
+          Effect.gen(function* () {
+            yield* TestClock.setTime(NOW);
+            yield* again(obj);
+            yield* queueNextAt(stores, NOW + 600_000);
+            yield* failedReview(Context.get(stores, Store.ReviewStore));
+            fixture.alarm = NOW - 4_000;
+            expect(yield* obj.retryForAuthor(42, 7, HEAD, 5)).toBe(true);
+            yield* again(obj);
+            expect(fixture.alarm).toBe(NOW - 4_000);
+          }),
+        );
+        // While the alarm runs: a retry arms it, the clock passes that time, the webhook again.
+        yield* objectWith(ON, (obj, stores) =>
+          Effect.gen(function* () {
+            yield* TestClock.setTime(NOW);
+            yield* again(obj);
+            yield* queueNextAt(stores, NOW + 600_000);
+            yield* failedReview(Context.get(stores, Store.ReviewStore));
+            fixture.answer = Effect.gen(function* () {
+              yield* obj.retryForAuthor(42, 7, HEAD, 5);
+              yield* TestClock.adjust(5_000);
+              yield* again(obj);
+              return { next: Option.none(), limitedUntil: Option.none() };
+            });
+            fixture.alarm = NOW;
+            yield* obj.alarm();
+            fixture.answer = undefined;
+            expect(fixture.alarm).toBe(NOW + ALARM_FLOOR_MS);
+          }),
+        );
+      }),
+  );
+
+  it.effect(
+    "the queue alone: an overdue alarm a webhook meets outside the alarm is kept; it runs once, finds nothing, and sets the queue's later time",
+    () =>
+      objectWith(OFF, (obj, stores) =>
+        Effect.gen(function* () {
+          yield* TestClock.setTime(NOW);
+          yield* again(obj);
+          yield* queueNextAt(stores, NOW + 600_000);
+          fixture.alarm = NOW - 4_000;
+          fixture.sets = [];
+          yield* again(obj);
+          // Kept, where it once gave way to the queue's later time.
+          expect([fixture.alarm, fixture.sets]).toEqual([NOW - 4_000, []]);
+          // It fires: one run, and the queue's later time set.
+          yield* obj.alarm();
+          expect(fixture.alarm).toBe(NOW + 600_000);
+          // Not again: no alarm at or before now remains.
+          expect(fixture.alarm).toBeGreaterThan(NOW);
+        }),
+      ),
+  );
+
+  it.effect(
+    "the queue alone: a time a webhook set while the alarm ran, since passed, is kept over a second's later one; it runs once and sets the queue's later time",
+    () =>
+      objectWith(OFF, (obj, stores) =>
+        Effect.gen(function* () {
+          yield* TestClock.setTime(NOW);
+          yield* again(obj);
+          yield* queueNextAt(stores, NOW + 1_000);
+          fixture.afterRan = Effect.gen(function* () {
+            yield* again(obj);
+            expect(fixture.alarm).toBe(NOW + 1_000);
+            yield* TestClock.adjust(5_000);
+            yield* queueNextAt(stores, NOW + 600_000);
+            yield* again(obj);
+          });
+          fixture.alarm = NOW;
+          yield* obj.alarm();
+          fixture.afterRan = undefined;
+          // Kept, though passed, where the second once set the queue's later time over it.
+          expect(fixture.alarm).toBe(NOW + 1_000);
+          // It fires: one run, and the queue's later time set.
+          yield* obj.alarm();
+          expect(fixture.alarm).toBe(NOW + 600_000);
+          // Not again: no alarm at or before now remains.
+          expect(fixture.alarm).toBeGreaterThan(NOW + 5_000);
         }),
       ),
   );

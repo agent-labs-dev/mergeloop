@@ -858,10 +858,10 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
                 (m) => handOver(queue, m),
                 Effect.gen(function* () {
                   const next = yield* queue.nextAlarm;
-                  const pending = yield* alarms.get;
                   const now = yield* Clock.currentTimeMillis;
-                  const at = alarmForFact(yield* switchOn, next, pending, now);
-                  if (setsAlarm(at, pending)) yield* alarms.set(at);
+                  const pending = yield* alarms.pending(now);
+                  const at = alarmForFact(yield* switchOn, next, pending.at, now, pending.live);
+                  if (setsAlarm(at, pending.at)) yield* alarms.set(at);
                 }),
               ),
             ),

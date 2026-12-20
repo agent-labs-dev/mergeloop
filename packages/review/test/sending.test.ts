@@ -29,6 +29,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import { conclusion, pass } from "../src/Conclusion.ts";
 import { keptOf } from "../src/Deliveries.ts";
 import { endKey, postKey } from "../src/Keys.ts";
+import { REVIEW_MARKS } from "../src/Pass.ts";
 import { postMark } from "../src/Post.ts";
 import {
   nextTry,
@@ -1413,6 +1414,29 @@ describe("the posts owed, in a pass", () => {
           `settle ${r.id} 1`,
         ]);
         expect(gh.state.reviews).toHaveLength(1);
+      }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect(
+    "owed its bound, posted by an earlier pass, its last try failing to ask: given up, saying it was posted",
+    () =>
+      Effect.gen(function* () {
+        const r = yield* ended([of(7)], {
+          pr: 7 as PrNumber,
+          said: NOW - POST_OWED_MS,
+          asked: ["mona"],
+        });
+        const gh = github({ errors: { "request 7 mona": new GitHubFailed({ reason: "502" }) } });
+        gh.state.reviews.push(`said\n\n${REVIEW_MARKS[0]}\n${postMark(r.id, 1)}`);
+        expect(yield* (yield* posts(gh))(NOW)).toEqual([
+          { kind: "given up", review: r.id, why: "not finished in 24 hours" },
+        ]);
+        expect(gh.calls).toEqual([
+          ...READ(7),
+          "request 7 mona",
+          `settle ${r.id} 1 review-post-given-up`,
+        ]);
+        yield* givenUp(r, posted);
       }).pipe(Effect.provide(stores)),
   );
 

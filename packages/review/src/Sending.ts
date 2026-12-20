@@ -540,13 +540,18 @@ export const sendDue =
             yield* Effect.logWarning("a review's post could not be given up: it stays owed").pipe(
               Effect.annotateLogs({ review: due.review, end: due.end, why: said(gave.failure) }),
             );
-            out.push({ kind: "failed", review: due.review, why: said(gave.failure), next: now });
+            out.push({
+              kind: "failed",
+              review: due.review,
+              why: said(gave.failure),
+              next: nextTry(owedFrom, now),
+            });
           }
           continue;
         }
         if (!begun) {
           // Marked before anything is sent: a mark not kept sends nothing, and the post is owed
-          // still, due again at once, never taken for one never tried.
+          // still, its next try as a try left owed.
           const marked = yield* Effect.result(p.begun(due));
           if (marked._tag === "Failure") {
             yield* Effect.logWarning(
@@ -554,7 +559,12 @@ export const sendDue =
             ).pipe(
               Effect.annotateLogs({ review: due.review, end: due.end, why: said(marked.failure) }),
             );
-            out.push({ kind: "failed", review: due.review, why: said(marked.failure), next: now });
+            out.push({
+              kind: "failed",
+              review: due.review,
+              why: said(marked.failure),
+              next: nextTry(owedFrom, now),
+            });
             continue;
           }
         }

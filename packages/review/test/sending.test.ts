@@ -1535,7 +1535,7 @@ describe("the posts owed, in a pass", () => {
   );
 
   it.effect(
-    "owed past its bound and never tried, its give-up not kept by the store: owed still, due again at once",
+    "owed past its bound and never tried, its give-up not kept by the store: owed still, due again a minute on",
     () =>
       Effect.gen(function* () {
         const late = yield* ended([of(7)], {
@@ -1545,7 +1545,7 @@ describe("the posts owed, in a pass", () => {
         const gh = github({});
         const out = yield* (yield* posts(gh, 1))(NOW);
         expect(out).toEqual([
-          { kind: "failed", review: late.id, why: expect.any(String), next: NOW },
+          { kind: "failed", review: late.id, why: expect.any(String), next: NOW + MIN },
         ]);
         expect(gh.calls.filter((c) => !c.startsWith("settle"))).toEqual([]);
         expect((yield* (yield* Store.ReviewStore).postsDue).map((p) => p.review)).toEqual([
@@ -1641,13 +1641,13 @@ describe("the posts owed, in a pass", () => {
   );
 
   it.effect(
-    "its try's mark not kept by the store: nothing sent, said, owed still, due again at once",
+    "its try's mark not kept by the store: nothing sent, said, owed still, its next try as one left owed",
     () =>
       Effect.gen(function* () {
         const r = yield* ended([of(7)], { pr: 7 as PrNumber, said: NOW - 30_000 });
         const gh = github({});
         expect(yield* (yield* posts(gh, 0, false, undefined, true))(NOW)).toEqual([
-          { kind: "failed", review: r.id, why: expect.any(String), next: NOW },
+          { kind: "failed", review: r.id, why: expect.any(String), next: NOW + MIN },
         ]);
         expect(gh.calls).toEqual([]);
         expect(yield* (yield* Store.ReviewStore).postsDue).toEqual([{ review: r.id, end: 1 }]);

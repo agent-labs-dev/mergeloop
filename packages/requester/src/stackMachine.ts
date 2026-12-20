@@ -124,20 +124,33 @@ export interface StackRecord {
    * record from before it was kept.
    */
   readonly asks?: ReadonlyArray<string>;
-  /** The alarm's sweeps of it: how many left it owing, and when the last saw it. None: unseen. */
+  /** The alarm's sweeps of it: how many, when the last began, its job then. None: unseen. */
   readonly swept?: Swept;
-  /** Given up by the sweep, after `SWEEPS_MAX` sweeps past its job: settled, whatever it owes. */
+  /** Given up by the sweep, after `SWEEPS_MAX` sweeps with its job closed: settled, whatever it owes. */
   readonly givenUp?: true;
 }
 
 export interface Swept {
+  /** Sweeps in a row of its job as it is now, open or closed: 0, seen and not yet swept. */
   readonly count: number;
   readonly at: number;
+  /** Its job closed at the last sweep: `count` is of sweeps with it closed. */
+  readonly closed?: true;
 }
 
-/** Seen by a sweep at `at`: first, its count 0; again, still owing, one more. */
-export const sweptAt = (r: StackRecord, at: number): StackRecord =>
-  next(r, { swept: { count: r.swept === undefined ? 0 : r.swept.count + 1, at } });
+/** First seen by a sweep at `at`: none made yet. */
+export const seenAt = (r: StackRecord, at: number): StackRecord =>
+  next(r, { swept: { count: 0, at } });
+
+/**
+ * A sweep begun at `at`, its job `closed` or open: one more of the same; the first with its job
+ * closed counts from 1, as the bound counts only those.
+ */
+export const sweptAt = (r: StackRecord, at: number, closed: boolean): StackRecord => {
+  const same = r.swept !== undefined && (r.swept.closed === true) === closed;
+  const count = same ? (r.swept?.count ?? 0) + 1 : 1;
+  return next(r, { swept: closed ? { count, at, closed: true } : { count, at } });
+};
 
 /** Given up by the sweep: nothing more is asked of it. */
 export const givenUp = (r: StackRecord): StackRecord => next(r, { givenUp: true });

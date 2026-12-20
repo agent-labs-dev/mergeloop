@@ -103,7 +103,7 @@ import { runnersFor, runnersUnlessDev, sandboxSwitchAtRuntime } from "./Runners.
 import { noticeOver, portOf, type RunnerNamespace, reviewDeliveriesOver } from "./SandboxPort.ts";
 import { secretKeyAtRuntime } from "./Secrets.ts";
 import { storesOn } from "./Services.ts";
-import { runStackSweep } from "./StackSweep.ts";
+import { heldUntil, retried, runStackSweep } from "./StackSweep.ts";
 
 export { nextAlarm, TICK_AFTER_MS } from "./QueueStore.ts";
 
@@ -271,6 +271,8 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
        * never by comparing times.
        */
       let setWhileRunning = false;
+      /** Whether the running alarm's commit left an alarm standing, set or kept. */
+      let armed = false;
       const alarms = {
         ...queueStore.alarms,
         set: (at: number) =>
@@ -636,27 +638,46 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
 
       /**
        * The sweep of the stack runs that owe something (`runStackSweep`), after the queue's
-       * commit and the review's wake: with none owed, one indexed read and no more. Its next time
-       * may only bring the alarm earlier. Nothing in it fails the alarm or changes what the queue
-       * ran. With the runners unbound (dev), none is swept.
+       * commit and the review's wake: with none owed, one indexed read and no more. Held while
+       * GitHub's limit the queue keeps is ahead, asking nothing; a read before it that fails is
+       * tried again a minute on. Its next time may only bring the alarm earlier. Nothing in it
+       * fails the alarm or changes what the queue ran. With the runners unbound (dev), none is
+       * swept.
        */
       const sweepStep = (ran: Ran) =>
         Effect.gen(function* () {
           if (ran.kind !== "ran") return;
-          const owing = yield* Context.get(context, Store.QueueStore).unsettledStacks;
-          if (owing.length === 0) return;
           const asked = runnersFor(true, runners, Option.isSome(seams));
           if (Option.isNone(asked)) return;
-          const port = yield* portNow(asked.value);
-          if (Option.isNone(port)) return;
-          const now = yield* Clock.currentTimeMillis;
-          const next = yield* runStackSweep(owing, now, port.value.adapter.sweepDue).pipe(
-            Effect.annotateLogs({ repoId: yield* repoIdLogged }),
+          const owing = yield* Effect.exit(Context.get(context, Store.QueueStore).unsettledStacks);
+          if (Exit.isSuccess(owing) && owing.value.length === 0) return;
+          const repoId = yield* repoIdLogged;
+          const planned = yield* Effect.exit(
+            Effect.gen(function* () {
+              const owed = yield* owing;
+              const now = yield* Clock.currentTimeMillis;
+              const until = yield* limitKept;
+              if (until > now) return Option.some(heldUntil(until, now));
+              // The port's reads within the sweep's own time: none of a workspace's, it fails.
+              const sweeper = Effect.flatMap(portNow(asked.value), (port) =>
+                Option.isSome(port)
+                  ? Effect.succeed(port.value.adapter)
+                  : Effect.fail(new Error("the object holds no repository of a workspace's")),
+              );
+              return yield* runStackSweep(owed, now, sweeper);
+            }).pipe(Effect.annotateLogs({ repoId })),
           );
+          // From the clock as it ends, as the review's: never an alarm already past.
+          const after = yield* Clock.currentTimeMillis;
+          if (Exit.isFailure(planned))
+            yield* Effect.logWarning("a repo's stack sweep could not run").pipe(
+              Effect.annotateLogs({ repoId, detail: detail(planned.cause) }),
+            );
+          const next = Exit.isSuccess(planned) ? Option.getOrNull(planned.value) : retried(after);
           yield* store.transaction(
             Effect.gen(function* () {
               const pending = yield* alarms.get;
-              const at = heldAfter(Option.getOrNull(next), pending, setWhileRunning, now);
+              const at = heldAfter(next, pending, setWhileRunning || armed, after);
               if (at !== null && at !== pending) yield* alarms.set(at);
             }),
           );
@@ -683,6 +704,7 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
         Effect.gen(function* () {
           // As it begins, no alarm has been set since: one set from here on stands.
           setWhileRunning = false;
+          armed = false;
           const exit = yield* Effect.exit(runAlarm);
           // What failed outside the steps: the workspace's records, read first, or a defect.
           const ran: Ran = Exit.isSuccess(exit)
@@ -698,9 +720,8 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
                 detail: detail(exit.cause),
               };
           const now = yield* Clock.currentTimeMillis;
-          // Whether the queue's commit left an alarm standing, set or kept: the review's own may
-          // then only bring it earlier.
-          let armed = false;
+          // Whether the queue's commit left an alarm standing, set or kept (`armed`): the
+          // review's own, and the sweep's, may then only bring it earlier.
           const failing = yield* store.transaction(
             Effect.gen(function* () {
               const was = Option.flatMap(yield* store.meta(FAILING), decodeFailing);

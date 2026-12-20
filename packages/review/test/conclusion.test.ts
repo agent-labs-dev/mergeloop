@@ -1508,6 +1508,8 @@ describe("a give-up after a day, and the limit it was given up on", () => {
       const w = yield* world();
       const store = yield* Store.ReviewStore;
       const d = yield* due(reviewed(), 71 as PrNumber);
+      // A later end due, not at its bound: never read once the first stopped the pass.
+      yield* due(reviewed(), 73 as PrNumber, { at: T0 + 2 });
       yield* store.startReview(72 as PrNumber, HEAD, Option.none(), Option.none(), T0);
       const bound = T0 + 1 + END_DUE_MS;
       const lifts = bound + 15 * 60_000;

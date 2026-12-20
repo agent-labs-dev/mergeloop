@@ -804,9 +804,11 @@ describe("what a ready review's run is asked from", () => {
       };
       expect((yield* pause(T0 + HELD_FOR_MS - 1)).kind).toBe("limited");
       expect(Option.getOrThrow(yield* store.review(r.id)).status).toBe("pending");
+      // Ended, the limit it met still told.
       expect(yield* pause(T0 + HELD_FOR_MS)).toMatchObject({
         kind: "failed",
         review: { id: r.id },
+        limited: Option.some(T0 + HELD_FOR_MS),
       });
       const back = Option.getOrThrow(yield* store.review(r.id));
       expect([back.status, back.attempts, back.error, back.summary]).toEqual([

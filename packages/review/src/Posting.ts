@@ -50,7 +50,6 @@ export type PostRead =
   | { readonly kind: "moved"; readonly review: ReviewRecord }
   /** No longer the PR's newest: it writes nothing. */
   | { readonly kind: "superseded"; readonly review: ReviewRecord }
-  /** The PR's newest: the plan's input, and the threads it was read from. */
   /**
    * The PR's newest: the plan's input; where its review is posted already, where its comments
    * went; and the PR's author, never asked for a review.

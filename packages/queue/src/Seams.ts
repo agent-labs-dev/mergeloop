@@ -126,12 +126,21 @@ export class RepoStatus extends Context.Service<
   {
     /** Why the config file does not parse, or `None` once it does: Rust's `set_config_error`. */
     readonly setConfigError: (error: Option.Option<string>) => Effect.Effect<void, StoreError>;
+    /**
+     * What a read of the repo saw, for those who read the repo without GitHub: whether it is
+     * private, and the settings it runs with, whose agent's tasks are recorded. Rust's
+     * `set_repo_read`.
+     */
+    readonly setRepoRead: (
+      isPrivate: boolean,
+      settings: RepoConfig.RepoSettings,
+    ) => Effect.Effect<void, StoreError>;
   }
 >()("@mergeloop/queue/RepoStatus") {
   /** Nothing to show it on. */
   static readonly off = Layer.succeed(
     RepoStatus,
-    RepoStatus.of({ setConfigError: () => Effect.void }),
+    RepoStatus.of({ setConfigError: () => Effect.void, setRepoRead: () => Effect.void }),
   );
 }
 

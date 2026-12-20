@@ -52,8 +52,15 @@ export const NOT_STARTED = "The automatic review could not start after the retry
 /** How long a review may wait to start, paused by limits: past it, the next pause ends it. */
 export const HELD_FOR_MS = 24 * 60 * 60 * 1000;
 
-/** A review ended for limits that held it, waiting to start, past `HELD_FOR_MS`. */
+/** A review ended for GitHub's limits that held it, waiting to start, past `HELD_FOR_MS`. */
 export const HELD = heldLine({ ran: false, by: "limits", hours: HELD_FOR_MS / 3_600_000 });
+
+/** A review ended for MergeLoop's own request budget that held it, waiting to start, past it. */
+export const HELD_BY_BUDGET = heldLine({
+  ran: false,
+  by: "budget",
+  hours: HELD_FOR_MS / 3_600_000,
+});
 
 /** Whether a review failing with `why` outside the PR is tried again, on its `attempts`. */
 export const retries = (attempts: number, why: string): boolean =>
@@ -195,19 +202,27 @@ export const sentBackOf = (
 const encodeSettings = Schema.encodeSync(RepoConfig.RepoSettings);
 
 /**
- * Where `e` is GitHub's rate limit, or the calls' budget spent: when it lifts, where GitHub said.
+ * A limit a call met, by its class: GitHub's rate limit (`GitHubRateLimited`), and when it lifts;
+ * or MergeLoop's own request budget for one wake spent (`GitHubBudgetExceeded`), which lifts at
+ * the next wake. Its kind says which line a give-up on it says.
  */
-export const limitOf = (e: unknown): Option.Option<Option.Option<number>> =>
+export interface Limit {
+  readonly by: "github" | "budget";
+  readonly until: Option.Option<number>;
+}
+
+/** Where `e` is GitHub's rate limit, or MergeLoop's request budget spent: which, and when it lifts. */
+export const limitOf = (e: unknown): Option.Option<Limit> =>
   e instanceof GitHubRateLimited
-    ? Option.some(Option.some(DateTime.toEpochMillis(e.until)))
+    ? Option.some({ by: "github", until: Option.some(DateTime.toEpochMillis(e.until)) })
     : isBudgetExceeded(e)
-      ? Option.some(Option.none())
+      ? Option.some({ by: "budget", until: Option.none() })
       : Option.none();
 
-/** How long a limit GitHub gave no time for is waited out: GitHub's own fallback. */
+/** How long a spent budget, a limit with no time, is waited out: the next wake's. */
 export const LIMIT_UNTOLD_MS = LIMIT_UNTOLD_SECS * 1000;
 
-/** How long from `now` a limit that lifts `until` (none: GitHub gave no time) is waited out. */
+/** How long from `now` a limit that lifts `until` (none: a spent budget) is waited out. */
 export const limitWait = (until: Option.Option<number>, now: number): number =>
   Option.match(until, { onNone: () => LIMIT_UNTOLD_MS, onSome: (t) => Math.max(0, t - now) });
 
@@ -397,26 +412,28 @@ export const worker = (deps: WorkerDeps) => {
    * A read that met a limit (`limitOf`): the review's claim given back until it lifts
    * (`limitWait`), no attempt spent. Limited whether or not the claim was still its own: the
    * limit is the installation's, not the review's. A review waiting to start `HELD_FOR_MS` or
-   * longer ends failed instead, saying so, under its claim, the limit still told; never while a
-   * run of it may be in flight (`mayRun`), whose delivery is its end. Where the store fails, the
-   * review stays as it was, and the limit is still told.
+   * longer ends failed instead, saying which limit held it, under its claim, the limit still told;
+   * never while a run of it may be in flight (`mayRun`), whose delivery is its end. Where the store
+   * fails, the review stays as it was, and the limit is still told.
    */
-  const paused = (r: ReviewRecord, until: Option.Option<number>, now: number) =>
-    Effect.catch(pausing(r, until, now), (e) =>
+  const paused = (r: ReviewRecord, limit: Limit, now: number) =>
+    Effect.catch(pausing(r, limit, now), (e) =>
       Effect.as(
         Effect.logWarning(
           "a review's pause on a limit could not be kept: the limit still stops the pass",
         ).pipe(Effect.annotateLogs({ review: r.id, why: said(e) })),
-        { kind: "limited", review: r, until } as const,
+        { kind: "limited", review: r, until: limit.until } as const,
       ),
     );
 
-  const pausing = (r: ReviewRecord, until: Option.Option<number>, now: number) =>
+  const pausing = (r: ReviewRecord, limit: Limit, now: number) =>
     Effect.gen(function* () {
+      const until = limit.until;
       const since = yield* store.waitingSince(r.id);
       const held = Option.isSome(since) && now - since.value >= HELD_FOR_MS;
       if (held && !mayRun(yield* newestAwaited(r), now)) {
-        const done = failedEnd(HELD, HELD);
+        const line = limit.by === "github" ? HELD : HELD_BY_BUDGET;
+        const done = failedEnd(line, line);
         return (yield* deps.failed(r, done, endSaid(r, ended(done, done.status)), now))
           ? ({ kind: "failed", review: r, limited: until } as const)
           : ({ kind: "lost", review: r, limited: until } as const);
@@ -432,7 +449,7 @@ export const worker = (deps: WorkerDeps) => {
         Effect.map(
           Option.match(limitOf(e), {
             onNone: (): Effect.Effect<Taken, unknown> => afterError(r, said(e), now),
-            onSome: (until) => paused(r, until, now),
+            onSome: (limit) => paused(r, limit, now),
           }),
           (t) => ({ ok: false, t }) as const,
         ),
@@ -462,7 +479,7 @@ export const worker = (deps: WorkerDeps) => {
   const readError = (r: ReviewRecord, e: unknown, now: number) =>
     Option.match(limitOf(e), {
       onNone: (): Effect.Effect<Taken, unknown> => runError(r, said(e), now),
-      onSome: (until) => paused(r, until, now),
+      onSome: (limit) => paused(r, limit, now),
     });
 
   /** Claims the next review due at `now`, and takes it as far as its run. */

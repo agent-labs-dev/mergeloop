@@ -34,6 +34,7 @@ import type { PostOutcome } from "./Sending.ts";
 import {
   earlierOf,
   HELD_FOR_MS,
+  type Limit,
   limitOf,
   limitWait,
   type PullNow,
@@ -91,9 +92,12 @@ export const END_RETRY_MS = 60 * 1000;
 export const unconcluded = (why: string): string =>
   heldLine({ ran: true, by: "reads", hours: END_DUE_MS / 3_600_000, last: why });
 
-/** An end given up, held by GitHub's limits past its bound: its run finished (`ran`), or not. */
-export const limitHeld = (ran: boolean): string =>
-  heldLine({ ran, by: "limits", hours: END_DUE_MS / 3_600_000 });
+/**
+ * An end given up, held past its bound by GitHub's limits, or by MergeLoop's own request budget
+ * (`by`): its run finished (`ran`), or not.
+ */
+export const limitHeld = (ran: boolean, by: Limit["by"] = "github"): string =>
+  heldLine({ ran, by: by === "github" ? "limits" : "budget", hours: END_DUE_MS / 3_600_000 });
 
 export interface ConclusionDeps {
   readonly store: Pick<
@@ -226,14 +230,22 @@ export const conclusion = (deps: ConclusionDeps) => {
         const ranOut = ranOutOf(output);
         if (Option.isSome(limit) && past) {
           const gave = yield* Effect.result(
-            giveUp(r, by, limitHeld(by.kind === "due"), refused, ranOut, now, limit.value),
+            giveUp(
+              r,
+              by,
+              limitHeld(by.kind === "due", limit.value.by),
+              refused,
+              ranOut,
+              now,
+              limit.value.until,
+            ),
           );
           if (gave._tag === "Success") return gave.success;
           // The give-up not kept: the review stays as it was, and the limit it met is still told.
           yield* Effect.logWarning(
             "a review given up on a limit could not be ended: the limit still stops the pass",
           ).pipe(Effect.annotateLogs({ review: r.id, why: said(gave.failure) }));
-          return { kind: "limited", review: r.id, until: limit.value } as const;
+          return { kind: "limited", review: r.id, until: limit.value.until } as const;
         }
         // The worker's own end: its own reason stands, and that GitHub could not be read.
         if (by.kind === "claim" && past)
@@ -256,14 +268,14 @@ export const conclusion = (deps: ConclusionDeps) => {
         if (Option.isSome(limit)) {
           if (by.kind === "claim") {
             const kept = yield* Effect.result(
-              deps.store.waitReview(r.id, by.claim, limitWait(limit.value, now), now),
+              deps.store.waitReview(r.id, by.claim, limitWait(limit.value.until, now), now),
             );
             if (kept._tag === "Failure")
               yield* Effect.logWarning(
                 "a review's wait on a limit could not be kept: the limit still stops the pass",
               ).pipe(Effect.annotateLogs({ review: r.id, why: said(kept.failure) }));
           }
-          return { kind: "limited", review: r.id, until: limit.value } as const;
+          return { kind: "limited", review: r.id, until: limit.value.until } as const;
         }
         // Else a minute.
         const given =

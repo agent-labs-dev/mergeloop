@@ -133,6 +133,7 @@ describe("the post of the PR's newest review", () => {
         // A thread its review opened, its review not read yet: behind.
         placed: Option.some({ kind: "behind" }),
         author: Option.some("ada"),
+        requested: [],
       });
     }).pipe(Effect.provide(stores)),
   );

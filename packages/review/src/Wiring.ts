@@ -49,4 +49,5 @@ export const failed =
 export const postPull = (now: PullNow, pr: PullRequest.PullRequest): PostPull => ({
   ...now,
   author: Option.map(pr.details.author, (a) => a.login),
+  requested: pr.details.requestedReviewers.map((a) => a.login),
 });

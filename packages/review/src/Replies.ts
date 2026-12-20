@@ -494,11 +494,10 @@ export const replies = (d: RepliesDeps) => {
         }
       }
       const out: Array<ReplyOutcome> = [];
-      /** The window's share spent: the step held to its end, said as the hold begins. */
+      /** The window's share spent: the step, not held now, held to its end, said as it begins. */
       const cool = Effect.gen(function* () {
-        const was = pace.hold;
         pace = cooled(pace);
-        if (was <= now) yield* holding("this minute's share is spent", pace.hold);
+        yield* holding("this minute's share is spent", pace.hold);
         return pace.hold;
       });
       if (pace.hold > now) {

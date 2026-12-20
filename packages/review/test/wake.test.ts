@@ -125,6 +125,12 @@ describe("when the next pass is due", () => {
       ],
     });
     expect(nextPass(oneFailed, Option.none(), NOW)).toEqual(at(NOW + RETRY_AFTER_MS));
+    // A share of the wake's requests spent: the next wake's, a gap on; never at once.
+    const spent = answer({
+      replies: [...page.slice(1), { kind: "spent", pr: 99 as PrNumber }],
+    });
+    expect(nextPass(spent, Option.none(), NOW)).toEqual(at(NOW + PASS_GAP_MS));
+    expect(nextPass(spent, Option.some(NOW + 1_000), NOW)).toEqual(at(NOW + PASS_GAP_MS));
     const failedOne = answer({
       replies: [{ kind: "failed", pr: 7 as PrNumber, next: NOW + RETRY_AFTER_MS }],
     });

@@ -136,6 +136,57 @@ describe("a PR's review threads", () => {
       }),
   );
 
+  it.effect("are read past the first hundred, a page at a time, to the last", () =>
+    Effect.gen(function* () {
+      const page = (nodes: ReadonlyArray<unknown>, endCursor: string | null) =>
+        ok({
+          data: {
+            repository: {
+              pullRequest: {
+                reviewThreads: {
+                  pageInfo: { hasNextPage: endCursor !== null, endCursor },
+                  nodes,
+                },
+              },
+            },
+          },
+        });
+      const ours = (id: string, n: number) =>
+        thread(id, [comment(n, `${MARK}t${n} -->`)], [comment(n, `${MARK}t${n} -->`)]);
+      const { effect, calls } = withReviewing(
+        [
+          page([ours("A1", 1), ours("A2", 2)], "c1"),
+          page([ours("B1", 3)], null),
+          ok({ slug: "mergeloop" }),
+        ],
+        (r) => r.threadsMarked(repo(), 7, [MARK]),
+      );
+      expect((yield* effect).map((t) => t.id)).toEqual(["A1", "A2", "B1"]);
+      expect(calls.map((c) => `${c.method} ${c.path}`)).toEqual([
+        "POST /graphql",
+        "POST /graphql",
+        "GET /app",
+      ]);
+      expect(calls.map((c) => (c.body ? JSON.parse(c.body).variables?.after : "none"))).toEqual([
+        null,
+        "c1",
+        "none",
+      ]);
+      // A cursor that comes again, or a next page with none: a failure, never a short answer.
+      const again = withReviewing([page([ours("A1", 1)], "c1"), page([ours("B1", 3)], "c1")], (r) =>
+        Effect.flip(r.threadsMarked(repo(), 7, [MARK])),
+      );
+      expect((yield* again.effect)._tag).toBe("GitHubFailed");
+      // At most 50 pages.
+      const endless = withReviewing(
+        Array.from({ length: 50 }, (_, i) => page([ours(`P${i}`, i)], `c${i}`)),
+        (r) => Effect.flip(r.threadsMarked(repo(), 7, [MARK])),
+      );
+      expect(yield* endless.effect).toMatchObject({ _tag: "GitHubFailed" });
+      expect(endless.calls).toHaveLength(50);
+    }),
+  );
+
   it.effect("of a PR or repo GitHub has not are not found; an answer of another shape fails", () =>
     Effect.gen(function* () {
       const { effect } = withReviewing(

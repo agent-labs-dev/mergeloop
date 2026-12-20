@@ -1518,6 +1518,15 @@ describe("a pass of the worker", () => {
       expect(w.reads).toEqual([`posts ${T0 + 2}`, `replies ${T0 + 2}`]);
       expect(started).toEqual([]);
       expect(Option.getOrThrow(yield* store.review(r.id)).status).toBe("pending");
+      // Its share of the wake spent: no limit of the pass's, the take goes on.
+      const spent: ReadonlyArray<ReplyOutcome> = [{ kind: "spent", pr: 71 as PrNumber }];
+      const took = yield* pass(
+        workerOf(store, w, { kind: "started" }, started),
+        w.c,
+        postsOf(w.reads, []),
+        heard(spent),
+      )(T0 + 3);
+      expect([took.replies, took.limited, took.ran?.kind]).toEqual([spent, undefined, "started"]);
       // No limit: the take goes on, the replies answered.
       const taken: ReadonlyArray<ReplyOutcome> = [{ kind: "unanswered", pr: 70 as PrNumber }];
       const on = yield* pass(
@@ -1525,8 +1534,8 @@ describe("a pass of the worker", () => {
         w.c,
         postsOf(w.reads, []),
         heard(taken),
-      )(T0 + 3);
-      expect([on.replies, on.limited, on.ran?.kind]).toEqual([taken, undefined, "started"]);
+      )(T0 + 4);
+      expect([on.replies, on.limited, on.ran?.kind]).toEqual([taken, undefined, "none"]);
     }).pipe(Effect.provide(stores)),
   );
 

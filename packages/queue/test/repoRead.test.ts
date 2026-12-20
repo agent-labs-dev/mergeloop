@@ -111,11 +111,37 @@ describe("what a read of the repo saw", () => {
           expect(bad.warned.length, fails).toBe(bad.calls);
           expect(bad.calls, fails).toBeGreaterThan(0);
           for (const w of bad.warned) {
+            expect(w, fails).toContain("level=WARN");
             expect(w, fails).toContain("repo=o/r");
             expect(w, fails).toContain(cause);
           }
         }
       }),
+  );
+
+  it.effect(
+    "a record that hangs holds its read for its bound exactly, then the read goes on",
+    () => {
+      const run = Run.new(new Fake((s) => s.addPr(pr(1))));
+      run.repoReadFails = "hangs";
+      return Effect.provide(
+        Effect.gen(function* () {
+          const tick = yield* Effect.forkChild(run.tick());
+          yield* Effect.yieldNow;
+          expect(run.repoReadCalls).toBe(1);
+          yield* TestClock.adjust(Duration.subtract(RECORD_READ_WITHIN, Duration.millis(1)));
+          yield* Effect.yieldNow;
+          // Still the first read's record: the tick has not gone on.
+          expect([run.repoReadCalls, tick.pollUnsafe()]).toEqual([1, undefined]);
+          yield* TestClock.adjust(Duration.millis(1));
+          // The timeout's race settles over a few turns.
+          for (let i = 0; i < 50; i++) yield* Effect.yieldNow;
+          expect(run.repoReadCalls > 1 || tick.pollUnsafe() !== undefined).toBe(true);
+          yield* Fiber.interrupt(tick);
+        }),
+        run.layer,
+      );
+    },
   );
 
   it.effect("an interruption while recording it still interrupts the tick", () => {

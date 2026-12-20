@@ -74,16 +74,21 @@ const world = (
   const fails = new Set<string>();
   /** What a failing read fails with, by its name; a plain error by default. */
   const failing = new Map<string, unknown>();
+  /** What runs as a read begins, by its name: another's write while it is in flight. */
+  const before = new Map<string, Effect.Effect<unknown, unknown>>();
   const reads: Array<string> = [];
   /** Each run's start, by its review and attempt, and whether it was told the repo is private. */
   const starts: Array<string> = [];
   const read = <A>(name: string, a: A) =>
-    Effect.suspend(() => {
-      reads.push(name);
-      return fails.has(name)
-        ? Effect.fail(failing.get(name) ?? new Error(`${name} failed`))
-        : Effect.succeed(a);
-    });
+    Effect.andThen(
+      Effect.suspend(() => before.get(name) ?? Effect.void),
+      Effect.suspend(() => {
+        reads.push(name);
+        return fails.has(name)
+          ? Effect.fail(failing.get(name) ?? new Error(`${name} failed`))
+          : Effect.succeed(a);
+      }),
+    );
   /** The worker over the review's store, its failed end said through the repo's in one commit. */
   const deps = (store: Store.ReviewStore["Service"]) =>
     Effect.map(Store.RepoStore, (repo) => {
@@ -132,7 +137,7 @@ const world = (
         failed: (r, done, said, now) => end(r.id, r.claim, done, now, said),
       });
     });
-  return { fails, failing, reads, starts, deps };
+  return { fails, failing, before, reads, starts, deps };
 };
 
 /** What the PR's activity says, oldest first. */
@@ -755,6 +760,63 @@ describe("what a ready review's run is asked from", () => {
             }
           }).pipe(Effect.provide(stores));
       }),
+  );
+
+  it.effect(
+    "a limit on the files changed since an earlier head, or on the run's start, pauses too",
+    () =>
+      Effect.gen(function* () {
+        const SINCE = "e".repeat(40);
+        for (const [read, e] of [
+          [
+            `files ${SINCE}..${HEAD}`,
+            new GitHubRateLimited({ until: DateTime.makeUnsafe(T0 + 9) }),
+          ],
+          [`files ${SINCE}..${HEAD}`, new GitHubBudgetExceeded(100)],
+          ["start", new GitHubRateLimited({ until: DateTime.makeUnsafe(T0 + 9) })],
+          ["start", new GitHubBudgetExceeded(100)],
+        ] as const)
+          yield* Effect.gen(function* () {
+            const w = world();
+            w.fails.add(read);
+            w.failing.set(read, e);
+            const { store, r } = yield* started(Option.some(SINCE));
+            const out = yield* startedRun(w, store);
+            expect(out.kind, read).toBe("limited");
+            expect(w.reads, read).toContain(read);
+            const back = Option.getOrThrow(yield* store.review(r.id));
+            expect([back.status, back.attempts], read).toEqual(["pending", 0]);
+          }).pipe(Effect.provide(stores));
+      }),
+  );
+
+  it.effect(
+    "a limit met while another ended the claim: still limited, the other's write left",
+    () =>
+      Effect.gen(function* () {
+        const w = world();
+        const limit = new GitHubRateLimited({ until: DateTime.makeUnsafe(T0 + 300_000) });
+        w.fails.add("pull");
+        w.failing.set("pull", limit);
+        const { store, r } = yield* started();
+        // While the PR is read, another takes the review over.
+        const sql = yield* SqlClient.SqlClient;
+        w.before.set(
+          "pull",
+          Effect.provideService(
+            exec("UPDATE reviews SET claim = claim + 1 WHERE id = ?", r.id),
+            SqlClient.SqlClient,
+            sql,
+          ),
+        );
+        const out = yield* prepared(w, store);
+        expect(out).toMatchObject({ kind: "limited", until: Option.some(T0 + 300_000) });
+        const [row] = (yield* exec(
+          "SELECT status, claim, retry_at FROM reviews WHERE id = ?",
+          r.id,
+        )) as ReadonlyArray<{ status: string; claim: number; retry_at: number | null }>;
+        expect(row).toEqual({ status: "running", claim: 2, retry_at: null });
+      }).pipe(Effect.provide(stores)),
   );
 
   it.effect("hands on the base's head that keeps failing with GitHub's own reason", () =>

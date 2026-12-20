@@ -3,10 +3,11 @@
 //
 // One time for the repo: the earliest of everything a later pass has work for. A pass that met a
 // limit waits it out; one that made progress (the worker's own end concluded, whose post became
-// owed after the posts ran; or its take started, dropped or ended a review, so another may be
-// ready) is followed at once, up to `PASSES_PER_WAKE` passes a wake. Otherwise the earliest of
-// the posts' next tries and the store's `dueAt`; none where nothing is owed anywhere, for the
-// next webhook or start to wake it. No time is sooner than `PASS_GAP_MS` from the pass's own.
+// owed after the posts ran, or found stale; or its take started, dropped or ended a review, so
+// another may be ready) is followed at once, up to `PASSES_PER_WAKE` passes a wake. Otherwise the
+// earliest of the posts' next tries and the store's `dueAt`; none where nothing is owed anywhere,
+// for the next webhook or start to wake it. Every time is read from the clock after the pass,
+// and is no sooner than `PASS_GAP_MS` from then.
 import type { ReviewStore } from "@mergeloop/store";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
@@ -35,15 +36,34 @@ export type Next =
 /** The take's outcomes that change what the next take finds: another review may be ready. */
 const PROGRESS: ReadonlySet<string> = new Set(["started", "stale", "failed"]);
 
+const atLeastGap = (t: number, now: number): Next => ({
+  kind: "at",
+  at: Math.max(t, now + PASS_GAP_MS),
+});
+
+/** When the pass after `a` is due, where `a` says it alone: a limit, or progress. */
+const settled = (a: PassAnswer, now: number): Next | undefined => {
+  if (a.limited !== undefined)
+    return atLeastGap(
+      Option.getOrElse(a.limited, () => now + LIMIT_UNTOLD_MS),
+      now,
+    );
+  if (
+    a.own?.kind === "concluded" ||
+    a.own?.kind === "stale" ||
+    (a.ran !== undefined && PROGRESS.has(a.ran.kind))
+  )
+    return { kind: "now" };
+  return undefined;
+};
+
 /**
- * When the pass after `a`, run at `now`, is due, `stored` the store's `dueAt`. See the top of
- * this file; every time is `PASS_GAP_MS` from `now` at the soonest.
+ * When the pass after `a` is due at `now`, the clock after it, `stored` the store's `dueAt`. See
+ * the top of this file; every time is `PASS_GAP_MS` from `now` at the soonest.
  */
 export const nextPass = (a: PassAnswer, stored: Option.Option<number>, now: number): Next => {
-  const at = (t: number): Next => ({ kind: "at", at: Math.max(t, now + PASS_GAP_MS) });
-  if (a.limited !== undefined) return at(Option.getOrElse(a.limited, () => now + LIMIT_UNTOLD_MS));
-  if (a.own?.kind === "concluded" || (a.ran !== undefined && PROGRESS.has(a.ran.kind)))
-    return { kind: "now" };
+  const told = settled(a, now);
+  if (told !== undefined) return told;
   const times = a.posts.flatMap((p) =>
     p.kind === "waiting"
       ? [p.until]
@@ -52,7 +72,7 @@ export const nextPass = (a: PassAnswer, stored: Option.Option<number>, now: numb
         : [],
   );
   if (Option.isSome(stored)) times.push(stored.value);
-  return times.length === 0 ? { kind: "none" } : at(Math.min(...times));
+  return times.length === 0 ? { kind: "none" } : atLeastGap(Math.min(...times), now);
 };
 
 /** What a wake came to: each pass's answer, and the time for the alarm, none for no alarm. */
@@ -63,8 +83,9 @@ export interface Woke {
 
 /**
  * A wake: passes run while `nextPass` answers at once, `PASSES_PER_WAKE` at most, then the time
- * for the alarm. A store failure reading when the reviews fall due answers a retry
- * `RETRY_AFTER_MS` on, never no alarm.
+ * for the alarm, from the clock after the last pass. The store is asked when the reviews fall
+ * due only where the pass does not say it alone; its failure answers a retry `RETRY_AFTER_MS`
+ * on, never no alarm.
  */
 export const wake = (
   run: (now: number) => Effect.Effect<PassAnswer, unknown>,
@@ -73,24 +94,28 @@ export const wake = (
   Effect.gen(function* () {
     const passes: Array<PassAnswer> = [];
     for (;;) {
-      const now = yield* Clock.currentTimeMillis;
-      const a = yield* run(now);
+      const a = yield* run(yield* Clock.currentTimeMillis);
       passes.push(a);
-      const stored = yield* Effect.result(store.dueAt(LEASE_MS));
-      if (stored._tag === "Failure") {
-        yield* Effect.logWarning(
-          "when the reviews fall due could not be read: tried again soon",
-        ).pipe(Effect.annotateLogs({ why: said(stored.failure) }));
-        return { passes, next: Option.some(now + RETRY_AFTER_MS) };
+      let after = yield* Clock.currentTimeMillis;
+      let next = settled(a, after);
+      if (next === undefined) {
+        const stored = yield* Effect.result(store.dueAt(LEASE_MS));
+        after = yield* Clock.currentTimeMillis;
+        if (stored._tag === "Failure") {
+          yield* Effect.logWarning(
+            "when the reviews fall due could not be read: tried again soon",
+          ).pipe(Effect.annotateLogs({ why: said(stored.failure) }));
+          return { passes, next: Option.some(after + RETRY_AFTER_MS) };
+        }
+        next = nextPass(a, stored.success, after);
       }
-      const next = nextPass(a, stored.success, now);
       if (next.kind === "now" && passes.length < PASSES_PER_WAKE) continue;
       return {
         passes,
         next:
           next.kind === "none"
             ? Option.none()
-            : Option.some(next.kind === "at" ? next.at : now + PASS_GAP_MS),
+            : Option.some(next.kind === "at" ? next.at : after + PASS_GAP_MS),
       };
     }
   });

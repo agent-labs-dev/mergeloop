@@ -199,6 +199,10 @@ export const limitOf = (e: unknown): Option.Option<Option.Option<number>> =>
 /** How long a limit GitHub gave no time for is waited out: GitHub's own fallback. */
 export const LIMIT_UNTOLD_MS = LIMIT_UNTOLD_SECS * 1000;
 
+/** How long from `now` a limit that lifts `until` (none: GitHub gave no time) is waited out. */
+export const limitWait = (until: Option.Option<number>, now: number): number =>
+  Option.match(until, { onNone: () => LIMIT_UNTOLD_MS, onSome: (t) => Math.max(0, t - now) });
+
 /** What the take of a review came to. */
 export type Taken =
   | { readonly kind: "none" }
@@ -380,22 +384,16 @@ export const worker = (deps: WorkerDeps) => {
     });
 
   /**
-   * A read that met a limit (`limitOf`): the review's claim given back until it lifts, or
-   * `LIMIT_UNTOLD_MS` on where GitHub gave no time; no attempt spent. Lost where the claim is over.
+   * A read that met a limit (`limitOf`): the review's claim given back until it lifts
+   * (`limitWait`), no attempt spent. Limited whether or not the claim was still its own: the
+   * limit is the installation's, not the review's.
    */
   const paused = (r: ReviewRecord, until: Option.Option<number>, now: number) =>
-    Effect.map(
-      store.waitReview(
-        r.id,
-        r.claim,
-        Option.match(until, { onNone: () => LIMIT_UNTOLD_MS, onSome: (t) => Math.max(0, t - now) }),
-        now,
-      ),
-      (wrote) =>
-        wrote
-          ? ({ kind: "limited", review: r, until } as const)
-          : ({ kind: "lost", review: r } as const),
-    );
+    Effect.as(store.waitReview(r.id, r.claim, limitWait(until, now), now), {
+      kind: "limited",
+      review: r,
+      until,
+    } as const);
 
   /** A step outside the PR, its failure taken as `afterError` takes it, or paused on a limit. */
   const outside = <A>(r: ReviewRecord, now: number, step: Effect.Effect<A, unknown>) =>
@@ -478,8 +476,8 @@ export const worker = (deps: WorkerDeps) => {
 
   /**
    * MergeLoop's threads on the PR, for the run's request. Unlike the Rust, on purpose: GitHub's
-   * rate limit, or the calls' budget, spent fails the read as the run's other reads fail (tried
-   * again, then handed on), so the run is never asked with the author's replies erased by a limit.
+   * rate limit, or the calls' budget, spent fails the read as the run's other reads fail (paused
+   * until it lifts), so the run is never asked with the author's replies erased by a limit.
    * Only a plain failure, or none found, is no threads, said once.
    */
   const threadsOf = (r: ReviewRecord) =>
@@ -561,14 +559,14 @@ export const worker = (deps: WorkerDeps) => {
   /**
    * Starts the run of a review asked for, through the review's requester. Started, or attached:
    * the review stays claimed for that run's delivery. Not yet, or failed for now: tried again as
-   * the take's reads are, then handed on. Refused for good: handed to the conclusion, never tried
+   * the take's reads are, then handed on; a limit pauses it as it pauses them. Refused for good: handed to the conclusion, never tried
    * again.
    */
   const start = (p: Extract<Prepared, { readonly kind: "asking" }>, now: number) =>
     Effect.gen(function* () {
       const r = p.review;
       const answered = yield* Effect.result(deps.start(p.ask, p.private));
-      if (answered._tag === "Failure") return yield* runError(r, said(answered.failure), now);
+      if (answered._tag === "Failure") return yield* readError(r, answered.failure, now);
       const a = answered.success;
       switch (a.kind) {
         case "started":

@@ -460,6 +460,36 @@ export const STACK_UNSETTLED_DDL = [
 ];
 
 /**
+ * A person's word on a PR, kept for the agent's review beside the queue's facts: four more kinds
+ * of `heard_facts` (`approved`, `changes_requested`, `thread`, `said`), by whom in `label` and the
+ * commit in `head`, and a request's note in `note`, '' for every other kind. SQLite cannot widen a
+ * CHECK, so the table is made again, its rows and its sequence kept: no generation is given twice.
+ */
+export const HEARD_REPLIES_DDL = [
+  `CREATE TABLE heard_facts_next (
+    gen INTEGER PRIMARY KEY AUTOINCREMENT,
+    pr INTEGER NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN
+      ('pushed', 'labeled', 'approved', 'changes_requested', 'thread', 'said')),
+    label TEXT NOT NULL,
+    head TEXT NOT NULL,
+    note TEXT NOT NULL DEFAULT '',
+    delivery TEXT NOT NULL,
+    heard_at INTEGER NOT NULL,
+    UNIQUE (pr, kind, label)
+  ) STRICT`,
+  `INSERT INTO heard_facts_next (gen, pr, kind, label, head, delivery, heard_at)
+    SELECT gen, pr, kind, label, head, delivery, heard_at FROM heard_facts`,
+  "DELETE FROM sqlite_sequence WHERE name = 'heard_facts_next'",
+  `INSERT INTO sqlite_sequence (name, seq)
+    SELECT 'heard_facts_next', seq FROM sqlite_sequence WHERE name = 'heard_facts'`,
+  "DROP TABLE heard_facts",
+  "ALTER TABLE heard_facts_next RENAME TO heard_facts",
+  "CREATE INDEX heard_facts_by_kind ON heard_facts (kind, gen)",
+  "CREATE INDEX heard_facts_by_age ON heard_facts (heard_at)",
+];
+
+/**
  * The end whose post owed has had a try begun (`post_begun`): marked before a try sends anything
  * (`postBegun`), so a post whose mark is not its review's end has never been tried.
  */
@@ -484,6 +514,7 @@ export const migrations = {
   "13_review_post_tried": statements(...REVIEW_POST_TRIED_DDL),
   "14_review_backoff": statements(...REVIEW_BACKOFF_DDL),
   "15_stack_unsettled": statements(...STACK_UNSETTLED_DDL),
+  "16_heard_replies": statements(...HEARD_REPLIES_DDL),
   "17_review_post_begun": statements(...REVIEW_POST_BEGUN_DDL),
 };
 

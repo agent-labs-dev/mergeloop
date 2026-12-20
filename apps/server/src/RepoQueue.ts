@@ -617,10 +617,13 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
           }
         }).pipe(
           // Past the queue's commit, nothing rejects the alarm: the platform would run it again.
+          // Its own line too: a logger, or the cause's text, that throws ends here.
           Effect.catchCause((cause) =>
-            Effect.ignore(
-              Effect.logWarning("a repo's review wake could not be kept").pipe(
-                Effect.annotateLogs({ detail: detail(cause) }),
+            Effect.ignoreCause(
+              Effect.suspend(() =>
+                Effect.logWarning("a repo's review wake could not be kept").pipe(
+                  Effect.annotateLogs({ detail: detail(cause) }),
+                ),
               ),
             ),
           ),

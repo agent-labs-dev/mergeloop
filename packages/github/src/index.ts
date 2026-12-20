@@ -32,6 +32,7 @@ export {
 } from "./hooks/Hooks.ts";
 /** REST and GraphQL as one installation: what a caller of its own builds its reads on. */
 export { Api } from "./http/Api.ts";
+export { isLogin } from "./http/paths.ts";
 export { type Counter, countRequests, RequestCount } from "./http/RequestCount.ts";
 export { LIMIT_UNTOLD_SECS } from "./http/rateLimit.ts";
 export { MAX_RATE_LIMIT_SECS } from "./http/transport.ts";

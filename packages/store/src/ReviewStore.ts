@@ -16,6 +16,7 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import type { SqlError } from "effect/sql/SqlError";
 import type * as Statement from "effect/sql/Statement";
+import { REPLY_KINDS } from "./Heard.ts";
 import {
   bit,
   capped as cappedText,
@@ -457,9 +458,10 @@ export class ReviewStore extends Context.Service<
      */
     readonly dueAt: (stale: number) => Effect.Effect<Option.Option<number>, StoreError>;
     /**
-     * The earliest time any of the repo's review work falls due: `dueAt`'s, and each post owed when
+     * The earliest time any of the repo's review work falls due: `dueAt`'s, each post owed when
      * it may next be tried, `postRetry` milliseconds after its last try at the soonest (never
-     * tried: now, 0). One read. None where nothing will.
+     * tried: now, 0), and a person's reply kept and not yet taken (`Heard`): now, 0. One read.
+     * None where nothing will.
      */
     readonly workDueAt: (
       stale: number,
@@ -1102,6 +1104,8 @@ export class ReviewStore extends Context.Service<
                 ${reviewsDue(stale)}
                 UNION ALL
                 SELECT coalesce(post_tried_at + ${postRetry}, 0) FROM reviews WHERE post_due = 1
+                UNION ALL
+                SELECT 0 FROM heard_facts WHERE kind IN ${sql.in(REPLY_KINDS)}
               )`;
             return Option.fromNullishOr(row?.at);
           }).pipe(wrap("read when the review work falls due")),

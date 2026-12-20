@@ -293,11 +293,12 @@ describe("a person's word on a PR, kept for the agent's review", () => {
   } as const;
   const replies = (pr: number) => Effect.flatMap(Heard, (h) => h.replies(pr));
   const all = Effect.flatMap(Heard, (h) => h.all);
-  /** A review of PR `pr` here, in `status`: what a reply to it is kept for. */
-  const reviewed = (pr: number, status = "pending") =>
+  /** A review of PR `pr` here, in `status`: one that asks a human, unless told. */
+  const reviewed = (pr: number, status = "asks", head = "h") =>
     exec(
-      "INSERT INTO reviews (number, head_sha, status, created_at, updated_at) VALUES (?, 'h', ?, 0, 0)",
+      "INSERT INTO reviews (number, head_sha, status, created_at, updated_at) VALUES (?, ?, ?, 0, 0)",
       pr,
+      head,
       status,
     );
 
@@ -331,7 +332,7 @@ describe("a person's word on a PR, kept for the agent's review", () => {
       }).pipe(Effect.provide(Stores)),
   );
 
-  it.effect("keeps a reply only for a PR with a review here, of any state", () =>
+  it.effect("keeps a reply only for a PR whose latest review asks, failed or sent back", () =>
     Effect.gen(function* () {
       const heard = yield* Heard;
       const states = ["pending", "running", "asks", "failed", "approved", "changes", "stale"];
@@ -341,9 +342,25 @@ describe("a person's word on a PR, kept for the agent's review", () => {
       expect(yield* replies(4)).toEqual([]);
       expect((yield* all).map((f) => f.fact)).toEqual([
         pushed(4, "h"),
-        ...states.map((_, i) => said(10 + i, "bo")),
+        said(12, "bo"),
+        said(13, "bo"),
+        said(15, "bo"),
       ]);
       expect(yield* heard.applied("d-1")).toBe(true);
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("reads the PR's latest review alone, whatever an earlier one was", () =>
+    Effect.gen(function* () {
+      const heard = yield* Heard;
+      // Asked once, answered since: nothing more to answer.
+      yield* reviewed(20, "asks", "h1");
+      yield* reviewed(20, "approved", "h2");
+      // Approved once, asking now.
+      yield* reviewed(21, "approved", "h1");
+      yield* reviewed(21, "asks", "h2");
+      yield* heard.keep("", [said(20, "ann"), said(21, "ann")], T0);
+      expect((yield* all).map((f) => f.fact)).toEqual([said(21, "ann")]);
     }).pipe(Effect.provide(Stores)),
   );
 
@@ -457,6 +474,22 @@ describe("a person's word on a PR, kept for the agent's review", () => {
       expect(
         replied.filter(([text]) => text.includes("WHERE kind = ?")).map(([, params]) => params[0]),
       ).toEqual(["pushed", "labeled", "said"]);
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("names the PRs replied on, the earliest heard first, at most as many as asked", () =>
+    Effect.gen(function* () {
+      const heard = yield* Heard;
+      for (const pr of [6, 5, 7]) yield* reviewed(pr);
+      yield* heard.keep("d-1", [pushed(9, "h"), said(6, "ann")], T0);
+      yield* heard.keep("d-2", [thread(5, "ann"), thread(6, "bo")], T0 + 1);
+      yield* heard.keep("d-3", [thread(7, "ann")], T0 + 2);
+      expect(yield* heard.replied(10)).toEqual([6, 5, 7]);
+      expect(yield* heard.replied(2)).toEqual([6, 5]);
+      yield* heard.clear(yield* replies(6));
+      expect(yield* heard.replied(10)).toEqual([5, 7]);
+      for (const limit of [0, -1, 1.5])
+        expect((yield* Effect.exit(heard.replied(limit)))._tag, String(limit)).toBe("Failure");
     }).pipe(Effect.provide(Stores)),
   );
 

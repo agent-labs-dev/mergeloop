@@ -55,6 +55,9 @@ const ask = (attempt: number): ReviewAsk => ({
   files: 9,
 });
 
+/** The proxy's record of a run whose model answered. */
+const SPENT: Metered.Summary = { ...REFUSED, amount: 0.4, refusals: 0, responses: 3 };
+
 const TOLD = [{ kind: "agent-unavailable", message: "the provider refused" }];
 
 const named = (attempt: number): Named => ({ kind: "review", pr: PR, review: 12, attempt });
@@ -94,12 +97,20 @@ const deliveryOf = (
  * again, it is a replay, taken and changing nothing; one never awaited is not awaited. `log` is
  * every step, in order, the store's, the spend's and the take-back's.
  */
-const world = (o: { readonly isPrivate?: boolean; readonly takeBackFails?: number } = {}) => {
+const world = (
+  o: {
+    readonly isPrivate?: boolean;
+    readonly takeBackFails?: number;
+    readonly spentFails?: number;
+    readonly noNodeId?: boolean;
+  } = {},
+) => {
   const log: Array<string> = [];
   const awaited = new Set<number>();
   const concluded = new Set<number>();
   const spent: Array<Spent> = [];
   let fails = o.takeBackFails ?? 0;
+  let spentFails = o.spentFails ?? 0;
   let privacyRead = 0;
   const reviewed: ReviewStore["reviewed"] = (n) =>
     Effect.sync(() => {
@@ -126,12 +137,23 @@ const world = (o: { readonly isPrivate?: boolean; readonly takeBackFails?: numbe
     },
     history: {
       spent: (s) =>
-        Effect.sync(() => {
-          spent.push(s);
-          log.push(`spent ${s.jobKey}`);
-        }),
+        Effect.suspend(() => {
+          if (spentFails > 0) {
+            spentFails -= 1;
+            return Effect.fail("the history is down");
+          }
+          return Effect.void;
+        }).pipe(
+          Effect.andThen(
+            Effect.sync(() => {
+              spent.push(s);
+              log.push(`spent ${s.jobKey}`);
+            }),
+          ),
+        ),
     },
-    repoNodeId: Effect.succeed(NODE),
+    repoNodeId:
+      o.noNodeId === true ? Effect.fail("the node id cannot be read") : Effect.succeed(NODE),
     isPrivate: Effect.sync(() => {
       privacyRead += 1;
       return o.isPrivate ?? false;
@@ -190,6 +212,40 @@ describe("a review's run the provider would not run", () => {
   );
 
   it.effect(
+    "its spend not written: the take fails, nothing taken back; told again, the spend written and taken back",
+    () =>
+      Effect.gen(function* () {
+        const w = world({ spentFails: 1 });
+        w.await(1);
+        expect(Exit.isFailure(yield* Effect.exit(w.delivered(deliveryOf(1))))).toBe(true);
+        expect(w.log).toEqual(["concluded 1"]);
+        expect(yield* w.delivered(deliveryOf(1))).toBe("ack");
+        expect(w.log).toEqual([
+          "concluded 1",
+          "replayed 1",
+          `spent ${key(1)}`,
+          `taken back ${key(1)} not run`,
+        ]);
+      }),
+  );
+
+  it.effect(
+    "a run that ran with no record of the proxy's: nothing to write, its repository's node id not read",
+    () =>
+      Effect.gen(function* () {
+        const w = world({ noNodeId: true });
+        w.await(1);
+        expect(yield* w.delivered(deliveryOf(1, "reviewed", null))).toBe("ack");
+        expect(w.log).toEqual(["concluded 1"]);
+        // One with a record to write needs it: unread, the take fails.
+        w.await(2);
+        expect(
+          Exit.isFailure(yield* Effect.exit(w.delivered(deliveryOf(2, "reviewed", SPENT)))),
+        ).toBe(true);
+      }),
+  );
+
+  it.effect(
     "told again once taken back: taken back by the same key, which billing takes once",
     () =>
       Effect.gen(function* () {
@@ -221,26 +277,53 @@ describe("a review's run the provider would not run", () => {
     }),
   );
 
-  it.effect("a run that ran and failed, or ran out of time, is not taken back", () =>
-    Effect.gen(function* () {
-      for (const how of ["failed", "timed out", "reviewed"] as const) {
-        const w = world();
-        w.await(1);
-        expect(yield* w.delivered(deliveryOf(1, how)), how).toBe("ack");
-        expect(w.log, how).toEqual(["concluded 1"]);
-        // Nothing read for it: a run that ran costs what it cost before.
-        expect(w.privacyRead(), how).toBe(0);
-      }
-    }),
+  it.effect(
+    "a run that ran, failed or ran out of time: its spend written, nothing taken back",
+    () =>
+      Effect.gen(function* () {
+        for (const how of ["failed", "timed out", "reviewed"] as const) {
+          const w = world();
+          w.await(1);
+          expect(yield* w.delivered(deliveryOf(1, how, SPENT)), how).toBe("ack");
+          expect(w.log, how).toEqual(["concluded 1", `spent ${key(1)}`]);
+          expect(
+            w.spent.map((s) => [s.task, s.metered.amount]),
+            how,
+          ).toEqual([["review", 0.4]]);
+          // Its privacy not read: nothing of it is taken back.
+          expect(w.privacyRead(), how).toBe(0);
+        }
+      }),
   );
 
-  it.effect("a private repo's: nothing written, nothing taken back", () =>
+  it.effect(
+    "a private repo's: its spend written, as a queue job's is; its take-back counts nothing",
+    () =>
+      Effect.gen(function* () {
+        for (const how of ["not run", "reviewed"] as const) {
+          const w = world({ isPrivate: true });
+          w.await(1);
+          expect(yield* w.delivered(deliveryOf(1, how)), how).toBe("ack");
+          expect(w.log, how).toEqual(
+            how === "not run"
+              ? ["concluded 1", `spent ${key(1)}`, `taken back ${key(1)} not run private`]
+              : ["concluded 1", `spent ${key(1)}`],
+          );
+        }
+      }),
+  );
+
+  it.effect("each attempt's spend its own, under its own key and attempt", () =>
     Effect.gen(function* () {
-      const w = world({ isPrivate: true });
+      const w = world();
       w.await(1);
-      expect(yield* w.delivered(deliveryOf(1))).toBe("ack");
-      expect(w.log).toEqual(["concluded 1"]);
-      expect(w.privacyRead()).toBe(1);
+      w.await(2);
+      yield* w.delivered(deliveryOf(1, "reviewed", SPENT));
+      yield* w.delivered(deliveryOf(2, "reviewed", SPENT));
+      expect(w.spent.map((s) => [s.jobKey, s.attempt])).toEqual([
+        [key(1), 1],
+        [key(2), 1],
+      ]);
     }),
   );
 

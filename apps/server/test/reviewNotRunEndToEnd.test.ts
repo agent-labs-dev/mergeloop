@@ -28,6 +28,7 @@ import * as ConfigProvider from "effect/ConfigProvider";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
@@ -402,6 +403,7 @@ const tell = (
   w: World,
   n: number,
   ended: { readonly summary: string; readonly findings: ReadonlyArray<unknown> } | "failed",
+  metered: unknown = null,
 ) =>
   Effect.gen(function* () {
     const ask = w.runners.asked[n];
@@ -414,7 +416,7 @@ const tell = (
       (ended === "failed" ? null : { outcome: { type: "done" }, events: [] }) as never,
       "review",
     );
-    const told = ended === "failed" ? done : { ...done, review: ended };
+    const told = { ...(ended === "failed" ? done : { ...done, review: ended }), metered };
     w.runners.results.set(`${ask.key}#${told.attempt}`, { _tag: "Delivered", delivered: told });
     return yield* w.obj.notice(Sender.encode({ who: told.who, attempt: told.attempt }));
   });
@@ -620,6 +622,29 @@ describe("a review's run the provider would not run, billing on", () => {
   );
 
   it.effect(
+    "its repository's visibility not known: its notice fails and its count stands; known again, taken back",
+    () =>
+      inSetting(
+        PUBLIC,
+        Effect.gen(function* () {
+          const w = yield* worldWith(PUBLIC);
+          yield* Effect.orDie(w.obj.deliver(labelled(PR, "d1")));
+          yield* until(w, () => w.runners.asked.length > 0);
+          const sql = Context.get(
+            w.workspace as Context.Context<SqlClient.SqlClient>,
+            SqlClient.SqlClient,
+          );
+          yield* sql.unsafe("UPDATE repos SET private = NULL WHERE repo_id = 42");
+          expect(Exit.isFailure(yield* Effect.exit(notRun(w, 0)))).toBe(true);
+          expect(yield* fairUse(w)).toEqual({ job: 1, pr: 1 });
+          yield* sql.unsafe("UPDATE repos SET private = 0 WHERE repo_id = 42");
+          expect(yield* notRun(w, 0)).toBe("acked");
+          expect(yield* fairUse(w)).toEqual({ pr: 1 });
+        }),
+      ),
+  );
+
+  it.effect(
     "the runner's word alone takes nothing back: the proxy's record shows the model answered",
     () =>
       inSetting(
@@ -656,12 +681,13 @@ describe("a review's run the provider would not run, billing on", () => {
           ),
         ).toBe("acked");
         expect(yield* fairUse(w)).toEqual({ job: 1, pr: 1 });
-        expect(yield* runsKept(w)).toEqual([]);
+        // Its spend recorded, as any run's that ran.
+        expect(yield* runsKept(w)).toEqual([{ task: "review" }]);
       }),
     ),
   );
 
-  it.effect("a private repo's: nothing counted, nothing recorded, the review goes on", () => {
+  it.effect("a private repo's: nothing counted, its spend recorded, the review goes on", () => {
     const PRIVATE = { review: "true", billing: true, private: true } as const;
     return inSetting(
       PRIVATE,
@@ -672,7 +698,8 @@ describe("a review's run the provider would not run, billing on", () => {
         yield* until(w, () => w.runners.asked.length > 0);
         expect(yield* notRun(w, 0)).toBe("acked");
         expect(yield* fairUse(w)).toEqual({});
-        expect(yield* runsKept(w)).toEqual([]);
+        // Its spend recorded, as a private repo's queue job's is.
+        expect(yield* runsKept(w)).toEqual([{ task: "review" }]);
         yield* until(w, () => w.runners.asked.length > 1);
         expect(requester(w, 1)).toBe("r/7/1/2");
       }),
@@ -696,23 +723,88 @@ describe("a review's run the provider would not run, billing on", () => {
             review: f.reviewCalls + f.reviewHttp.length,
             statements: f.statements,
           }));
-          // Measured; the posting alarm reads whether its PR is still queued and marks its try begun.
+          // Measured: one statement more each review pass (the PRs replied on, read), and the posting
+          // alarm's read of whether its PR is still queued and the mark of its try.
           expect(per).toEqual([
-            { at: 1, queue: 0, review: 0, statements: 41 },
-            { at: 10_000, queue: 7, review: 6, statements: 111 },
-            { at: 11_000, queue: 0, review: 10, statements: 46 },
-            { at: 70_000, queue: 22, review: 0, statements: 187 },
-            { at: 85_000, queue: 5, review: 0, statements: 42 },
-            { at: 100_000, queue: 5, review: 0, statements: 42 },
-            { at: 115_000, queue: 5, review: 0, statements: 42 },
-            { at: 130_000, queue: 9, review: 0, statements: 111 },
-            { at: 145_000, queue: 5, review: 0, statements: 42 },
-            { at: 160_000, queue: 5, review: 0, statements: 42 },
-            { at: 175_000, queue: 5, review: 0, statements: 42 },
-            { at: 190_000, queue: 26, review: 0, statements: 164 },
+            { at: 1, queue: 0, review: 0, statements: 42 },
+            { at: 10_000, queue: 7, review: 6, statements: 113 },
+            { at: 11_000, queue: 0, review: 10, statements: 47 },
+            { at: 70_000, queue: 22, review: 0, statements: 188 },
+            { at: 85_000, queue: 5, review: 0, statements: 43 },
+            { at: 100_000, queue: 5, review: 0, statements: 43 },
+            { at: 115_000, queue: 5, review: 0, statements: 43 },
+            { at: 130_000, queue: 9, review: 0, statements: 112 },
+            { at: 145_000, queue: 5, review: 0, statements: 43 },
+            { at: 160_000, queue: 5, review: 0, statements: 43 },
+            { at: 175_000, queue: 5, review: 0, statements: 43 },
+            { at: 190_000, queue: 26, review: 0, statements: 165 },
           ]);
           withinBudgets(all);
           expect(yield* fairUse(w)).toEqual({ job: 1, pr: 1 });
+        }),
+      ),
+  );
+});
+
+/** `self`'s SQLite statements, the object's and the workspace's, counted. */
+const statementsOf = <A, E, R>(self: Effect.Effect<A, E, R>) =>
+  Effect.gen(function* () {
+    let n = 0;
+    const out = yield* self.pipe(
+      Effect.provideService(Statement.CurrentTransformer, (st) =>
+        Effect.sync(() => {
+          n += 1;
+          return st;
+        }),
+      ),
+    );
+    return { out, statements: n };
+  });
+
+describe("a review's run that ran, billing on", () => {
+  it.effect(
+    "its spend recorded once, under its run's key, with its amount and task; told again, nothing more; no GitHub request",
+    () =>
+      inSetting(
+        PUBLIC,
+        Effect.gen(function* () {
+          const w = yield* worldWith(PUBLIC);
+          yield* Effect.orDie(w.obj.deliver(labelled(PR, "d1")));
+          yield* until(w, () => w.runners.asked.length > 0);
+          const calls = [w.calls.length, w.gh.log.length, w.scripted.seen.length];
+          const told = yield* statementsOf(tell(w, 0, CLEAN, ANSWERED));
+          expect(told.out).toBe("acked");
+          // Nothing asked of GitHub by the delivery.
+          expect([w.calls.length, w.gh.log.length, w.scripted.seen.length]).toEqual(calls);
+          const kept = () =>
+            Context.get(
+              w.workspace as Context.Context<SqlClient.SqlClient>,
+              SqlClient.SqlClient,
+            ).unsafe("SELECT job_key, attempt, pr, task, amount, responses FROM runs");
+          expect(yield* kept()).toEqual([
+            {
+              job_key: expect.stringMatching(/ r\/7\/1\/1$/),
+              attempt: 1,
+              pr: 7,
+              task: "review",
+              amount: 0.5,
+              responses: 3,
+            },
+          ]);
+          // Told again: the store changes nothing, and the spend, there already, is not kept twice.
+          expect(yield* tell(w, 0, CLEAN, ANSWERED)).toBe("acked");
+          expect(yield* kept()).toHaveLength(1);
+          expect(yield* fairUse(w)).toEqual({ job: 1, pr: 1 });
+          yield* until(w, () => w.gh.state.merged.length > 0);
+          expect(w.gh.state.merged).toHaveLength(1);
+          // The same delivery with no record of the proxy's, in a world of its own: what the spend
+          // adds to a delivery is its write alone.
+          const bare = yield* worldWith(PUBLIC);
+          yield* Effect.orDie(bare.obj.deliver(labelled(PR, "d1")));
+          yield* until(bare, () => bare.runners.asked.length > 0);
+          const plain = yield* statementsOf(tell(bare, 0, CLEAN));
+          expect(plain.out).toBe("acked");
+          expect([plain.statements, told.statements]).toEqual([9, 12]);
         }),
       ),
   );

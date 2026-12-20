@@ -35,3 +35,12 @@ export const refPath = (ref: string): Effect.Effect<string, GitHubFailed> =>
  */
 export const segment = (name: string): string | undefined =>
   name === "" || name === "." || name === ".." ? undefined : encoded(name);
+
+/**
+ * Whether `name` reads as a person's GitHub login, as `segment` takes one: letters and digits,
+ * with single hyphens or underscores between them (an Enterprise Managed User's `name_shortcode`,
+ * a legacy `a_b`), 39 at most. A bot's `<slug>[bot]`, a space, a slash or any other character
+ * is none.
+ */
+export const isLogin = (name: string): boolean =>
+  /^[A-Za-z0-9](?:[A-Za-z0-9]|[-_](?=[A-Za-z0-9])){0,38}$/.test(name);

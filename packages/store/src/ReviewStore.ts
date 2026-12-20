@@ -368,6 +368,8 @@ export interface PostDue {
   readonly end: number;
   /** When it was last tried and left owed: absent where it never was. */
   readonly triedAt?: number;
+  /** A try of it was begun (`postBegun`): absent where none ever was. */
+  readonly begun?: true;
 }
 
 /** An end due, as the conclusion lists them: its review, its attempt, and what it brought. */
@@ -567,7 +569,18 @@ export class ReviewStore extends Context.Service<
      * for that end: a post owed for a later end of the review stays owed. A question claimed,
      * answered or released, which moves the review's claim, moves no end. Whether it was owed.
      */
-    readonly postDone: (id: number, end: number, now: number) => Effect.Effect<boolean, StoreError>;
+    readonly postDone: (
+      id: number,
+      end: number,
+      now: number,
+      /** Its review left stale with it: one whose PR left the queue, reviewed afresh on its return. */
+      stale?: boolean,
+    ) => Effect.Effect<boolean, StoreError>;
+    /**
+     * A try of the post owed for review `id`'s end `end` begun: marked before it sends anything.
+     * Only for that end, while it is owed. Whether it was owed.
+     */
+    readonly postBegun: (id: number, end: number) => Effect.Effect<boolean, StoreError>;
     /**
      * The post owed for review `id`'s end `end` tried at `now` and left owed: the time its next
      * try is reckoned from. Only for that end, while it is owed. Whether it was owed.
@@ -1091,30 +1104,48 @@ export class ReviewStore extends Context.Service<
             );
           }).pipe(wrap("finish a review")),
 
-        postsDue: sql<{ id: number; ends: number; post_tried_at: number | null }>`
-          SELECT id, ends, post_tried_at FROM reviews WHERE post_due = 1 ORDER BY id`.pipe(
+        postsDue: sql<{
+          id: number;
+          ends: number;
+          post_tried_at: number | null;
+          post_begun: number | null;
+        }>`
+          SELECT id, ends, post_tried_at, post_begun FROM reviews WHERE post_due = 1 ORDER BY id`.pipe(
           Effect.map((rows) =>
             rows.map(
               (row): PostDue => ({
                 review: row.id,
                 end: row.ends,
                 ...(row.post_tried_at === null ? {} : { triedAt: row.post_tried_at }),
+                ...(row.post_begun === row.ends ? { begun: true as const } : {}),
               }),
             ),
           ),
           wrap("list the posts owed"),
         ),
 
-        postDone: (id, end, now) =>
+        postDone: (id, end, now, stale = false) =>
           Effect.gen(function* () {
             yield* naturals({ id, now });
             yield* integers({ end }, 1);
             return one(
-              yield* sql`UPDATE reviews SET post_due = 0, post_tried_at = NULL, updated_at = ${now}
+              yield* sql`UPDATE reviews SET post_due = 0, post_tried_at = NULL, updated_at = ${now},
+                  status = CASE WHEN ${bit(stale)} = 1 THEN 'stale' ELSE status END
                 WHERE id = ${id} AND ends = ${end} AND post_due = 1
                 RETURNING id`,
             );
           }).pipe(wrap("settle a post owed")),
+
+        postBegun: (id, end) =>
+          Effect.gen(function* () {
+            yield* naturals({ id });
+            yield* integers({ end }, 1);
+            return one(
+              yield* sql`UPDATE reviews SET post_begun = ${end}
+                WHERE id = ${id} AND ends = ${end} AND post_due = 1
+                RETURNING id`,
+            );
+          }).pipe(wrap("mark a post's try begun")),
 
         postTried: (id, end, now) =>
           Effect.gen(function* () {

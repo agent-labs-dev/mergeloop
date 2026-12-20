@@ -65,12 +65,16 @@ export interface PostSends extends PostReads {
     pr: ReviewRecord["number"],
     message: string,
   ) => Effect.Effect<unknown, unknown>;
-  /** The post owed for review `id`'s end `end` settled and, in the same commit, `said` recorded. */
+  /**
+   * The post owed for review `id`'s end `end` settled and, in the same commit, `said` recorded;
+   * its review left stale with it where `stale`.
+   */
   readonly settle: (
     id: number,
     end: number,
     now: number,
     said: EndSaid | undefined,
+    stale?: boolean,
   ) => Effect.Effect<boolean, unknown>;
 }
 
@@ -145,7 +149,13 @@ const named = (s: PostStep) =>
       : s.kind;
 
 export const sending = (deps: PostSends) => {
-  const settle = (r: ReviewRecord, end: number, now: number, line?: readonly [string, string]) =>
+  const settle = (
+    r: ReviewRecord,
+    end: number,
+    now: number,
+    line?: readonly [string, string],
+    stale = false,
+  ) =>
     deps.settle(
       r.id,
       end,
@@ -153,6 +163,7 @@ export const sending = (deps: PostSends) => {
       line === undefined
         ? undefined
         : { pr: r.number, kind: line[0], message: line[1], key: postKey(r.id, end) },
+      stale,
     );
 
   const short = (r: ReviewRecord) => r.headSha.slice(0, 7);
@@ -293,10 +304,15 @@ export const sending = (deps: PostSends) => {
       if (got.kind === "moved") return { kind: "not owed", review: got.review.id } as const;
       if (got.kind === "left") {
         const r = got.review;
-        const took = yield* settle(r, due.end, now, [
-          "review-post-dropped",
-          unfinished(r, false, "its PR is no longer in the queue"),
-        ]);
+        // Its review left stale with it, as one whose PR left before it was concluded: back in the
+        // queue, its PR is reviewed afresh, never held on findings GitHub was never shown.
+        const took = yield* settle(
+          r,
+          due.end,
+          now,
+          ["review-post-dropped", unfinished(r, false, "its PR is no longer in the queue")],
+          true,
+        );
         return took
           ? ({ kind: "dropped", review: r.id } as const)
           : ({ kind: "not owed", review: r.id } as const);
@@ -420,7 +436,7 @@ export const sending = (deps: PostSends) => {
  */
 export const POST_OWED_MS = 24 * 60 * 60 * 1000;
 
-/** Why a post owed past `POST_OWED_MS` and never tried was given up. */
+/** Why a post owed past `POST_OWED_MS` and never tried, no try of it ever begun, was given up. */
 export const OWED_PAST_BOUND = `it was owed past ${POST_OWED_MS / 3_600_000} hours, never tried`;
 
 /** Why a post held by MergeLoop's own request budget for one wake past `POST_OWED_MS` was given up. */
@@ -476,6 +492,8 @@ export interface PostPass {
   readonly owedSince: (due: PostDue) => Effect.Effect<Option.Option<number>, unknown>;
   /** Post `due` tried at `now` and left owed (`postTried`): what its next try is reckoned from. */
   readonly tried: (due: PostDue, now: number) => Effect.Effect<boolean, unknown>;
+  /** A try of post `due` begun (`postBegun`): marked before anything of it is sent. */
+  readonly begun: (due: PostDue) => Effect.Effect<boolean, unknown>;
 }
 
 /**
@@ -511,18 +529,44 @@ export const sendDue =
           yield* Effect.logWarning(
             "a post owed has no line of its end: it is tried as owed since now",
           ).pipe(Effect.annotateLogs({ review: due.review, end: due.end }));
-        // Past its bound and never tried: given up without a request. At the bound, its last try
-        // is made; one tried before goes on as its try left it.
-        if (due.triedAt === undefined && now - owedFrom > POST_OWED_MS) {
+        // A try begun before, however it ended (one tried before this mark was kept counts), goes
+        // on as its try left it. None ever begun: past its bound, given up without a request; at
+        // the bound, its one try is made.
+        const begun = due.begun === true || due.triedAt !== undefined;
+        if (!begun && now - owedFrom > POST_OWED_MS) {
           const gave = yield* Effect.result(s.abandon(due, now, false, OWED_PAST_BOUND));
           if (gave._tag === "Success") out.push(gave.success);
           else {
             yield* Effect.logWarning("a review's post could not be given up: it stays owed").pipe(
               Effect.annotateLogs({ review: due.review, end: due.end, why: said(gave.failure) }),
             );
-            out.push({ kind: "failed", review: due.review, why: said(gave.failure), next: now });
+            out.push({
+              kind: "failed",
+              review: due.review,
+              why: said(gave.failure),
+              next: nextTry(owedFrom, now),
+            });
           }
           continue;
+        }
+        if (!begun) {
+          // Marked before anything is sent: a mark not kept sends nothing, and the post is owed
+          // still, its next try as a try left owed.
+          const marked = yield* Effect.result(p.begun(due));
+          if (marked._tag === "Failure") {
+            yield* Effect.logWarning(
+              "a review's post's try could not be begun: it stays owed",
+            ).pipe(
+              Effect.annotateLogs({ review: due.review, end: due.end, why: said(marked.failure) }),
+            );
+            out.push({
+              kind: "failed",
+              review: due.review,
+              why: said(marked.failure),
+              next: nextTry(owedFrom, now),
+            });
+            continue;
+          }
         }
         const sentFrom = yield* requestsSoFar;
         const one = yield* Effect.result(s.sendPost(due, now));
@@ -556,9 +600,6 @@ export const sendDue =
             yield* Effect.logWarning("a review's post could not be given up: it stays owed").pipe(
               Effect.annotateLogs({ review: due.review, end: due.end, why: said(gave.failure) }),
             );
-          // Spared past its bound: kept as tried, so its next tries go on until twice its day.
-          if (gave === undefined && now - owedFrom >= POST_OWED_MS)
-            yield* Effect.ignore(p.tried(due, now));
           out.push(gave?._tag === "Success" ? { ...gave.success, limited: limit.until } : limit);
           break;
         } else {

@@ -129,6 +129,10 @@ type Obj = {
 };
 
 const REPO = Option.getOrThrow(RepoName.parse("o/r"));
+
+/** Whether a call ran on the review's side: under its wake's counter, or a share of it. */
+const reviewSide = (limit: number | undefined): boolean =>
+  limit !== undefined && limit <= REVIEW_REQUESTS_PER_ALARM;
 const PR = 7 as PrNumber;
 const TRUNK = "c".repeat(40);
 
@@ -213,7 +217,8 @@ const worldWith = (env: Setting) =>
                     for (const [n, pr] of gh.state.prs)
                       if (n === PR)
                         pr.unresolvedThreads = scripted.threads.filter((t) => !t.isResolved).length;
-                    const review = c.limit === REVIEW_REQUESTS_PER_ALARM;
+                    // The review's side: its wake's counter, or the share of it its replies run under.
+                    const review = reviewSide(c.limit);
                     if (review && now < fixture.reviewLimitedUntil)
                       return Effect.fail(
                         new GitHubRateLimited({
@@ -390,8 +395,8 @@ const fire = (w: World) =>
       next: fixture.alarm,
       writes: w.gh.log.slice(marks[0]),
       reviewHttp: w.scripted.seen.slice(marks[1]),
-      queueCalls: calls.filter(([limit]) => limit !== REVIEW_REQUESTS_PER_ALARM).length,
-      reviewCalls: calls.filter(([limit]) => limit === REVIEW_REQUESTS_PER_ALARM).length,
+      queueCalls: calls.filter(([limit]) => !reviewSide(limit)).length,
+      reviewCalls: calls.filter(([limit]) => reviewSide(limit)).length,
       statements,
       asked: w.runners.asked.length - (marks[3] ?? 0),
     };
@@ -724,20 +729,21 @@ describe("a review's run the provider would not run, billing on", () => {
             statements: f.statements,
           }));
           // As on `main` before this change, measured by the same test against it, and one statement
-          // more each review pass: the PRs replied on, read.
+          // more each review pass (the PRs replied on, read) and one more each wake (the replies kept
+          // too long, dropped).
           expect(per).toEqual([
-            { at: 1, queue: 0, review: 0, statements: 42 },
-            { at: 10_000, queue: 7, review: 6, statements: 113 },
-            { at: 11_000, queue: 0, review: 9, statements: 43 },
-            { at: 70_000, queue: 22, review: 0, statements: 188 },
-            { at: 85_000, queue: 5, review: 0, statements: 43 },
-            { at: 100_000, queue: 5, review: 0, statements: 43 },
-            { at: 115_000, queue: 5, review: 0, statements: 43 },
-            { at: 130_000, queue: 9, review: 0, statements: 112 },
-            { at: 145_000, queue: 5, review: 0, statements: 43 },
-            { at: 160_000, queue: 5, review: 0, statements: 43 },
-            { at: 175_000, queue: 5, review: 0, statements: 43 },
-            { at: 190_000, queue: 26, review: 0, statements: 165 },
+            { at: 1, queue: 0, review: 0, statements: 43 },
+            { at: 10_000, queue: 7, review: 6, statements: 114 },
+            { at: 11_000, queue: 0, review: 9, statements: 44 },
+            { at: 70_000, queue: 22, review: 0, statements: 189 },
+            { at: 85_000, queue: 5, review: 0, statements: 44 },
+            { at: 100_000, queue: 5, review: 0, statements: 44 },
+            { at: 115_000, queue: 5, review: 0, statements: 44 },
+            { at: 130_000, queue: 9, review: 0, statements: 113 },
+            { at: 145_000, queue: 5, review: 0, statements: 44 },
+            { at: 160_000, queue: 5, review: 0, statements: 44 },
+            { at: 175_000, queue: 5, review: 0, statements: 44 },
+            { at: 190_000, queue: 26, review: 0, statements: 166 },
           ]);
           withinBudgets(all);
           expect(yield* fairUse(w)).toEqual({ job: 1, pr: 1 });

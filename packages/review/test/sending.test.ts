@@ -909,6 +909,30 @@ describe("a post whose GitHub fails", () => {
       }).pipe(Effect.provide(stores)),
   );
 
+  it.effect(
+    "a reply GitHub refuses in a thread opened again: skipped, the thread still its finding's",
+    () =>
+      Effect.gen(function* () {
+        const r = yield* ended([back, fresh]);
+        const gh = github({
+          threads: whole(),
+          errors: { "reply 1": new GitHubRefused({ reason: "422" }) },
+        });
+        expect(yield* (yield* sender(gh)).sendPost({ review: r.id, end: 1 }, T0 + 1)).toMatchObject(
+          {
+            kind: "posted",
+            skipped: ["reply 1"],
+          },
+        );
+        // Opened again, so of this review: only a thread not opened again is left without one.
+        const after = Option.getOrThrow(yield* (yield* Store.ReviewStore).review(r.id));
+        expect(after.findings.map((f) => [f.finding.id, f.threaded])).toEqual([
+          ["f1", true],
+          ["f2", true],
+        ]);
+      }).pipe(Effect.provide(stores)),
+  );
+
   it.effect("a reply's not-found naming another PR: a failure, the post owed", () =>
     Effect.gen(function* () {
       const r = yield* ended([back, fresh]);

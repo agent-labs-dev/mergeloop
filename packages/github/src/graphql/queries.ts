@@ -1,14 +1,14 @@
 // The GraphQL queries the reads send, byte for byte the Rust's: they were tuned against GitHub's
 // node limits, and a query's cost depends on its lists. Each names its Rust source. One
-// difference, on purpose: each latest opinionated review's commit, and how many there are, so a
-// review's answer can be checked against what still stands on GitHub, at no request more.
+// difference, on purpose: each latest opinionated review's commit, so a review's answer can be
+// checked against what still stands on GitHub, at no request more.
 import { RepoConfig } from "@mergeloop/core";
 
 /** `summary_fields!` in `crates/github/src/repo.rs`: what a PR shows on the dashboard. */
 export const SUMMARY_FIELDS = `number state title body isDraft isCrossRepository reviewDecision baseRefName headRefName headRefOid labels(first: 100) { nodes { name } } stack { number baseRefName }
   maintainerCanModify headRepository { nameWithOwner owner { __typename } }
   url createdAt additions deletions changedFiles author { __typename login avatarUrl }
-  viewerDidAuthor latestOpinionatedReviews(first: 20) { totalCount nodes { state viewerDidAuthor author { login avatarUrl } commit { oid } } }
+  viewerDidAuthor latestOpinionatedReviews(first: 20) { nodes { state viewerDidAuthor author { login avatarUrl } commit { oid } } }
   reviewRequests(first: 20) { nodes { requestedReviewer { ... on User { login avatarUrl } } } }
   commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }`;
 

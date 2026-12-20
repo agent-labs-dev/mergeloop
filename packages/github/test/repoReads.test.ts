@@ -189,7 +189,7 @@ describe("repo reads", () => {
       author: { __typename: "Bot", login: "mergeloop", avatarUrl: "m" },
       latestOpinionatedReviews: {
         nodes: [
-          { state: "APPROVED", author: { login: "ann", avatarUrl: "a" } },
+          { state: "APPROVED", author: { login: "ann", avatarUrl: "a" }, commit: { oid: "c1" } },
           { state: "CHANGES_REQUESTED", author: null },
         ],
       },
@@ -211,6 +211,11 @@ describe("repo reads", () => {
       { reviewer: { login: "ann", avatarUrl: "a", bot: false }, state: "APPROVED" },
     ]);
     expect(s.requested).toEqual([{ login: "bob", avatarUrl: "b", bot: false }]);
+    // Each standing review's commit, where read.
+    expect(pr.details.latestOpinionatedReviews.map((r) => r.commit)).toEqual([
+      Option.some("c1"),
+      Option.none(),
+    ]);
     expect(s.checks).toEqual(Option.some("PENDING"));
     expect(s.fixes).toBe(1);
   });

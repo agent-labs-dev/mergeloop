@@ -203,9 +203,6 @@ export const readPullRequest = (node: Json, bot?: string): PullRequest => {
       changedFiles: field(node, "changedFiles", u64),
       author: defaulted(node, "author", option(actor), Option.none()),
       latestOpinionatedReviews: field(node, "latestOpinionatedReviews", nodes(reviewNode)),
-      opinionatedReviewsTotal: Option.fromUndefinedOr(
-        u64(at(node, "latestOpinionatedReviews", "totalCount")),
-      ),
       requestedReviewers: field(
         node,
         "reviewRequests",

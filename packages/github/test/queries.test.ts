@@ -16,11 +16,11 @@ const match = (text: string, re: RegExp): string => {
 
 describe("queries", () => {
   it("theQueriesAreTheRusts", () => {
-    // Differs from the Rust on purpose: each opinionated review's commit, and how many.
+    // Differs from the Rust on purpose: each opinionated review's commit.
     const opinions = (q: string) =>
       q.replace(
         "latestOpinionatedReviews(first: 20) { nodes { state viewerDidAuthor author { login avatarUrl } } }",
-        "latestOpinionatedReviews(first: 20) { totalCount nodes { state viewerDidAuthor author { login avatarUrl } commit { oid } } }",
+        "latestOpinionatedReviews(first: 20) { nodes { state viewerDidAuthor author { login avatarUrl } commit { oid } } }",
       );
     const summary = opinions(
       match(repoRs, /macro_rules! summary_fields \{\n\s*\(\) => \{\n\s*"([^"]*)"/),

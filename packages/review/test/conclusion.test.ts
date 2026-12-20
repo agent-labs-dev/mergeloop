@@ -17,7 +17,11 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import { conclusion, outputOf, pass, UNREADABLE } from "../src/Conclusion.ts";
 import { type DeliveredEnd, keptOf } from "../src/Deliveries.ts";
+import type { PostOutcome } from "../src/Sending.ts";
 import { type StartAnswer, type WorkerDeps, worker } from "../src/Worker.ts";
+
+/** A pass's posts where none is owed. */
+const NO_POSTS = () => Effect.succeed<ReadonlyArray<PostOutcome>>([]);
 
 const stores = Store.layer.pipe(Layer.provideMerge(SqliteClient.layer({ filename: ":memory:" })));
 const T0 = 1_000_000;
@@ -763,9 +767,10 @@ describe("a rate limit, or the calls' budget spent", () => {
           start: () => Effect.die("no review is taken"),
           failed: () => Effect.die("no review is taken"),
         });
-        const out = yield* pass(wk, w.c)(T0 + 3);
+        const out = yield* pass(wk, w.c, NO_POSTS)(T0 + 3);
         expect(out).toEqual({
           due: [{ kind: "limited", review: a.id, until }],
+          posts: [],
           limited: until,
           ran: undefined,
           own: undefined,
@@ -1003,6 +1008,99 @@ describe("a pass of the worker", () => {
       failed: () => Effect.die("no failed end here"),
     });
 
+  /** The pass's posts answering `out`, the pass logged in `w`'s reads when they run. */
+  const postsOf = (reads: Array<string>, out: ReadonlyArray<PostOutcome>) => (now: number) =>
+    Effect.sync(() => {
+      reads.push(`posts ${now}`);
+      return out;
+    });
+
+  it.effect("sends the posts owed after the ends due and before the take, answering each", () =>
+    Effect.gen(function* () {
+      const w = yield* world();
+      const store = yield* Store.ReviewStore;
+      const d = yield* due(reviewed(), 71 as PrNumber);
+      const r = yield* store.startReview(72 as PrNumber, HEAD, Option.none(), Option.none(), T0);
+      const sent: ReadonlyArray<PostOutcome> = [
+        { kind: "posted", review: 90, skipped: [] },
+        { kind: "superseded", review: 91 },
+        { kind: "given up", review: 92, why: "the PR is gone" },
+        { kind: "not owed", review: 93 },
+        { kind: "left owed", review: 94, why: "502" },
+        { kind: "waiting", review: 95, until: T0 + 9 },
+        { kind: "failed", review: 96, why: "the store is busy" },
+      ];
+      const started: Array<string> = [];
+      const out = yield* pass(
+        workerOf(store, w, { kind: "started" }, started),
+        w.c,
+        postsOf(w.reads, sent),
+      )(T0 + 2);
+      expect(out).toEqual({
+        due: [{ kind: "concluded", review: d.id, status: "approved" }],
+        posts: sent,
+        limited: undefined,
+        ran: expect.objectContaining({ kind: "started" }),
+        own: undefined,
+      });
+      expect(w.reads).toEqual(["pull 71", "told 71", `posts ${T0 + 2}`, "pull 72", "told 72"]);
+      expect(started).toEqual([`start 72 1`]);
+      expect(r.id).toBeGreaterThan(d.id);
+    }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect("a limit from a post stops the pass before the take, saying when it lifts", () =>
+    Effect.gen(function* () {
+      const w = yield* world();
+      const store = yield* Store.ReviewStore;
+      const r = yield* store.startReview(72 as PrNumber, HEAD, Option.none(), Option.none(), T0);
+      const sent: ReadonlyArray<PostOutcome> = [
+        { kind: "posted", review: 90, skipped: [] },
+        { kind: "limited", review: 91, until: Option.some(T0 + 60_000) },
+      ];
+      const started: Array<string> = [];
+      const out = yield* pass(
+        workerOf(store, w, { kind: "started" }, started),
+        w.c,
+        postsOf(w.reads, sent),
+      )(T0 + 2);
+      expect(out).toEqual({
+        due: [],
+        posts: sent,
+        limited: Option.some(T0 + 60_000),
+        ran: undefined,
+        own: undefined,
+      });
+      expect(w.reads).toEqual([`posts ${T0 + 2}`]);
+      expect(started).toEqual([]);
+      expect(Option.getOrThrow(yield* store.review(r.id)).status).toBe("pending");
+      // A spent budget: limited, with no time.
+      const spent = yield* pass(
+        workerOf(store, w, { kind: "started" }, started),
+        w.c,
+        postsOf(w.reads, [{ kind: "limited", review: 91, until: Option.none() }]),
+      )(T0 + 3);
+      expect([spent.limited, spent.ran]).toEqual([Option.none(), undefined]);
+    }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect("a limit from an end due stops the pass before the posts", () =>
+    Effect.gen(function* () {
+      const w = yield* world();
+      yield* due(reviewed(), 71 as PrNumber);
+      const until = DateTime.makeUnsafe(T0 + 9);
+      w.fails.set("pull", new GitHubRateLimited({ until }));
+      const store = yield* Store.ReviewStore;
+      const out = yield* pass(
+        workerOf(store, w, { kind: "started" }, []),
+        w.c,
+        postsOf(w.reads, []),
+      )(T0 + 2);
+      expect([out.posts, out.limited, out.ran]).toEqual([[], Option.some(T0 + 9), undefined]);
+      expect(w.reads).toEqual(["pull"]);
+    }).pipe(Effect.provide(stores)),
+  );
+
   it.effect("concludes the ends due first, then takes a review and concludes its own end", () =>
     Effect.gen(function* () {
       const w = yield* world({ fork: true });
@@ -1011,7 +1109,11 @@ describe("a pass of the worker", () => {
       // A fork's PR: the take refuses it, for the conclusion to end.
       const fork = yield* store.startReview(72 as PrNumber, HEAD, Option.none(), Option.none(), T0);
       const started: Array<string> = [];
-      const out = yield* pass(workerOf(store, w, { kind: "started" }, started), w.c)(T0 + 2);
+      const out = yield* pass(
+        workerOf(store, w, { kind: "started" }, started),
+        w.c,
+        NO_POSTS,
+      )(T0 + 2);
       expect(out.due).toEqual([{ kind: "concluded", review: d.id, status: "approved" }]);
       expect(out.limited).toBeUndefined();
       expect(out.ran).toMatchObject({ kind: "unreviewed", review: { id: fork.id } });
@@ -1050,7 +1152,11 @@ describe("a pass of the worker", () => {
         w.fails.set("pull", error);
         const r = yield* store.startReview(75 as PrNumber, HEAD, Option.none(), Option.none(), T0);
         const started: Array<string> = [];
-        const out = yield* pass(workerOf(store, take, { kind: "started" }, started), w.c)(T0 + 2);
+        const out = yield* pass(
+          workerOf(store, take, { kind: "started" }, started),
+          w.c,
+          NO_POSTS,
+        )(T0 + 2);
         expect(out).toMatchObject({
           due: [],
           limited: until,
@@ -1074,7 +1180,11 @@ describe("a pass of the worker", () => {
       w.fails.set("pull", new Error("pull unavailable"));
       const r = yield* store.startReview(76 as PrNumber, HEAD, Option.none(), Option.none(), T0);
       const started: Array<string> = [];
-      const out = yield* pass(workerOf(store, take, { kind: "started" }, started), w.c)(T0 + 2);
+      const out = yield* pass(
+        workerOf(store, take, { kind: "started" }, started),
+        w.c,
+        NO_POSTS,
+      )(T0 + 2);
       expect(out).toMatchObject({
         due: [],
         limited: undefined,
@@ -1100,7 +1210,7 @@ describe("a pass of the worker", () => {
         kind: "refused",
         why: "the request is too large for the runner",
       };
-      const out = yield* pass(workerOf(store, w, refusal, started), w.c)(T0 + 2);
+      const out = yield* pass(workerOf(store, w, refusal, started), w.c, NO_POSTS)(T0 + 2);
       expect(started).toEqual(["start 73 1"]);
       expect(w.reads).toEqual(["pull 73", "told 73", "pull 73", "told 73", "asked 73 "]);
       expect(out.ran).toMatchObject({ kind: "unreviewed", review: { id: r.id } });
@@ -1113,7 +1223,11 @@ describe("a pass of the worker", () => {
       });
       // Started instead: nothing for the conclusion, the review running for its run.
       const s = yield* store.startReview(74 as PrNumber, HEAD, Option.none(), Option.none(), T0);
-      const run = yield* pass(workerOf(store, w, { kind: "started" }, started), w.c)(T0 + 3);
+      const run = yield* pass(
+        workerOf(store, w, { kind: "started" }, started),
+        w.c,
+        NO_POSTS,
+      )(T0 + 3);
       expect(started).toEqual(["start 73 1", "start 74 1"]);
       expect([run.ran?.kind, run.own]).toEqual(["started", undefined]);
       expect(w.reads.slice(5)).toEqual(["pull 74", "told 74"]);

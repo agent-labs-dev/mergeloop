@@ -22,7 +22,16 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import { postMark } from "../src/Post.ts";
-import { postKey, REVIEWERS_PER_REQUEST, sending } from "../src/Sending.ts";
+import {
+  endKey,
+  POST_OWED_MS,
+  POST_RETRY_MS,
+  postKey,
+  postTry,
+  REVIEWERS_PER_REQUEST,
+  sendDue,
+  sending,
+} from "../src/Sending.ts";
 
 const stores = Store.layer.pipe(Layer.provideMerge(SqliteClient.layer({ filename: ":memory:" })));
 const T0 = 1_000_000;
@@ -61,6 +70,8 @@ interface Thread {
   resolved: boolean;
   commentId: number;
   comments: Array<{ body: string; ours: boolean }>;
+  /** Its PR: `PR` where not said. */
+  pr?: number;
 }
 
 /**
@@ -109,8 +120,10 @@ const github = (o: {
         return lost;
       });
     });
-  const copy = (): ReadonlyArray<CommentedThread> =>
-    state.threads.map((t) => ({ ...t, comments: t.comments.map((c) => ({ ...c })) }));
+  const copy = (pr: number): ReadonlyArray<CommentedThread> =>
+    state.threads
+      .filter((t) => (t.pr ?? PR) === pr)
+      .map(({ pr: _, ...t }) => ({ ...t, comments: t.comments.map((c) => ({ ...c })) }));
   const thread = (by: (t: Thread) => boolean, what: string) =>
     Effect.suspend(() => {
       const t = state.threads.find(by);
@@ -132,6 +145,7 @@ const github = (o: {
             trunk: "main",
             private: false,
             changedFiles: 1,
+            author: Option.some("Ada"),
           }),
         ),
       pullHead: (pr: PrNumber) => call(`pull head ${pr}`, () => Effect.succeed(o.head ?? A)),
@@ -140,7 +154,7 @@ const github = (o: {
           Effect.sync(() => {
             // A lagging read after the writes still shows the threads as they were before them.
             if (o.lagging === true && before !== undefined) return before;
-            before = copy();
+            before = copy(pr);
             return before;
           }),
         ),
@@ -149,9 +163,8 @@ const github = (o: {
         call(`first file ${pr}`, () =>
           Effect.succeed(o.noFiles === true ? Option.none() : Option.some("src/a.rs")),
         ),
-      author: (pr: PrNumber) => call(`author ${pr}`, () => Effect.succeed("Ada")),
       reviewLines: (
-        _pr: PrNumber,
+        pr: PrNumber,
         head: string,
         verdict: string,
         body: string,
@@ -170,6 +183,7 @@ const github = (o: {
                     resolved: false,
                     commentId: nextComment,
                     comments: [{ body: c.body, ours: true }],
+                    ...(pr === PR ? {} : { pr }),
                   });
                 }
               return o.went ?? "lines";
@@ -263,11 +277,16 @@ const ended = (
     head?: string;
     asked?: ReadonlyArray<string>;
     status?: "changes" | "asks" | "approved" | "failed";
+    pr?: PrNumber;
+    /** When the end is said on the PR's activity, in its own commit, as a conclusion says it. */
+    said?: number;
   } = {},
 ) =>
   Effect.gen(function* () {
     const store = yield* Store.ReviewStore;
-    const r = yield* store.startReview(PR, o.head ?? A, Option.none(), Option.none(), T0);
+    const repo = yield* Store.RepoStore;
+    const pr = o.pr ?? PR;
+    const r = yield* store.startReview(pr, o.head ?? A, Option.none(), Option.none(), T0);
     const c = Option.getOrThrow(yield* store.claimReview(600_000, T0));
     const done = {
       status: o.status ?? "changes",
@@ -278,15 +297,19 @@ const ended = (
       findings,
       asked: o.asked ?? [],
     };
+    const end = { kind: "done", done, settles: [] } as const;
+    const by = { kind: "claim", claim: c.claim } as const;
     expect(
-      yield* store.concludeReview(
-        r.id,
-        { kind: "claim", claim: c.claim },
-        { kind: "done", done, settles: [] },
-        T0,
-      ),
+      o.said === undefined
+        ? yield* store.concludeReview(r.id, by, end, T0)
+        : yield* Store.concludeSaying(store, repo)(r.id, by, end, o.said, {
+            pr,
+            kind: "review-sent-back",
+            message: "sent it back",
+            key: endKey(r.id, 1),
+          }),
     ).toBe(true);
-    expect(yield* store.postsDue).toEqual([{ review: r.id, end: 1 }]);
+    expect(yield* store.postsDue).toContainEqual({ review: r.id, end: 1 });
     return Option.getOrThrow(yield* store.review(r.id));
   });
 
@@ -320,16 +343,20 @@ const SENT = [
   "resolve T1 false",
   "reply 1",
   "review aaaaaaa REQUEST_CHANGES 1",
+  // Its new thread's finding, marked as soon as GitHub took the review on its lines.
+  "markThreaded 1 f2",
   "reply 9",
   "resolve T9 true",
 ];
+/** The same, the review's comments put in its body: none marked then. */
+const SENT_IN_BODY = SENT.filter((c) => !c.startsWith("markThreaded"));
 const WRITES = [
   "resolve T1 false",
   "reply 1",
   "review aaaaaaa REQUEST_CHANGES 1",
+  "markThreaded 1 f2",
   "reply 9",
   "resolve T9 true",
-  "author 7",
   "request 7 mona,octo/team",
 ];
 
@@ -472,7 +499,6 @@ describe("the post of the PR's newest review", () => {
           // Asking for reviews again sets who is asked: nothing new on GitHub.
           expect(gh.calls).toEqual([
             ...READS,
-            "author 7",
             "request 7 mona,octo/team",
             "threads 7",
             `markThreaded ${r.id} f1,f2`,
@@ -530,7 +556,7 @@ describe("the post of the PR's newest review", () => {
         );
         expect(gh.calls).toEqual([
           ...READS,
-          ...SENT,
+          ...SENT_IN_BODY,
           "threads 7",
           `markThreaded ${r.id} f1`,
           `settle ${r.id} 1`,
@@ -569,6 +595,7 @@ describe("the findings a post marks threaded", () => {
       expect(gh.calls).toEqual([
         ...READS,
         "review aaaaaaa REQUEST_CHANGES 1",
+        "markThreaded 1 f2",
         "threads 7",
         `markThreaded ${r.id} f2`,
         `settle ${r.id} 1`,
@@ -589,6 +616,7 @@ describe("the findings a post marks threaded", () => {
         expect(gh.calls).toEqual([
           ...READS,
           "review aaaaaaa REQUEST_CHANGES 1",
+          "markThreaded 1 f4",
           "threads 7",
           `markThreaded ${r.id} f4`,
           `settle ${r.id} 1`,
@@ -783,6 +811,7 @@ describe("a post whose GitHub fails", () => {
       expect(gh.calls).toEqual([
         ...READS,
         "review aaaaaaa COMMENT 1",
+        "markThreaded 1 f3",
         "dismiss 7",
         `settle ${r.id} 1 review-post-given-up`,
       ]);
@@ -882,7 +911,7 @@ describe("a post whose GitHub fails", () => {
         });
         expect(gh.calls).toEqual([
           ...READS,
-          ...WRITES.slice(0, 3),
+          ...WRITES.slice(0, 4),
           "reply 9",
           "resolve T9 true",
           "threads 7",
@@ -904,7 +933,12 @@ describe("a post whose GitHub fails", () => {
         review: r.id,
         until: Option.some(T0 + 60_000),
       });
-      expect(gh.calls).toEqual([...READS, "review aaaaaaa COMMENT 1", "dismiss 7"]);
+      expect(gh.calls).toEqual([
+        ...READS,
+        "review aaaaaaa COMMENT 1",
+        "markThreaded 1 f3",
+        "dismiss 7",
+      ]);
     }).pipe(Effect.provide(stores)),
   );
 
@@ -921,6 +955,7 @@ describe("a post whose GitHub fails", () => {
       expect(gh.calls).toEqual([
         ...READS,
         "review aaaaaaa COMMENT 1",
+        "markThreaded 1 f3",
         "dismiss 7",
         "threads 7",
         `markThreaded ${r.id} f3`,
@@ -947,8 +982,8 @@ describe("whom a post asks for their review", () => {
         expect(gh.calls).toEqual([
           ...READS,
           "review aaaaaaa COMMENT 1",
+          "markThreaded 1 f3",
           "dismiss 7",
-          "author 7",
           `request 7 ${first.join(",")}`,
           ...first.map((l) => `request 7 ${l}`),
           `request 7 ${[...many.slice(REVIEWERS_PER_REQUEST), "octo/ada"].join(",")}`,
@@ -977,8 +1012,8 @@ describe("whom a post asks for their review", () => {
       expect(gh.calls).toEqual([
         ...READS,
         "review aaaaaaa COMMENT 1",
+        "markThreaded 1 f3",
         "dismiss 7",
-        "author 7",
         "request 7 mona",
         "threads 7",
         `markThreaded ${r.id} f3`,
@@ -1006,8 +1041,8 @@ describe("whom a post asks for their review", () => {
       expect(gh.calls).toEqual([
         ...READS,
         "review aaaaaaa COMMENT 1",
+        "markThreaded 1 f3",
         "dismiss 7",
-        "author 7",
         "request 7 mona,u3",
         "request 7 mona",
       ]);
@@ -1034,15 +1069,223 @@ describe("whom a post asks for their review", () => {
         "posted",
       );
       expect(Option.getOrThrow(yield* store.review(r.id)).answeredBy).toEqual(Option.some("mona"));
-      expect(gh.calls.includes("author 7")).toBe(false);
+      expect(gh.calls.some((c) => c.startsWith("request"))).toBe(false);
       expect(gh.calls).toEqual([
         ...READS,
         "review aaaaaaa COMMENT 1",
+        "markThreaded 1 f3",
         "dismiss 7",
         "threads 7",
         `markThreaded ${r.id} f3`,
         `settle ${r.id} 1`,
       ]);
     }).pipe(Effect.provide(stores)),
+  );
+});
+
+describe("the posts owed, in a pass", () => {
+  /** The pass's posts over `gh`, each post's time owed read from its end's line. */
+  const posts = (gh: ReturnType<typeof github>, failSettles = 0) =>
+    Effect.gen(function* () {
+      const store = yield* Store.ReviewStore;
+      const repo = yield* Store.RepoStore;
+      return sendDue(
+        {
+          postsDue: store.postsDue,
+          owedSince: (due) => repo.recordedAt(endKey(due.review, due.end)),
+        },
+        yield* sender(gh, failSettles),
+      );
+    });
+  const NOW = T0 + 2 * POST_OWED_MS;
+  /** A finding of its own for each PR: the fake's threads are one list. */
+  const of = (pr: number) => judged(`f${pr}`, `A finding on ${pr}`);
+
+  it.effect("sends every post owed, the one owed longest first; one with no time owed last", () =>
+    Effect.gen(function* () {
+      const a = yield* ended([of(7)], { pr: 7 as PrNumber, said: NOW - 30_000 });
+      const b = yield* ended([of(8)], { pr: 8 as PrNumber, said: NOW - 90_000 });
+      const c = yield* ended([of(9)], { pr: 9 as PrNumber });
+      const gh = github({});
+      const out = yield* (yield* posts(gh))(NOW);
+      expect(out).toEqual([
+        { kind: "posted", review: b.id, skipped: [] },
+        { kind: "posted", review: a.id, skipped: [] },
+        { kind: "posted", review: c.id, skipped: [] },
+      ]);
+      const one = (pr: number, id: number) => [
+        `pull ${pr}`,
+        `threads ${pr}`,
+        `reviews ${pr}`,
+        `first file ${pr}`,
+        "review aaaaaaa REQUEST_CHANGES 1",
+        `markThreaded ${id} f${pr}`,
+        `threads ${pr}`,
+        `markThreaded ${id} f${pr}`,
+        `settle ${id} 1`,
+      ];
+      expect(gh.calls).toEqual([...one(8, b.id), ...one(7, a.id), ...one(9, c.id)]);
+      expect(yield* (yield* Store.ReviewStore).postsDue).toEqual([]);
+    }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect(
+    "backs off one owed a while, saying its next try; gives up one owed a day, saying so",
+    () =>
+      Effect.gen(function* () {
+        const waits = yield* ended([of(7)], { pr: 7 as PrNumber, said: NOW - 3 * POST_RETRY_MS });
+        const old = yield* ended([of(8)], { pr: 8 as PrNumber, said: NOW - POST_OWED_MS });
+        const gh = github({});
+        expect(yield* (yield* posts(gh))(NOW)).toEqual([
+          { kind: "given up", review: old.id, why: "not sent for 24 hours" },
+          { kind: "waiting", review: waits.id, until: NOW + POST_RETRY_MS },
+        ]);
+        expect(gh.calls).toEqual([`settle ${old.id} 1 review-post-given-up`]);
+        expect((yield* activity).at(-1)).toEqual({
+          kind: "review-post-given-up",
+          message: "the review of `aaaaaaa` was not posted: not sent for 24 hours",
+          key: postKey(old.id, 1),
+        });
+        expect(yield* (yield* Store.ReviewStore).postsDue).toEqual([{ review: waits.id, end: 1 }]);
+      }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect("a post left owed, or the store failing while one is sent: said, the next sent", () =>
+    Effect.gen(function* () {
+      const a = yield* ended([of(7)], { pr: 7 as PrNumber, said: NOW - 30_000 });
+      const b = yield* ended([of(8)], { pr: 8 as PrNumber, said: NOW - 20_000 });
+      const c = yield* ended([of(9)], { pr: 9 as PrNumber, said: NOW - 10_000 });
+      const gh = github({ errors: { "first file 7": new GitHubFailed({ reason: "502" }) } });
+      const logs: Array<string> = [];
+      const logged = Logger.layer([Logger.make((l) => void logs.push(Logger.formatLogFmt.log(l)))]);
+      // The first settle, b's, fails in the store.
+      const out = yield* (yield* posts(gh, 1))(NOW).pipe(Effect.provide(logged));
+      expect(out).toEqual([
+        { kind: "left owed", review: a.id, why: "502" },
+        { kind: "failed", review: b.id, why: "the store is busy" },
+        { kind: "posted", review: c.id, skipped: [] },
+      ]);
+      expect(logs).toHaveLength(2);
+      expect(logs[0]).toContain("a review's post is left owed");
+      expect(logs[0]).toContain(`review=${a.id}`);
+      expect(logs[1]).toContain("a review's post could not be sent: it stays owed");
+      expect(logs[1]).toContain(`review=${b.id}`);
+      expect(gh.calls).toEqual([
+        "pull 7",
+        "threads 7",
+        "reviews 7",
+        "first file 7",
+        "pull 8",
+        "threads 8",
+        "reviews 8",
+        "first file 8",
+        "review aaaaaaa REQUEST_CHANGES 1",
+        `markThreaded ${b.id} f8`,
+        "threads 8",
+        `markThreaded ${b.id} f8`,
+        `settle ${b.id} 1`,
+        "pull 9",
+        "threads 9",
+        "reviews 9",
+        "first file 9",
+        "review aaaaaaa REQUEST_CHANGES 1",
+        `markThreaded ${c.id} f9`,
+        "threads 9",
+        `markThreaded ${c.id} f9`,
+        `settle ${c.id} 1`,
+      ]);
+      expect(yield* (yield* Store.ReviewStore).postsDue).toEqual([
+        { review: a.id, end: 1 },
+        { review: b.id, end: 1 },
+      ]);
+    }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect("a rate limit on one stops the rest, saying when it lifts", () =>
+    Effect.gen(function* () {
+      const a = yield* ended([of(7)], { pr: 7 as PrNumber, said: NOW - 30_000 });
+      yield* ended([of(8)], { pr: 8 as PrNumber, said: NOW - 20_000 });
+      const until = DateTime.makeUnsafe(NOW + 60_000);
+      const gh = github({ errors: { "threads 7": new GitHubRateLimited({ until }) } });
+      expect(yield* (yield* posts(gh))(NOW)).toEqual([
+        { kind: "limited", review: a.id, until: Option.some(NOW + 60_000) },
+      ]);
+      expect(gh.calls).toEqual(["pull 7", "threads 7"]);
+    }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect("the time owed is the end's line's: nothing but an end moves it", () =>
+    Effect.gen(function* () {
+      const r = yield* ended([fresh], { said: T0 + 5 });
+      const store = yield* Store.ReviewStore;
+      const repo = yield* Store.RepoStore;
+      // What else a review and its PR write meanwhile: its findings marked, its post settled with
+      // a line of its own, another line on the PR, the end's line recorded again.
+      yield* store.markThreaded(r.id, ["f2"], T0 + 50);
+      yield* Store.postDoneSaying(store, repo)(r.id, 1, T0 + 60, {
+        pr: PR,
+        kind: "review-post-given-up",
+        message: "m",
+        key: postKey(r.id, 1),
+      });
+      yield* repo.record(PR, "enqueued", "x", T0 + 70);
+      yield* repo.record(PR, "review-sent-back", "again", T0 + 80, endKey(r.id, 1));
+      expect(yield* repo.recordedAt(endKey(r.id, 1))).toEqual(Option.some(T0 + 5));
+      expect(endKey(r.id, 1)).toBe(`review:${r.id}:end:1`);
+    }).pipe(Effect.provide(stores)),
+  );
+
+  it("tries a post at once, then in a window after each doubled wait, and gives it up after a day", () => {
+    const S = 1_000_000;
+    const B = POST_RETRY_MS;
+    expect(POST_RETRY_MS).toBe(60_000);
+    expect(POST_OWED_MS).toBe(24 * 60 * 60 * 1000);
+    expect(postTry(S, S)).toEqual({ kind: "try" });
+    expect(postTry(S, S + 2 * B - 1)).toEqual({ kind: "try" });
+    expect(postTry(S, S + 2 * B)).toEqual({ kind: "try" });
+    expect(postTry(S, S + 3 * B - 1)).toEqual({ kind: "try" });
+    expect(postTry(S, S + 3 * B)).toEqual({ kind: "wait", until: S + 4 * B });
+    expect(postTry(S, S + 4 * B)).toEqual({ kind: "try" });
+    expect(postTry(S, S + 5 * B)).toEqual({ kind: "wait", until: S + 8 * B });
+    expect(postTry(S, S + 512 * B + B - 1)).toEqual({ kind: "try" });
+    expect(postTry(S, S + 512 * B + B)).toEqual({ kind: "wait", until: S + 1024 * B });
+    expect(postTry(S, S + POST_OWED_MS - 1)).toEqual({ kind: "wait", until: S + 2048 * B });
+    expect(postTry(S, S + POST_OWED_MS)).toEqual({ kind: "give up" });
+  });
+});
+
+describe("a finding the review opened, its threads read lagging", () => {
+  it.effect(
+    "the read after sending failing, then the review found posted: marked all the same",
+    () =>
+      Effect.gen(function* () {
+        const r = yield* ended([fresh]);
+        const gh = github({ lagging: true });
+        const threads = gh.deps.threads;
+        let reads = 0;
+        gh.deps.threads = (pr) =>
+          ++reads === 2
+            ? Effect.suspend(() => {
+                gh.calls.push("threads 7");
+                return Effect.fail(new GitHubFailed({ reason: "502" }));
+              })
+            : threads(pr);
+        const s = yield* sender(gh);
+        expect((yield* s.sendPost({ review: r.id, end: 1 }, T0 + 1)).kind).toBe("left owed");
+        expect(gh.calls).toEqual([
+          ...READS,
+          "review aaaaaaa REQUEST_CHANGES 1",
+          `markThreaded ${r.id} f2`,
+          "threads 7",
+        ]);
+        gh.calls.length = 0;
+        // The next pass: the review found by its mark, its thread still not shown.
+        expect((yield* s.sendPost({ review: r.id, end: 1 }, T0 + 2)).kind).toBe("posted");
+        expect(gh.calls).toEqual([...READS, "threads 7", `settle ${r.id} 1`]);
+        expect(gh.state.reviews).toHaveLength(1);
+        expect(gh.state.threads).toHaveLength(1);
+        const now = Option.getOrThrow(yield* (yield* Store.ReviewStore).review(r.id));
+        expect(now.findings.map((f) => [f.finding.id, f.threaded])).toEqual([["f2", true]]);
+      }).pipe(Effect.provide(stores)),
   );
 });

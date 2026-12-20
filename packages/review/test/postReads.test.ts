@@ -52,6 +52,7 @@ const world = (o: {
           trunk: "main",
           private: false,
           changedFiles: 1,
+          author: Option.some("ada"),
         }),
       pullHead: (pr) =>
         Effect.flatMap(read(`pull head ${pr}`, o.ref ?? o.head), (ref) =>
@@ -128,6 +129,7 @@ describe("the post of the PR's newest review", () => {
           newest: true,
           firstFile: Option.some("src/a.rs"),
         },
+        author: Option.some("ada"),
       });
     }).pipe(Effect.provide(stores)),
   );

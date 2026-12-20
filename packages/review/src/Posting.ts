@@ -23,12 +23,15 @@ import * as Option from "effect/Option";
 import { endsInMark, type PostInput, type PostThread, postMark, started } from "./Post.ts";
 import type { PullNow } from "./Worker.ts";
 
+/** The PR as the post reads it: the worker's read, and its author's login, none for one gone. */
+export type PostPull = PullNow & { readonly author: Option.Option<string> };
+
 export interface PostReads {
   readonly repo: RepoName;
   /** How the summary calls the App into a thread: `@` and its login. */
   readonly mention: string;
   readonly store: Pick<ReviewStore["Service"], "review" | "reviewAtHead">;
-  readonly pull: (pr: PrNumber) => Effect.Effect<PullNow, unknown>;
+  readonly pull: (pr: PrNumber) => Effect.Effect<PostPull, unknown>;
   /** The PR's head from its pull ref, `refs/pull/<n>/head`: a fork's real head. */
   readonly pullHead: (pr: PrNumber) => Effect.Effect<string, unknown>;
   /** The PR's review threads, each comment with whether MergeLoop's bot wrote it. */
@@ -46,8 +49,13 @@ export type PostRead =
   | { readonly kind: "moved"; readonly review: ReviewRecord }
   /** No longer the PR's newest: it writes nothing. */
   | { readonly kind: "superseded"; readonly review: ReviewRecord }
-  /** The PR's newest: the plan's input, and the threads it was read from. */
-  | { readonly kind: "ready"; readonly review: ReviewRecord; readonly input: PostInput };
+  /** The PR's newest: the plan's input, and the PR's author, never asked for a review. */
+  | {
+      readonly kind: "ready";
+      readonly review: ReviewRecord;
+      readonly input: PostInput;
+      readonly author: Option.Option<string>;
+    };
 
 /** The statuses of a review that ended: what a post is owed for. */
 export const ENDED: ReadonlySet<ReviewStatus.ReviewStatus> = new Set([
@@ -107,5 +115,5 @@ export const readPost =
         newest: true,
         firstFile,
       };
-      return { kind: "ready", review: r, input } as const;
+      return { kind: "ready", review: r, input, author: pull.author } as const;
     });

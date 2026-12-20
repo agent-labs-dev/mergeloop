@@ -26,6 +26,7 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import { ended, judge, type Output } from "./Decide.ts";
 import { type DeliveredEnd, keptEnd } from "./Deliveries.ts";
+import type { PostOutcome } from "./Sending.ts";
 import {
   earlierOf,
   type PullNow,
@@ -255,19 +256,30 @@ export const conclusion = (deps: ConclusionDeps) => {
 
 /**
  * One pass of the worker: every end due concluded first, so that a later review of the same PR
- * reads what they came to; then the next review taken, prepared and started, and concluded under
- * its claim where any of those ends it unreviewed. A rate limit, or the calls' budget spent,
- * answers `limited`, saying when the limit lifts where GitHub said, from either part of the pass:
- * on an end due it stops the pass before it takes a review, so no attempt is spent against it;
- * on the worker's own end its claim is given back. A read that fails otherwise answers none.
+ * reads what they came to; then every post owed sent (`sendDue`), so a review's post goes before
+ * the next review of its PR is taken; then the next review taken, prepared and started, and
+ * concluded under its claim where any of those ends it unreviewed. A rate limit, or the calls'
+ * budget spent, answers `limited`, saying when the limit lifts where GitHub said, from whichever
+ * part met it, and nothing after that part runs: on an end due or a post it stops the pass before
+ * it takes a review, so no attempt is spent against it; on the worker's own end its claim is given
+ * back. A read that fails otherwise answers none. Each part's outcomes are answered as they came.
  */
 export const pass =
-  (w: ReturnType<typeof worker>, c: ReturnType<typeof conclusion>) => (now: number) =>
+  (
+    w: ReturnType<typeof worker>,
+    c: ReturnType<typeof conclusion>,
+    posts: (now: number) => Effect.Effect<ReadonlyArray<PostOutcome>, unknown>,
+  ) =>
+  (now: number) =>
     Effect.gen(function* () {
       const due = yield* c.concludeDue(now);
       const stopped = due.find((d) => d.kind === "limited");
       if (stopped !== undefined)
-        return { due, limited: stopped.until, ran: undefined, own: undefined };
+        return { due, posts: [], limited: stopped.until, ran: undefined, own: undefined };
+      const sent = yield* posts(now);
+      const held = sent.find((p) => p.kind === "limited");
+      if (held !== undefined && held.kind === "limited")
+        return { due, posts: sent, limited: held.until, ran: undefined, own: undefined };
       const taken: Taken = yield* w.take(now);
       const prepared = taken.kind === "ready" ? yield* w.prepare(taken, now) : taken;
       const ran = prepared.kind === "asking" ? yield* w.start(prepared, now) : prepared;
@@ -276,5 +288,11 @@ export const pass =
           ? yield* c.concludeOwn(ran.review, ran.unreviewed, now)
           : undefined;
       // The worker's own end on a limit says so too, for the wake to wait it out.
-      return { due, limited: own?.kind === "limited" ? own.until : undefined, ran, own };
+      return {
+        due,
+        posts: sent,
+        limited: own?.kind === "limited" ? own.until : undefined,
+        ran,
+        own,
+      };
     });

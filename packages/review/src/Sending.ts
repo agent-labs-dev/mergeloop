@@ -30,8 +30,6 @@ export const REVIEWERS_PER_REQUEST = 15;
 
 export interface PostSends extends PostReads {
   readonly store: Pick<ReviewStore["Service"], "review" | "reviewAtHead" | "markThreaded">;
-  /** The PR's author's login: never asked for a review. */
-  readonly author: (pr: ReviewRecord["number"]) => Effect.Effect<string, unknown>;
   readonly reviewLines: (
     pr: ReviewRecord["number"],
     head: string,
@@ -76,6 +74,13 @@ export type Sent =
   | { readonly kind: "left owed"; readonly review: number; readonly why: string }
   /** GitHub's rate limit, or the calls' budget spent: owed still; when it lifts, where GitHub said. */
   | { readonly kind: "limited"; readonly review: number; readonly until: Option.Option<number> };
+
+/**
+ * The key of the line an end of review `review` says on the PR's activity, written in the end's
+ * own commit (`concludeSaying`, `finishReviewSaying`) and by nothing else: where a post owed for
+ * that end reads how long it has been owed (`PostPass.owedSince`).
+ */
+export const endKey = (review: number, end: number) => `review:${review}:end:${end}`;
 
 /** The key of a post's line on the PR's activity: its own prefix, the review, the end. */
 export const postKey = (review: number, end: number) => `review-post:${review}:end:${end}`;
@@ -127,10 +132,10 @@ export const sending = (deps: PostSends) => {
   };
 
   /** Asks `asked` for their review, less the PR's author; the ones GitHub refuses, skipped. */
-  const ask = (r: ReviewRecord, asked: ReadonlyArray<string>) =>
+  const ask = (r: ReviewRecord, asked: ReadonlyArray<string>, author: Option.Option<string>) =>
     Effect.gen(function* () {
-      const author = (yield* deps.author(r.number)).toLowerCase();
-      const who = asked.filter((l) => l.includes("/") || l.toLowerCase() !== author);
+      const by = Option.map(author, (a) => a.toLowerCase());
+      const who = asked.filter((l) => l.includes("/") || !Option.contains(by, l.toLowerCase()));
       const refused: Array<string> = [];
       for (let at = 0; at < who.length; at += REVIEWERS_PER_REQUEST) {
         const some = who.slice(at, at + REVIEWERS_PER_REQUEST);
@@ -154,7 +159,7 @@ export const sending = (deps: PostSends) => {
     });
 
   /** Sends step `s` of the post of `r`: whether it went as lines, for a review; whom GitHub refused. */
-  const send = (r: ReviewRecord, s: PostStep) => {
+  const send = (r: ReviewRecord, s: PostStep, author: Option.Option<string>) => {
     switch (s.kind) {
       case "reopen":
         return Effect.as(deps.resolve(s.thread, false), []);
@@ -171,7 +176,7 @@ export const sending = (deps: PostSends) => {
       case "dismiss":
         return Effect.as(deps.dismiss(r.number, s.message), []);
       case "request":
-        return Effect.map(ask(r, s.asked), (refused) => refused.map((l) => `request ${l}`));
+        return Effect.map(ask(r, s.asked, author), (refused) => refused.map((l) => `request ${l}`));
     }
   };
 
@@ -206,10 +211,16 @@ export const sending = (deps: PostSends) => {
       const skipped: Array<string> = [];
       let lines = false;
       for (const s of steps) {
-        const out = yield* Effect.result(send(r, s));
+        const out = yield* Effect.result(send(r, s, got.author));
         if (out._tag === "Success") {
-          if (s.kind === "review") lines = out.success.length > 0;
-          else skipped.push(...out.success);
+          if (s.kind !== "review") skipped.push(...out.success);
+          else if (out.success.length > 0) {
+            lines = true;
+            // Its threads are on GitHub now: marked before anything else can fail, so a read of
+            // them lagging on a later pass leaves none unmarked.
+            const opened = opening(input);
+            if (opened.length > 0) yield* deps.store.markThreaded(r.id, opened, now);
+          }
           continue;
         }
         const e = out.failure;
@@ -240,5 +251,100 @@ export const sending = (deps: PostSends) => {
       return { kind: "posted", review: r.id, skipped } as const;
     });
 
-  return { sendPost };
+  /** Post `due` given up, owed past `POST_OWED_MS`: settled, saying so. Whether it was owed. */
+  const abandon = (due: PostDue, now: number) =>
+    Effect.flatMap(deps.store.review(due.review), (r) =>
+      Option.isNone(r)
+        ? Effect.succeed<Sent>({ kind: "not owed", review: due.review })
+        : giveUp(r.value, due.end, now, `not sent for ${POST_OWED_MS / 3_600_000} hours`),
+    );
+
+  return { sendPost, abandon };
 };
+
+/** How long a post may stay owed before it is given up. */
+export const POST_OWED_MS = 24 * 60 * 60 * 1000;
+/** The first wait between tries of a post owed: each later one twice the one before. */
+export const POST_RETRY_MS = 60 * 1000;
+
+/**
+ * Whether a post owed since `since` is tried at `now`: always in its first `POST_RETRY_MS`; then
+ * in the `POST_RETRY_MS` after each of `since` plus `POST_RETRY_MS` times 2, 4, 8 …; given up
+ * once owed `POST_OWED_MS`. Else when its next try is due.
+ */
+export const postTry = (
+  since: number,
+  now: number,
+):
+  | { readonly kind: "try" }
+  | { readonly kind: "wait"; readonly until: number }
+  | { readonly kind: "give up" } => {
+  const owed = now - since;
+  if (owed >= POST_OWED_MS) return { kind: "give up" };
+  if (owed < 2 * POST_RETRY_MS) return { kind: "try" };
+  const slot = POST_RETRY_MS * 2 ** Math.floor(Math.log2(owed / POST_RETRY_MS));
+  if (owed < slot + POST_RETRY_MS) return { kind: "try" };
+  return { kind: "wait", until: since + 2 * slot };
+};
+
+/** What a post owed came to in a pass. */
+export type PostOutcome =
+  | Sent
+  /** Backed off: not tried this pass; its next try. */
+  | { readonly kind: "waiting"; readonly review: number; readonly until: number }
+  /** The store failed while it was sent: owed still. */
+  | { readonly kind: "failed"; readonly review: number; readonly why: string };
+
+export interface PostPass {
+  readonly postsDue: Effect.Effect<ReadonlyArray<PostDue>, unknown>;
+  /** Since when post `due` is owed: when its end's line was recorded, by `endKey`. */
+  readonly owedSince: (due: PostDue) => Effect.Effect<Option.Option<number>, unknown>;
+}
+
+/**
+ * Every post owed, the one owed longest first, each sent, backed off or given up as `postTry`
+ * says; one whose time owed is unknown is sent each pass. One that fails leaves the others to go
+ * on; a rate limit, or the calls' budget spent, stops them.
+ */
+export const sendDue =
+  (p: PostPass, s: ReturnType<typeof sending>) =>
+  (now: number): Effect.Effect<ReadonlyArray<PostOutcome>, unknown> =>
+    Effect.gen(function* () {
+      const owed = yield* Effect.forEach(yield* p.postsDue, (due) =>
+        Effect.map(p.owedSince(due), (since) => ({ due, since })),
+      );
+      const ordered = [...owed].sort(
+        (a, b) =>
+          Option.getOrElse(a.since, () => now) - Option.getOrElse(b.since, () => now) ||
+          a.due.review - b.due.review,
+      );
+      const out: Array<PostOutcome> = [];
+      for (const { due, since } of ordered) {
+        const when = Option.match(since, {
+          onNone: () => ({ kind: "try" }) as const,
+          onSome: (t) => postTry(t, now),
+        });
+        if (when.kind === "wait") {
+          out.push({ kind: "waiting", review: due.review, until: when.until });
+          continue;
+        }
+        const one = yield* Effect.result(
+          when.kind === "give up" ? s.abandon(due, now) : s.sendPost(due, now),
+        );
+        if (one._tag === "Failure") {
+          const why = said(one.failure);
+          yield* Effect.logWarning("a review's post could not be sent: it stays owed").pipe(
+            Effect.annotateLogs({ review: due.review, end: due.end, why }),
+          );
+          out.push({ kind: "failed", review: due.review, why });
+          continue;
+        }
+        out.push(one.success);
+        if (one.success.kind === "left owed")
+          yield* Effect.logWarning("a review's post is left owed").pipe(
+            Effect.annotateLogs({ review: due.review, end: due.end, why: one.success.why }),
+          );
+        if (one.success.kind === "limited") break;
+      }
+      return out;
+    });

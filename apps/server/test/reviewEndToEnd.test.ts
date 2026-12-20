@@ -833,7 +833,7 @@ describe("the review end to end, the switch flipped mid-flight", () => {
   );
 
   it.effect(
-    "on to off with a post owed: ejected; the post stays owed while off, and goes out to the ejected PR once back on",
+    "on to off with a post owed: ejected; the post stays owed while off; back on, nothing reaches the ejected PR and the post is settled",
     () =>
       Effect.scoped(
         Effect.gen(function* () {
@@ -859,12 +859,18 @@ describe("the review end to end, the switch flipped mid-flight", () => {
           expect(off.flatMap((f) => f.reviewHttp)).toEqual([]);
           expect(yield* owed(w)).toMatchObject({ posts: 1 });
           expect(yield* status(w)).toBe("changes");
-          // Back on: the owed post goes out to the ejected PR.
+          // Back on: the PR no longer in the queue, nothing of the post reaches it; settled, said.
           w.obj = yield* objectOf({ review: "true" });
           yield* w.obj.start(42, 0);
           const on = yield* until(w, () => false, 2);
-          expect(on.flatMap((f) => f.reviewHttp)).toContain("POST /repos/o/r/pulls/7/reviews");
+          expect(on.flatMap((f) => f.reviewHttp)).toEqual([]);
+          expect(lines(on)).toEqual([]);
           expect(yield* owed(w)).toEqual(NOTHING_OWED);
+          const said = yield* Context.get(w.context, Store.RepoStore).events(Option.some(PR), 1);
+          expect(said.map((e) => e.kind)).toEqual(["review-post-dropped"]);
+          // Nothing left for it: the alarms after are the queue's own minute.
+          const after = yield* until(w, () => false, 2);
+          expect(after.map((f) => f.next !== null && f.next - f.at)).toEqual([60_000, 60_000]);
         }),
       ),
   );
@@ -919,7 +925,7 @@ describe("the review end to end: what an alarm costs", () => {
           expect(per).toEqual([
             { at: 1, queue: 0, review: 0, statements: 41 },
             { at: 10_000, queue: 7, review: 6, statements: 106 },
-            { at: 11_000, queue: 0, review: 9, statements: 42 },
+            { at: 11_000, queue: 0, review: 10, statements: 45 },
             { at: 70_000, queue: 22, review: 0, statements: 185 },
             { at: 85_000, queue: 5, review: 0, statements: 42 },
             { at: 100_000, queue: 5, review: 0, statements: 42 },

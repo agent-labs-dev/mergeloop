@@ -734,6 +734,20 @@ describe("a post settled by what its read said", () => {
     }).pipe(Effect.provide(stores)),
   );
 
+  it.effect("superseded, settled meanwhile: not owed, nothing said", () =>
+    Effect.gen(function* () {
+      const r = yield* ended([back]);
+      expect(yield* (yield* Store.ReviewStore).postDone(r.id, 1, T0 + 1)).toBe(true);
+      const gh = github({ head: B });
+      expect(yield* (yield* sender(gh)).sendPost({ review: r.id, end: 1 }, T0 + 2)).toEqual({
+        kind: "not owed",
+        review: r.id,
+      });
+      expect(gh.calls).toEqual(["pull 7", `settle ${r.id} 1 review-post-superseded`]);
+      expect(yield* activity).toEqual([]);
+    }).pipe(Effect.provide(stores)),
+  );
+
   it.effect(
     "moved (an author's retry came between) or missing: nothing sent, nothing settled",
     () =>

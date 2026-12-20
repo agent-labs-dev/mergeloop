@@ -66,6 +66,8 @@ const world = (o: {
   answered?: boolean;
   prs?: ReadonlyArray<PrNumber>;
   failOn?: PrNumber;
+  /** What the PR's own read fails with, if it fails. */
+  pullFails?: Error;
 }) => {
   const seen: Array<string> = [];
   const answers: Array<ReviewAnswers> = [];
@@ -101,9 +103,11 @@ const world = (o: {
         }),
     } as RepliesDeps["store"],
     pull: (pr) =>
-      Effect.sync(() => {
+      Effect.suspend(() => {
         seen.push(`pull ${pr}`);
-        return { now: {} as never, author: Option.fromNullishOr(o.author ?? "ada") };
+        return o.pullFails !== undefined
+          ? Effect.fail(o.pullFails)
+          : Effect.succeed({ now: {} as never, author: Option.fromNullishOr(o.author ?? "ada") });
       }),
     told: () =>
       Effect.sync(() => {
@@ -499,6 +503,14 @@ describe("what is taken and dropped", () => {
       });
       expect(yield* gone.run).toEqual([{ kind: "dropped", pr: PR, why: "no such PR" }]);
       expect(gone.cleared.length).toBe(1);
+      // The PR's own read saying so: dropped too.
+      const unread = world({
+        review: ONE_ASK,
+        pullFails: new GitHubNotFound({ what: "no PR #7 in o/r", pr: 7 }),
+      });
+      expect(yield* unread.run).toEqual([{ kind: "dropped", pr: PR, why: "no such PR" }]);
+      expect(unread.cleared.length).toBe(1);
+      expect(unread.seen.includes("threads 7")).toBe(false);
       // Another PR's, or no PR named: a failure, kept.
       for (const e of [
         new GitHubNotFound({ what: "no PR #8 in o/r", pr: 8 }),

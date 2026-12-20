@@ -699,20 +699,21 @@ describe("a review's run the provider would not run, billing on", () => {
             review: f.reviewCalls + f.reviewHttp.length,
             statements: f.statements,
           }));
-          // As on `main` before this change, measured by the same test against it.
+          // As on `main` before this change, measured by the same test against it, and one statement
+          // more each review pass: the PRs replied on, read.
           expect(per).toEqual([
-            { at: 1, queue: 0, review: 0, statements: 41 },
-            { at: 10_000, queue: 7, review: 6, statements: 111 },
-            { at: 11_000, queue: 0, review: 9, statements: 42 },
-            { at: 70_000, queue: 22, review: 0, statements: 187 },
-            { at: 85_000, queue: 5, review: 0, statements: 42 },
-            { at: 100_000, queue: 5, review: 0, statements: 42 },
-            { at: 115_000, queue: 5, review: 0, statements: 42 },
-            { at: 130_000, queue: 9, review: 0, statements: 111 },
-            { at: 145_000, queue: 5, review: 0, statements: 42 },
-            { at: 160_000, queue: 5, review: 0, statements: 42 },
-            { at: 175_000, queue: 5, review: 0, statements: 42 },
-            { at: 190_000, queue: 26, review: 0, statements: 164 },
+            { at: 1, queue: 0, review: 0, statements: 42 },
+            { at: 10_000, queue: 7, review: 6, statements: 113 },
+            { at: 11_000, queue: 0, review: 9, statements: 43 },
+            { at: 70_000, queue: 22, review: 0, statements: 188 },
+            { at: 85_000, queue: 5, review: 0, statements: 43 },
+            { at: 100_000, queue: 5, review: 0, statements: 43 },
+            { at: 115_000, queue: 5, review: 0, statements: 43 },
+            { at: 130_000, queue: 9, review: 0, statements: 112 },
+            { at: 145_000, queue: 5, review: 0, statements: 43 },
+            { at: 160_000, queue: 5, review: 0, statements: 43 },
+            { at: 175_000, queue: 5, review: 0, statements: 43 },
+            { at: 190_000, queue: 26, review: 0, statements: 165 },
           ]);
           withinBudgets(all);
           expect(yield* fairUse(w)).toEqual({ job: 1, pr: 1 });

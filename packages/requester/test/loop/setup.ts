@@ -69,6 +69,10 @@ const DIFFER = new Map([
     THE_SCRIPTS_PUBLISH_AT_END,
   ],
   ["told twice stops it once", THE_SCRIPTS_PUBLISH_AT_END],
+  [
+    "told of a push its branch no longer shows, pushed back, leaves it running",
+    THE_SCRIPTS_PUBLISH_AT_END,
+  ],
   ["told of the head it runs on leaves it running", THE_SCRIPTS_PUBLISH_AT_END],
   [
     "as it ends: its result first, its publish refused, the unit starts over unstopped",

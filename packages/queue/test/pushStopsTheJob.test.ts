@@ -97,6 +97,39 @@ describe("a push while the lane's job runs", () => {
     },
   );
 
+  it.effect("told of a push its branch no longer shows, pushed back, leaves it running", () => {
+    const run = slow();
+    let back = false;
+    run.at(5 * MIN, (s) => {
+      s.push(1, "pr-1-v1");
+      return run.webhook();
+    });
+    // The author pushes the old head back after the tick read the push, before the job's branch
+    // is read.
+    run.onCall = (_, name, args) =>
+      Effect.sync(() => {
+        if (
+          !back &&
+          name === "branchSha" &&
+          args[1] === "pr-1" &&
+          run.gh.state.head(1) === "pr-1-v1"
+        ) {
+          back = true;
+          run.gh.state.push(1, "pr-1-v0");
+        }
+      });
+    return Effect.provide(
+      Effect.gen(function* () {
+        yield* until(run, 40);
+        expect(back).toBe(true);
+        expect(run.rebase.cancelled).toEqual([]);
+        expect(ofPr1(run)).toHaveLength(1);
+        expect(run.merged()).toContain(1);
+      }),
+      run.layer,
+    );
+  });
+
   it.effect("to a PR behind it in the lane stops nothing", () => {
     const run = slow();
     run.at(5 * MIN, (s) => {

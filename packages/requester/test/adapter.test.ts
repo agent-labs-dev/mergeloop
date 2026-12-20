@@ -152,6 +152,8 @@ const world = (
     starts?: boolean;
     /** A stack's run's record cannot be read. */
     stackReadFails?: boolean;
+    /** The queue's row of a job cannot be read. */
+    jobReadFails?: boolean;
   } = {},
 ) => {
   const log: Array<string> = [];
@@ -296,13 +298,15 @@ const world = (
         return Effect.void;
       }),
     job: (named) =>
-      Effect.sync(() =>
-        Option.fromNullishOr(
-          [...jobs.entries()]
-            .filter(([id]) => names(named, id))
-            .map(([id, j]) => ({ id, ...j }))[0],
-        ),
-      ),
+      o.jobReadFails === true
+        ? Effect.fail(new Error("the object's store is down"))
+        : Effect.sync(() =>
+            Option.fromNullishOr(
+              [...jobs.entries()]
+                .filter(([id]) => names(named, id))
+                .map(([id, j]) => ({ id, ...j }))[0],
+            ),
+          ),
     // What its runner is about to be asked, on the job's row while it is open, as the queue's.
     asked: (id, requesterId) =>
       o.askedFails === true
@@ -1902,6 +1906,14 @@ describe("the sandbox switched off", () => {
     w.runner.down = true;
     const exit = await w.start(rebaseJob());
     expect(JSON.stringify(exit)).toContain(OFF);
+    expect(w.runner.calls).toEqual([]);
+  });
+
+  it("answers one PR's start whose row cannot be read as for now, not as switched off", async () => {
+    const w = world({ starts: false, jobReadFails: true });
+    const exit = await w.start(rebaseJob());
+    expect(JSON.stringify(exit)).toContain("SandboxError");
+    expect(JSON.stringify(exit)).not.toContain(OFF);
     expect(w.runner.calls).toEqual([]);
   });
 

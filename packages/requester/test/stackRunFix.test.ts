@@ -708,7 +708,9 @@ describe("a fix or a re-check of a stack's layer, the sandbox switched off", () 
       yield* w.deliver(1, failure("DeadlineExceeded", "the rebase ran out of time"));
       expect(w.recorded.filter((k) => k.endsWith(":again"))).toEqual([]);
       expect(w.runner.calls.filter((c) => c.includes("merge"))).toEqual([]);
-      expect(w.finished).toHaveLength(1);
+      expect(w.finished.map(([, result]) => result)).toEqual([
+        expect.objectContaining({ kind: "error", reason: "#1: the rebase ran out of time" }),
+      ]);
       expect([w.restacks(), yield* w.owing]).toEqual([[], []]);
     }),
   );

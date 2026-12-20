@@ -232,8 +232,9 @@ export const makeWorld = (
         },
       });
     }
+    if (name === "GET /repositories/42") return ok({ id: 42, node_id: "R_kgDOrepo" });
     if (name === "GET /repos/o/r/git/ref/heads/main")
-      return ok({ object: { sha: "0".repeat(40) } });
+      return ok({ object: { sha: "e".repeat(40) } });
     if (name === "GET /repos/o/r/pulls/7/reviews?per_page=100&page=1") return ok(reviews);
     if (name === "GET /repos/o/r/pulls/7/files?per_page=1") return ok([{ filename: "src/a.ts" }]);
     if (name.startsWith("POST /repos/o/r/pulls/7/comments/") && name.endsWith("/replies")) {

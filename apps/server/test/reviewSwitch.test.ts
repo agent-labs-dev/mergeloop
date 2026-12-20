@@ -1,0 +1,456 @@
+// The review's switch as a repository's object reads it (`RepoQueue.ts`): one value, read once for
+// the activation, lets the queue's gate start reviews and gives the alarm the review's wake; on only
+// where the review's switch and the sandbox's are on and the runners are bound. With it on, the
+// alarm's wake runs a review the gate started, over the App's clients and the runners' port.
+import { generateKeyPairSync } from "node:crypto";
+import * as Cloudflare from "@alchemy.run/cloudflare";
+import * as SqliteClient from "@effect/sql-sqlite-node/SqliteClient";
+import { describe, expect, it } from "@effect/vitest";
+import { Lane, type PrNumber, RepoConfig, RepoName } from "@mergeloop/core";
+import { RUST_DEFAULTS } from "@mergeloop/handlers";
+import { keptOf } from "@mergeloop/review";
+import * as Store from "@mergeloop/store";
+import { apiKeySecret, SecretRows, Vault, Scope as VaultScope } from "@mergeloop/vault";
+import { DoorMessage } from "@mergeloop/webhooks";
+import { Projection, Settings, Workspaces } from "@mergeloop/workspace";
+import { RuntimeContext } from "alchemy/RuntimeContext";
+import * as ConfigProvider from "effect/ConfigProvider";
+import * as Context from "effect/Context";
+import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as Redacted from "effect/Redacted";
+import * as Schema from "effect/Schema";
+import * as SqlClient from "effect/sql/SqlClient";
+import * as Statement from "effect/sql/Statement";
+import { TestClock } from "effect/testing";
+import { vi } from "vitest";
+import { HEAD, makeWorld } from "../../../packages/review/test/support/world.ts";
+import type { AppNow } from "../src/QueueEnv.ts";
+
+const KEY = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=";
+
+const fixture = vi.hoisted(() => ({
+  construct: undefined as unknown,
+  store: undefined as unknown,
+  sql: undefined as unknown,
+  app: undefined as unknown,
+  alarm: null as number | null,
+  runners: undefined as unknown,
+  /** What each alarm gave the queue: whether its gate runs reviews. */
+  given: [] as Array<{ readonly reviews: boolean }>,
+  /** Each review wake the alarm ran, by its repo. */
+  wakes: [] as Array<number>,
+  /** Where set, what each wake answers in place of the live one's. */
+  answer: undefined as unknown,
+  /** The App's clients the alarm builds; the harness's empty ones where unset. */
+  clients: undefined as unknown,
+  /** The installation each was built for. */
+  installations: [] as Array<number>,
+  /** The secrets' rows the vault reads. */
+  secretRows: undefined as unknown,
+  /** Each runner's start, by its key; what it answers. */
+  started: [] as Array<string>,
+  afterRan: undefined as Effect.Effect<unknown, unknown> | undefined,
+}));
+
+vi.mock("@alchemy.run/cloudflare", async (original) => {
+  const actual = await original<typeof import("@alchemy.run/cloudflare")>();
+  const Layer = await import("effect/Layer");
+  return {
+    ...actual,
+    DurableObject: () => (_name: string, construct: unknown) => {
+      fixture.construct = construct;
+      return class {};
+    },
+    D1: {
+      ...actual.D1,
+      QueryDatabase: () => Effect.succeed({}),
+      QueryDatabaseBinding: Layer.empty,
+    },
+  };
+});
+vi.mock("../src/Runners.ts", async (original) => ({
+  ...(await original<typeof import("../src/Runners.ts")>()),
+  runnersUnlessDev: Effect.sync(() =>
+    fixture.runners === undefined ? Option.none() : Option.some(fixture.runners),
+  ),
+}));
+vi.mock("@alchemy.run/cloudflare/D1/SQL", () => ({
+  D1: () => Effect.sync(() => fixture.sql),
+}));
+vi.mock("../src/QueueStore.ts", async (original) => ({
+  ...(await original<typeof import("../src/QueueStore.ts")>()),
+  buildStore: () => Effect.sync(() => fixture.store),
+}));
+vi.mock("../src/Services.ts", () => ({
+  storesOn: () =>
+    Layer.mergeAll(
+      Layer.succeed(SecretRows, (fixture.secretRows ?? {}) as never),
+      Layer.succeed(Projection, {} as never),
+      Layer.succeed(Settings, {
+        get: () => Effect.succeed(Option.none()),
+        inherited: (_: number, instance: unknown) => Effect.succeed(instance),
+      } as unknown as Settings["Service"]),
+      Layer.succeed(Workspaces, {
+        liveRepo: () =>
+          Effect.succeed(
+            Option.some({
+              repo: Option.getOrThrow(RepoName.parse("o/r")),
+              repoId: 42,
+              installationId: 7,
+              enabled: Option.some(true),
+              hasConfig: true,
+              suspended: false,
+              private: Option.some(false),
+              agent: [],
+            }),
+          ),
+      } as unknown as Workspaces["Service"]),
+    ),
+}));
+vi.mock("../src/QueueEnv.ts", async (original) => {
+  const actual = await original<typeof import("../src/QueueEnv.ts")>();
+  const Effect = await import("effect/Effect");
+  return {
+    ...actual,
+    readApp: Effect.sync(() => fixture.app as AppNow),
+    appClients: (_app: unknown, installationId: number) =>
+      Effect.sync(() => {
+        fixture.installations.push(installationId);
+        return (
+          fixture.clients ?? {
+            github: {},
+            gitData: {},
+            reviewing: {},
+            botLogin: Effect.die("no login read here"),
+            nodeIdOf: () => Effect.succeed("R_node"),
+          }
+        );
+      }),
+    // No external step runs: this test observes what the queue is given.
+    queueEnv: (_held: unknown, given: { readonly reviews?: boolean }) => {
+      fixture.given.push({ reviews: given.reviews === true });
+      const afterRan = fixture.afterRan;
+      return afterRan === undefined
+        ? actual.doorEnv
+        : Layer.effectDiscard(Effect.addFinalizer(() => Effect.orDie(afterRan))).pipe(
+            Layer.provideMerge(actual.doorEnv),
+          );
+    },
+  };
+});
+vi.mock("../src/LiveReviewWake.ts", async (original) => {
+  const actual = await original<typeof import("../src/LiveReviewWake.ts")>();
+  return {
+    ...actual,
+    liveReviewWake:
+      (...args: Parameters<typeof actual.liveReviewWake>) =>
+      (repoId: number) => {
+        fixture.wakes.push(repoId);
+        return (
+          (fixture.answer as ReturnType<ReturnType<typeof actual.liveReviewWake>>) ??
+          actual.liveReviewWake(...args)(repoId)
+        );
+      },
+  };
+});
+
+import "../src/RepoQueue.ts";
+
+type Obj = {
+  readonly alarm: () => Effect.Effect<void>;
+  readonly deliver: (m: unknown) => Effect.Effect<unknown, unknown>;
+};
+
+/** The object, its stores fresh, under the deployment's settings `env`. */
+const objectWith = <A>(
+  env: { readonly sandbox?: string; readonly review?: string; readonly runners: boolean },
+  use: (
+    obj: Obj,
+    stores: Context.Context<Store.RepoStore | Store.ReviewStore>,
+  ) => Effect.Effect<A, unknown>,
+) =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const context = yield* Layer.build(
+        Layer.mergeAll(Store.layer, Store.QueueStore.layer).pipe(
+          Layer.provideMerge(SqliteClient.layer({ filename: ":memory:" })),
+        ),
+      );
+      const store = Context.get(context, Store.RepoStore);
+      yield* store.setMeta("door.repo_id", "42");
+      fixture.sql = Context.get(context, SqlClient.SqlClient);
+      fixture.store = {
+        context,
+        store,
+        alarms: {
+          get: Effect.sync(() => fixture.alarm),
+          set: (at: number) =>
+            Effect.sync(() => {
+              fixture.alarm = at;
+            }),
+        },
+      };
+      fixture.app = { creds: { id: 1, pem: Redacted.make("a private key") }, webhookSecret: true };
+      fixture.runners = env.runners
+        ? {
+            getByName: (key: string) => ({
+              status: () => Effect.succeed(undefined),
+              start: () =>
+                Effect.sync(() => {
+                  fixture.started.push(key);
+                  return { _tag: "Accepted", acceptedAt: 0 };
+                }),
+              result: () => Effect.succeed({ _tag: "Gone" }),
+              cancel: () => Effect.void,
+              ack: () => Effect.void,
+            }),
+          }
+        : undefined;
+      fixture.given = [];
+      fixture.wakes = [];
+      fixture.started = [];
+      const initialize = fixture.construct as Effect.Effect<Effect.Effect<Obj>>;
+      const outer = yield* initialize.pipe(
+        Effect.provideService(Cloudflare.DurableObjectState, {} as never),
+      );
+      const obj = yield* outer.pipe(Effect.provideService(RuntimeContext, {} as never));
+      return yield* use(obj, context);
+    }),
+  ).pipe(
+    Effect.provide(
+      ConfigProvider.layer(
+        ConfigProvider.fromEnv({
+          env: {
+            MERGELOOP_QUEUE: "true",
+            MERGELOOP_PUBLIC_URL: "https://mergeloop.example.com",
+            MERGELOOP_SECRET_KEY: KEY,
+            ...(env.sandbox === undefined ? {} : { MERGELOOP_SANDBOX: env.sandbox }),
+            ...(env.review === undefined ? {} : { MERGELOOP_REVIEW: env.review }),
+          },
+        }),
+      ),
+    ),
+  );
+
+/** A delivery of repository 42's with nothing in it for the queue. */
+const QUIET = {
+  delivery: "quiet",
+  repoId: 42,
+  repo: Option.getOrThrow(RepoName.parse("o/r")),
+  installationId: 7,
+  changes: [],
+  pushed: Option.none(),
+  labeled: Option.none(),
+  forkLabeled: Option.none(),
+  unlabeled: Option.none(),
+  labelChanged: [],
+} as unknown as DoorMessage;
+
+/**
+ * One alarm of `obj` at `at`: the queue woken and held by GitHub's limit while its steps run, the
+ * limit lifted once they did, so the review's wake, where one is given, runs after them.
+ */
+const alarmAt = (obj: Obj, store: Store.RepoStore["Service"], at: number) =>
+  Effect.gen(function* () {
+    yield* TestClock.setTime(at);
+    fixture.alarm = null;
+    yield* store.setMeta("rate_limit_until", String(at + 60_000));
+    yield* Effect.orDie(obj.deliver(Schema.encodeSync(DoorMessage)(QUIET)));
+    fixture.afterRan = store.setMeta("rate_limit_until", "0");
+    yield* obj.alarm();
+    fixture.afterRan = undefined;
+  });
+
+describe("the review's switch, with the sandbox's and the runners", () => {
+  for (const [sandbox, review, runners, on] of [
+    [undefined, undefined, true, false],
+    ["true", undefined, true, false],
+    [undefined, "true", true, false],
+    ["true", "true", true, true],
+    // Not exactly `true`: off.
+    ["true", "TRUE", true, false],
+    ["true", "false", true, false],
+    // No runners bound: off.
+    ["true", "true", false, false],
+  ] as const)
+    it.effect(
+      `sandbox ${sandbox ?? "unset"}, review ${review ?? "unset"}, runners ${runners ? "bound" : "not bound"}: the gate ${on ? "starts reviews and a wake is given" : "refuses and no wake is given"}`,
+      () =>
+        objectWith(
+          {
+            ...(sandbox === undefined ? {} : { sandbox }),
+            ...(review === undefined ? {} : { review }),
+            runners,
+          },
+          (obj, stores) =>
+            Effect.gen(function* () {
+              fixture.answer = Effect.succeed({ next: Option.none(), limitedUntil: Option.none() });
+              yield* alarmAt(obj, Context.get(stores, Store.RepoStore), 1_000);
+              fixture.answer = undefined;
+              expect(fixture.given).toEqual([{ reviews: on }]);
+              expect(fixture.wakes).toEqual(on ? [42] : []);
+            }),
+        ),
+    );
+});
+
+describe("what an alarm with no review work does more with the switch on", () => {
+  it.effect(
+    "a few reads of the object's own store, nothing written, and nothing asked of GitHub",
+    () =>
+      Effect.gen(function* () {
+        const measured: Record<string, { statements: Array<string>; github: Array<string> }> = {};
+        for (const [name, env] of [
+          ["off", { sandbox: "true", runners: true }],
+          ["on", { sandbox: "true", review: "true", runners: true }],
+        ] as const) {
+          const world = makeWorld();
+          const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+          const app = {
+            creds: {
+              id: 1,
+              pem: Redacted.make(privateKey.export({ type: "pkcs8", format: "pem" }).toString()),
+            },
+            webhookSecret: false,
+          } as unknown as AppNow;
+          const real = yield* Effect.promise(() =>
+            vi.importActual<typeof import("../src/QueueEnv.ts")>("../src/QueueEnv.ts"),
+          );
+          fixture.clients = yield* Effect.provide(real.appClients(app, 7), world.http);
+          const statements: Array<string> = [];
+          yield* objectWith(env, (obj, stores) =>
+            Effect.gen(function* () {
+              const repoStore = Context.get(stores, Store.RepoStore);
+              yield* TestClock.setTime(1_000);
+              yield* repoStore.setMeta("rate_limit_until", "61000");
+              yield* Effect.orDie(obj.deliver(Schema.encodeSync(DoorMessage)(QUIET)));
+              fixture.afterRan = repoStore.setMeta("rate_limit_until", "0");
+              yield* obj.alarm().pipe(
+                Effect.provideService(Statement.CurrentTransformer, (st) =>
+                  Effect.sync(() => {
+                    statements.push(st.compile()[0].replace(/\s+/g, " ").trim().slice(0, 80));
+                    return st;
+                  }),
+                ),
+              );
+              fixture.afterRan = undefined;
+            }),
+          );
+          measured[name] = { statements, github: [...world.seen] };
+        }
+        fixture.clients = undefined;
+        // Nothing asked of GitHub: its clients are built, no request sent.
+        expect([measured.off?.github, measured.on?.github]).toEqual([[], []]);
+        // What the object's store is asked more: the wake's three reads of its rows (the queue's
+        // limit, the repo, the wake's failures), the ends due, the posts owed, a claim that finds
+        // none, and when the next review is due. The claim's statement writes nothing.
+        const head = (q: string) => q.split(" ").slice(0, 4).join(" ");
+        const count = (qs: ReadonlyArray<string>) => {
+          const n = new Map<string, number>();
+          for (const q of qs) n.set(head(q), (n.get(head(q)) ?? 0) + 1);
+          return n;
+        };
+        const off = count(measured.off?.statements ?? []);
+        const more = [...count(measured.on?.statements ?? [])].flatMap(([q, n]) =>
+          n > (off.get(q) ?? 0) ? [[q, n - (off.get(q) ?? 0)] as const] : [],
+        );
+        expect(Object.fromEntries(more)).toEqual({
+          "SELECT value FROM meta": 3,
+          "SELECT d.review, d.attempt, d.delivery,": 1,
+          "SELECT id, ends, post_tried_at": 1,
+          "UPDATE reviews SET status": 1,
+          "SELECT min(at) AS at": 1,
+        });
+      }).pipe(Effect.scoped),
+  );
+});
+
+describe("with the review's switch on", () => {
+  const { privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
+  const pem = privateKey.export({ type: "pkcs8", format: "pem" }).toString();
+
+  it.effect(
+    "a review the gate started: the alarm's wake takes it and asks the runner; a later alarm concludes it and posts",
+    () =>
+      Effect.gen(function* () {
+        const world = makeWorld();
+        // The workspace's vault, with a key for the review's model.
+        const rows = yield* Layer.build(SecretRows.memory());
+        fixture.secretRows = Context.get(rows, SecretRows);
+        const [provider] = RepoConfig.agentModel(RUST_DEFAULTS.agent, "review");
+        yield* Effect.provide(
+          Effect.gen(function* () {
+            yield* (yield* Vault).set(
+              VaultScope.installation(7),
+              apiKeySecret(provider),
+              "sk-fake-review",
+            );
+          }),
+          Vault.layerFromKeys(Redacted.make(KEY)).pipe(Layer.provide(Layer.succeedContext(rows))),
+        );
+        const app = {
+          creds: { id: 1, pem: Redacted.make(pem) },
+          webhookSecret: false,
+        } as unknown as AppNow;
+        // The real clients, as the alarm builds them, over the scripted GitHub.
+        const real = yield* Effect.promise(() =>
+          vi.importActual<typeof import("../src/QueueEnv.ts")>("../src/QueueEnv.ts"),
+        );
+        fixture.clients = yield* Effect.provide(real.appClients(app, 7), world.http);
+        yield* objectWith({ sandbox: "true", review: "true", runners: true }, (obj, stores) =>
+          Effect.gen(function* () {
+            const store = Context.get(stores, Store.ReviewStore);
+            const repoStore = Context.get(stores, Store.RepoStore);
+            // As the gate starts one: PR 7 queued, its review pending.
+            yield* repoStore.saveLane("main", {
+              ...Lane.emptyLane,
+              entries: [
+                {
+                  number: 7 as PrNumber,
+                  priority: false,
+                  state: { kind: "waiting" },
+                  summary: Lane.emptyPrSummary,
+                  layers: [],
+                  heads: [],
+                  recheck: Option.none(),
+                  gaveUp: Option.none(),
+                  labeled: [],
+                },
+              ],
+            });
+            const r = yield* store.startReview(
+              7 as PrNumber,
+              HEAD,
+              Option.none(),
+              Option.none(),
+              0,
+            );
+            yield* alarmAt(obj, repoStore, 1_000);
+            expect(fixture.wakes).toEqual([42]);
+            // Over the App's clients for the repo's installation.
+            expect(new Set(fixture.installations)).toEqual(new Set([7]));
+            // The runner asked for the review's run, its attempt awaited.
+            expect(fixture.started).toHaveLength(1);
+            expect(world.seen).toContain("GET /repositories/42");
+            expect(world.seen).not.toContain("POST /repos/o/r/pulls/7/reviews");
+            // Its run delivered failed; the next alarm concludes and posts it.
+            const kept = keptOf({ kind: "failed", why: "the run failed" }, "main", null, []);
+            const at = { review: r.id, kind: "review", attempt: 1 } as const;
+            expect(yield* store.attemptDelivered(at, HEAD, kept, { kind: "conclude" }, 2_000)).toBe(
+              "due",
+            );
+            yield* alarmAt(obj, repoStore, 3_000);
+            expect(world.seen.filter((s) => s === "POST /repos/o/r/pulls/7/reviews")).toHaveLength(
+              1,
+            );
+            expect(Option.getOrThrow(yield* store.review(r.id)).status).toBe("failed");
+            expect(yield* store.postsDue).toEqual([]);
+          }),
+        );
+        fixture.clients = undefined;
+        fixture.secretRows = undefined;
+      }).pipe(Effect.scoped),
+  );
+});

@@ -237,6 +237,11 @@ export interface Given {
    * review gate keeps refusing as with no sandbox, as no worker runs a review yet.
    */
   readonly port?: (runs: RunCounts) => Sandbox["Service"];
+  /**
+   * Whether this deployment runs the agent's review (`MERGELOOP_REVIEW`, with the runners): the
+   * gate starts reviews, which the alarm's review wake runs. Off, the gate refuses as not ported.
+   */
+  readonly reviews?: boolean;
 }
 
 /**
@@ -317,7 +322,7 @@ export const queueEnv = (held: Held, given: Given) =>
       const context = yield* Effect.context<Settings | Vault | BillingStore>();
       const review = yield* reviewGate({
         repo: held.repo,
-        sandbox: given.sandbox !== undefined,
+        sandbox: given.sandbox !== undefined || given.reviews === true,
         settingsOf: (repo) =>
           reviewSettings(held.installationId, repo).pipe(
             Effect.mapError((e) => new ReviewUnavailable({ reason: withCause(e) })),

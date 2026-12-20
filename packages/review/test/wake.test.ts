@@ -102,6 +102,13 @@ describe("when the next pass is due", () => {
     expect(nextPass(answer({ posts }), Option.some(NOW + 20_000), NOW)).toEqual(at(NOW + 20_000));
     expect(
       nextPass(
+        answer({ posts: [{ kind: "waiting", review: 1, until: NOW + 30_000 }] }),
+        Option.some(NOW + 50_000),
+        NOW,
+      ),
+    ).toEqual(at(NOW + 30_000));
+    expect(
+      nextPass(
         answer({ posts: [{ kind: "failed", review: 3, why: "busy", next: NOW + 80_000 }] }),
         Option.none(),
         NOW,

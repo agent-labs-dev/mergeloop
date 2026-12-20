@@ -597,6 +597,12 @@ describe("when the repo's reviews fall due", () => {
         "due",
       );
       expect(yield* store.dueAt(LEASE)).toEqual(Option.some(0));
+      // Its review no longer open, its end due all the same: nothing for the conclusion, as
+      // `endsDue` reads it.
+      yield* exec("UPDATE reviews SET status = 'approved' WHERE id = ?", r.id);
+      expect(yield* store.dueAt(LEASE)).toEqual(Option.none());
+      expect(yield* store.endsDue).toEqual([]);
+      yield* exec("UPDATE reviews SET status = 'running' WHERE id = ?", r.id);
       // Concluded: none.
       expect(
         yield* store.concludeReview(

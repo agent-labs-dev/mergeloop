@@ -425,6 +425,27 @@ describe("what the post of a review reads", () => {
       }),
   );
 
+  it.effect("a page whose cursor came before fails, naming it: no loop", () =>
+    Effect.gen(function* () {
+      const page = ok({
+        data: {
+          repository: {
+            pullRequest: {
+              reviewThreads: {
+                pageInfo: { hasNextPage: true, endCursor: "c1" },
+                nodes: [commented("T1", [by(1, "a person's", "User", "ada")], [])],
+              },
+            },
+          },
+        },
+      });
+      const { effect, lines } = withReviewing([page, page], (r) => r.threadComments(repo(), 7));
+      const out = yield* Effect.flip(effect);
+      expect(out instanceof GitHubFailed && out.reason).toContain('the cursor "c1" came again');
+      expect(lines()).toEqual(["POST /graphql", "POST /graphql"]);
+    }),
+  );
+
   it.effect("the threads of a PR GitHub has not, as GitHub answers: not found, naming the PR", () =>
     Effect.gen(function* () {
       const { effect } = withReviewing(

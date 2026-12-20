@@ -685,6 +685,25 @@ describe("arming the alarm for review work that appears outside it", () => {
     }),
   );
 
+  it.effect("with reviews off, a delivery reads the queue's switch only for its wake", () =>
+    objectWith(OFF, (obj) =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(NOW);
+        const switches: Array<unknown> = [];
+        yield* Effect.orDie(obj.deliver(Schema.encodeSync(DoorMessage)(REPLIED))).pipe(
+          Effect.provideService(Statement.CurrentTransformer, (st) =>
+            Effect.sync(() => {
+              const [text, params] = st.compile();
+              if (text.includes("FROM meta") && params.includes("dev.queue")) switches.push(text);
+              return st;
+            }),
+          ),
+        );
+        expect(switches.length).toBe(1);
+      }),
+    ),
+  );
+
   it.effect(
     "a person's word heard again, by its delivery, is not kept again, and arms as any redelivery",
     () =>

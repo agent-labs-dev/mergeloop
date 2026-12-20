@@ -11,7 +11,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
-import { applyMessage, type DoorAlarm, deliver } from "../src/Delivery.ts";
+import { applyMessage, type DoorAlarm, deliver, view } from "../src/Delivery.ts";
 
 const Stores = Store.layer.pipe(Layer.provideMerge(SqliteClient.layer({ filename: ":memory:" })));
 
@@ -117,6 +117,8 @@ describe("a delivery in its object", () => {
       expect(yield* heard.all).toEqual([]);
       yield* applyMessage(said("d3"), 2, NO_ALARM, true);
       expect((yield* heard.replies(12 as PrNumber)).map((r) => r.delivery)).toEqual(["d3"]);
+      // The door's view shows everything heard, a reply too.
+      expect((yield* view(NO_ALARM)).facts.map((f) => f.fact.kind)).toEqual(["said"]);
     }).pipe(Effect.provide(Stores)),
   );
 });

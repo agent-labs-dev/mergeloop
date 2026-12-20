@@ -4,6 +4,7 @@
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
+import * as Statement from "effect/sql/Statement";
 import { deliveryKey, type Fact, Heard, type KeptFact } from "../src/Heard.ts";
 import { RepoStore } from "../src/RepoStore.ts";
 import { exec, Stores, T0 } from "./support.ts";
@@ -409,6 +410,63 @@ describe("a person's word on a PR, kept for the agent's review", () => {
       }).pipe(Effect.provide(Stores)),
     );
   }
+
+  /** The statements `self` makes, each as its text and its parameters. */
+  const recorded = <A, E, R>(self: Effect.Effect<A, E, R>) =>
+    Effect.gen(function* () {
+      const made: Array<readonly [string, ReadonlyArray<unknown>]> = [];
+      yield* Effect.provideService(self, Statement.CurrentTransformer, (st) =>
+        Effect.sync(() => {
+          const [text, params] = st.compile();
+          made.push([text.replace(/\s+/g, " ").trim(), params]);
+          return st;
+        }),
+      );
+      return made;
+    });
+
+  it.effect("keeps the queue's facts by the statements it made before replies were kept", () =>
+    Effect.gen(function* () {
+      const heard = yield* Heard;
+      yield* reviewed(5);
+      const made = yield* recorded(heard.keep("d-1", [pushed(5, "a")], T0));
+      expect(made.map(([text]) => text)).toEqual([
+        "INSERT INTO heard_deliveries (delivery, heard_at) VALUES (?, ?) ON CONFLICT (delivery) DO NOTHING",
+        "DELETE FROM heard_facts WHERE pr = ? AND kind = ? AND label = ?",
+        "INSERT INTO heard_facts (pr, kind, label, head, delivery, heard_at) VALUES (?, ?, ?, ?, ?, ?)",
+        "DELETE FROM heard_facts WHERE heard_at < ?",
+        "DELETE FROM heard_facts WHERE gen IN (SELECT gen FROM heard_facts WHERE kind = ? ORDER BY gen DESC LIMIT -1 OFFSET ?)",
+        "DELETE FROM heard_facts WHERE gen IN (SELECT gen FROM heard_facts WHERE kind = ? ORDER BY gen DESC LIMIT -1 OFFSET ?)",
+        "DELETE FROM heard_deliveries WHERE heard_at < ?",
+        "DELETE FROM heard_deliveries WHERE rowid IN (SELECT rowid FROM heard_deliveries ORDER BY heard_at DESC, rowid DESC LIMIT -1 OFFSET ?)",
+      ]);
+      expect(made.flatMap(([, params]) => params).filter((v) => typeof v === "string")).toEqual([
+        "d-1",
+        "pushed",
+        "",
+        "pushed",
+        "",
+        "a",
+        "d-1",
+        "pushed",
+        "labeled",
+      ]);
+      // A reply reads whether its PR is reviewed, and prunes its own kind alone of the replies'.
+      const replied = yield* recorded(heard.keep("d-2", [said(5, "ann")], T0));
+      expect(replied.filter(([text]) => text.includes("FROM reviews")).length).toBe(1);
+      expect(
+        replied.filter(([text]) => text.includes("WHERE kind = ?")).map(([, params]) => params[0]),
+      ).toEqual(["pushed", "labeled", "said"]);
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("reads the replies of a PR, and of no PR that is none", () =>
+    Effect.gen(function* () {
+      const heard = yield* Heard;
+      for (const pr of [0, -1, 1.5])
+        expect((yield* Effect.exit(heard.replies(pr as never)))._tag, String(pr)).toBe("Failure");
+    }).pipe(Effect.provide(Stores)),
+  );
 
   it.effect("refuses a note past 16,000 bytes, keeping nothing of its delivery", () =>
     Effect.gen(function* () {

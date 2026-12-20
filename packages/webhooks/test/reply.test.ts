@@ -99,6 +99,16 @@ describe("a person's word on a PR, as a delivery brings it", () => {
     });
   });
 
+  it("trims as the Rust trims: U+0085 is space, U+FEFF is not", () => {
+    expect(
+      read("pull_request_review", review("changes_requested", "\u0085rename it\uFEFF")),
+    ).toMatchObject({ note: "rename it\uFEFF" });
+    expect(read("pull_request_review", review("commented", "\uFEFF"))).toMatchObject({
+      kind: "said",
+    });
+    expect(read("pull_request_review", review("commented", "\u0085"))).toBeUndefined();
+  });
+
   it("cuts a long note to its most characters, never inside one", () => {
     const body = `${"é".repeat(MAX_NOTE_CHARS - 1)}😀more`;
     const r = read("pull_request_review", review("changes_requested", body));

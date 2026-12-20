@@ -1724,7 +1724,9 @@ describe("a stack's run over the object's port, its layers to their end", () => 
           const had = made.get(key);
           if (had !== undefined) return had;
           const h = harness();
-          h.ports.github.readPr = (req) =>
+          type ReadPr = typeof h.ports.github.readPr;
+          // The PR read at the head asked: the runner runs the job.
+          const readPr: ReadPr = (req) =>
             Effect.succeed({
               _tag: "Did",
               value: {
@@ -1736,7 +1738,8 @@ describe("a stack's run over the object's port, its layers to their end", () => 
                 headRef: `pr-${req.prNumber}`,
               },
             } as never);
-          const runner = Effect.runSync(JobRunner.make(h.storage, h.alarm, h.ports));
+          const ports = { ...h.ports, github: { ...h.ports.github, readPr } };
+          const runner = Effect.runSync(JobRunner.make(h.storage, h.alarm, ports));
           real.set(key, runner);
           const shape = {
             start: (input: unknown) =>

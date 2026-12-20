@@ -281,7 +281,8 @@ export const postTry = (
   | { readonly kind: "give up" } => {
   const owed = now - since;
   if (owed >= POST_OWED_MS) return { kind: "give up" };
-  if (owed < 2 * POST_RETRY_MS) return { kind: "try" };
+  // Its first minute, or an end's time ahead of this clock's.
+  if (owed < POST_RETRY_MS) return { kind: "try" };
   const slot = POST_RETRY_MS * 2 ** Math.floor(Math.log2(owed / POST_RETRY_MS));
   if (owed < slot + POST_RETRY_MS) return { kind: "try" };
   return { kind: "wait", until: since + 2 * slot };

@@ -1241,6 +1241,8 @@ describe("the posts owed, in a pass", () => {
     expect(POST_RETRY_MS).toBe(60_000);
     expect(POST_OWED_MS).toBe(24 * 60 * 60 * 1000);
     expect(postTry(S, S)).toEqual({ kind: "try" });
+    // An end said by a clock ahead of this one.
+    expect(postTry(S, S - 5_000)).toEqual({ kind: "try" });
     expect(postTry(S, S + 2 * B - 1)).toEqual({ kind: "try" });
     expect(postTry(S, S + 2 * B)).toEqual({ kind: "try" });
     expect(postTry(S, S + 3 * B - 1)).toEqual({ kind: "try" });

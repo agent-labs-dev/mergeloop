@@ -5,7 +5,7 @@ import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import { TestClock } from "effect/testing";
-import { Fake } from "./support/FakeGitHub.ts";
+import { Fake, type State } from "./support/FakeGitHub.ts";
 import { Run } from "./support/Run.ts";
 
 // GitHub numbers a stack among the repo's PRs and issues, so the fake refuses a stack numbered as
@@ -55,3 +55,42 @@ it.effect("a stack numbered as a PR of the read fails the read, and the next goe
     run.layer,
   );
 });
+
+it.effect("a stack numbered as a PR fails the read however the read has the PR", () =>
+  Effect.gen(function* () {
+    const cases: ReadonlyArray<readonly [string, (s: State) => void]> = [
+      ["labelled and alone, read before the stack", (s) => s.addPr(20)],
+      [
+        "an unlabelled layer of another stack",
+        (s) => {
+          s.addStack(30, [20, 31], [31]);
+        },
+      ],
+      [
+        "labelled and behind its own stack's listing",
+        (s) => {
+          s.addPr(20);
+          s.pr(20).stack = Option.some({ number: 40, baseRefName: "main" });
+          s.stacks.set(40, []);
+        },
+      ],
+    ];
+    for (const [name, has20] of cases) {
+      const run = Run.new(
+        new Fake((s) => {
+          s.stackNumbersOfPrs = true;
+          has20(s);
+          s.addStack(20, [25], [25]);
+        }),
+      );
+      const failed = yield* Effect.provide(run.tryTick(), run.layer);
+      const error = Result.isFailure(failed) ? (failed.failure as StepFailed).failure : undefined;
+      expect(error && "reason" in error ? error.reason : "", name).toContain("stack #20 ");
+      // The repo's missing labels are made before the read builds its units: nothing of a PR.
+      expect(
+        run.gh.log.filter(([call]) => call !== "createLabel"),
+        name,
+      ).toEqual([]);
+    }
+  }),
+);

@@ -29,9 +29,9 @@ it.effect("neverQueuedClosedForkLayerDoesNotGetSpuriousDequeuedExitOrComment", (
     Effect.gen(function* () {
       yield* run.tryTick();
       run.gh.state.addForkPr(2);
-      run.gh.state.stacks.set(2 as never, [1 as never, 2 as never]);
-      run.gh.state.pr(1).stack = Option.some({ number: 2 as never, baseRefName: "main" });
-      run.gh.state.pr(2).stack = Option.some({ number: 2 as never, baseRefName: "main" });
+      run.gh.state.stacks.set(20 as never, [1 as never, 2 as never]);
+      run.gh.state.pr(1).stack = Option.some({ number: 20 as never, baseRefName: "main" });
+      run.gh.state.pr(2).stack = Option.some({ number: 20 as never, baseRefName: "main" });
       yield* TestClock.adjust(Duration.minutes(1));
       yield* run.tryTick();
       expect(closed).toBe(true);

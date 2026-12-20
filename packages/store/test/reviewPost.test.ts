@@ -7,6 +7,7 @@ import { describe, expect, it } from "@effect/vitest";
 import { type PrNumber, Review } from "@mergeloop/core";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
+import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Statement from "effect/sql/Statement";
@@ -86,6 +87,105 @@ const seen = (id: number, pr: PrNumber = PR) =>
       posts: yield* store.postsDue,
       activity: events.map((e) => `${e.kind}: ${e.message}`).reverse(),
     };
+  });
+
+const RAN_OUT: Review.RanOut = {
+  limit: "time",
+  budget: {
+    provider: "anthropic",
+    model: "opus",
+    effort: "high",
+    depth: "standard",
+    timeout_secs: 900,
+    max_turns: 101,
+  },
+};
+
+/** What a revival keeps of a review: who it is, when, and its counts of claims and ends. */
+const KEPT = new Set(["id", "created_at", "updated_at", "waiting_since", "claim", "ends"]);
+
+/** The review's row, every column of its table but those `KEPT`, read from the schema. */
+const rowOf = (id: number) =>
+  Effect.gen(function* () {
+    const names = (yield* exec("SELECT name FROM pragma_table_info('reviews')")).map(
+      (c) => (c as { name: string }).name,
+    );
+    const [row] = (yield* exec("SELECT * FROM reviews WHERE id = ?", id)) as Array<
+      Record<string, unknown>
+    >;
+    return Object.fromEntries(names.filter((n) => !KEPT.has(n)).map((n) => [n, row?.[n]]));
+  });
+
+/** A review of `HEAD` on `PR` newly started, in a store of its own (not the test's): its row. */
+const newlyStarted = Effect.gen(function* () {
+  const r = yield* (yield* ReviewStore).startReview(PR, HEAD, Option.none(), Option.none(), T0);
+  return yield* rowOf(r.id);
+}).pipe(Effect.provide(Layer.fresh(Stores)));
+
+const childrenOf = (id: number) =>
+  Effect.gen(function* () {
+    const [f] = yield* exec("SELECT count(*) AS n FROM review_findings WHERE review = ?", id);
+    const [q] = yield* exec("SELECT count(*) AS n FROM review_questions WHERE review = ?", id);
+    return {
+      findings: (f as { n: number }).n,
+      questions: (q as { n: number }).n,
+    };
+  });
+
+/**
+ * A review of `HEAD` on `PR` holding all an end leaves: retried by its author once, ended asking
+ * with a finding, a summary and a refusal, asked a question, nudged, answered, its run's limit and
+ * its other times kept, its post owed, tried and begun. Every column set apart from its default.
+ */
+const concludedFully = () =>
+  Effect.gen(function* () {
+    const store = yield* ReviewStore;
+    const id = yield* owed();
+    expect(yield* store.retryAuthorReview(id, HEAD, 5, T0 + 2)).toBe(true);
+    const c = Option.getOrThrow(yield* store.claimReview(LEASE, T0 + 2));
+    const done = ending("asks", {
+      summary: "it reads badly",
+      refused: true,
+      ranOut: Option.some(RAN_OUT),
+    });
+    expect(
+      yield* store.concludeReview(
+        c.id,
+        { kind: "claim", claim: c.claim },
+        { kind: "done", done, settles: [] },
+        T0 + 3,
+      ),
+    ).toBe(true);
+    yield* store.addQuestion(id, "f1", "why?", "mona", T0 + 4);
+    expect(yield* store.nudgeReview(id, T0 + 5)).toBe(true);
+    const answers = {
+      answers: new Map([["f1", { call: "change", note: "do it" }]]),
+      by: "mona",
+      note: "old note",
+      status: "changes",
+    };
+    expect(yield* store.answerReview(id, answers as unknown as ReviewAnswers, T0 + 6)).toBe(true);
+    yield* exec(
+      `UPDATE reviews SET error = 'it failed', retry_at = ?, asked_at = ?,
+        answered_at = ?, attempts = 2, claimed_at = ? WHERE id = ?`,
+      T0 + 7,
+      T0 + 7,
+      T0 + 7,
+      T0 + 7,
+      id,
+    );
+    expect(yield* store.postTried(id, 2, T0 + 8)).toBe(true);
+    expect(yield* store.postBegun(id, 2)).toBe(true);
+    const [row] = (yield* exec("SELECT * FROM reviews WHERE id = ?", id)) as Array<
+      Record<string, unknown>
+    >;
+    const fresh = yield* newlyStarted;
+    // Nothing but `status` and what it reviews as a review newly started has it.
+    for (const [n, v] of Object.entries(fresh))
+      if (!["status", "number", "head_sha", "since_head", "diff_id"].includes(n))
+        expect(row?.[n], n).not.toEqual(v);
+    expect(yield* childrenOf(id)).toEqual({ findings: 1, questions: 1 });
+    return id;
   });
 
 describe("a post owed", () => {
@@ -571,10 +671,20 @@ describe("a post's last try", () => {
   it.effect("settled with its review left stale: the review stale, nothing else of it", () =>
     Effect.gen(function* () {
       const store = yield* ReviewStore;
-      const id = yield* owed(PR, HEAD, ending("changes"));
-      expect(yield* store.postDone(id, 1, T0 + 5, true)).toBe(true);
+      const id = yield* concludedFully();
+      expect(yield* store.postDone(id, 2, T0 + 9, true)).toBe(true);
       expect(yield* exec("SELECT status, post_due FROM reviews WHERE id = ?", id)).toEqual([
         { status: "stale", post_due: 0 },
+      ]);
+      // Stale, it holds nothing of the end dropped: as a review newly started, but stale.
+      expect(yield* rowOf(id)).toEqual({ ...(yield* newlyStarted), status: "stale" });
+      expect(yield* childrenOf(id)).toEqual({ findings: 0, questions: 0 });
+      const kept = Option.getOrThrow(yield* store.review(id));
+      expect([kept.findings, kept.summary, kept.error, kept.questions]).toEqual([
+        [],
+        "",
+        Option.none(),
+        [],
       ]);
       // Settled without it: its status as it was.
       const other = yield* owed(8 as PrNumber, HEAD, ending("changes"));
@@ -603,9 +713,28 @@ describe("a post's last try", () => {
     }).pipe(Effect.provide(Stores)),
   );
 
+  it.effect(
+    "its begun mark kept for its own review alone, another's of the same end unmarked",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* ReviewStore;
+        const a = yield* owed();
+        const b = yield* owed(8 as PrNumber);
+        expect(yield* store.postBegun(a, 1)).toBe(true);
+        expect(yield* store.postsDue).toEqual([
+          { review: a, end: 1, begun: true },
+          { review: b, end: 1 },
+        ]);
+      }).pipe(Effect.provide(Stores)),
+  );
+
   it.effect("refuses a review id, a time or an end that is none", () =>
     Effect.gen(function* () {
       const store = yield* ReviewStore;
+      const id = yield* owed();
+      for (const call of [store.postBegun(-1, 1), store.postBegun(id, 0), store.postBegun(id, -1)])
+        expect(yield* Effect.flip(call)).toBeInstanceOf(StoreError);
+      expect(yield* store.postsDue).toEqual([{ review: id, end: 1 }]);
       for (const call of [
         store.postTried(-1, 1, T0),
         store.postTried(1, 0, T0),
@@ -1036,6 +1165,73 @@ describe("the repo's due time is one a pass acts on", () => {
       yield* store.attemptDelivered(at, HEAD, "{}", { kind: "conclude" }, T0 + 1);
       expect(Option.getOrThrow(yield* store.review(r.id)).status).toBe("pending");
       expect(yield* store.endTried(r.id, c.claim, 60_000, T0 + 60_000)).toBe(true);
+    }).pipe(Effect.provide(Stores)),
+  );
+});
+
+describe("a review revived", () => {
+  it.effect(
+    "after its post was dropped: as a review newly started in every column but who it is, its times and its counts, nothing of the old one under it",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* ReviewStore;
+        const id = yield* concludedFully();
+        expect(yield* store.postDone(id, 2, T0 + 9, true)).toBe(true);
+        const r = yield* store.startReview(PR, HEAD, Option.none(), Option.none(), T0 + 10);
+        expect(r.id).toBe(id);
+        expect(yield* rowOf(id)).toEqual(yield* newlyStarted);
+        expect(yield* childrenOf(id)).toEqual({ findings: 0, questions: 0 });
+        // Its counts go on, never back: its next claim and its next end are new.
+        expect(yield* exec("SELECT claim, ends FROM reviews WHERE id = ?", id)).toEqual([
+          { claim: 4, ends: 2 },
+        ]);
+      }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect(
+    "after it went stale running, a retry's error and attempt on it: as a review newly started",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* ReviewStore;
+        const r = yield* store.startReview(PR, HEAD, Option.none(), Option.none(), T0);
+        const c = Option.getOrThrow(yield* store.claimReview(LEASE, T0));
+        const at = { review: r.id, kind: "review", attempt: c.claim } as const;
+        yield* store.attemptAwaited(at, T0);
+        expect(
+          yield* store.attemptDelivered(
+            at,
+            HEAD,
+            "{}",
+            { kind: "retry", error: "502", after: 1, below: 3 },
+            T0 + 1,
+          ),
+        ).toBe("retried");
+        const d = Option.getOrThrow(yield* store.claimReview(LEASE, T0 + 2));
+        expect(yield* store.staleReview(d.id, d.claim, T0 + 3)).toBe(true);
+        expect(yield* exec("SELECT error, attempts FROM reviews WHERE id = ?", r.id)).toEqual([
+          { error: "502", attempts: 1 },
+        ]);
+        yield* store.startReview(PR, HEAD, Option.none(), Option.none(), T0 + 4);
+        expect(yield* rowOf(r.id)).toEqual(yield* newlyStarted);
+      }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("keeps the diff id it had where its start names none, and takes one it names", () =>
+    Effect.gen(function* () {
+      const store = yield* ReviewStore;
+      const r = yield* store.startReview(PR, HEAD, Option.some("d1"), Option.none(), T0);
+      const c = Option.getOrThrow(yield* store.claimReview(LEASE, T0));
+      expect(yield* store.staleReview(c.id, c.claim, T0 + 1)).toBe(true);
+      yield* store.startReview(PR, HEAD, Option.none(), Option.none(), T0 + 2);
+      expect(yield* exec("SELECT diff_id FROM reviews WHERE id = ?", r.id)).toEqual([
+        { diff_id: "d1" },
+      ]);
+      const e = Option.getOrThrow(yield* store.claimReview(LEASE, T0 + 3));
+      expect(yield* store.staleReview(e.id, e.claim, T0 + 4)).toBe(true);
+      yield* store.startReview(PR, HEAD, Option.some("d2"), Option.none(), T0 + 5);
+      expect(yield* exec("SELECT diff_id, status FROM reviews WHERE id = ?", r.id)).toEqual([
+        { diff_id: "d2", status: "pending" },
+      ]);
     }).pipe(Effect.provide(Stores)),
   );
 });

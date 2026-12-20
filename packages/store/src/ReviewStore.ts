@@ -827,6 +827,26 @@ export class ReviewStore extends Context.Service<
       /** `UPDATE … RETURNING id` ran on one row. */
       const one = (rows: ReadonlyArray<unknown>) => rows.length === 1;
 
+      /**
+       * The review `where` picks, set `set` and made as a review newly started holds it: nothing
+       * of a run, an end, a post or an answer kept, its findings and questions gone. Its identity
+       * stays: its PR and head, what it reviews (`since_head`, `diff_id`), and its counts of claims
+       * and ends, which never go back. Whether a row was made fresh.
+       */
+      const fresh = (where: Statement.Fragment, set: Statement.Fragment, now: number) =>
+        Effect.gen(function* () {
+          const [row] = yield* sql<{ id: number }>`UPDATE reviews SET ${set},
+              claimed_at = NULL, error = NULL, refused = 0, ran_out = NULL, attempts = 0,
+              author_attempts = 0, summary = '', asked = '[]', answers = '{}', answered_by = NULL,
+              note = '', retry_at = NULL, nudged_at = NULL, asked_at = NULL, answered_at = NULL,
+              post_due = 0, post_tried_at = NULL, post_begun = NULL, updated_at = ${now}
+            WHERE ${where} RETURNING id`;
+          if (row === undefined) return false;
+          yield* sql`DELETE FROM review_findings WHERE review = ${row.id}`;
+          yield* sql`DELETE FROM review_questions WHERE review = ${row.id}`;
+          return true;
+        });
+
       /** The statuses a review ends in, the only ones that owe a post. */
       const ENDS: ReadonlyArray<ReviewStatus.ReviewStatus> = [
         "approved",
@@ -1006,15 +1026,18 @@ export class ReviewStore extends Context.Service<
                   },
                   { where: sql`number = ${pr} AND head_sha = ${head}` },
                 );
-                // A stale review of the head waits for the agent again.
-                yield* sql`INSERT INTO reviews
+                const made = yield* sql`INSERT INTO reviews
                     (number, head_sha, diff_id, since_head, created_at, updated_at)
                   VALUES (${pr}, ${head}, ${nullable(diffId)}, ${nullable(since)}, ${now}, ${now})
-                  ON CONFLICT (number, head_sha) DO UPDATE
-                  SET status = 'pending', claimed_at = NULL, updated_at = ${now},
-                    waiting_since = ${now},
-                      diff_id = COALESCE(excluded.diff_id, reviews.diff_id)
-                  WHERE reviews.status = 'stale'`;
+                  ON CONFLICT (number, head_sha) DO NOTHING RETURNING id`;
+                // A stale review of the head waits for the agent again, as if newly started.
+                if (!one(made))
+                  yield* fresh(
+                    sql`number = ${pr} AND head_sha = ${head} AND status = 'stale'`,
+                    sql`status = 'pending', waiting_since = ${now},
+                    diff_id = COALESCE(${nullable(diffId)}, diff_id)`,
+                    now,
+                  );
                 const found = yield* select(sql`number = ${pr} AND head_sha = ${head}`, "id").pipe(
                   Effect.flatMap(first),
                 );
@@ -1128,11 +1151,12 @@ export class ReviewStore extends Context.Service<
           Effect.gen(function* () {
             yield* naturals({ id, now });
             yield* integers({ end }, 1);
+            const owed = sql`id = ${id} AND ends = ${end} AND post_due = 1`;
+            // Left stale, it keeps nothing of the end that was never posted.
+            if (stale) return yield* sql.withTransaction(fresh(owed, sql`status = 'stale'`, now));
             return one(
-              yield* sql`UPDATE reviews SET post_due = 0, post_tried_at = NULL, updated_at = ${now},
-                  status = CASE WHEN ${bit(stale)} = 1 THEN 'stale' ELSE status END
-                WHERE id = ${id} AND ends = ${end} AND post_due = 1
-                RETURNING id`,
+              yield* sql`UPDATE reviews SET post_due = 0, post_tried_at = NULL, updated_at = ${now}
+                WHERE ${owed} RETURNING id`,
             );
           }).pipe(wrap("settle a post owed")),
 

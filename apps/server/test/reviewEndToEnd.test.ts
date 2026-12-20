@@ -6,7 +6,6 @@
 // the test's. Only the object's own entry points are driven: a webhook's delivery, the alarm, a
 // runner's notice, an author's retry, and `start`.
 import { generateKeyPairSync } from "node:crypto";
-import { writeFileSync } from "node:fs";
 import * as Cloudflare from "@alchemy.run/cloudflare";
 import * as SqliteClient from "@effect/sql-sqlite-node/SqliteClient";
 import { describe, expect, it } from "@effect/vitest";
@@ -380,7 +379,9 @@ const tell = (
     if (ask === undefined) return yield* Effect.die(`no run ${n} was asked`);
     const done = delivered(
       ask.request as never,
-      ended === "failed" ? failure("Lost", "the runner restarted") : output(HEAD),
+      ended === "failed"
+        ? failure("Lost", "the runner restarted")
+        : output((ask.request as { readonly expectedHead: string }).expectedHead),
       (ended === "failed" ? null : { outcome: { type: "done" }, events: [] }) as never,
       "review",
     );
@@ -554,7 +555,6 @@ describe("the review, end to end through the repository's object, the switch on"
           expect(times(held)).toEqual([70_000, 130_000]);
           // The author pushes a fix: the webhook wakes the queue.
           w.gh.state.push(PR, NEW_HEAD);
-          w.scripted.setHead(NEW_HEAD);
           yield* Effect.orDie(w.obj.deliver(pushed(PR, NEW_HEAD, "d2")));
           expect(fixture.alarm).toBe(130_001);
           const restart = yield* until(w, () => w.runners.asked.length > 1);
@@ -653,7 +653,7 @@ describe("the review, end to end, things going wrong: each a stated outcome, an 
   );
 
   it.effect(
-    "GitHub's rate limit met by the review: no alarm before it lifts; then the queue's step runs and the review goes on",
+    "GitHub's rate limit met by the review: the queue's minute already set fires once, asks GitHub nothing and sets the alarm to the limit; then the queue's step runs and the review goes on",
     () =>
       Effect.scoped(
         Effect.gen(function* () {
@@ -664,6 +664,15 @@ describe("the review, end to end, things going wrong: each a stated outcome, an 
           fixture.reviewLimitedUntil = lifts;
           const limited = yield* until(w, () => fixture.alarm === lifts, 3);
           expect(times(limited)).toEqual([10_000, 70_000]);
+          // The minute the queue set before the limit was met: no request by either step, and the
+          // alarm to the limit, no other before it.
+          const held = limited[1];
+          expect([
+            held?.queueCalls,
+            held?.reviewCalls,
+            held?.reviewHttp.length,
+            held?.next,
+          ]).toEqual([0, 0, 0, lifts]);
           expect(fixture.alarm).toBe(lifts);
           expect(w.runners.asked).toHaveLength(0);
           // At the limit: the queue's own step runs, and the review's run is asked.
@@ -755,12 +764,6 @@ describe("the review end to end, the switch off", () => {
             });
             expect(w.runners.asked).toEqual([]);
             expect(w.gh.state.merged).toEqual([]);
-            const target = process.env.E2E_OFF_DUMP;
-            if (target !== undefined)
-              writeFileSync(
-                `${target}.${review ?? "unset"}.json`,
-                JSON.stringify({ writes: lines(run), times: times(run) }, null, 2),
-              );
           }),
         ),
     );
@@ -893,18 +896,18 @@ describe("the review end to end: what an alarm costs", () => {
           }));
           // GitHub's requests per alarm, the queue's and the review's, and SQLite's statements.
           expect(per).toEqual([
-            { at: 1, queue: 0, review: 0, statements: 40 },
-            { at: 10_000, queue: 7, review: 6, statements: 105 },
-            { at: 11_000, queue: 0, review: 9, statements: 41 },
-            { at: 70_000, queue: 22, review: 0, statements: 184 },
-            { at: 85_000, queue: 5, review: 0, statements: 41 },
-            { at: 100_000, queue: 5, review: 0, statements: 41 },
-            { at: 115_000, queue: 5, review: 0, statements: 41 },
-            { at: 130_000, queue: 9, review: 0, statements: 106 },
-            { at: 145_000, queue: 5, review: 0, statements: 41 },
-            { at: 160_000, queue: 5, review: 0, statements: 41 },
-            { at: 175_000, queue: 5, review: 0, statements: 41 },
-            { at: 190_000, queue: 26, review: 0, statements: 159 },
+            { at: 1, queue: 0, review: 0, statements: 41 },
+            { at: 10_000, queue: 7, review: 6, statements: 106 },
+            { at: 11_000, queue: 0, review: 9, statements: 42 },
+            { at: 70_000, queue: 22, review: 0, statements: 185 },
+            { at: 85_000, queue: 5, review: 0, statements: 42 },
+            { at: 100_000, queue: 5, review: 0, statements: 42 },
+            { at: 115_000, queue: 5, review: 0, statements: 42 },
+            { at: 130_000, queue: 9, review: 0, statements: 107 },
+            { at: 145_000, queue: 5, review: 0, statements: 42 },
+            { at: 160_000, queue: 5, review: 0, statements: 42 },
+            { at: 175_000, queue: 5, review: 0, statements: 42 },
+            { at: 190_000, queue: 26, review: 0, statements: 160 },
           ]);
           for (const p of per) {
             expect(p.queue, `${p.at}`).toBeLessThanOrEqual(GITHUB_REQUESTS_PER_ALARM);
@@ -914,9 +917,18 @@ describe("the review end to end: what an alarm costs", () => {
           const idle: Array<unknown> = [];
           for (const review of ["true", undefined] as const) {
             const i = yield* worldWith(review === undefined ? {} : { review });
+            // No PR at all: idle.
+            i.gh.state.prs.clear();
             yield* i.obj.start(42, 0);
             yield* fire(i);
             const f = yield* fire(i);
+            expect(i.runners.asked, review ?? "unset").toEqual([]);
+            expect(yield* reviewRows(i), review ?? "unset").toEqual({
+              reviews: 0,
+              review_findings: 0,
+              review_questions: 0,
+              review_attempts: 0,
+            });
             idle.push({
               review: review ?? "unset",
               queue: f.queueCalls,
@@ -924,10 +936,10 @@ describe("the review end to end: what an alarm costs", () => {
               statements: f.statements,
             });
           }
-          // Idle, the switch on: the review's wake reads its repository's row and finds nothing,
-          // no request to GitHub.
+          // Idle, no PR: the switch on costs 8 statements more, the review's wake reading its
+          // repository's row and finding nothing; no request to GitHub.
           expect(idle).toEqual([
-            { review: "true", queue: 2, review_: 0, statements: 72 },
+            { review: "true", queue: 2, review_: 0, statements: 70 },
             { review: "unset", queue: 2, review_: 0, statements: 62 },
           ]);
         }),

@@ -44,6 +44,20 @@ describe("a stack's run over, its layers' counts", () => {
     }),
   );
 
+  it.effect("take back a refusal's count once: at the refusal, not again at the end", () =>
+    Effect.gen(function* () {
+      const w = world();
+      w.runner.refusing = "AtCapacity";
+      yield* Effect.exit(w.run.begin(stack()));
+      // Refused for now, its count taken back at once: its ask forgotten with it.
+      expect(w.takenBack).toEqual([[key(1), "refused"]]);
+      expect(w.records.get(ID)?.asks).toEqual([]);
+      w.runner.refusing = undefined;
+      yield* w.run.cancel(ID);
+      expect(w.takenBack).toEqual([[key(1), "refused"]]);
+    }),
+  );
+
   it.effect("owe a take-back that fails, made by the run's next step, as after a restart", () =>
     Effect.gen(function* () {
       const w = world();

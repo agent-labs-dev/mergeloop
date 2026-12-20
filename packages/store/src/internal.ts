@@ -75,6 +75,7 @@ export const TABLE_COLUMNS = {
     "answered_at",
     "post_due",
     "ends",
+    "post_tried_at",
   ],
   review_findings: ["review", "position", "finding"],
   review_attempts: [

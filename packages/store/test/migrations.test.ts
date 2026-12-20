@@ -60,6 +60,7 @@ describe("Migrations", () => {
         [10, "attempt_delivery"],
         [11, "review_post"],
         [12, "review_ends"],
+        [13, "review_post_tried"],
       ]);
       expect(yield* migrate).toEqual([]);
       const tables = (yield* exec(
@@ -141,6 +142,7 @@ describe("Migrations", () => {
         [10, "attempt_delivery"],
         [11, "review_post"],
         [12, "review_ends"],
+        [13, "review_post_tried"],
       ]);
       yield* useLabelHeads;
       const old = yield* Effect.gen(function* () {
@@ -159,6 +161,7 @@ describe("Migrations", () => {
         "10_attempt_delivery": ___,
         "11_review_post": ____,
         "12_review_ends": _____,
+        "13_review_post_tried": ______,
         ...before
       } = migrations;
       yield* migrateWith(before);
@@ -171,6 +174,7 @@ describe("Migrations", () => {
         [10, "attempt_delivery"],
         [11, "review_post"],
         [12, "review_ends"],
+        [13, "review_post_tried"],
       ]);
       expect(yield* migrate).toEqual([]);
       // The rows it found stand; the new table starts empty.
@@ -186,6 +190,7 @@ describe("Migrations", () => {
         "10_attempt_delivery": __,
         "11_review_post": ___,
         "12_review_ends": ____,
+        "13_review_post_tried": _____,
         ...before
       } = migrations;
       yield* migrateWith(before);
@@ -197,6 +202,7 @@ describe("Migrations", () => {
         [10, "attempt_delivery"],
         [11, "review_post"],
         [12, "review_ends"],
+        [13, "review_post_tried"],
       ]);
       expect(yield* migrate).toEqual([]);
       expect(yield* exec("SELECT number, head_sha FROM reviews")).toEqual([
@@ -260,6 +266,7 @@ describe("Migrations", () => {
         "10_attempt_delivery": _,
         "11_review_post": __,
         "12_review_ends": ___,
+        "13_review_post_tried": ____,
         ...before
       } = migrations;
       yield* migrateWith(before);
@@ -273,6 +280,7 @@ describe("Migrations", () => {
         [10, "attempt_delivery"],
         [11, "review_post"],
         [12, "review_ends"],
+        [13, "review_post_tried"],
       ]);
       expect(yield* migrate).toEqual([]);
       expect(yield* exec("SELECT attempt, delivery, conclusion_due FROM review_attempts")).toEqual([
@@ -314,7 +322,12 @@ describe("Migrations", () => {
 
   it.effect("oweNoPostOnAReviewItFindsAndRefuseAPostDueThatIsNeither", () =>
     Effect.gen(function* () {
-      const { "11_review_post": _, "12_review_ends": __, ...before } = migrations;
+      const {
+        "11_review_post": _,
+        "12_review_ends": __,
+        "13_review_post_tried": ___,
+        ...before
+      } = migrations;
       yield* migrateWith(before);
       yield* exec(
         "INSERT INTO reviews (id, number, head_sha, status, created_at, updated_at) VALUES (1, 7, 'h', 'approved', 0, 0)",
@@ -322,6 +335,7 @@ describe("Migrations", () => {
       expect(yield* migrate).toEqual([
         [11, "review_post"],
         [12, "review_ends"],
+        [13, "review_post_tried"],
       ]);
       expect(yield* migrate).toEqual([]);
       expect(yield* exec("SELECT id, status, post_due FROM reviews")).toEqual([
@@ -348,15 +362,39 @@ describe("Migrations", () => {
 
   it.effect("countNoEndOnAReviewItFindsAndRefuseACountBelowNone", () =>
     Effect.gen(function* () {
-      const { "12_review_ends": _, ...before } = migrations;
+      const { "12_review_ends": _, "13_review_post_tried": __, ...before } = migrations;
       yield* migrateWith(before);
       yield* exec(
         "INSERT INTO reviews (id, number, head_sha, status, created_at, updated_at) VALUES (1, 7, 'h', 'approved', 0, 0)",
       );
-      expect(yield* migrate).toEqual([[12, "review_ends"]]);
+      expect(yield* migrate).toEqual([
+        [12, "review_ends"],
+        [13, "review_post_tried"],
+      ]);
       expect(yield* migrate).toEqual([]);
       expect(yield* exec("SELECT id, ends FROM reviews")).toEqual([{ id: 1, ends: 0 }]);
       expect(Exit.isFailure(yield* Effect.exit(exec("UPDATE reviews SET ends = -1")))).toBe(true);
+    }).pipe(Effect.provide(Sqlite)),
+  );
+
+  it.effect("keepNoPostTryOnAReviewItFindsAndRefuseATimeBelowNone", () =>
+    Effect.gen(function* () {
+      const { "13_review_post_tried": _, ...before } = migrations;
+      yield* migrateWith(before);
+      yield* exec(
+        "INSERT INTO reviews (id, number, head_sha, status, created_at, updated_at, post_due) VALUES (1, 7, 'h', 'approved', 0, 0, 1)",
+      );
+      expect(yield* migrate).toEqual([[13, "review_post_tried"]]);
+      expect(yield* migrate).toEqual([]);
+      expect(yield* exec("SELECT id, post_due, post_tried_at FROM reviews")).toEqual([
+        { id: 1, post_due: 1, post_tried_at: null },
+      ]);
+      expect(
+        Exit.isFailure(yield* Effect.exit(exec("UPDATE reviews SET post_tried_at = -1"))),
+      ).toBe(true);
+      expect(Exit.isSuccess(yield* Effect.exit(exec("UPDATE reviews SET post_tried_at = 5")))).toBe(
+        true,
+      );
     }).pipe(Effect.provide(Sqlite)),
   );
 

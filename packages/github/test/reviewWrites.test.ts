@@ -135,6 +135,10 @@ describe("a comment GitHub takes", () => {
     const cut = withComments(`${"y".repeat(COMMENT_CHARS)}${MARKS}`, [line("a.rs", 1, "a")]);
     expect([...cut].length).toBe(COMMENT_CHARS);
     expect(cut.endsWith(`too long for GitHub)${HELD}`)).toBe(true);
+    // A body that says so already: said once.
+    expect(withComments(`said${HELD}`, [line("a.rs", 1, "a")])).toBe(
+      `said\n\n**\`a.rs:1\`**\na${HELD}`,
+    );
     // A body with no marks: nothing added.
     expect(withComments("**MergeLoop's review**", [line("a.rs", 1, "a")])).toBe(
       "**MergeLoop's review**\n\n**`a.rs:1`**\na",

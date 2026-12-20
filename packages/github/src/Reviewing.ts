@@ -424,8 +424,11 @@ export const withComments = (body: string, comments: ReadonlyArray<ThreadComment
   const trimmed = Str.trim(body);
   const found = marksOf(trimmed);
   const last = found.lastIndexOf("<!--");
+  // Said once: a body that says so already is kept as it is.
   const marked =
-    last < 0 ? found : `${found.slice(0, last)}${COMMENTS_IN_BODY}\n${found.slice(last)}`;
+    last < 0 || found.includes(COMMENTS_IN_BODY)
+      ? found
+      : `${found.slice(0, last)}${COMMENTS_IN_BODY}\n${found.slice(last)}`;
   // Marks longer than GitHub takes are no marks: the body is fitted whole.
   const tail = charCount(marked) <= COMMENT_CHARS ? marked : "";
   let all = tail === "" ? trimmed : trimmed.slice(0, trimmed.length - found.length);

@@ -1236,6 +1236,31 @@ describe("a post owed again", () => {
           Option.some("changes"),
         );
         expect((yield* postOf(two))[0]).toMatchObject({ post_ended: "dropped" });
+        // Likewise for a post given up: a withdrawal that leaves it changes keeps the mark.
+        const twoGiven = yield* owed(
+          13 as PrNumber,
+          HEAD,
+          ending("changes", {
+            findings: [judged("f1", { sent_back: true }), judged("f2", { sent_back: true })],
+          }),
+        );
+        expect(yield* store.postDone(twoGiven, 1, T0 + 2, "given_up")).toBe(true);
+        expect(yield* store.withdrawFinding(twoGiven, "f1", "wrong", T0 + 3)).toEqual(
+          Option.some("changes"),
+        );
+        expect((yield* postOf(twoGiven))[0]).toMatchObject({ post_ended: "given_up" });
+        // Approved already by a person, a finding then withdrawn: it was approved before, and its
+        // mark stands.
+        const answered = yield* owed(14 as PrNumber, HEAD, ending("changes"));
+        expect(yield* store.postDone(answered, 1, T0 + 2)).toBe(true);
+        yield* exec(
+          "UPDATE reviews SET status = 'approved', answered_by = 'mona', post_ended = 'given_up' WHERE id = ?",
+          answered,
+        );
+        expect(yield* store.withdrawFinding(answered, "f1", "wrong", T0 + 4)).toEqual(
+          Option.some("approved"),
+        );
+        expect((yield* postOf(answered))[0]).toMatchObject({ post_ended: "given_up" });
       }).pipe(Effect.provide(Stores)),
   );
 

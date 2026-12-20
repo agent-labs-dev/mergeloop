@@ -924,6 +924,27 @@ describe("the repo's due time is one a pass acts on", () => {
     }).pipe(Effect.provide(Stores)),
   );
 
+  it.effect("an end concluded takes its schedule with it", () =>
+    Effect.gen(function* () {
+      const store = yield* ReviewStore;
+      const c = yield* endDue();
+      expect(yield* store.endTried(c.id, c.claim, 60_000, T0 + 60_000)).toBe(true);
+      expect(
+        yield* store.concludeReview(
+          c.id,
+          { kind: "due", attempt: c.claim },
+          { kind: "done", done: ending("failed"), settles: [] },
+          T0 + 60_000,
+        ),
+      ).toBe(true);
+      const [row] = yield* exec(
+        "SELECT conclusion_due, conclusion_wait, conclusion_next_at FROM review_attempts WHERE review = ?",
+        c.id,
+      );
+      expect(row).toEqual({ conclusion_due: 0, conclusion_wait: null, conclusion_next_at: null });
+    }).pipe(Effect.provide(Stores)),
+  );
+
   it.effect("keeps an end's try on its review pending again", () =>
     Effect.gen(function* () {
       const store = yield* ReviewStore;

@@ -1157,4 +1157,28 @@ describe("arming the alarm for review work that appears outside it", () => {
         }),
       ),
   );
+
+  it.effect(
+    "what one alarm's commit kept is forgotten by the next: a retry while it runs, on a quiet repo, still leaves an alarm",
+    () =>
+      objectWith(ON, (obj, stores) =>
+        Effect.gen(function* () {
+          const quiet = { next: Option.none(), limitedUntil: Option.none() };
+          yield* TestClock.setTime(NOW);
+          // The first alarm keeps a later one pending, setting nothing.
+          fixture.answer = Effect.succeed(quiet);
+          fixture.alarm = NOW + 5_000;
+          yield* obj.alarm();
+          expect(fixture.alarm).toBe(NOW + 5_000);
+          // That one fires; a retry lands as the review's wake runs.
+          yield* TestClock.setTime(NOW + 5_000);
+          yield* failedReview(Context.get(stores, Store.ReviewStore));
+          fixture.answer = Effect.as(obj.retryForAuthor(42, 7, HEAD, 5), quiet);
+          fixture.sets = [];
+          yield* obj.alarm();
+          fixture.answer = undefined;
+          expect(fixture.alarm).toBe(NOW + 5_000 + ALARM_FLOOR_MS);
+        }),
+      ),
+  );
 });

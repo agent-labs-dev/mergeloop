@@ -178,7 +178,7 @@ describe("repo reads", () => {
       ]);
       // Asked of writers, the last 20, on this read.
       expect(JSON.parse(calls[0]?.body ?? "{}").query).toContain(
-        "standingReviews: latestOpinionatedReviews(last: 20, writersOnly: true)",
+        "standingReviews: latestOpinionatedReviews(last: 20, writersOnly: true) { nodes { state author { login } commit { oid } } }",
       );
     }),
   );

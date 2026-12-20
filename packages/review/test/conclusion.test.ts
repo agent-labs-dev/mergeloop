@@ -1635,6 +1635,27 @@ describe("a give-up after a day, and the limit it was given up on", () => {
         expect(heldLine({ ran: false, by: "reads", hours: 24, reason })).toMatch(
           /^Too large[.!?] Its review could not/,
         );
+      const line = (reason?: string) =>
+        heldLine({
+          ran: false,
+          by: "reads",
+          hours: 24,
+          ...(reason === undefined ? {} : { reason }),
+        });
+      // A stop mid-sentence is not its end: one is added.
+      expect(line("See v1.2 for details")).toMatch(/^See v1\.2 for details\. Its review could not/);
+      // Trimmed first: a stop before a newline or a space is its end; one is added after none.
+      for (const [reason, lead] of [
+        ["It failed.\n", "It failed. Its review"],
+        ["It failed. ", "It failed. Its review"],
+        ["  It failed  ", "It failed. Its review"],
+      ] as const)
+        expect(line(reason).startsWith(lead), reason).toBe(true);
+      // An ellipsis, as a cut reason ends: nothing added.
+      expect(line("It failed on…")).toMatch(/^It failed on… Its review could not/);
+      // An empty reason is none.
+      for (const reason of ["", "  \n"]) expect(line(reason), reason).toBe(line());
+      expect(line()).toMatch(/^The automatic review could not start: /);
     }).pipe(Effect.provide(stores)),
   );
 

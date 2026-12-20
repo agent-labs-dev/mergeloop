@@ -224,8 +224,8 @@ export const askees = (o: {
 /**
  * A review given up on, as its line says it: whether its run had finished, what held it (GitHub's
  * rate limits, or GitHub not read), for how many hours, and the last failure where there is one;
- * where its own reason for not running is known (`reason`), that first. What is known, and no
- * more.
+ * where its own reason for not running is known (`reason`, trimmed; empty is none), that first,
+ * ending in a stop of its own or a full stop. What is known, and no more.
  */
 export const heldLine = (o: {
   readonly ran: boolean;
@@ -233,11 +233,12 @@ export const heldLine = (o: {
   readonly hours: number;
   readonly last?: string;
   readonly reason?: string;
-}): string =>
-  `${o.reason === undefined ? "" : `${/[.!?]$/.test(o.reason) ? o.reason : `${o.reason}.`} `}${
+}): string => {
+  const reason = o.reason?.trim() || undefined;
+  return `${reason === undefined ? "" : `${/[.!?…]$/.test(reason) ? reason : `${reason}.`} `}${
     o.ran
       ? "The run finished, but its review could not be concluded"
-      : o.reason === undefined
+      : reason === undefined
         ? "The automatic review could not start"
         : "Its review could not be concluded"
   }: ${
@@ -245,6 +246,7 @@ export const heldLine = (o: {
       ? `GitHub's rate limits held it for ${o.hours} hours.`
       : `GitHub could not be read for ${o.hours} hours.`
   }${o.last === undefined ? "" : ` The last failure: ${o.last}`}`;
+};
 
 /** How the review ended, as the PR's activity says it: its kind, and its message. */
 export const ended = (

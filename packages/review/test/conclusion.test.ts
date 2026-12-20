@@ -1137,6 +1137,44 @@ describe("a pass of the worker", () => {
       }).pipe(Effect.provide(stores)),
     );
 
+  for (const [label, error, until] of [
+    [
+      "GitHub's rate limit",
+      new GitHubRateLimited({ until: DateTime.makeUnsafe(T0 + 60_000) }),
+      Option.some(T0 + 60_000),
+    ],
+    ["the calls' budget spent", new GitHubBudgetExceeded(50), Option.none()],
+  ] as const)
+    it.effect(`says ${label} on the take's own read, the review paused with no attempt spent`, () =>
+      Effect.gen(function* () {
+        const store = yield* Store.ReviewStore;
+        const take = yield* world();
+        take.fails.set("pull 77", error);
+        const w = yield* world();
+        const r = yield* store.startReview(77 as PrNumber, HEAD, Option.none(), Option.none(), T0);
+        const started: Array<string> = [];
+        const out = yield* pass(
+          workerOf(store, take, { kind: "started" }, started),
+          w.c,
+          NO_POSTS,
+        )(T0 + 2);
+        expect(out).toMatchObject({
+          due: [],
+          limited: until,
+          ran: { kind: "limited", until },
+          own: undefined,
+        });
+        expect([take.reads, w.reads, started]).toEqual([["pull 77"], [], []]);
+        expect(yield* seen(r.id)).toMatchObject({
+          status: "pending",
+          attempts: 0,
+          error: null,
+          post: 0,
+          activity: [],
+        });
+      }).pipe(Effect.provide(stores)),
+    );
+
   it.effect("says no limit where the worker's own end only waits on a read that failed", () =>
     Effect.gen(function* () {
       const store = yield* Store.ReviewStore;

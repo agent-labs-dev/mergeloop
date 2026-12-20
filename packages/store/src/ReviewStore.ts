@@ -422,6 +422,12 @@ export class ReviewStore extends Context.Service<
       now: number,
     ) => Effect.Effect<boolean, StoreError>;
     /**
+     * The earliest time anything of the repo's reviews falls due, for the next pass to take it:
+     * a pending review's retry time (none: now, 0), a running one's claim `stale` milliseconds on,
+     * an end a delivery handed to the conclusion (now, 0). None where nothing will.
+     */
+    readonly dueAt: (stale: number) => Effect.Effect<Option.Option<number>, StoreError>;
+    /**
      * Takes the next review to run: a pending one due by `now`, or one a worker took `stale`
      * milliseconds ago or more, as a restart leaves it. It is running once taken, and is returned
      * as the claim wrote it.
@@ -986,6 +992,21 @@ export class ReviewStore extends Context.Service<
 
         // One transaction: the claim returns the very row it wrote. A run claimed `stale` ms ago
         // or more is taken again, so 0 takes every one, even at the same instant.
+        dueAt: (stale) =>
+          Effect.gen(function* () {
+            yield* naturals({ stale });
+            const [row] = yield* sql<{ at: number | null }>`SELECT min(at) AS at FROM (
+                SELECT coalesce(retry_at, 0) AS at FROM reviews WHERE status = 'pending'
+                UNION ALL
+                SELECT claimed_at + ${stale} FROM reviews
+                  WHERE status = 'running' AND claimed_at IS NOT NULL
+                UNION ALL
+                SELECT 0 FROM review_attempts d JOIN reviews r ON r.id = d.review
+                  WHERE d.conclusion_due = 1 AND r.status IN ('pending', 'running')
+              )`;
+            return Option.fromNullishOr(row?.at);
+          }).pipe(wrap("read when the reviews fall due")),
+
         claimReview: (stale, now) =>
           Effect.gen(function* () {
             yield* naturals({ stale, now });

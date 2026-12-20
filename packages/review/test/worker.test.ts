@@ -26,6 +26,7 @@ import {
   ATTEMPTS,
   earlierOf,
   LEASE_MS,
+  LIMIT_UNTOLD_MS,
   NO_KEY,
   NOT_STARTED,
   NOT_TOLD,
@@ -700,33 +701,60 @@ describe("what a ready review's run is asked from", () => {
   );
 
   it.effect(
-    "differs from the Rust on purpose: a limit on the threads' read fails it as the other reads fail",
+    "differs from the Rust on purpose: a limit on a read pauses the review until it lifts, no attempt spent",
     () =>
       Effect.gen(function* () {
-        const store = yield* Store.ReviewStore;
-        for (const [pr, e, why] of [
-          [
-            62,
-            new GitHubRateLimited({ until: DateTime.makeUnsafe(0) }),
-            "GitHub's API rate limit is used up",
-          ],
-          [63, new GitHubBudgetExceeded(100), "the call's budget of 100 HTTP requests is spent"],
-        ] as const) {
-          const w = world();
-          w.fails.add("threads");
-          w.failing.set("threads", e);
-          yield* store.startReview(pr as PrNumber, HEAD, Option.none(), Option.none(), T0);
-          let now = T0;
-          for (let i = 1; i < ATTEMPTS; i++) {
-            expect((yield* prepared(w, store, now)).kind, why).toBe("retried");
-            now += RETRY_AFTER_MS;
-          }
-          expect(yield* prepared(w, store, now), why).toMatchObject({
-            kind: "unreviewed",
-            unreviewed: { refused: false, why },
-          });
-        }
-      }).pipe(Effect.provide(stores)),
+        const LIFTS = 5 * 60_000;
+        for (const [pr, read, e] of [
+          [62, "threads", new GitHubRateLimited({ until: DateTime.makeUnsafe(T0 + LIFTS) })],
+          [63, "threads", new GitHubBudgetExceeded(100)],
+          [64, "pull", new GitHubRateLimited({ until: DateTime.makeUnsafe(T0 + LIFTS) })],
+        ] as const)
+          yield* Effect.gen(function* () {
+            const store = yield* Store.ReviewStore;
+            const w = world();
+            w.fails.add(read);
+            w.failing.set(read, e);
+            const r = yield* store.startReview(
+              pr as PrNumber,
+              HEAD,
+              Option.none(),
+              Option.none(),
+              T0,
+            );
+            let now = T0;
+            // However often it meets the limit, it waits it out: never retried, never ended.
+            for (let i = 1; i <= ATTEMPTS + 1; i++) {
+              const out = yield* prepared(w, store, now);
+              expect(out.kind, `${pr} ${i}`).toBe("limited");
+              if (out.kind === "limited")
+                expect(out.until).toEqual(
+                  e instanceof GitHubRateLimited ? Option.some(T0 + LIFTS) : Option.none(),
+                );
+              const back = Option.getOrThrow(yield* store.review(r.id));
+              expect([back.status, back.attempts, back.error], `${pr} ${i}`).toEqual([
+                "pending",
+                0,
+                Option.none(),
+              ]);
+              // Given back until it lifts: GitHub's time, else its fallback; not taken before it.
+              const [row] = (yield* exec(
+                "SELECT retry_at FROM reviews WHERE id = ?",
+                r.id,
+              )) as ReadonlyArray<{
+                retry_at: number;
+              }>;
+              const at = row?.retry_at ?? 0;
+              // A rate limit: when GitHub says it lifts, or now once that is past. A spent budget:
+              // GitHub's fallback on.
+              expect(at, `${pr} ${i}`).toBe(
+                e instanceof GitHubRateLimited ? Math.max(now, T0 + LIFTS) : now + LIMIT_UNTOLD_MS,
+              );
+              if (at > now) expect((yield* (yield* w.deps(store)).take(at - 1)).kind).toBe("none");
+              now = Math.max(at, now + 1);
+            }
+          }).pipe(Effect.provide(stores));
+      }),
   );
 
   it.effect("hands on the base's head that keeps failing with GitHub's own reason", () =>

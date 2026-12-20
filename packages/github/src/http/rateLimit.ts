@@ -57,6 +57,9 @@ const saysLimited = (body: string): boolean => {
   }
 };
 
+/** How long a rate limit GitHub gives no time for lasts, as taken here: a minute. */
+export const LIMIT_UNTOLD_SECS = 60;
+
 /**
  * Whether the response is a transient failure. A primary or secondary rate limit: 429; a 403 with
  * `x-ratelimit-remaining: 0`, any `retry-after`, or GitHub's message for a rate limit
@@ -85,7 +88,7 @@ export const retryAfter = (
       ? told
       : reset !== undefined && exhausted
         ? Math.max(Math.max(0, reset - nowSecs), 1)
-        : 60;
+        : LIMIT_UNTOLD_SECS;
   return { kind: "rateLimit", waitSecs };
 };
 

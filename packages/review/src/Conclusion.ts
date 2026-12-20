@@ -13,7 +13,7 @@
 // the pass, which says when the limit lifts. Nothing is posted here: the post owed is the post's
 // own step.
 import { Review, type ReviewStatus } from "@mergeloop/core";
-import { GitHubNotFound, GitHubRateLimited, isBudgetExceeded } from "@mergeloop/github";
+import { GitHubNotFound } from "@mergeloop/github";
 import type {
   ConcludeBy,
   ConcludeEnd,
@@ -22,7 +22,6 @@ import type {
   ReviewRecord,
   ReviewStore,
 } from "@mergeloop/store";
-import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import { ended, judge, type Output } from "./Decide.ts";
@@ -31,6 +30,7 @@ import { endSaid } from "./Keys.ts";
 import type { PostOutcome } from "./Sending.ts";
 import {
   earlierOf,
+  limitOf,
   type PullNow,
   RETRY_AFTER_MS,
   said,
@@ -110,13 +110,7 @@ export const outputOf = (e: DeliveredEnd): Output => {
   }
 };
 
-/** Where the read failed on GitHub's rate limit, or the calls' budget spent: when it lifts. */
-export const limitOf = (e: unknown): Option.Option<Option.Option<number>> =>
-  e instanceof GitHubRateLimited
-    ? Option.some(Option.some(DateTime.toEpochMillis(e.until)))
-    : isBudgetExceeded(e)
-      ? Option.some(Option.none())
-      : Option.none();
+export { limitOf };
 
 export const conclusion = (deps: ConclusionDeps) => {
   /**
@@ -289,11 +283,13 @@ export const pass =
         ran.kind === "unreviewed"
           ? yield* c.concludeOwn(ran.review, ran.unreviewed, now)
           : undefined;
-      // The worker's own end on a limit says so too, for the wake to wait it out.
+      // The take's reads on a limit, or the worker's own end on one, say so too, for the wake to
+      // wait it out.
       return {
         due,
         posts: sent,
-        limited: own?.kind === "limited" ? own.until : undefined,
+        limited:
+          own?.kind === "limited" ? own.until : ran.kind === "limited" ? ran.until : undefined,
         ran,
         own,
       };

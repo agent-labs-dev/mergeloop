@@ -19,8 +19,10 @@ import {
   GitHubRateLimited,
   isBudgetExceeded,
   isGitHubError,
+  LIMIT_UNTOLD_SECS,
 } from "@mergeloop/github";
 import type { EndSaid, ReviewDone, ReviewRecord, ReviewStore } from "@mergeloop/store";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
@@ -184,9 +186,31 @@ export const sentBackOf = (
 
 const encodeSettings = Schema.encodeSync(RepoConfig.RepoSettings);
 
+/**
+ * Where `e` is GitHub's rate limit, or the calls' budget spent: when it lifts, where GitHub said.
+ */
+export const limitOf = (e: unknown): Option.Option<Option.Option<number>> =>
+  e instanceof GitHubRateLimited
+    ? Option.some(Option.some(DateTime.toEpochMillis(e.until)))
+    : isBudgetExceeded(e)
+      ? Option.some(Option.none())
+      : Option.none();
+
+/** How long a limit GitHub gave no time for is waited out: GitHub's own fallback. */
+export const LIMIT_UNTOLD_MS = LIMIT_UNTOLD_SECS * 1000;
+
 /** What the take of a review came to. */
 export type Taken =
   | { readonly kind: "none" }
+  /**
+   * A read met GitHub's rate limit, or the calls' budget spent: its claim given back until the
+   * limit lifts, no attempt spent; when, where GitHub said.
+   */
+  | {
+      readonly kind: "limited";
+      readonly review: ReviewRecord;
+      readonly until: Option.Option<number>;
+    }
   | {
       /** `lost`: its claim over, nothing written. `waiting`: taken again later, no attempt spent. */
       readonly kind: "stale" | "retried" | "failed" | "lost" | "waiting";
@@ -355,10 +379,35 @@ export const worker = (deps: WorkerDeps) => {
         : ({ kind: "lost", review: r } as const);
     });
 
-  /** A step outside the PR, its failure taken as `afterError` takes it. */
+  /**
+   * A read that met a limit (`limitOf`): the review's claim given back until it lifts, or
+   * `LIMIT_UNTOLD_MS` on where GitHub gave no time; no attempt spent. Lost where the claim is over.
+   */
+  const paused = (r: ReviewRecord, until: Option.Option<number>, now: number) =>
+    Effect.map(
+      store.waitReview(
+        r.id,
+        r.claim,
+        Option.match(until, { onNone: () => LIMIT_UNTOLD_MS, onSome: (t) => Math.max(0, t - now) }),
+        now,
+      ),
+      (wrote) =>
+        wrote
+          ? ({ kind: "limited", review: r, until } as const)
+          : ({ kind: "lost", review: r } as const),
+    );
+
+  /** A step outside the PR, its failure taken as `afterError` takes it, or paused on a limit. */
   const outside = <A>(r: ReviewRecord, now: number, step: Effect.Effect<A, unknown>) =>
     Effect.matchEffect(step, {
-      onFailure: (e) => Effect.map(afterError(r, said(e), now), (t) => ({ ok: false, t }) as const),
+      onFailure: (e) =>
+        Effect.map(
+          Option.match(limitOf(e), {
+            onNone: (): Effect.Effect<Taken, unknown> => afterError(r, said(e), now),
+            onSome: (until) => paused(r, until, now),
+          }),
+          (t) => ({ ok: false, t }) as const,
+        ),
       onSuccess: (a) => Effect.succeed({ ok: true, a } as const),
     });
 
@@ -379,6 +428,13 @@ export const worker = (deps: WorkerDeps) => {
       return (yield* store.retryReview(r.id, r.claim, why, RETRY_AFTER_MS, now))
         ? ({ kind: "retried", review: r } as const)
         : ({ kind: "lost", review: r } as const);
+    });
+
+  /** A read of the run's failure: paused on a limit, else as `runError` takes it. */
+  const readError = (r: ReviewRecord, e: unknown, now: number) =>
+    Option.match(limitOf(e), {
+      onNone: (): Effect.Effect<Taken, unknown> => runError(r, said(e), now),
+      onSome: (until) => paused(r, until, now),
     });
 
   /** Claims the next review due at `now`, and takes it as far as its run. */
@@ -416,7 +472,7 @@ export const worker = (deps: WorkerDeps) => {
           review: r,
           unreviewed: { why: refusal.value, refused: true },
         } as const;
-      if (counted._tag === "Failure") return yield* runError(r, said(counted.failure), now);
+      if (counted._tag === "Failure") return yield* readError(r, counted.failure, now);
       return { kind: "ready", review: r, pull, told, files: counted.success } as const;
     });
 
@@ -458,7 +514,7 @@ export const worker = (deps: WorkerDeps) => {
           credential: deps.credential(provider),
         }),
       );
-      if (read._tag === "Failure") return yield* runError(r, said(read.failure), now);
+      if (read._tag === "Failure") return yield* readError(r, read.failure, now);
       const { earlier, threads, onto, credential } = read.success;
       const unreviewed = (u: Unreviewed): Prepared => ({
         kind: "unreviewed",

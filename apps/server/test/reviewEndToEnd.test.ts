@@ -871,6 +871,16 @@ describe("the review end to end, the switch flipped mid-flight", () => {
           // Nothing left for it: the alarms after are the queue's own minute.
           const after = yield* until(w, () => false, 2);
           expect(after.map((f) => f.next !== null && f.next - f.at)).toEqual([60_000, 60_000]);
+          // Its review left stale: labeled again on the same head, it is reviewed afresh.
+          expect(yield* status(w)).toBe("stale");
+          {
+            const pr = w.gh.state.pr(PR);
+            pr.labels = [...pr.labels.filter((l) => l !== "mergeloop:failed"), "mergeloop"];
+          }
+          yield* Effect.orDie(w.obj.deliver(labelled(PR, "d2")));
+          yield* until(w, () => w.runners.asked.length > 1, 4);
+          expect(w.runners.asked).toHaveLength(2);
+          expect(yield* status(w)).toBe("running");
         }),
       ),
   );
@@ -925,7 +935,7 @@ describe("the review end to end: what an alarm costs", () => {
           expect(per).toEqual([
             { at: 1, queue: 0, review: 0, statements: 41 },
             { at: 10_000, queue: 7, review: 6, statements: 106 },
-            { at: 11_000, queue: 0, review: 10, statements: 45 },
+            { at: 11_000, queue: 0, review: 10, statements: 46 },
             { at: 70_000, queue: 22, review: 0, statements: 185 },
             { at: 85_000, queue: 5, review: 0, statements: 42 },
             { at: 100_000, queue: 5, review: 0, statements: 42 },

@@ -436,6 +436,21 @@ const REVIEW_POST_TRIED_DDL = [
   "ALTER TABLE reviews ADD COLUMN post_tried_at INTEGER CHECK (post_tried_at IS NULL OR post_tried_at >= 0)",
 ];
 
+/**
+ * An end due's tries, on its attempt's row: the wait after its last failed try
+ * (`conclusion_wait`), and when it is next due (`conclusion_next_at`), both none until a try
+ * fails; written only while the end is due (`endTried`). And when a review last began waiting to
+ * start (`waiting_since`): none reads as its `created_at`; set where a review starts waiting
+ * again (a stale one revived, an author's retry, a run's delivery that retries it).
+ */
+const REVIEW_BACKOFF_DDL = [
+  `ALTER TABLE review_attempts ADD COLUMN conclusion_wait INTEGER
+    CHECK (conclusion_wait IS NULL OR conclusion_wait > 0)`,
+  `ALTER TABLE review_attempts ADD COLUMN conclusion_next_at INTEGER
+    CHECK (conclusion_next_at IS NULL OR conclusion_next_at >= 0)`,
+  "ALTER TABLE reviews ADD COLUMN waiting_since INTEGER CHECK (waiting_since IS NULL OR waiting_since >= 0)",
+];
+
 /** By `<id>_<name>`, as `Migrator.fromRecord` reads them: no files, so a Durable Object can run them. */
 export const migrations = {
   "1_repo_store": statements(...REPO_STORE_DDL),
@@ -451,6 +466,7 @@ export const migrations = {
   "11_review_post": statements(...REVIEW_POST_DDL),
   "12_review_ends": statements(...REVIEW_ENDS_DDL),
   "13_review_post_tried": statements(...REVIEW_POST_TRIED_DDL),
+  "14_review_backoff": statements(...REVIEW_BACKOFF_DDL),
 };
 
 /**

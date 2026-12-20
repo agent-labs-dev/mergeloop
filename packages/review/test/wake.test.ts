@@ -257,6 +257,19 @@ describe("a wake", () => {
     }),
   );
 
+  it.effect("a store slow to fail: its retry counts from the clock after it failed", () =>
+    Effect.gen(function* () {
+      const slow = run(
+        [answer()],
+        Effect.andThen(
+          TestClock.adjust(30_000),
+          Effect.fail(new Store.StoreError({ message: "the store is busy" })),
+        ),
+      );
+      expect((yield* slow.go).next).toEqual(Option.some(30_000 + RETRY_AFTER_MS));
+    }),
+  );
+
   it.effect("asks the store nothing where the pass says when: a limit's time stands", () =>
     Effect.gen(function* () {
       const busy = Effect.fail(new Store.StoreError({ message: "the store is busy" }));

@@ -1658,6 +1658,42 @@ describe("the posts owed, in a pass", () => {
       }).pipe(Effect.provide(stores)),
   );
 
+  it.effect("a later end's post dropped: settled for that end, kept as dropped", () =>
+    Effect.gen(function* () {
+      const store = yield* Store.ReviewStore;
+      const r = yield* ended([], { pr: 7 as PrNumber, status: "failed", said: NOW - 30_000 });
+      // Retried by its author and ended again: its post owed for its second end.
+      expect(yield* store.retryAuthorReview(r.id, A, 5, NOW - 20_000)).toBe(true);
+      const c = Option.getOrThrow(yield* store.claimReview(600_000, NOW - 20_000));
+      expect(
+        yield* store.concludeReview(
+          c.id,
+          { kind: "claim", claim: c.claim },
+          {
+            kind: "done",
+            done: {
+              status: "changes",
+              error: Option.none(),
+              refused: false,
+              ranOut: Option.none(),
+              summary: "s",
+              findings: [of(7)],
+              asked: [],
+            },
+            settles: [],
+          },
+          NOW - 10_000,
+        ),
+      ).toBe(true);
+      expect(yield* store.postsDue).toEqual([{ review: r.id, end: 2 }]);
+      expect(yield* (yield* posts(github({ queued: false })))(NOW)).toEqual([
+        { kind: "dropped", review: r.id },
+      ]);
+      expect(yield* store.postsDue).toEqual([]);
+      expect(Option.getOrThrow(yield* store.review(r.id)).postEnded).toBe("dropped");
+    }).pipe(Effect.provide(stores)),
+  );
+
   it.effect(
     "a post owed again and dropped again: said under its round's key; at its last round, given up",
     () =>

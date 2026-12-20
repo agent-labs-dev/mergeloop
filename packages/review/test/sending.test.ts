@@ -1479,6 +1479,26 @@ describe("the posts owed, in a pass", () => {
   );
 
   it.effect(
+    "owed past its bound and never tried, its give-up not kept by the store: owed still, due again at once",
+    () =>
+      Effect.gen(function* () {
+        const late = yield* ended([of(7)], {
+          pr: 7 as PrNumber,
+          said: NOW - POST_OWED_MS - 60 * 60_000,
+        });
+        const gh = github({});
+        const out = yield* (yield* posts(gh, 1))(NOW);
+        expect(out).toEqual([
+          { kind: "failed", review: late.id, why: expect.any(String), next: NOW },
+        ]);
+        expect(gh.calls.filter((c) => !c.startsWith("settle"))).toEqual([]);
+        expect((yield* (yield* Store.ReviewStore).postsDue).map((p) => p.review)).toEqual([
+          late.id,
+        ]);
+      }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect(
     "unlike the Rust on purpose: a post GitHub failed is kept owed and tried again, here within its day",
     () =>
       Effect.gen(function* () {

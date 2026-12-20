@@ -80,7 +80,8 @@ export const UNREADABLE = "The run's result could not be read.";
 
 /**
  * How long an end due is tried: past it, its next failed or limited try is its last. The same
- * day as a review's wait to start (`HELD_FOR_MS`): no wait on GitHub's limits is longer.
+ * day as a review's wait to start (`HELD_FOR_MS`), and as a post's (`POST_OWED_MS`): no wait on
+ * GitHub's limits is longer.
  */
 export const END_DUE_MS = HELD_FOR_MS;
 /** The wait after an end due's first failed try; each later one doubles the one before. */
@@ -250,15 +251,23 @@ export const conclusion = (deps: ConclusionDeps) => {
             ranOut,
             now,
           );
-        // The worker's own end waits a minute, or out the limit as the worker's pause does.
-        const wait = Option.match(limit, {
-          onNone: () => RETRY_AFTER_MS,
-          onSome: (until) => limitWait(until, now),
-        });
-        const given =
-          by.kind === "due" || (yield* deps.store.waitReview(r.id, by.claim, wait, now));
-        if (Option.isSome(limit))
+        // The worker's own end waits out the limit as the worker's pause does; the limit is told
+        // whether or not the store keeps that wait.
+        if (Option.isSome(limit)) {
+          if (by.kind === "claim") {
+            const kept = yield* Effect.result(
+              deps.store.waitReview(r.id, by.claim, limitWait(limit.value, now), now),
+            );
+            if (kept._tag === "Failure")
+              yield* Effect.logWarning(
+                "a review's wait on a limit could not be kept: the limit still stops the pass",
+              ).pipe(Effect.annotateLogs({ review: r.id, why: said(kept.failure) }));
+          }
           return { kind: "limited", review: r.id, until: limit.value } as const;
+        }
+        // Else a minute.
+        const given =
+          by.kind === "due" || (yield* deps.store.waitReview(r.id, by.claim, RETRY_AFTER_MS, now));
         if (by.kind === "due") return { kind: "left due", review: r.id, why } as const;
         return given
           ? ({ kind: "waiting", review: r.id, why } as const)

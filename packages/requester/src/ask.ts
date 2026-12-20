@@ -108,11 +108,9 @@ export const ask = (
  * runner not found) has its count taken back, and fails the start as before. One whose answer was
  * lost, or that the runner is still taking, keeps it: it may run.
  *
- * `asked`, where given, records the request before it is counted, and so before it is sent: a
- * record that cannot be written counts nothing and sends nothing, and a count that fails forgets
- * the record. So no count stands without its record, whatever is cut between them; a record with
- * no count takes back nothing, as a take-back is of the count's own key. It records none again
- * where the start certainly never began and its count was taken back.
+ * `asked`, where given, records the request once it is counted and before it is sent (record
+ * first): a record that cannot be written sends nothing and takes the count back. It records none
+ * again where the start certainly never began and its count was taken back.
  */
 export const askCounted = (
   runner: RunnerPort,
@@ -127,8 +125,8 @@ export const askCounted = (
   const takeBack = runs.takenBack(run, isPrivate, "refused");
   return Effect.andThen(
     Effect.andThen(
-      asked(request.requesterId),
-      Effect.tapError(runs.counted(run, isPrivate), () => Effect.ignore(asked(undefined))),
+      runs.counted(run, isPrivate),
+      Effect.tapError(asked(request.requesterId), () => Effect.ignore(takeBack)),
     ),
     // Its record stays while its count does, for a later start to take back.
     ask(runner, request, Effect.ignore(Effect.andThen(takeBack, Effect.ignore(asked(undefined))))),

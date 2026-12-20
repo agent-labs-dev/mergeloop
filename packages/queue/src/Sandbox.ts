@@ -149,6 +149,12 @@ export class Sandbox extends Context.Service<
      */
     readonly stop?: (id: string) => Effect.Effect<boolean>;
     /**
+     * Whether job `id`'s run is still before its publish, where a stop ends it with nothing
+     * pushed: a push to its PR stops it only then, as the Rust's stopped only a job still running.
+     * One past it says what it did. None: taken as before it.
+     */
+    readonly stoppable?: (id: string) => Effect.Effect<boolean>;
+    /**
      * How long, from its record, a job may take to report as this sandbox runs it, in ms: the
      * queue waits at least as long before it takes the job for lost. None: the queue's own
      * `jobTimeout` bounds it. A sandbox that runs a job a second time (a merge, after a rebase

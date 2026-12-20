@@ -190,6 +190,55 @@ describe("a stack's run and the fair-use count of its runs", () => {
       }),
   );
 
+  it.effect("may be stopped while its layers run, and not once it ended or was cancelled", () =>
+    Effect.gen(function* () {
+      const w = world();
+      const stoppable = w.adapter.sandbox.stoppable;
+      if (stoppable === undefined) throw new Error("the adapter says nothing of a stop");
+      // No run recorded: the run says nothing, and the adapter asks the runner of one PR's job.
+      expect(yield* w.run.stoppable(ID)).toBeUndefined();
+      yield* w.run.begin(stack());
+      expect([yield* w.run.stoppable(ID), yield* stoppable(ID)]).toEqual([true, true]);
+      yield* w.deliver(1, out(C1));
+      yield* w.deliver(2, out(C2));
+      // Ending: its branches moved, the queue's telling failed, so it is still to tell.
+      w.failTells(1);
+      expect(Exit.isFailure(yield* Effect.exit(w.deliver(3, out(C3))))).toBe(true);
+      expect(w.records.get(ID)?.phase).toBe("ending");
+      expect([yield* w.run.stoppable(ID), yield* stoppable(ID)]).toEqual([false, false]);
+      // Past its publish, its stop is not taken, whoever asks: it tells what it did.
+      expect(yield* w.run.stop(ID)).toBe(false);
+      expect(w.records.get(ID)?.phase).toBe("ending");
+      yield* w.run.sweep(ID);
+      expect([w.records.get(ID)?.phase, w.finished.length]).toEqual(["done", 1]);
+      expect([yield* w.run.stoppable(ID), yield* stoppable(ID)]).toEqual([false, false]);
+      // Cancelled while it ran.
+      const off = world();
+      yield* off.run.begin(stack());
+      yield* off.run.cancel(ID);
+      expect(yield* off.run.stoppable(ID)).toBe(false);
+    }),
+  );
+
+  it.effect("is judged by its record alone: the runner not asked, nor its failure taken", () =>
+    Effect.gen(function* () {
+      const w = world();
+      yield* w.run.begin(stack());
+      const stoppable = w.adapter.sandbox.stoppable;
+      if (stoppable === undefined) throw new Error("the adapter says nothing of a stop");
+      // The runner down: a stack's run is read from its record, and runs on.
+      w.runner.down = true;
+      expect(yield* stoppable(ID)).toBe(true);
+      w.runner.down = false;
+      yield* w.deliver(1, out(C1));
+      yield* w.deliver(2, out(C2));
+      w.failTells(1);
+      yield* Effect.exit(w.deliver(3, out(C3)));
+      w.runner.down = true;
+      expect(yield* stoppable(ID)).toBe(false);
+    }),
+  );
+
   it.effect("is never counted for a stack whose every layer is up to date: no run is asked", () =>
     Effect.gen(function* () {
       const w = world({ upToDate: [`${TRUNK_SHA}..${H1}`, `${H1}..${H2}`, `${H2}..${H3}`] });

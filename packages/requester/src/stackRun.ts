@@ -315,9 +315,10 @@ export const make = (deps: StackDeps) => {
             // Each layer's run counted as it is asked, as the Rust's `counted` around each of its
             // sandbox calls: one already asked, asked again, counts nothing more. Refused for
             // now, or not yet taken: the step fails, and the next asks again.
-            // A public repo's recorded before it is counted, as one PR's ask on its job's row: its
-            // count is taken back once the run is over if the runner never held it. A private
-            // repo counts nothing, and records nothing.
+            // A public repo's recorded once it is counted, as one PR's ask on its job's row: its
+            // count is taken back once the run is over if the runner never held it. A count that
+            // fails leaves any record an earlier start made. A private repo counts nothing, and
+            // records nothing.
             const rid = request.requesterId;
             const recorded = (requesterId: string | undefined) =>
               Effect.gen(function* () {
@@ -661,8 +662,8 @@ export const make = (deps: StackDeps) => {
 
   /**
    * Stops the run of queue job `id`, as `cancel` does: whether it has stopped, the runner saying
-   * every layer it asked no longer runs, with no step of it failed and nothing of it owed. Not
-   * yet: the queue asks again.
+   * every layer it asked no longer runs and its restack refs are gone. A count still owed back
+   * holds no stop: it stays on the record. Not yet: the queue asks again.
    */
   const stop = (id: string): Effect.Effect<boolean> =>
     Effect.match(
@@ -671,6 +672,9 @@ export const make = (deps: StackDeps) => {
         Effect.gen(function* () {
           const r = yield* records.read(id);
           if (r === undefined) return true;
+          // Past its publish (its branches moved, or to move, as it tells the queue): not stopped,
+          // whoever asks; it tells the queue what it did.
+          if (r.phase === "ending" && r.outcome?.kind === "created") return false;
           yield* write(id, r, cancelled(r));
           yield* settle(id, undefined);
           const now = yield* records.read(id);
@@ -690,5 +694,12 @@ export const make = (deps: StackDeps) => {
       }),
     );
 
-  return { begin, delivered, started, cancel, stop, sweep };
+  /**
+   * Whether the run of queue job `id` has yet to move a branch, as every one moves at its end: by
+   * its record alone. None: no run of it is recorded.
+   */
+  const stoppable = (id: string): Effect.Effect<boolean | undefined, unknown> =>
+    Effect.map(records.read(id), (r) => (r === undefined ? undefined : r.phase === "running"));
+
+  return { begin, delivered, started, cancel, stop, sweep, stoppable };
 };

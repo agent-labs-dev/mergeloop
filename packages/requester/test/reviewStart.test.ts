@@ -201,10 +201,10 @@ const notYet = (exit: Exit.Exit<unknown, unknown>) =>
 
 for (const kind of ["review", "answer"] as const)
   describe(`${kind}'s run, started`, () => {
-    it("is recorded as awaited, then counted, then sent, by its run's key", async () => {
+    it("is counted, then recorded as awaited, then sent, by its run's key", async () => {
       const w = world(kind);
       expect(Exit.isSuccess(await w.start())).toBe(true);
-      expect(w.steps).toEqual([`awaited ${w.rid} sent=0`, "counted sent=0"]);
+      expect(w.steps).toEqual(["counted sent=0", `awaited ${w.rid} sent=0`]);
       expect([w.counted, w.runner.began, w.isAwaited()]).toEqual([[w.key], 1, true]);
     });
 
@@ -260,15 +260,17 @@ for (const kind of ["review", "answer"] as const)
       expect(w.counted).toEqual([]);
     });
 
-    it("counts nothing where its record cannot be written, and forgets its record where it cannot be counted", async () => {
+    it("asks nothing where it cannot be counted, and takes its count back where its record cannot be written", async () => {
       const uncounted = world(kind);
       uncounted.o.countFails = true;
       expect(Exit.isFailure(await uncounted.start())).toBe(true);
-      expect([uncounted.isAwaited(), [...uncounted.standing]]).toEqual([false, []]);
       const unrecorded = world(kind);
       unrecorded.o.awaitedFails = true;
       expect(Exit.isFailure(await unrecorded.start())).toBe(true);
-      expect([unrecorded.counted, unrecorded.back, [...unrecorded.standing]]).toEqual([[], [], []]);
+      expect([unrecorded.back, [...unrecorded.standing]]).toEqual([
+        [`${unrecorded.key} refused`],
+        [],
+      ]);
       for (const w of [uncounted, unrecorded])
         expect(w.runner.calls.filter((c) => c.startsWith("start"))).toEqual([]);
     });
@@ -400,7 +402,7 @@ for (const kind of ["review", "answer"] as const)
       ]);
     });
 
-    it("a later attempt settles an earlier one never reached, then is recorded, counted and sent", async () => {
+    it("a later attempt settles an earlier one never reached, then is counted, recorded and sent", async () => {
       const w = world(kind);
       w.runner.startsLost = 1;
       expect(notYet(await w.start())).toBe(true);
@@ -415,8 +417,8 @@ for (const kind of ["review", "answer"] as const)
       ]);
       expect(w.steps.slice(-3)).toEqual([
         `forgot ${w.rid}`,
-        `awaited ${reviewIdOf(two.named)} sent=1`,
         "counted sent=1",
+        `awaited ${reviewIdOf(two.named)} sent=1`,
       ]);
     });
 

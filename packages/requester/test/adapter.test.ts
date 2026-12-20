@@ -928,12 +928,12 @@ describe("a job's fair-use count", () => {
     ]);
   });
 
-  it("asks nothing and counts nothing where the job's row cannot record the ask", async () => {
+  it("asks nothing and takes its count back where the job's row cannot record the ask", async () => {
     const w = world({ askedFails: true });
     w.record(rebaseJob());
     expect(Exit.isFailure(await w.start(rebaseJob()))).toBe(true);
-    expect(w.counted).toEqual([]);
-    expect(w.takenBack).toEqual([]);
+    expect(w.counted.map(([k]) => k)).toEqual([runKeyOf(ID, RID)]);
+    expect(w.takenBack).toEqual([[runKeyOf(ID, RID), "refused"]]);
     expect(w.runner.calls.filter((c) => c.startsWith("start"))).toEqual([]);
   });
 
@@ -961,7 +961,7 @@ describe("a job's fair-use count", () => {
     expect(w.jobs.get(ID)?.asked).toBe(RID);
   });
 
-  it("takes back its earlier count once, and counts nothing again, where its replay cannot record its ask", async () => {
+  it("is taken back once where the same request's replay cannot record its ask", async () => {
     const o = { askedFails: false };
     const w = world(o);
     w.record(rebaseJob());
@@ -969,9 +969,7 @@ describe("a job's fair-use count", () => {
     expect(JSON.stringify(await w.start(rebaseJob()))).toContain("SandboxNotYet");
     o.askedFails = true;
     expect(Exit.isFailure(await w.start(rebaseJob()))).toBe(true);
-    // The first ask, never held, settled first; the replay's, unrecorded, counted nothing.
-    expect(w.takenBack).toEqual([[runKeyOf(ID, RID), "not held"]]);
-    expect(w.counted.map(([k]) => k)).toEqual([runKeyOf(ID, RID)]);
+    expect(w.takenBack).toEqual([[runKeyOf(ID, RID), "refused"]]);
   });
 
   it("is kept as its job ends where one of its runners cannot say what it holds", async () => {
@@ -1793,6 +1791,42 @@ describe("a stop the queue asks of a job", () => {
     expect(await stop()).toBe(false);
     w.runner.rollsBack(RID);
     expect(await stop()).toBe(true);
+  });
+});
+
+describe("whether a job may be stopped for a push", () => {
+  const stoppableOf = (w: ReturnType<typeof world>) => () =>
+    run(Effect.suspend(() => w.adapter.sandbox.stoppable?.(ID) ?? Effect.succeed(true)));
+
+  it("is so while its request takes a cancel, and not once it ended or was never asked", async () => {
+    const none = world();
+    expect(await stoppableOf(none)(), "never asked").toBe(false);
+    const w = world();
+    w.runner.startsIn = "Accepting";
+    await notYetOf(w.open(rebaseJob()));
+    const stoppable = stoppableOf(w);
+    expect(await stoppable(), "being accepted").toBe(true);
+    w.runner.goesThrough(RID);
+    expect(await stoppable(), "running").toBe(true);
+    w.runner.delivery(RID, failure("Unfinished"));
+    expect(await stoppable(), "past its run: its end told").toBe(false);
+  });
+
+  it("is not so where the runner cannot be reached, nor for an id of no queue job", async () => {
+    const w = world();
+    await w.open(rebaseJob());
+    const stoppable = stoppableOf(w);
+    expect(await stoppable(), "running").toBe(true);
+    // Unread, it is taken as past: the job runs on, and is asked of again at the next tick.
+    w.runner.down = true;
+    expect(await stoppable(), "the runner down").toBe(false);
+    w.runner.down = false;
+    expect(
+      await run(
+        Effect.suspend(() => w.adapter.sandbox.stoppable?.("no-job") ?? Effect.succeed(true)),
+      ),
+      "an id of no queue job's shape",
+    ).toBe(false);
   });
 });
 

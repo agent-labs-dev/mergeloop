@@ -23,7 +23,7 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
-import { BACKOFF_FIRST_MS, paceAt, REPLY_WINDOW_MS } from "../src/Pace.ts";
+import { BACKOFF_FIRST_MS, BACKOFF_PRUNE_AT, paceAt, REPLY_WINDOW_MS } from "../src/Pace.ts";
 import {
   mentions,
   plain,
@@ -2104,6 +2104,66 @@ describe("the replies' pace, kept with the repo", () => {
       expect(w.kept.writes).toBe(1);
     }),
   );
+
+  it.effect("PRs backing off, none read: the wake's time the soonest back-off's end", () =>
+    Effect.gen(function* () {
+      const w = world({ review: ONE_ASK, prs: [PR, 8 as PrNumber], writers: ["ann"] });
+      w.kept.value = {
+        start: NOW,
+        spent: 0,
+        hold: 0,
+        backoff: [
+          { pr: PR, n: 2, until: NOW + 9 * 60_000 },
+          { pr: 8 as PrNumber, n: 1, until: NOW + 2 * 60_000 },
+        ],
+      };
+      expect(yield* replies(w.d)(NOW)).toEqual([{ kind: "held", pr: 8, until: NOW + 2 * 60_000 }]);
+    }),
+  );
+
+  for (const already of [false, true])
+    it.effect(
+      `${BACKOFF_PRUNE_AT} PRs backing off, one more ${already ? "already among them" : "not"} past its bound: ${already ? "none dropped, nothing asked" : "those with no reply kept dropped first"}`,
+      () =>
+        Effect.gen(function* () {
+          const w = world({
+            review: ONE_ASK,
+            prs: [PR],
+            writers: ["ann"],
+            counted: true,
+            costs: () => ({ pull: 1, told: 1, threads: 300 }),
+            stillReplied: [PR, 102 as PrNumber],
+          });
+          const others = Array.from({ length: BACKOFF_PRUNE_AT - (already ? 1 : 0) }, (_, i) => ({
+            pr: (101 + i) as PrNumber,
+            n: 1,
+            until: NOW - 1,
+          }));
+          w.kept.value = {
+            start: NOW - REPLY_WINDOW_MS,
+            spent: 0,
+            hold: 0,
+            backoff: already ? [...others, { pr: PR, n: 1, until: NOW - 1 }] : others,
+          };
+          let asked = 0;
+          const d = {
+            ...w.d,
+            stillReplied: (prs: ReadonlyArray<PrNumber>) =>
+              Effect.suspend(() => {
+                asked += 1;
+                return w.d.stillReplied(prs);
+              }),
+          };
+          yield* Effect.provideService(replies(d)(NOW), RequestCount, { count: 0, limit: 400 });
+          const left = w.kept.value?.backoff.map((b) => b.pr) ?? [];
+          if (already) {
+            expect([asked, left.length]).toEqual([0, BACKOFF_PRUNE_AT]);
+          } else {
+            expect(asked).toBe(1);
+            expect(left).toEqual([102, PR]);
+          }
+        }),
+    );
 
   it.effect("a PR whose back-off ended, taken: no longer backing off", () =>
     Effect.gen(function* () {

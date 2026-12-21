@@ -1162,10 +1162,11 @@ export class ReviewStore extends Context.Service<
                   WHERE kind IN ${sql.in(REPLY_KINDS)}) AS prs,
                 (SELECT value FROM meta WHERE key = ${REPLIES_PACE_KEY}) AS pace`;
             const prs = JSON.parse(row?.prs ?? "[]") as Array<PrNumber>;
-            const replies =
-              prs.length === 0
-                ? undefined
-                : repliesDueAt(row?.pace == null ? undefined : paceOf(row.pace), prs, now);
+            const replies = repliesDueAt(
+              row?.pace == null ? undefined : paceOf(row.pace),
+              prs,
+              now,
+            );
             const times = [row?.at, replies].filter((t): t is number => t != null);
             return times.length === 0 ? Option.none() : Option.some(Math.min(...times));
           }).pipe(wrap("read when the review work falls due")),

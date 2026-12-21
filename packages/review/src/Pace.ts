@@ -38,12 +38,13 @@ export const paceAt = (p: RepliesPace | undefined, now: number): RepliesPace => 
   };
 };
 
-/** Whether `p` holds a time the read at `now` took as less: a window ahead, a time past the most. */
+/**
+ * Whether `p` holds a time the read at `now` took as less: one past the most. A window that opens
+ * after now is opened anew at each read, and kept as soon as anything is spent in it.
+ */
 export const clamped = (p: RepliesPace | undefined, now: number): boolean => {
   const most = now + REPLIES_HOLD_MOST_MS;
-  return (
-    p !== undefined && (p.start > now || p.hold > most || p.backoff.some((b) => b.until > most))
-  );
+  return p !== undefined && (p.hold > most || p.backoff.some((b) => b.until > most));
 };
 
 /** The PRs held at `now`, not to be read. */

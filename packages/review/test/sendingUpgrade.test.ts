@@ -19,6 +19,7 @@ const HEAD = "a".repeat(40);
 const {
   "17_review_post_begun": _17,
   "18_review_post_reowe": _18,
+  "19_review_trunk": _19,
   ...before
 } = Store.Migrations.migrations;
 const stores = Layer.mergeAll(Store.ReviewStore.layer, Store.RepoStore.layer).pipe(
@@ -106,6 +107,7 @@ describe("posts owed across the begun-mark upgrade", () => {
           headSha: HEAD,
           sinceHead: Option.none(),
           diffId: Option.none(),
+          trunk: Option.none(),
           status: "failed",
           claim: 0,
           ends: 1,

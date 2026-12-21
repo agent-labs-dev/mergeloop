@@ -21,7 +21,7 @@ it.effect("a failed give-up write still stops the pass at the GitHub limit it me
   Effect.gen(function* () {
     const store = yield* Store.ReviewStore;
     for (const pr of [7, 8]) {
-      yield* store.startReview(pr as PrNumber, HEAD, Option.none(), Option.none(), T0);
+      yield* store.startReview(pr as PrNumber, HEAD, "main", Option.none(), Option.none(), T0);
       const r = Option.getOrThrow(yield* store.claimReview(600_000, T0));
       const at = { review: r.id, kind: "review", attempt: r.claim } as const;
       yield* store.attemptAwaited(at, T0);
@@ -66,7 +66,7 @@ it.effect(
   () =>
     Effect.gen(function* () {
       const real = yield* Store.ReviewStore;
-      yield* real.startReview(7 as PrNumber, HEAD, Option.none(), Option.none(), T0);
+      yield* real.startReview(7 as PrNumber, HEAD, "main", Option.none(), Option.none(), T0);
       const r = Option.getOrThrow(yield* real.claimReview(600_000, T0));
       const now = T0 + 1;
       const until = now + 60_000;

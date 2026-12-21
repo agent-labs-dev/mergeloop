@@ -162,11 +162,20 @@ const reviewed = (
     threaded?: boolean;
     /** More findings, as (sent back, threaded). */
     more?: ReadonlyArray<readonly [boolean, boolean]>;
+    /** The branch it was made for: `main`, the lane's, unless said. */
+    trunk?: string;
   } = {},
 ) =>
   Effect.gen(function* () {
     const store = yield* Store.ReviewStore;
-    yield* store.startReview(pr(n), head, diffId, Option.none(), NOW - 10_000);
+    yield* store.startReview(
+      pr(n),
+      head,
+      extra.trunk ?? "main",
+      diffId,
+      Option.none(),
+      NOW - 10_000,
+    );
     const claimed = Option.getOrThrow(yield* store.claimReview(600_000, NOW - 9_000));
     const findings = [
       ...(extra.sentBack === undefined ? [] : [judged(extra.sentBack, extra.threaded ?? true)]),
@@ -606,7 +615,7 @@ describe("the review gate", () => {
       {},
       Effect.gen(function* () {
         const store = yield* Store.ReviewStore;
-        yield* store.startReview(pr(1), "h1", Option.none(), Option.none(), NOW - 5_000);
+        yield* store.startReview(pr(1), "h1", "main", Option.none(), Option.none(), NOW - 5_000);
         const claimed = Option.getOrThrow(yield* store.claimReview(600_000, NOW - 4_500));
         yield* store.staleReview(claimed.id, claimed.claim, NOW - 4_000);
         expect(Option.getOrThrow(yield* store.latestReview(pr(1))).status).toBe("stale");
@@ -652,6 +661,7 @@ describe("the review gate", () => {
         yield* (yield* Store.ReviewStore).startReview(
           pr(1),
           "h2",
+          "main",
           Option.some("d2"),
           Option.none(),
           NOW - 1_000,
@@ -835,7 +845,7 @@ describe("the review gate", () => {
     run(
       { diffIds: { "release..h2": "d1", "main..h2": "d-main" } },
       Effect.gen(function* () {
-        yield* reviewed(1, "h1", "approved", Option.some("d1"));
+        yield* reviewed(1, "h1", "approved", Option.some("d1"), { trunk: "release" });
         const d = yield* hold([[1, "h2", 0]], { trunk: "release" });
         expect(d.events.map((e) => e.kind)).toEqual(["review-carried"]);
       }),
@@ -850,7 +860,14 @@ describe("the review gate", () => {
         Effect.gen(function* () {
           yield* reviewed(1, "h1", "approved", Option.some("d1"));
           const store = yield* Store.ReviewStore;
-          yield* store.startReview(pr(1), "h2", Option.some("d2"), Option.none(), NOW - 1_000);
+          yield* store.startReview(
+            pr(1),
+            "h2",
+            "main",
+            Option.some("d2"),
+            Option.none(),
+            NOW - 1_000,
+          );
           const c = Option.getOrThrow(yield* store.claimReview(600_000, NOW - 900));
           if (between === "stale") yield* store.staleReview(c.id, c.claim, NOW - 800);
           const d = yield* hold([[1, "h3", 0]]);
@@ -914,7 +931,14 @@ describe("the review gate", () => {
       Effect.gen(function* () {
         yield* reviewed(1, "h1", "approved", Option.some("d1"));
         const store = yield* Store.ReviewStore;
-        yield* store.startReview(pr(1), "h2", Option.some("d1"), Option.none(), NOW - 1_000);
+        yield* store.startReview(
+          pr(1),
+          "h2",
+          "main",
+          Option.some("d1"),
+          Option.none(),
+          NOW - 1_000,
+        );
         const c = Option.getOrThrow(yield* store.claimReview(600_000, NOW - 900));
         yield* store.staleReview(c.id, c.claim, NOW - 800);
         const d = yield* hold([[1, "h2", 0]]);
@@ -1313,7 +1337,7 @@ describe("the review gate", () => {
         const store = yield* Store.ReviewStore;
         yield* reviewed(1, "h1", "changes", Option.some("d1"), { sentBack: true, threaded: true });
         const earlier = Option.getOrThrow(yield* store.latestReview(pr(1)));
-        yield* store.startReview(pr(1), "hp", Option.none(), Option.none(), NOW - 5_000);
+        yield* store.startReview(pr(1), "hp", "main", Option.none(), Option.none(), NOW - 5_000);
         const fs = fakeStep();
         const ask = () =>
           reviewHold({
@@ -1333,6 +1357,106 @@ describe("the review gate", () => {
         expect(events.map((e) => e.kind)).toEqual(["review-carried"]);
         const reviews = yield* store.reviewsOf(pr(1), 100);
         expect(reviews.find((r) => r.headSha === "h2")?.status).toBe("approved");
+      }),
+    ),
+  );
+});
+
+// A review is of a PR on the branch it merges into: an approval made for another branch is not
+// what a new head goes on from. One made before the branch was kept answers for any.
+describe("the review gate over a PR's branch", () => {
+  const latest = Effect.flatMap(Store.ReviewStore, (s) => s.latestReview(pr(1))).pipe(
+    Effect.map(Option.getOrThrow),
+  );
+  const fromBefore = (head: string) =>
+    Effect.flatMap(SqlClient.SqlClient, (sql) =>
+      sql.unsafe("UPDATE reviews SET trunk = NULL WHERE head_sha = ?", [head]),
+    );
+
+  it.effect("reviewsWholeAPushWithTheSameChangesAfterTheBranchChanged", () =>
+    run(
+      { diffIds: { "release..h2": "d1" } },
+      Effect.gen(function* () {
+        yield* reviewed(1, "h1", "approved", Option.some("d1"), { trunk: "main" });
+        const d = yield* hold([[1, "h2", 0]], { trunk: "release" });
+        expect([d.hold, d.started, d.events]).toEqual([
+          Option.some({ kind: "reviewing" }),
+          true,
+          [],
+        ]);
+        const r = yield* latest;
+        expect([r.headSha, r.status, r.trunk, r.sinceHead, r.diffId]).toEqual([
+          "h2",
+          "pending",
+          Option.some("release"),
+          Option.none(),
+          Option.some("d1"),
+        ]);
+      }),
+    ),
+  );
+
+  it.effect("reviewsWholeCommitsPushedOnTopAfterTheBranchChanged", () =>
+    run(
+      {
+        diffIds: { "release..h2": "d2" },
+        commits: { "release..a1": ["c1", "a1"], "release..h2": ["c1", "a1", "c3"] },
+      },
+      Effect.gen(function* () {
+        yield* reviewed(1, "a1", "approved", Option.some("d1"), { trunk: "main" });
+        const d = yield* hold([[1, "h2", 0]], { trunk: "release" });
+        expect([d.started, d.events]).toEqual([true, []]);
+        const r = yield* latest;
+        expect([r.headSha, r.trunk, r.sinceHead]).toEqual([
+          "h2",
+          Option.some("release"),
+          Option.none(),
+        ]);
+      }),
+    ),
+  );
+
+  it.effect("goesOnFromAnApprovalMadeBeforeTheBranchWasKept", () =>
+    run(
+      {
+        diffIds: { "release..h2": "d2", "release..h3": "d1" },
+        commits: { "release..a1": ["c1", "a1"], "release..h2": ["c1", "a1", "c3"] },
+      },
+      Effect.gen(function* () {
+        yield* reviewed(1, "a1", "approved", Option.some("d1"), { trunk: "main" });
+        yield* fromBefore("a1");
+        // With commits on top: only those.
+        const since = yield* hold([[1, "h2", 0]], { trunk: "release" });
+        expect(since.events.map((e) => e.kind)).toEqual(["review-since"]);
+        expect((yield* latest).sinceHead).toEqual(Option.some("a1"));
+        // The same changes: carried, for the branch it merges into now.
+        const carried = yield* hold([[1, "h3", 0]], { trunk: "release" });
+        expect([carried.hold, carried.events.map((e) => e.kind)]).toEqual([
+          Option.none(),
+          ["review-carried"],
+        ]);
+        const r = yield* latest;
+        expect([r.headSha, r.status, r.trunk]).toEqual(["h3", "approved", Option.some("release")]);
+      }),
+    ),
+  );
+
+  it.effect("makesEachLayersReviewForTheLanesBranchNotTheLayerBelow", () =>
+    run(
+      {},
+      Effect.gen(function* () {
+        yield* hold(
+          [
+            [1, "a", 0],
+            [2, "b", 0],
+          ],
+          { stacked: true, trunk: "release" },
+        );
+        const store = yield* Store.ReviewStore;
+        for (const n of [1, 2])
+          expect(Option.getOrThrow(yield* store.latestReview(pr(n))).trunk).toEqual(
+            Option.some("release"),
+          );
       }),
     ),
   );

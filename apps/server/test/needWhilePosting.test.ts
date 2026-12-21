@@ -58,7 +58,7 @@ const concluded = (pr: number, status: "changes" | "approved", head = HEAD) =>
   Effect.gen(function* () {
     const reviews = yield* Store.ReviewStore;
     const repo = yield* Store.RepoStore;
-    yield* reviews.startReview(pr as PrNumber, head, Option.none(), Option.none(), T0);
+    yield* reviews.startReview(pr as PrNumber, head, "main", Option.none(), Option.none(), T0);
     const c = Option.getOrThrow(yield* reviews.claimReview(600_000, T0));
     expect(
       yield* reviews.concludeReview(

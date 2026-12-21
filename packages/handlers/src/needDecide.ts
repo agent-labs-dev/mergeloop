@@ -124,6 +124,7 @@ const kindOfHold = (reason: V1.HoldReasonView): NeedKind => {
     case "review_unposted":
       return "review_failed";
     case "review_asks":
+    case "review_retargeted":
     case "review_required":
     case "workflow_approval":
     case "fork_edits_off":

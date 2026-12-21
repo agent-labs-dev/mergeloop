@@ -27,6 +27,7 @@ const world = Effect.gen(function* () {
   const review = yield* store.startReview(
     7 as PrNumber,
     "head",
+    "main",
     Option.none(),
     Option.some("earlier"),
     T0,
@@ -143,6 +144,7 @@ describe("a failure after a start whose answer was lost", () => {
       const review = yield* store.startReview(
         7 as PrNumber,
         "head",
+        "main",
         Option.none(),
         Option.none(),
         T0,

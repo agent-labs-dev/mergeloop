@@ -49,6 +49,7 @@ const HOLD_REASONS = [
   "review_asks",
   "review_failed",
   "review_unposted",
+  "review_retargeted",
   "review_changes",
   "unresolved_threads",
   "other_queue",

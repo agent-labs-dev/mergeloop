@@ -48,6 +48,11 @@ export interface ReviewRecord {
   readonly sinceHead: Option.Option<string>;
   /** What the head changes since it left its base, from GitHub: `None` if it was not read. */
   readonly diffId: Option.Option<string>;
+  /**
+   * The branch it was made for, the one its PR merged into then: a review of another branch does
+   * not answer for the PR. `None` for one made before it was kept, which answers for any.
+   */
+  readonly trunk: Option.Option<string>;
   readonly status: ReviewStatus.ReviewStatus;
   /** Which taking of it this is: a worker's writes count only while it is the latest. */
   readonly claim: number;
@@ -140,6 +145,7 @@ type Row = {
   head_sha: string;
   since_head: string | null;
   diff_id: string | null;
+  trunk: string | null;
   status: string;
   claim: number;
   ends: number;
@@ -182,7 +188,7 @@ type QuestionRow = typeof QuestionRow.Type;
  * statement: a read is never torn between a review, its findings and its questions. Findings are
  * not aggregated into one value as questions are: 25 of them can pass the 8 MB a value may hold.
  */
-const COLUMNS = `id, number, head_sha, since_head, diff_id, status, claim, ends, error, refused, ran_out,
+const COLUMNS = `id, number, head_sha, since_head, diff_id, trunk, status, claim, ends, error, refused, ran_out,
   attempts, summary, asked, answers, answered_by, note, created_at, updated_at,
   asked_at, answered_at, post_ended, post_round, post_due,
   (SELECT json_group_array(json_object('position', q.position, 'id', q.id,
@@ -288,6 +294,7 @@ const record = (rows: readonly [Row, ...Array<Row>]): Effect.Effect<ReviewRecord
       headSha: row.head_sha,
       sinceHead: option(row.since_head),
       diffId: option(row.diff_id),
+      trunk: option(row.trunk),
       status: yield* parseStatus(row.status),
       claim: row.claim,
       ends: row.ends,
@@ -445,13 +452,15 @@ export class ReviewStore extends Context.Service<
       limit: number,
     ) => Effect.Effect<ReadonlyArray<ReviewRecord>, StoreError>;
     /**
-     * The review of the PR at `head`: the one there is, or a new one, pending, of a head that
-     * changes what `diffId` says, which reads only what came after `since` when it has one. A
-     * stale one is pending again, and keeps what it goes on from.
+     * The review of the PR at `head` for `trunk`: the one there is, or a new one, pending, of a
+     * head that changes what `diffId` says, which reads only what came after `since` when it has
+     * one. A stale one is pending again, for `trunk`, and keeps what it goes on from only when it
+     * was for `trunk` or for any branch: else it goes on from `diffId` and `since`, no run spent.
      */
     readonly startReview: (
       pr: PrNumber,
       head: string,
+      trunk: string,
       diffId: Option.Option<string>,
       since: Option.Option<string>,
       now: number,
@@ -550,13 +559,15 @@ export class ReviewStore extends Context.Service<
     /** Lets go of every review and question a worker took, and ends those claims: how many. */
     readonly releaseReviews: (now: number) => Effect.Effect<number, StoreError>;
     /**
-     * `after` changes what `before` did. An approval of `before` holds for `after`, which is not
-     * reviewed again. False if `before` has no approval, or `after` has a review already.
+     * `after` changes what `before` did. An approval of `before` for `trunk`, or for any branch,
+     * holds for `after` on `trunk`, which is not reviewed again. False if `before` has no such
+     * approval, or `after` has a review already.
      */
     readonly carryReview: (
       pr: PrNumber,
       before: string,
       after: string,
+      trunk: string,
       now: number,
     ) => Effect.Effect<boolean, StoreError>;
     /**
@@ -822,7 +833,8 @@ export class ReviewStore extends Context.Service<
 
       /**
        * What review `id` just settled, given to the same open findings of the PR's earlier
-       * reviews: each time a finding was raised is settled with it.
+       * reviews for the same branch, or either for any: each time a finding was raised is settled
+       * with it.
        */
       const carryBackOutcomes = (
         id: number,
@@ -834,6 +846,7 @@ export class ReviewStore extends Context.Service<
           const rows = yield* sql<{ id: number; answers: string }>`
             SELECT e.id, e.answers FROM reviews e, reviews r
             WHERE r.id = ${id} AND e.number = r.number AND e.id < r.id
+              AND (e.trunk IS NULL OR r.trunk IS NULL OR e.trunk = r.trunk)
             ORDER BY e.id DESC`;
           for (const row of rows) {
             const findings = yield* findingsOf(row.id);
@@ -1061,7 +1074,7 @@ export class ReviewStore extends Context.Service<
 
         reviewsOf: (pr, limit) => reviewsOf(pr, limit).pipe(wrap("read a PR's reviews")),
 
-        startReview: (pr, head, diffId, since, now) =>
+        startReview: (pr, head, trunk, diffId, since, now) =>
           Effect.gen(function* () {
             yield* naturals({ pr, now });
             return yield* sql.withTransaction(
@@ -1071,6 +1084,7 @@ export class ReviewStore extends Context.Service<
                   {
                     number: pr,
                     head_sha: head,
+                    trunk,
                     since_head: nullable(since),
                     status: "pending",
                     // An absent id keeps the row's own, which then counts as kept.
@@ -1078,14 +1092,21 @@ export class ReviewStore extends Context.Service<
                   },
                   { where: sql`number = ${pr} AND head_sha = ${head}` },
                 );
-                // A stale review of the head waits for the agent again.
+                // A stale review of the head waits for the agent again, for `trunk`. Made for
+                // another branch, nothing of it goes on.
+                const same = sql`(reviews.trunk IS NULL OR reviews.trunk = excluded.trunk)`;
                 yield* sql`INSERT INTO reviews
-                    (number, head_sha, diff_id, since_head, created_at, updated_at)
-                  VALUES (${pr}, ${head}, ${nullable(diffId)}, ${nullable(since)}, ${now}, ${now})
+                    (number, head_sha, trunk, diff_id, since_head, created_at, updated_at)
+                  VALUES (${pr}, ${head}, ${trunk}, ${nullable(diffId)}, ${nullable(since)},
+                    ${now}, ${now})
                   ON CONFLICT (number, head_sha) DO UPDATE
                   SET status = 'pending', claimed_at = NULL, updated_at = ${now},
-                    waiting_since = ${now},
-                      diff_id = COALESCE(excluded.diff_id, reviews.diff_id)
+                    waiting_since = ${now}, trunk = excluded.trunk,
+                    diff_id = CASE WHEN ${same} THEN COALESCE(excluded.diff_id, reviews.diff_id)
+                      ELSE excluded.diff_id END,
+                    since_head = CASE WHEN ${same} THEN reviews.since_head
+                      ELSE excluded.since_head END,
+                    attempts = CASE WHEN ${same} THEN reviews.attempts ELSE 0 END
                   WHERE reviews.status = 'stale'`;
                 const found = yield* select(sql`number = ${pr} AND head_sha = ${head}`, "id").pipe(
                   Effect.flatMap(first),
@@ -1430,25 +1451,23 @@ export class ReviewStore extends Context.Service<
             return rows.length;
           }).pipe(wrap("release reviews")),
 
-        carryReview: (pr, before, after, now) =>
+        carryReview: (pr, before, after, trunk, now) =>
           Effect.gen(function* () {
             yield* naturals({ pr, now });
             return yield* sql.withTransaction(
               Effect.gen(function* () {
-                // A copy of the approved review at another head; its findings and questions are
-                // copies of rows that fit, at the same size.
-                yield* fits(
-                  "reviews",
-                  { head_sha: after },
-                  { where: sql`number = ${pr} AND head_sha = ${before} AND status = 'approved'` },
-                );
+                // A copy of the approved review at another head, for `trunk`; its findings and
+                // questions are copies of rows that fit, at the same size.
+                const approved = sql`number = ${pr} AND head_sha = ${before} AND status = 'approved'
+                  AND (trunk IS NULL OR trunk = ${trunk})`;
+                yield* fits("reviews", { head_sha: after, trunk }, { where: approved });
                 const [carried] = yield* sql<{ id: number }>`INSERT INTO reviews
-                    (number, head_sha, diff_id, status, summary, asked, answers,
+                    (number, head_sha, trunk, diff_id, status, summary, asked, answers,
                      answered_by, note, created_at, updated_at)
-                  SELECT number, ${after}, diff_id, status, summary, asked, answers,
+                  SELECT number, ${after}, ${trunk}, diff_id, status, summary, asked, answers,
                     answered_by, note, ${now}, ${now}
                   FROM reviews
-                  WHERE number = ${pr} AND head_sha = ${before} AND status = 'approved'
+                  WHERE ${approved}
                   ON CONFLICT DO NOTHING
                   RETURNING id`;
                 if (carried === undefined) return false;
@@ -1474,15 +1493,19 @@ export class ReviewStore extends Context.Service<
             yield* naturals({ pr, now });
             yield* sql.withTransaction(
               Effect.andThen(
-                // `since_head` is the earlier head or the one it read on from.
+                // `since_head` is the earlier head or the one it read on from; its branch, the
+                // earlier review's.
                 fits(
                   "reviews",
                   { head_sha: after, since_head: before, status: "stale" },
-                  { where: sql`number = ${pr} AND head_sha = ${before}`, columns: ["since_head"] },
+                  {
+                    where: sql`number = ${pr} AND head_sha = ${before}`,
+                    columns: ["since_head", "trunk"],
+                  },
                 ),
-                sql`INSERT INTO reviews (number, head_sha, status, since_head, created_at,
+                sql`INSERT INTO reviews (number, head_sha, trunk, status, since_head, created_at,
                 updated_at)
-              SELECT number, ${after}, 'stale',
+              SELECT number, ${after}, trunk, 'stale',
                 CASE status WHEN 'approved' THEN head_sha ELSE since_head END, ${now}, ${now}
               FROM reviews
               WHERE number = ${pr} AND head_sha = ${before}

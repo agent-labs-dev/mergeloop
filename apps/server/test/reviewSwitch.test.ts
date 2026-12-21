@@ -544,6 +544,7 @@ describe("with the review's switch on", () => {
               const r = yield* store.startReview(
                 7 as PrNumber,
                 HEAD,
+                "main",
                 Option.none(),
                 Option.none(),
                 0,
@@ -589,7 +590,7 @@ describe("arming the alarm for review work that appears outside it", () => {
   /** A review of PR 7 ended failed, at `HEAD`: its author may retry it. */
   const failedReview = (store: Store.ReviewStore["Service"]) =>
     Effect.gen(function* () {
-      yield* store.startReview(7 as PrNumber, HEAD, Option.none(), Option.none(), 0);
+      yield* store.startReview(7 as PrNumber, HEAD, "main", Option.none(), Option.none(), 0);
       const c = Option.getOrThrow(yield* store.claimReview(LEASE_MS, 1));
       expect(
         yield* store.finishReview(
@@ -614,7 +615,7 @@ describe("arming the alarm for review work that appears outside it", () => {
   /** A review of PR 7 at `HEAD`, refused, so not one to run again; its post given up. */
   const givenUpReview = (store: Store.ReviewStore["Service"]) =>
     Effect.gen(function* () {
-      yield* store.startReview(7 as PrNumber, HEAD, Option.none(), Option.none(), 0);
+      yield* store.startReview(7 as PrNumber, HEAD, "main", Option.none(), Option.none(), 0);
       const c = Option.getOrThrow(yield* store.claimReview(LEASE_MS, 1));
       expect(
         yield* store.concludeReview(
@@ -876,6 +877,7 @@ describe("arming the alarm for review work that appears outside it", () => {
               const r = yield* store.startReview(
                 7 as PrNumber,
                 HEAD,
+                "main",
                 Option.none(),
                 Option.none(),
                 0,
@@ -925,7 +927,14 @@ describe("arming the alarm for review work that appears outside it", () => {
           fixture.deliveries = undefined;
           yield* Effect.ignore(obj.notice("{}"));
           yield* TestClock.setTime(NOW);
-          const r = yield* store.startReview(7 as PrNumber, HEAD, Option.none(), Option.none(), 0);
+          const r = yield* store.startReview(
+            7 as PrNumber,
+            HEAD,
+            "main",
+            Option.none(),
+            Option.none(),
+            0,
+          );
           const c = Option.getOrThrow(yield* store.claimReview(LEASE_MS, NOW - 10));
           yield* store.attemptAwaited({ review: r.id, kind: "review", attempt: c.claim }, NOW - 5);
           const deliveries = fixture.deliveries as ReturnType<typeof reviewDeliveriesOf>;
@@ -964,7 +973,7 @@ describe("arming the alarm for review work that appears outside it", () => {
             const store = Context.get(stores, Store.ReviewStore);
             yield* TestClock.setTime(NOW);
             // A review ended, its post owed: no review falls due, only the post.
-            yield* store.startReview(7 as PrNumber, HEAD, Option.none(), Option.none(), 0);
+            yield* store.startReview(7 as PrNumber, HEAD, "main", Option.none(), Option.none(), 0);
             const c = Option.getOrThrow(yield* store.claimReview(LEASE_MS, 1));
             yield* store.concludeReview(
               c.id,
@@ -1054,6 +1063,7 @@ describe("arming the alarm for review work that appears outside it", () => {
             const r = yield* store.startReview(
               8 as PrNumber,
               HEAD,
+              "main",
               Option.none(),
               Option.none(),
               0,
@@ -1126,10 +1136,18 @@ describe("arming the alarm for review work that appears outside it", () => {
       fixture.deliveries = undefined;
       yield* Effect.ignore(obj.notice("{}"));
       yield* TestClock.setTime(NOW);
-      const r = yield* store.startReview(7 as PrNumber, HEAD, Option.none(), Option.none(), 0);
+      const r = yield* store.startReview(
+        7 as PrNumber,
+        HEAD,
+        "main",
+        Option.none(),
+        Option.none(),
+        0,
+      );
       const c = Option.getOrThrow(yield* store.claimReview(LEASE_MS, NOW - 10));
       yield* store.attemptAwaited({ review: r.id, kind: "review", attempt: c.claim }, NOW - 5);
-      if (also) yield* store.startReview(9 as PrNumber, HEAD, Option.none(), Option.none(), 0);
+      if (also)
+        yield* store.startReview(9 as PrNumber, HEAD, "main", Option.none(), Option.none(), 0);
       return {
         store,
         named: { review: r.id, attempt: c.claim },
@@ -1201,13 +1219,21 @@ describe("arming the alarm for review work that appears outside it", () => {
               const store = Context.get(stores, Store.ReviewStore);
               yield* TestClock.setTime(NOW);
               if (what === "a running review") {
-                yield* store.startReview(7 as PrNumber, HEAD, Option.none(), Option.none(), 0);
+                yield* store.startReview(
+                  7 as PrNumber,
+                  HEAD,
+                  "main",
+                  Option.none(),
+                  Option.none(),
+                  0,
+                );
                 yield* store.claimReview(LEASE_MS, NOW - 10);
               }
               if (what === "a tried post") {
                 const r = yield* store.startReview(
                   7 as PrNumber,
                   HEAD,
+                  "main",
                   Option.none(),
                   Option.none(),
                   0,

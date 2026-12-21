@@ -283,6 +283,7 @@ describe("the review's inputs for one repository", () => {
           const r = yield* o.store.startReview(
             pr(n),
             "h".repeat(40),
+            "main",
             Option.none(),
             Option.none(),
             T0,

@@ -113,7 +113,7 @@ describe("a repository object's review of a PR, as the review's routes read it",
   const failed = (head: string, now: number, pr = 7 as PrNumber) =>
     Effect.gen(function* () {
       const reviews = yield* Store.ReviewStore;
-      const r = yield* reviews.startReview(pr, head, Option.none(), Option.none(), now);
+      const r = yield* reviews.startReview(pr, head, "main", Option.none(), Option.none(), now);
       const claimed = yield* reviews.claimReview(60_000, now);
       const claim = Option.getOrThrow(claimed).claim;
       yield* reviews.finishReview(
@@ -309,7 +309,14 @@ describe("a review's retries at the object", () => {
       const store = yield* Store.RepoStore;
       const reviews = yield* Store.ReviewStore;
       yield* store.setMeta(REPO_ID, "42");
-      const r = yield* reviews.startReview(7 as PrNumber, "a", Option.none(), Option.none(), 1);
+      const r = yield* reviews.startReview(
+        7 as PrNumber,
+        "a",
+        "main",
+        Option.none(),
+        Option.none(),
+        1,
+      );
       /** The agent's run of it fails: claimed, and finished failed. */
       const fail = (now: number) =>
         Effect.gen(function* () {

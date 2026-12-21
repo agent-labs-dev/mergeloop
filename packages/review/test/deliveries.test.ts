@@ -86,7 +86,14 @@ describe("what a review's delivery comes to", () => {
     Effect.gen(function* () {
       const store = yield* Store.ReviewStore;
       const deliveries = reviewDeliveriesOf(store);
-      const r = yield* store.startReview(7 as PrNumber, HEAD, Option.none(), Option.none(), 0);
+      const r = yield* store.startReview(
+        7 as PrNumber,
+        HEAD,
+        "main",
+        Option.none(),
+        Option.none(),
+        0,
+      );
       const c = Option.getOrThrow(yield* store.claimReview(600_000, 0));
       yield* store.attemptAwaited({ review: r.id, kind: "review", attempt: c.claim }, 0);
       const logs: Array<string> = [];
@@ -138,6 +145,7 @@ describe("what a review's delivery comes to", () => {
             const r = yield* store.startReview(
               7 as PrNumber,
               HEAD,
+              "main",
               Option.none(),
               Option.none(),
               0,
@@ -157,7 +165,14 @@ describe("what a review's delivery comes to", () => {
   it.effect("with no hook given, a delivery made due is taken as ever", () =>
     Effect.gen(function* () {
       const store = yield* Store.ReviewStore;
-      const r = yield* store.startReview(7 as PrNumber, HEAD, Option.none(), Option.none(), 0);
+      const r = yield* store.startReview(
+        7 as PrNumber,
+        HEAD,
+        "main",
+        Option.none(),
+        Option.none(),
+        0,
+      );
       const c = Option.getOrThrow(yield* store.claimReview(600_000, 0));
       yield* store.attemptAwaited({ review: r.id, kind: "review", attempt: c.claim }, 0);
       const d: DeliveredEnd = { kind: "reviewed", output: { summary: "s", findings: [] } };
@@ -179,7 +194,14 @@ describe("what a review's delivery comes to", () => {
       const deliveries = reviewDeliveriesOf(store);
       const logs: Array<string> = [];
       const logged = Logger.layer([Logger.make((l) => void logs.push(Logger.formatLogFmt.log(l)))]);
-      const r = yield* store.startReview(7 as PrNumber, HEAD, Option.none(), Option.none(), 0);
+      const r = yield* store.startReview(
+        7 as PrNumber,
+        HEAD,
+        "main",
+        Option.none(),
+        Option.none(),
+        0,
+      );
       const c = Option.getOrThrow(yield* store.claimReview(600_000, 0));
       yield* store.attemptAwaited({ review: r.id, kind: "review", attempt: c.claim }, 0);
       expect(

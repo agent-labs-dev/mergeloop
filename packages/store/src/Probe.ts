@@ -607,6 +607,7 @@ export const probe: Effect.Effect<
         const started = yield* reviews.startReview(
           pr,
           head("lifecycle"),
+          "main",
           Option.none(),
           Option.none(),
           now,
@@ -722,6 +723,7 @@ export const probe: Effect.Effect<
         const started = yield* reviews.startReview(
           pr,
           head("whole"),
+          "main",
           Option.none(),
           Option.none(),
           now,
@@ -760,6 +762,7 @@ export const probe: Effect.Effect<
         const started = yield* reviews.startReview(
           pr,
           head("questions"),
+          "main",
           Option.none(),
           Option.none(),
           now,

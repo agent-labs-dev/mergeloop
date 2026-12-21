@@ -44,6 +44,7 @@ const review = (id: number, head: string, o: Partial<ReviewRecord> = {}): Review
   headSha: head,
   sinceHead: Option.none(),
   diffId: Option.none(),
+  trunk: Option.none(),
   status: "failed",
   claim: 1,
   ends: 1,

@@ -2005,7 +2005,8 @@ export class ReviewStore extends Context.Service<
               ),
             replies: rows.flatMap(
               (row): Array<QuestionReplyDue> =>
-                row.what === "reply" && row.question !== null && row.owed_at !== null
+                // A post's row has no question.
+                row.question !== null && row.owed_at !== null
                   ? [
                       {
                         review: row.review,

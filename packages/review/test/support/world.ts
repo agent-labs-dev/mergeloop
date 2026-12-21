@@ -112,6 +112,8 @@ export const makeWorld = (
     limitNth?: ReadonlyMap<string, number>;
     fail500On?: ReadonlySet<string>;
     fail403On?: ReadonlySet<string>;
+    /** Writes GitHub refuses for what they ask, by name. */
+    fail422On?: ReadonlySet<string>;
     loseFirstReviewPost?: boolean;
     codeowners?: string | null;
     author?: string;
@@ -168,6 +170,8 @@ export const makeWorld = (
     if (opts.limitNth?.get(name) === n) return limited;
     if (opts.fail500On?.has(name)) return [500, "", JSON.stringify({ message: "boom" })];
     if (opts.fail403On?.has(name)) return [403, "", JSON.stringify({ message: "Forbidden" })];
+    if (opts.fail422On?.has(name))
+      return [422, "", JSON.stringify({ message: "Unprocessable Entity" })];
 
     if (name === "GET /app") return ok({ slug: "mergeloop" });
     if (name.startsWith("POST /app/installations/") && name.endsWith("/access_tokens"))

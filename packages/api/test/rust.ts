@@ -208,6 +208,14 @@ export const INTENDED: Readonly<Record<string, { readonly rust: string; readonly
         { rust: RUST_WHO, ours: OWNER_WHO },
       ])
       .concat([
+        // A review's post given up holds its PR, a need of its own: the TypeScript's alone.
+        [
+          "next_need",
+          {
+            rust: "What a PR needs next from the agent that queued it, one need at a time: `needs` is `queue`, `wait`, `threads` (work its unresolved review threads), `changes` (a required reviewer asked for changes), `draft`, `review_failed` (the agent's review failed: retry it as the PR's author with `retry_agent_review` unless it went over its turns, or a human reviews the PR), `human` (it waits on one), `ejected`, `removed`, `merged` or `off` (its repo's queue does not run).",
+            ours: "What a PR needs next from the agent that queued it, one need at a time: `needs` is `queue`, `wait`, `threads` (work its unresolved review threads), `changes` (a required reviewer asked for changes), `draft`, `review_failed` (the agent's review failed: retry it as the PR's author with `retry_agent_review` unless it went over its turns, or a human reviews the PR; or MergeLoop gave up posting its review: its author posts it again with `retry_agent_review`, or pushes), `human` (it waits on one), `ejected`, `removed`, `merged` or `off` (its repo's queue does not run).",
+          },
+        ],
         // A review's given-up post is owed again by its author's retry: the TypeScript's alone.
         [
           "retry_agent_review",

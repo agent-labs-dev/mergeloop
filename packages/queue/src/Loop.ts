@@ -728,6 +728,10 @@ const told = (state: Lane.EntryState): Lane.EntryState =>
       ? { kind: "waiting" }
       : { kind: "held", hold: state.hold.over };
 
+/** Whether a PR was told, of `state`, that its review's post was given up. */
+const unpostedIn = (state: Lane.EntryState): boolean =>
+  state.kind === "held" && Hold.innermost(state.hold).kind === "review_unposted";
+
 /** Whether a PR told `a` is told nothing new by `b`: the same hold, getting ready again, waiting. */
 const toldAlready = (a: Lane.EntryState, b: Lane.EntryState): boolean =>
   a.kind === "held" && b.kind === "held"
@@ -2928,6 +2932,10 @@ const syncLane = (
           number = change.number;
           kind = "held";
           message = Hold.display(reason);
+          // What it was told before: a post given up, which a review hold it moves to unsaid
+          // would leave standing in its comment.
+          const was = lane0.entries.find((e) => e.number === number);
+          const toldUnposted = was !== undefined && unpostedIn(told(was.state));
           // The queue's own move: nothing for its author to do, and nothing said.
           if (reason.kind === "other_queue") {
             said = Option.none();
@@ -2936,7 +2944,9 @@ const syncLane = (
           } else if (
             Hold.ofReview(reason) &&
             Hold.innermost(reason).kind !== "unresolved_threads" &&
-            Hold.innermost(reason).kind !== "review_failed"
+            Hold.innermost(reason).kind !== "review_failed" &&
+            Hold.innermost(reason).kind !== "review_unposted" &&
+            !toldUnposted
           ) {
             said = Option.none();
           } else if (Hold.ofPrep(reason)) {

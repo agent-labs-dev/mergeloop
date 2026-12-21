@@ -56,7 +56,11 @@ describe("a given-up post owed again by its author", () => {
         const repo = yield* Store.RepoStore;
         const id = yield* givenUp;
         yield* TestClock.setTime(T0 + 5);
-        expect(yield* retryPostForAuthor(PR, HEAD, 3)).toEqual({ kind: "done", end: 1, round: 1 });
+        expect(yield* retryPostForAuthor(PR, HEAD, "main", 3)).toEqual({
+          kind: "done",
+          end: 1,
+          round: 1,
+        });
         const [due] = yield* store.postsDue;
         expect(due).toMatchObject({ review: id, end: 1, round: 1 });
         // Its post's own line of that round, given up again.
@@ -87,7 +91,7 @@ describe("a given-up post owed again by its author", () => {
   it.effect("no review of the head: changed, nothing written", () =>
     Effect.gen(function* () {
       const repo = yield* Store.RepoStore;
-      expect(yield* retryPostForAuthor(PR, HEAD, 3)).toEqual({ kind: "changed" });
+      expect(yield* retryPostForAuthor(PR, HEAD, "main", 3)).toEqual({ kind: "changed" });
       expect(yield* repo.events(Option.some(PR), 10)).toEqual([]);
     }).pipe(Effect.provide(stores)),
   );

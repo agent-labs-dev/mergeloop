@@ -94,13 +94,14 @@ export const reowePostSaying =
   (
     id: number,
     head: string,
+    trunk: string,
     maxAttempts: number,
     now: number,
     said: (end: number, round: number) => EndSaid,
   ) =>
     repo.transaction(
       Effect.gen(function* () {
-        const retried = yield* reviews.reowePostForAuthor(id, head, maxAttempts, now);
+        const retried = yield* reviews.reowePostForAuthor(id, head, trunk, maxAttempts, now);
         if (retried.kind === "done") {
           const s = said(retried.end, retried.round);
           yield* repo.record(s.pr, s.kind, s.message, now, s.key);

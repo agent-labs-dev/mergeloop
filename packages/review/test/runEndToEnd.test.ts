@@ -708,7 +708,7 @@ describe("a reply answers only a review that asked before it was given", () => {
         const repo = yield* Store.RepoStore;
         yield* heard.keep("d1", [{ kind: "approved", pr: PR, by: "maint", commit: HEAD }], 2_000);
         // The author's retry, its run failed again, said at its own end.
-        expect(yield* store.retryAuthorReview(r.id, HEAD, 3, 3_000)).toBe(true);
+        expect(yield* store.retryAuthorReview(r.id, HEAD, "main", 3, 3_000)).toBe(true);
         const claimed = Option.getOrThrow(yield* store.claimReview(LEASE_MS, 4_000));
         const failed: Store.ReviewDone = {
           status: "failed",

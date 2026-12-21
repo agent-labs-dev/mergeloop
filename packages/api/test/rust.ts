@@ -224,12 +224,13 @@ export const INTENDED: Readonly<Record<string, { readonly rust: string; readonly
             ours: "and `approved` once the author resolved every thread, or nothing held the PR. `replies_held`, present only while people's replies to the review are kept and not yet read, says until when (`until`) and why: `held` while MergeLoop paces the reading of replies (its share of this minute spent, or the installation's GitHub allowance low), `backed_off` while this PR's replies cost more than one PR's share and wait their turn.",
           },
         ],
-        // A review's given-up post is owed again by its author's retry: the TypeScript's alone.
+        // A review's given-up post is owed again by its author's retry: the TypeScript's alone. So
+        // is the branch a review was made for, which the Rust does not keep.
         [
           "retry_agent_review",
           {
             rust: "Retry a failed automatic review of the current pull request head.",
-            ours: "Retry a failed automatic review of the current pull request head, or, for a review it cannot run again whose post MergeLoop gave up, post that review again without running it, while the pull request is open and queued.",
+            ours: "Retry a failed automatic review of the current pull request head, or, for a review it cannot run again whose post MergeLoop gave up, post that review again without running it, while the pull request is open and queued. Neither is done for a review made for another branch than the pull request merges into now: a review is of a pull request on the branch it merges into, and a push has it reviewed for this one.",
           },
         ],
       ]),

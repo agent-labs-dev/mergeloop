@@ -4,7 +4,8 @@
 // now, read once per PR however many replies came.
 //
 // - Only a review that waits on a human (`asks`, `failed`) is answered or its PR told how, and
-//   only while the PR is told to merge. Every other is taken and dropped.
+//   only while the PR is told to merge, into the branch the review was made for (or any, for one
+//   from before the branch was kept). Every other is taken and dropped.
 // - A review of the PR at the head the agent reviewed, by someone who may write: an approval
 //   answers each ask as fine, and releases a review that failed; a request for changes sends each
 //   ask back, its body the note, and makes the review `changes`. The first that answers wins.
@@ -40,6 +41,7 @@ import {
   THREAD_PAGES,
 } from "@mergeloop/github";
 import {
+  answersFor,
   FINDINGS_MAX,
   type KeptReply,
   MAX_REPLIES_PER_PR,
@@ -375,13 +377,20 @@ export const replies = (d: RepliesDeps) => {
         review.status === "asks" ? heard.filter((k) => k.fact.kind === "thread") : [];
       if (ofPr.length === 0 && inThreads.length === 0)
         return dropped(review.status === "asks" ? "no thread replied in" : "asks no one");
-      let read: (PrRead & { readonly told: boolean }) | undefined;
+      // Why nothing of the PR is answered now, once read: not told to merge, or merging into
+      // another branch than the review was made for, which answers nothing of it there.
+      let read: (PrRead & { readonly stop: string | undefined }) | undefined;
       const told = Effect.gen(function* () {
         if (read !== undefined) return read;
         const pull = yield* d.pull(pr);
         // The last of the standing reviews, as many as GitHub's read lists: each asks one check.
         const standing = pull.standing.slice(-STANDING_REVIEWS_READ);
-        read = { ...pull, standing, told: (yield* d.told(pr, pull.now)).requested };
+        const stop = !answersFor(review, pull.now.trunk)
+          ? "for another branch"
+          : (yield* d.told(pr, pull.now)).requested
+            ? undefined
+            : "not told to merge";
+        read = { ...pull, standing, stop };
         return read;
       });
       const settle = (answer: ReviewAnswers) =>
@@ -411,7 +420,7 @@ export const replies = (d: RepliesDeps) => {
           continue;
         }
         const pulled = yield* told;
-        if (!pulled.told) return dropped("not told to merge");
+        if (pulled.stop !== undefined) return dropped(pulled.stop);
         // Still that person's review on GitHub, of that commit, in that state, and they may write.
         if (stands(pulled, f)) {
           if (yield* may(f.by)) return yield* settle(reviewedAnswer(review, f));
@@ -441,8 +450,8 @@ export const replies = (d: RepliesDeps) => {
         }
         if (!writer) threads = dropped("by no one who may write");
         else {
-          const { told: requested, author } = yield* told;
-          if (!requested) return dropped("not told to merge");
+          const { stop, author } = yield* told;
+          if (stop !== undefined) return dropped(stop);
           const found = threadAnswers(review, yield* d.threads(pr), yield* d.mention);
           const answers = new Map<string, Review.Answer>();
           let last = "";
@@ -464,7 +473,8 @@ export const replies = (d: RepliesDeps) => {
         return threads ?? dropped(gone ? "no longer stands" : "by no one named");
       if (!(yield* d.store.nudgeReview(review.id, now))) return threads ?? dropped("told already");
       const nudge = Effect.gen(function* () {
-        if (!(yield* told).told) return dropped("not told to merge");
+        const { stop } = yield* told;
+        if (stop !== undefined) return dropped(stop);
         const body = nudgeText(review, missed.by, missed.missed, yield* d.mention);
         yield* d.comment(pr, body);
         return { kind: "nudged", pr } as ReplyOutcome;

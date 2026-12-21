@@ -70,10 +70,10 @@ describe("RepoQueues", () => {
     const queues = Effect.runSync(
       Effect.service(RepoQueues).pipe(Effect.provide(RepoQueues.durable(ns))),
     );
-    expect(await Effect.runPromise(queues.retryPostForAuthor(42, 7, "a".repeat(40), 3))).toBe(
-      "done",
-    );
-    expect(asked).toEqual([[42, 7, "a".repeat(40), 3]]);
+    expect(
+      await Effect.runPromise(queues.retryPostForAuthor(42, 7, "a".repeat(40), "main", 3)),
+    ).toBe("done");
+    expect(asked).toEqual([[42, 7, "a".repeat(40), "main", 3]]);
   });
 
   it("takes only a repository id: a number, never a string", () => {

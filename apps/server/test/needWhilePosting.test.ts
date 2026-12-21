@@ -158,7 +158,7 @@ describe("the need of a PR held by a review whose post is owed", () => {
           // Its author retries the post: before the tick, its saved hold still the post given
           // up, it waits, nothing on GitHub yet.
           yield* TestClock.setTime(T0 + 4);
-          expect((yield* retryPostForAuthor(pr as PrNumber, HEAD, 3)).kind).toBe("done");
+          expect((yield* retryPostForAuthor(pr as PrNumber, HEAD, "main", 3)).kind).toBe("done");
           const owed = yield* needOf(asked, given.id);
           expect(owed).toMatchObject({ kind: "wait", layer });
           expect(owed.id).not.toBe(given.id);
@@ -183,7 +183,7 @@ describe("the need of a PR held by a review whose post is owed", () => {
       const given = yield* needOf(7, null);
       expect(given).toMatchObject({ kind: "review_failed", unposted: true });
       yield* TestClock.setTime(T0 + 4);
-      expect((yield* retryPostForAuthor(7 as PrNumber, HEAD, 3)).kind).toBe("done");
+      expect((yield* retryPostForAuthor(7 as PrNumber, HEAD, "main", 3)).kind).toBe("done");
       const owed = yield* needOf(7, given.id);
       expect(owed.kind).toBe("wait");
       yield* settled(7, id, "given up", T0 + 5);

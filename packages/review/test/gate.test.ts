@@ -1461,3 +1461,133 @@ describe("the review gate over a PR's branch", () => {
     ),
   );
 });
+
+// A review of the head made for another branch than the lane's holds the unit as that: nothing of
+// it is started, approved, owed again or changed, and GitHub is asked nothing. Back on its own
+// branch at the same head, it answers again.
+describe("the review gate over a review of the head made for another branch", () => {
+  const RETARGETED = { kind: "review_retargeted", reviewed_for: "main", trunk: "release" } as const;
+  const row = Effect.flatMap(SqlClient.SqlClient, (sql) =>
+    sql.unsafe(
+      "SELECT id, status, trunk, post_ended, post_due, updated_at FROM reviews WHERE number = 1",
+    ),
+  );
+
+  for (const status of ["approved", "changes", "asks"] as const)
+    it.effect(`holdsAsMadeForAnotherBranch: ${status}`, () => {
+      const calls: Array<string> = [];
+      return run(
+        { open: { 1: 0 }, calls },
+        Effect.gen(function* () {
+          yield* reviewed(1, "h1", status, Option.some("d1"), {
+            trunk: "main",
+            sentBack: status === "changes" ? true : undefined,
+          });
+          const before = yield* row;
+          const d = yield* hold([[1, "h1", 0]], { trunk: "release" });
+          expect([d.hold, d.started, d.writes, d.events]).toEqual([
+            Option.some(RETARGETED),
+            false,
+            0,
+            [],
+          ]);
+          expect(calls).toEqual([]);
+          expect(yield* row).toEqual(before);
+          // Back on the branch it was made for, at the same head: it answers again, threads the
+          // author resolved approving what was sent back.
+          const back = yield* hold([[1, "h1", 0]], { trunk: "main" });
+          expect(back.hold).toEqual(
+            status === "asks" ? Option.some({ kind: "review_asks" }) : Option.none(),
+          );
+        }),
+      );
+    });
+
+  it.effect("owesNoDroppedPostAgainUntilBackOnItsBranch", () =>
+    run(
+      {},
+      Effect.gen(function* () {
+        yield* reviewed(1, "h1", "changes", Option.none(), { trunk: "main", sentBack: true });
+        yield* dropped(1, "h1");
+        const d = yield* hold([[1, "h1", 1]], { trunk: "release" });
+        expect(d.hold).toEqual(Option.some(RETARGETED));
+        expect(yield* owedAgain()).toEqual([]);
+        yield* hold([[1, "h1", 1]], { trunk: "main" });
+        expect((yield* owedAgain()).length).toBe(1);
+      }),
+    ),
+  );
+
+  it.effect("holdsForAReviewOfTheHeadNotTheLatest", () =>
+    run(
+      { diffIds: { "release..h1": "d1" } },
+      Effect.gen(function* () {
+        yield* reviewed(1, "h1", "approved", Option.some("d1"), { trunk: "main" });
+        yield* reviewed(1, "h2", "approved", Option.some("d2"), { trunk: "main" });
+        // Back on h1, which only a review made for main has.
+        const d = yield* hold([[1, "h1", 0]], { trunk: "release" });
+        expect([d.hold, d.writes]).toEqual([Option.some(RETARGETED), 0]);
+      }),
+    ),
+  );
+
+  it.effect("startsAStaleReviewOfTheHeadAgainForTheLanesBranch", () =>
+    run(
+      { diffIds: { "release..h1": "d9" } },
+      Effect.gen(function* () {
+        const store = yield* Store.ReviewStore;
+        yield* store.startReview(
+          pr(1),
+          "h1",
+          "main",
+          Option.some("d1"),
+          Option.none(),
+          NOW - 5_000,
+        );
+        const c = Option.getOrThrow(yield* store.claimReview(600_000, NOW - 4_500));
+        yield* store.staleReview(c.id, c.claim, NOW - 4_000);
+        const d = yield* hold([[1, "h1", 0]], { trunk: "release" });
+        expect([d.hold, d.started]).toEqual([Option.some({ kind: "reviewing" }), true]);
+        const r = Option.getOrThrow(yield* store.latestReview(pr(1)));
+        expect([r.id, r.status, r.trunk, r.diffId]).toEqual([
+          c.id,
+          "pending",
+          Option.some("release"),
+          Option.some("d9"),
+        ]);
+      }),
+    ),
+  );
+
+  it.effect("letsOnAReviewFromBeforeTheBranchWasKept", () =>
+    run(
+      {},
+      Effect.gen(function* () {
+        yield* reviewed(1, "h1", "approved", Option.some("d1"), { trunk: "main" });
+        yield* Effect.flatMap(SqlClient.SqlClient, (sql) =>
+          sql.unsafe("UPDATE reviews SET trunk = NULL"),
+        );
+        const d = yield* hold([[1, "h1", 0]], { trunk: "release" });
+        expect(d.hold).toEqual(Option.none());
+      }),
+    ),
+  );
+
+  it.effect("namesTheLayerAStackIsHeldOn", () =>
+    run(
+      {},
+      Effect.gen(function* () {
+        yield* reviewed(1, "a", "approved", Option.none(), { trunk: "release" });
+        yield* reviewed(2, "b", "approved", Option.none(), { trunk: "main" });
+        const d = yield* hold(
+          [
+            [1, "a", 0],
+            [2, "b", 0],
+          ],
+          { stacked: true, trunk: "release" },
+        );
+        expect(d.hold).toEqual(Option.some({ kind: "layer", number: 2, hold: RETARGETED }));
+      }),
+    ),
+  );
+});

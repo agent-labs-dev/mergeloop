@@ -190,7 +190,7 @@ describe("a post owed", () => {
       const store = yield* ReviewStore;
       const r = yield* owed();
       // Its author retries it before its post went out; it ends again.
-      expect(yield* store.retryAuthorReview(r, HEAD, 5, T0 + 2)).toBe(true);
+      expect(yield* store.retryAuthorReview(r, HEAD, "main", 5, T0 + 2)).toBe(true);
       const c = Option.getOrThrow(yield* store.claimReview(LEASE, T0 + 2));
       expect(
         yield* store.concludeReview(
@@ -436,7 +436,7 @@ describe("a review's count of ends", () => {
         }),
       ).toBe(true);
       // Its author retries it; attempt 1's run, still awaited, delivers and ends it again.
-      expect(yield* store.retryAuthorReview(c.id, HEAD, 5, T0 + 3)).toBe(true);
+      expect(yield* store.retryAuthorReview(c.id, HEAD, "main", 5, T0 + 3)).toBe(true);
       expect(yield* store.attemptDelivered(one, HEAD, "{}", { kind: "conclude" }, T0 + 4)).toBe(
         "due",
       );
@@ -571,7 +571,7 @@ describe("a post's last try", () => {
         expect(yield* store.postBegun(id, 1)).toBe(true);
         expect(yield* store.postsDue).toEqual([{ review: id, end: 1, begun: true }]);
         // Retried by its author and ended again: its later end's post owed, never begun.
-        expect(yield* store.retryAuthorReview(id, HEAD, 5, T0 + 6)).toBe(true);
+        expect(yield* store.retryAuthorReview(id, HEAD, "main", 5, T0 + 6)).toBe(true);
         const c = Option.getOrThrow(yield* store.claimReview(LEASE, T0 + 7));
         expect(
           yield* store.concludeReview(
@@ -614,7 +614,7 @@ describe("a post's last try", () => {
       const store = yield* ReviewStore;
       const id = yield* owed();
       expect(yield* store.postTried(id, 1, T0 + 5)).toBe(true);
-      expect(yield* store.retryAuthorReview(id, HEAD, 5, T0 + 6)).toBe(true);
+      expect(yield* store.retryAuthorReview(id, HEAD, "main", 5, T0 + 6)).toBe(true);
       expect(yield* exec("SELECT post_due, post_tried_at FROM reviews WHERE id = ?", id)).toEqual([
         { post_due: 0, post_tried_at: null },
       ]);
@@ -1152,7 +1152,7 @@ describe("when a review began waiting to start", () => {
       // Ended failed, then retried by its author: waiting from then.
       const f = Option.getOrThrow(yield* store.claimReview(LEASE, T0 + 8));
       expect(yield* store.finishReview(f.id, f.claim, ending("failed"), T0 + 8)).toBe(true);
-      expect(yield* store.retryAuthorReview(r.id, HEAD, 5, T0 + 9)).toBe(true);
+      expect(yield* store.retryAuthorReview(r.id, HEAD, "main", 5, T0 + 9)).toBe(true);
       expect(yield* store.waitingSince(r.id)).toEqual(Option.some(T0 + 9));
     }).pipe(Effect.provide(Stores)),
   );
@@ -1451,7 +1451,7 @@ describe("a post owed again", () => {
         const id = yield* owed();
         expect(yield* store.postDone(id, 1, T0 + 2)).toBe(true);
         yield* set(id, "given_up");
-        expect(yield* store.retryAuthorReview(id, HEAD, 5, T0 + 3)).toBe(true);
+        expect(yield* store.retryAuthorReview(id, HEAD, "main", 5, T0 + 3)).toBe(true);
         expect(yield* postOf(id)).toEqual([
           { post_ended: null, post_round: 0, post_owed_at: null },
         ]);
@@ -1607,7 +1607,7 @@ describe("a given-up post owed again by its author", () => {
         expect(yield* store.postBegun(id, 1)).toBe(true);
         expect(yield* store.postDone(id, 1, T0 + 3, "given_up")).toBe(true);
         const before = Option.getOrThrow(yield* store.review(id));
-        expect(yield* reowePostSaying(store, repo)(id, HEAD, 3, T0 + 4, said)).toEqual({
+        expect(yield* reowePostSaying(store, repo)(id, HEAD, "main", 3, T0 + 4, said)).toEqual({
           kind: "done",
           end: 1,
           round: 1,
@@ -1658,7 +1658,7 @@ describe("a given-up post owed again by its author", () => {
         expect(yield* store.postDone(id, 1, T0 + 2, "given_up")).toBe(true);
         yield* exec("UPDATE reviews SET author_attempts = 3 WHERE id = ?", id);
         const before = yield* rowOf(id);
-        expect(yield* reowePostSaying(store, repo)(id, HEAD, 3, T0 + 4, said)).toEqual({
+        expect(yield* reowePostSaying(store, repo)(id, HEAD, "main", 3, T0 + 4, said)).toEqual({
           kind: "limit",
         });
         expect(yield* rowOf(id)).toEqual(before);
@@ -1700,7 +1700,10 @@ describe("a given-up post owed again by its author", () => {
           [otherHead, "b".repeat(40)],
         ] as const) {
           const before = yield* rowOf(id);
-          expect(yield* reowePostSaying(store, repo)(id, head, 3, T0 + 4, said), `${id}`).toEqual({
+          expect(
+            yield* reowePostSaying(store, repo)(id, head, "main", 3, T0 + 4, said),
+            `${id}`,
+          ).toEqual({
             kind: "changed",
           });
           expect(yield* rowOf(id), `${id}`).toEqual(before);
@@ -1715,7 +1718,7 @@ describe("a given-up post owed again by its author", () => {
       const id = yield* owed(PR, HEAD, ending("changes"));
       expect(yield* store.postDone(id, 1, T0 + 2, "given_up")).toBe(true);
       yield* exec("UPDATE reviews SET post_round = ? WHERE id = ?", MAX_POST_ROUNDS, id);
-      expect(yield* reowePostSaying(store, repo)(id, HEAD, 3, T0 + 4, said)).toEqual({
+      expect(yield* reowePostSaying(store, repo)(id, HEAD, "main", 3, T0 + 4, said)).toEqual({
         kind: "done",
         end: 1,
         round: MAX_POST_ROUNDS + 1,
@@ -1736,7 +1739,7 @@ describe("a given-up post owed again by its author", () => {
       };
       expect(
         Exit.isFailure(
-          yield* Effect.exit(reowePostSaying(store, failing)(id, HEAD, 3, T0 + 4, said)),
+          yield* Effect.exit(reowePostSaying(store, failing)(id, HEAD, "main", 3, T0 + 4, said)),
         ),
       ).toBe(true);
       expect(yield* rowOf(id)).toEqual(before);
@@ -1747,9 +1750,9 @@ describe("a given-up post owed again by its author", () => {
     Effect.gen(function* () {
       const store = yield* ReviewStore;
       for (const call of [
-        store.reowePostForAuthor(-1, HEAD, 3, T0),
-        store.reowePostForAuthor(1, HEAD, -1, T0),
-        store.reowePostForAuthor(1, HEAD, 3, -1),
+        store.reowePostForAuthor(-1, HEAD, "main", 3, T0),
+        store.reowePostForAuthor(1, HEAD, "main", -1, T0),
+        store.reowePostForAuthor(1, HEAD, "main", 3, -1),
       ])
         expect(yield* Effect.flip(call)).toBeInstanceOf(StoreError);
     }).pipe(Effect.provide(Stores)),

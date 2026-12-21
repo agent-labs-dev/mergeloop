@@ -103,12 +103,13 @@ export class QueueLanes extends Context.Service<
     ) => Effect.Effect<Option.Option<ReviewRead>, QueueLanesFailed>;
     /**
      * Runs PR `pr`'s failed review of exactly `head` again, as its author asked, unless it ran
-     * `max` times: whether it will run.
+     * `max` times or was made for another branch than `trunk`: whether it will run.
      */
     readonly retryForAuthor: (
       repoId: number,
       pr: PrNumber,
       head: string,
+      trunk: string,
       max: number,
     ) => Effect.Effect<boolean, QueueLanesFailed>;
     /**
@@ -120,6 +121,7 @@ export class QueueLanes extends Context.Service<
       repoId: number,
       pr: PrNumber,
       head: string,
+      trunk: string,
       max: number,
     ) => Effect.Effect<PostRetry, QueueLanesFailed>;
   }

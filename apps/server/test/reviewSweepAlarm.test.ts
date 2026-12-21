@@ -175,6 +175,7 @@ type Obj = {
     repoId: number,
     pr: number,
     head: string,
+    trunk: string,
     max: number,
   ) => Effect.Effect<boolean, unknown>;
 };
@@ -386,7 +387,7 @@ describe("a time armed while the alarm runs, and the stack sweep's commit after 
     objectWith((obj, stores) =>
       Effect.gen(function* () {
         yield* failedReview(Context.get(stores, Store.ReviewStore));
-        fixture.wake = Effect.as(obj.retryForAuthor(42, 7, HEAD, 5), NOTHING);
+        fixture.wake = Effect.as(obj.retryForAuthor(42, 7, HEAD, "main", 5), NOTHING);
         sweepWants((now) => now + 120_000);
         yield* fired(obj);
         expect(fixture.alarm).toBe(NOW + ALARM_FLOOR_MS);
@@ -400,7 +401,7 @@ describe("a time armed while the alarm runs, and the stack sweep's commit after 
       objectWith((obj, stores) =>
         Effect.gen(function* () {
           yield* failedReview(Context.get(stores, Store.ReviewStore));
-          fixture.wake = Effect.as(obj.retryForAuthor(42, 7, HEAD, 5), NOTHING);
+          fixture.wake = Effect.as(obj.retryForAuthor(42, 7, HEAD, "main", 5), NOTHING);
           sweepWants((now) => now + 60_000, TestClock.adjust(5_000));
           yield* fired(obj);
           expect(fixture.alarm).toBe(NOW + ALARM_FLOOR_MS);
@@ -453,7 +454,7 @@ describe("a time armed while the alarm runs, and the stack sweep's commit after 
           yield* failedReview(Context.get(stores, Store.ReviewStore));
           fixture.sweepDue = () =>
             Effect.andThen(
-              obj.retryForAuthor(42, 7, HEAD, 5),
+              obj.retryForAuthor(42, 7, HEAD, "main", 5),
               Effect.fail(new Error("the runner's store is busy")),
             );
           yield* fired(obj);
@@ -468,7 +469,7 @@ describe("a time armed while the alarm runs, and the stack sweep's commit after 
     objectWith((obj, stores) =>
       Effect.gen(function* () {
         yield* failedReview(Context.get(stores, Store.ReviewStore));
-        sweepWants((now) => now + 120_000, obj.retryForAuthor(42, 7, HEAD, 5));
+        sweepWants((now) => now + 120_000, obj.retryForAuthor(42, 7, HEAD, "main", 5));
         yield* fired(obj);
         expect(fixture.alarm).toBe(NOW + ALARM_FLOOR_MS);
       }),
@@ -483,7 +484,7 @@ describe("a time armed while the alarm runs, and the stack sweep's commit after 
           const limit = NOW + 600_000;
           yield* Context.get(stores, Store.RepoStore).setMeta("rate_limit_until", String(limit));
           yield* failedReview(Context.get(stores, Store.ReviewStore));
-          fixture.wake = Effect.as(obj.retryForAuthor(42, 7, HEAD, 5), NOTHING);
+          fixture.wake = Effect.as(obj.retryForAuthor(42, 7, HEAD, "main", 5), NOTHING);
           let swept = false;
           sweepWants(
             (now) => now + 1_000,
@@ -504,7 +505,7 @@ describe("a time armed while the alarm runs, and the stack sweep's commit after 
       objectWith((obj, stores) =>
         Effect.gen(function* () {
           yield* failedReview(Context.get(stores, Store.ReviewStore));
-          fixture.wake = Effect.as(obj.retryForAuthor(42, 7, HEAD, 5), NOTHING);
+          fixture.wake = Effect.as(obj.retryForAuthor(42, 7, HEAD, "main", 5), NOTHING);
           fixture.unsettledDies = true;
           yield* fired(obj);
           expect(fixture.alarm).toBe(NOW + ALARM_FLOOR_MS);

@@ -116,6 +116,7 @@ type Obj = {
     repoId: number,
     pr: number,
     head: string,
+    trunk: string,
     max: number,
   ) => Effect.Effect<boolean, unknown>;
 };

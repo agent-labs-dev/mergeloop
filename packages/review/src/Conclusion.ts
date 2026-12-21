@@ -16,6 +16,7 @@
 import { Review, type ReviewStatus } from "@mergeloop/core";
 import { GitHubNotFound } from "@mergeloop/github";
 import {
+  answersFor,
   type ConcludeBy,
   type ConcludeEnd,
   type EndDue,
@@ -205,10 +206,12 @@ export const conclusion = (deps: ConclusionDeps) => {
         Effect.gen(function* () {
           const pull = yield* deps.pull(r.number);
           // A fork's head is its pull ref's, which its GraphQL lags behind: it is not checked.
-          // A PR merging into another trunk than its run read the diff against is moved too.
+          // A PR merging into another trunk than its run read the diff against, or than its
+          // review was made for, is moved too.
           const moved =
             (!pull.fork && pull.head !== r.headSha) ||
-            (trunk !== undefined && pull.trunk !== trunk);
+            (trunk !== undefined && pull.trunk !== trunk) ||
+            !answersFor(r, pull.trunk);
           const told = moved ? undefined : yield* deps.told(r.number, pull);
           if (told === undefined || !told.requested) return undefined;
           const all = yield* deps.store.reviewsOf(r.number, Number.MAX_SAFE_INTEGER);

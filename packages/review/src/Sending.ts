@@ -324,14 +324,18 @@ export const sending = (deps: PostSends) => {
       if (got.kind === "moved") return { kind: "not owed", review: got.review.id } as const;
       if (got.kind === "left") {
         const r = got.review;
-        // Nothing is posted to a PR no longer in the queue: the post settled, said once, its
-        // review left as it concluded, and the post owed again once the PR is back on this head;
-        // at its last round, given up.
+        // Nothing is posted to a PR no longer in the queue, or merging into another branch than
+        // its review was made for: the post settled, said once, its review left as it concluded,
+        // and the post owed again once the PR is back on this head and branch; at its last round,
+        // given up.
+        const why = got.retargeted
+          ? "its PR merges into another branch than its review was made for"
+          : "its PR is no longer in the queue";
         const took = yield* settle(
           r,
           due,
           now,
-          ["review-post-dropped", unfinished(r, false, "its PR is no longer in the queue")],
+          ["review-post-dropped", unfinished(r, false, why)],
           (due.round ?? 0) >= MAX_POST_ROUNDS ? "given_up" : "dropped",
         );
         return took

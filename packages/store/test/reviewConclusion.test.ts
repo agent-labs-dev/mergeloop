@@ -513,7 +513,7 @@ describe("an end due, taken for its own attempt only", () => {
             line(2, "attempt 1 lost"),
           ),
         ).toBe(true);
-        expect(yield* store.retryAuthorReview(r.id, HEAD, 5, T0 + LEASE + 3)).toBe(true);
+        expect(yield* store.retryAuthorReview(r.id, HEAD, "main", 5, T0 + LEASE + 3)).toBe(true);
         expect(
           yield* store.attemptDelivered(two, HEAD, "{}", { kind: "conclude" }, T0 + LEASE + 4),
         ).toBe("due");
@@ -642,7 +642,7 @@ describe("every end", () => {
         ).toBe(true);
         expect((yield* seen(r.id)).row?.claim).toBe(before + 1);
         // Its author retries it, and attempt 1's run, still awaited, delivers while it waits.
-        expect(yield* store.retryAuthorReview(r.id, HEAD, 5, T0 + 2)).toBe(true);
+        expect(yield* store.retryAuthorReview(r.id, HEAD, "main", 5, T0 + 2)).toBe(true);
         expect(yield* store.attemptDelivered(one, HEAD, "{}", { kind: "conclude" }, T0 + 3)).toBe(
           "due",
         );
@@ -743,7 +743,7 @@ describe("a post owed", () => {
       const failed = done("failed", [], { error: Option.some("x") });
       yield* store.concludeReview(r.id, DUE, ended(failed), T0 + 2);
       expect(yield* store.postsDue).toEqual([{ review: r.id, end: 1 }]);
-      expect(yield* store.retryAuthorReview(r.id, HEAD, 5, T0 + 3)).toBe(true);
+      expect(yield* store.retryAuthorReview(r.id, HEAD, "main", 5, T0 + 3)).toBe(true);
       expect([(yield* seen(r.id)).row?.post_due, yield* store.postsDue]).toEqual([0, []]);
       // Claimed, then dropped: still none owed.
       const c = Option.getOrThrow(yield* store.claimReview(LEASE, T0 + 3));

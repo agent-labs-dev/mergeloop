@@ -330,7 +330,7 @@ describe("a review whose end a delivery handed to the conclusion", () => {
       });
       expect(yield* repo.events(Option.some(PR), 10)).toEqual([]);
       // Nor does an author's retry, nor a start of its head, change it.
-      expect(yield* store.retryAuthorReview(r.id, HEAD, 5, T0 + 3)).toBe(false);
+      expect(yield* store.retryAuthorReview(r.id, HEAD, "main", 5, T0 + 3)).toBe(false);
       expect(
         (yield* store.startReview(PR, HEAD, "main", Option.none(), Option.none(), T0 + 3)).id,
       ).toBe(r.id);

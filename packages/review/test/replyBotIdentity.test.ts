@@ -35,6 +35,7 @@ it.effect("a bot's GraphQL slug is not the same-named human collaborator's answe
     const review = {
       id: 3,
       number: PR,
+      trunk: Option.none(),
       status: "asks",
       findings: [
         {
@@ -76,7 +77,11 @@ it.effect("a bot's GraphQL slug is not the same-named human collaborator's answe
             releaseNudge: () => Effect.void,
           },
           pull: () =>
-            Effect.succeed({ now: {} as never, author: Option.some("ada"), standing: [] }),
+            Effect.succeed({
+              now: { trunk: "main" } as never,
+              author: Option.some("ada"),
+              standing: [],
+            }),
           askedAt: () => Effect.succeed(Option.some(0)),
           comment: () => Effect.void,
           told: () => Effect.succeed({ requested: true } as never),

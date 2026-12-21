@@ -49,7 +49,7 @@ it.effect("an author's retry during the author read before the first write sends
       // The author comes from the PR's read now: the retry lands during that read.
       pull: () =>
         Effect.gen(function* () {
-          expect(yield* store.retryAuthorReview(r.id, HEAD, 5, T0 + 1)).toBe(true);
+          expect(yield* store.retryAuthorReview(r.id, HEAD, "main", 5, T0 + 1)).toBe(true);
           return {
             head: HEAD,
             fork: false,

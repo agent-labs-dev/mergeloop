@@ -743,7 +743,7 @@ export const probe: Effect.Effect<
           },
           now,
         );
-        yield* reviews.retryAuthorReview(started.id, head("whole"), 5, now);
+        yield* reviews.retryAuthorReview(started.id, head("whole"), "main", 5, now);
         const claim2 = Option.getOrThrow(yield* reviews.claimReview(0, now)).claim;
         const err = yield* reviews
           .retryReview(started.id, claim2, ascii(4 * MiB), 0, now)

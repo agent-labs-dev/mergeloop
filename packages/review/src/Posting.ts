@@ -23,7 +23,7 @@ import {
   type OtherReview,
   type ReviewsRead,
 } from "@mergeloop/github";
-import type { PostDue, ReviewRecord, ReviewStore } from "@mergeloop/store";
+import { answersFor, type PostDue, type ReviewRecord, type ReviewStore } from "@mergeloop/store";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import { REVIEW_MARKS } from "./Pass.ts";
@@ -74,7 +74,7 @@ export type PostRead =
   /** Its review is no longer at the end the post was listed for, or not ended: nothing sent. */
   | { readonly kind: "moved"; readonly review: ReviewRecord }
   /** Its PR no longer told to merge: closed, its label gone, or in no lane. Nothing is sent. */
-  | { readonly kind: "left"; readonly review: ReviewRecord }
+  | { readonly kind: "left"; readonly review: ReviewRecord; readonly retargeted?: true }
   /** No longer the PR's newest: it writes nothing. */
   | { readonly kind: "superseded"; readonly review: ReviewRecord }
   /**
@@ -188,6 +188,9 @@ export const readPost =
       const r = found.value;
       if (r.ends !== due.end || !ENDED.has(r.status)) return { kind: "moved", review: r } as const;
       const pull = yield* deps.pull(r.number);
+      // Nothing is posted to a PR merging into another branch than its review was made for: owed
+      // again once it is back on that branch, at this head.
+      if (!answersFor(r, pull.trunk)) return { kind: "left", review: r, retargeted: true } as const;
       // Nothing is posted to a PR no longer asking to be merged, as nothing is concluded for one.
       if (!(yield* deps.told(r.number, pull)).requested)
         return { kind: "left", review: r } as const;

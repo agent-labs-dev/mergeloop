@@ -22,7 +22,13 @@ import {
   LIMIT_UNTOLD_SECS,
   RequestCount,
 } from "@mergeloop/github";
-import type { EndSaid, ReviewDone, ReviewRecord, ReviewStore } from "@mergeloop/store";
+import {
+  answersFor,
+  type EndSaid,
+  type ReviewDone,
+  type ReviewRecord,
+  type ReviewStore,
+} from "@mergeloop/store";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -159,11 +165,15 @@ export interface Unreviewed {
   readonly ranOut?: Review.RanOut;
 }
 
-/** The reviews of earlier heads a run goes on from, newest first: the Rust's `earlier_reviews`. */
+/**
+ * The reviews of earlier heads a run goes on from, newest first: the Rust's `earlier_reviews`, of
+ * the same branch, or either of any. The Rust keeps no branch: this differs on purpose.
+ */
 export const earlierOf = (r: ReviewRecord, all: ReadonlyArray<ReviewRecord>): Array<ReviewRecord> =>
   all.filter(
     (e) =>
       e.id !== r.id &&
+      Option.match(r.trunk, { onNone: () => true, onSome: (t) => answersFor(e, t) }) &&
       e.headSha !== r.headSha &&
       e.status !== "pending" &&
       e.status !== "running" &&
@@ -531,6 +541,8 @@ export const worker = (deps: WorkerDeps) => {
       const pull = pulled.a;
       // A fork's head is its pull ref's, which its GraphQL lags behind: it is not checked.
       if (!pull.fork && pull.head !== r.headSha) return yield* stale();
+      // Made for another branch than the PR merges into now: the gate starts it again for that one.
+      if (!answersFor(r, pull.trunk)) return yield* stale();
       const read = yield* outside(r, now, deps.told(r.number, pull), from);
       if (!read.ok) return read.t;
       // No longer told to merge: dropped, nothing run, nothing posted.

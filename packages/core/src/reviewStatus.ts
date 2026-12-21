@@ -66,6 +66,8 @@ export interface Standing {
   readonly answeredBy: Option.Option<string>;
   readonly refused: boolean;
   readonly ranOut: Option.Option<unknown>;
+  /** Made for another branch than its PR merges into now: it holds the PR as that, whatever it says. */
+  readonly retargeted?: { readonly reviewed_for: string; readonly trunk: string };
 }
 
 /** A review of `status` alone: one nothing more is known of, as one the gate starts. */
@@ -88,6 +90,13 @@ export const unposted = (r: Standing): boolean =>
     r.status === "asks" ||
     (r.status === "failed" && (r.refused || Option.isSome(r.ranOut))));
 
-/** What the queue's first gate holds a PR for while its review stands as `r`: `hold`, but a post given up. */
+/**
+ * What the queue's first gate holds a PR for while its review stands as `r`: `hold`, but a review
+ * made for another branch, or a post given up.
+ */
 export const holdOf = (r: Standing): Option.Option<Hold> =>
-  unposted(r) ? Option.some({ kind: "review_unposted" }) : hold(r.status);
+  r.retargeted !== undefined
+    ? Option.some({ kind: "review_retargeted", ...r.retargeted })
+    : unposted(r)
+      ? Option.some({ kind: "review_unposted" })
+      : hold(r.status);

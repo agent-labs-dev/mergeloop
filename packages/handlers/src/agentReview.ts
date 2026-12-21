@@ -153,6 +153,8 @@ export interface ReviewRead {
   readonly ranOut: string | null;
   /** Its post: owed, dropped as its PR left the queue, given up, or none of these. */
   readonly postState: "owed" | "dropped" | "given_up" | null;
+  /** The branch it was made for: null for one made before it was kept, which is for any. */
+  readonly trunk: string | null;
 }
 
 /**
@@ -175,6 +177,7 @@ export const reviewRead = (r: ReviewRecord, repo: RepoName): ReviewRead => ({
   view: reviewView(r, repo),
   ranOut: Option.getOrNull(Option.map(r.ranOut, Review.displayRanOut)),
   postState: r.postDue === true ? "owed" : (r.postEnded ?? null),
+  trunk: Option.getOrNull(r.trunk),
 });
 
 export interface AgentReviewDeps {
@@ -260,6 +263,13 @@ export const make = (d: AgentReviewDeps) => {
           const at = yield* reviewOf(a, Option.some(head));
           if (Option.isNone(at)) return yield* noFailedReview;
           const review = at.value.view;
+          // A review is of the PR on the branch it merges into: one for another answers nothing.
+          const trunk = PullRequest.mergesInto(pull);
+          const madeFor = at.value.trunk;
+          if (madeFor !== null && madeFor !== trunk)
+            return yield* new BadRequest({
+              message: `Its review was made for \`${madeFor}\`, not \`${trunk}\`, the branch the PR merges into now: push a new commit to have it reviewed for \`${trunk}\`.`,
+            });
           // The author is a person: a bot's PR has no author to retry it, whatever a person's login.
           // The Rust compares the login alone: differs on purpose.
           const byTheAuthor = Effect.gen(function* () {
@@ -297,7 +307,7 @@ export const make = (d: AgentReviewDeps) => {
                 });
               yield* byTheAuthor;
               const retried = yield* d.queues
-                .retryPostForAuthor(a.repoId, a.number, head, AUTHOR_REVIEW_RETRIES)
+                .retryPostForAuthor(a.repoId, a.number, head, trunk, AUTHOR_REVIEW_RETRIES)
                 .pipe(Effect.mapError(failed));
               if (retried === "not queued")
                 return yield* new BadRequest({
@@ -336,7 +346,7 @@ export const make = (d: AgentReviewDeps) => {
           }
           yield* byTheAuthor;
           const ran = yield* d.queues
-            .retryForAuthor(a.repoId, a.number, head, AUTHOR_REVIEW_RETRIES)
+            .retryForAuthor(a.repoId, a.number, head, trunk, AUTHOR_REVIEW_RETRIES)
             .pipe(Effect.mapError(failed));
           if (!ran)
             return yield* new Conflict({ message: "The review retry limit has been reached." });

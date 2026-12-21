@@ -228,12 +228,14 @@ type Obj = {
     repoId: number,
     pr: number,
     head: string,
+    trunk: string,
     max: number,
   ) => Effect.Effect<boolean, unknown>;
   readonly retryPostForAuthor: (
     repoId: number,
     pr: number,
     head: string,
+    trunk: string,
     max: number,
   ) => Effect.Effect<string, unknown>;
 };
@@ -671,7 +673,7 @@ describe("arming the alarm for review work that appears outside it", () => {
             yield* TestClock.setTime(NOW);
             yield* failedReview(Context.get(stores, Store.ReviewStore));
             fixture.alarm = null;
-            expect(yield* obj.retryForAuthor(42, 7, HEAD, 5)).toBe(true);
+            expect(yield* obj.retryForAuthor(42, 7, HEAD, "main", 5)).toBe(true);
             expect(fixture.alarm, JSON.stringify(env)).toBe(armed);
           }),
         );
@@ -687,20 +689,20 @@ describe("arming the alarm for review work that appears outside it", () => {
           const store = Context.get(stores, Store.ReviewStore);
           const c = yield* givenUpReview(store);
           fixture.alarm = null;
-          expect(yield* obj.retryPostForAuthor(42, 7, HEAD, 5)).toBe("not queued");
+          expect(yield* obj.retryPostForAuthor(42, 7, HEAD, "main", 5)).toBe("not queued");
           expect(fixture.alarm).toBeNull();
           expect(Option.getOrThrow(yield* store.review(c.id)).postEnded).toBe("given_up");
           yield* queued(Context.get(stores, Store.RepoStore));
           // Another repository's id: refused, nothing owed.
-          expect(yield* Effect.flip(obj.retryPostForAuthor(43, 7, HEAD, 5))).toMatchObject({
+          expect(yield* Effect.flip(obj.retryPostForAuthor(43, 7, HEAD, "main", 5))).toMatchObject({
             message: "the object holds repository 42, not 43",
           });
           expect(Option.getOrThrow(yield* store.review(c.id)).postDue).toBeUndefined();
-          expect(yield* obj.retryPostForAuthor(42, 7, HEAD, 5)).toBe("done");
+          expect(yield* obj.retryPostForAuthor(42, 7, HEAD, "main", 5)).toBe("done");
           expect(fixture.alarm).toBe(NOW + ALARM_FLOOR_MS);
           expect(Option.getOrThrow(yield* store.review(c.id)).postDue).toBe(true);
           fixture.alarm = null;
-          expect(yield* obj.retryPostForAuthor(42, 7, HEAD, 5)).toBe("changed");
+          expect(yield* obj.retryPostForAuthor(42, 7, HEAD, "main", 5)).toBe("changed");
           expect(fixture.alarm).toBeNull();
         }),
       ),
@@ -822,11 +824,11 @@ describe("arming the alarm for review work that appears outside it", () => {
             yield* TestClock.setTime(NOW);
             yield* failedReview(Context.get(stores, Store.ReviewStore));
             fixture.alarm = NOW + 500;
-            yield* obj.retryForAuthor(42, 7, HEAD, 5);
+            yield* obj.retryForAuthor(42, 7, HEAD, "main", 5);
             expect(fixture.alarm).toBe(NOW + 500);
             // No review of that head: refused, nothing armed.
             fixture.alarm = null;
-            expect(yield* obj.retryForAuthor(42, 7, "f".repeat(40), 5)).toBe(false);
+            expect(yield* obj.retryForAuthor(42, 7, "f".repeat(40), "main", 5)).toBe(false);
             expect(fixture.alarm).toBeNull();
           }),
         );
@@ -835,7 +837,7 @@ describe("arming the alarm for review work that appears outside it", () => {
             yield* TestClock.setTime(NOW);
             yield* failedReview(Context.get(stores, Store.ReviewStore));
             fixture.alarm = null;
-            yield* obj.retryForAuthor(42, 7, HEAD, 5);
+            yield* obj.retryForAuthor(42, 7, HEAD, "main", 5);
             expect(fixture.alarm).toBeNull();
           }),
         );
@@ -852,7 +854,7 @@ describe("arming the alarm for review work that appears outside it", () => {
           String(NOW + 600_000),
         );
         fixture.alarm = null;
-        yield* obj.retryForAuthor(42, 7, HEAD, 5);
+        yield* obj.retryForAuthor(42, 7, HEAD, "main", 5);
         expect(fixture.alarm).toBe(NOW + 600_000);
       }),
     ),
@@ -1018,7 +1020,7 @@ describe("arming the alarm for review work that appears outside it", () => {
         fixture.afterRan = Effect.andThen(
           Effect.andThen(
             repoStore.setMeta("rate_limit_until", "0"),
-            obj.retryForAuthor(42, 7, HEAD, 5),
+            obj.retryForAuthor(42, 7, HEAD, "main", 5),
           ),
           TestClock.adjust(5_000),
         );
@@ -1045,7 +1047,7 @@ describe("arming the alarm for review work that appears outside it", () => {
           Effect.gen(function* () {
             yield* TestClock.setTime(NOW);
             yield* failedReview(Context.get(stores, Store.ReviewStore));
-            fixture.answer = Effect.as(obj.retryForAuthor(42, 7, HEAD, 5), quiet);
+            fixture.answer = Effect.as(obj.retryForAuthor(42, 7, HEAD, "main", 5), quiet);
             fixture.alarm = NOW;
             fixture.sets = [];
             yield* obj.alarm();
@@ -1115,7 +1117,7 @@ describe("arming the alarm for review work that appears outside it", () => {
               yield* failedReview(Context.get(stores, Store.ReviewStore));
               fixture.alarm = NOW - 5_000;
               fixture.sets = [];
-              expect(yield* obj.retryForAuthor(42, 7, HEAD, 5)).toBe(true);
+              expect(yield* obj.retryForAuthor(42, 7, HEAD, "main", 5)).toBe(true);
               expect([fixture.alarm, fixture.sets], `${ranFirst}`).toEqual([NOW - 5_000, []]);
             }),
           );
@@ -1278,7 +1280,7 @@ describe("arming the alarm for review work that appears outside it", () => {
           const c = yield* failedReview(store);
           fixture.alarm = null;
           fixture.setFails = true;
-          const retried = yield* Effect.exit(obj.retryForAuthor(42, 7, HEAD, 5));
+          const retried = yield* Effect.exit(obj.retryForAuthor(42, 7, HEAD, "main", 5));
           fixture.setFails = false;
           expect(retried._tag).toBe("Failure");
           expect(Option.getOrThrow(yield* store.review(c.id)).status).toBe("failed");
@@ -1298,7 +1300,7 @@ describe("arming the alarm for review work that appears outside it", () => {
           yield* queued(repoStore);
           fixture.alarm = null;
           fixture.setFails = true;
-          const retried = yield* Effect.exit(obj.retryPostForAuthor(42, 7, HEAD, 5));
+          const retried = yield* Effect.exit(obj.retryPostForAuthor(42, 7, HEAD, "main", 5));
           fixture.setFails = false;
           expect(retried._tag).toBe("Failure");
           const r = Option.getOrThrow(yield* store.review(c.id));
@@ -1319,7 +1321,7 @@ describe("arming the alarm for review work that appears outside it", () => {
         yield* failedReview(Context.get(stores, Store.ReviewStore));
         yield* Context.get(stores, Store.RepoStore).setMeta("rate_limit_until", "not-a-time");
         fixture.alarm = null;
-        yield* obj.retryForAuthor(42, 7, HEAD, 5);
+        yield* obj.retryForAuthor(42, 7, HEAD, "main", 5);
         expect(fixture.alarm).toBe(NOW + ALARM_FLOOR_MS);
       }),
     ),
@@ -1332,7 +1334,7 @@ describe("arming the alarm for review work that appears outside it", () => {
         yield* failedReview(Context.get(stores, Store.ReviewStore));
         fixture.alarm = NOW + ALARM_FLOOR_MS;
         fixture.sets = [];
-        expect(yield* obj.retryForAuthor(42, 7, HEAD, 5)).toBe(true);
+        expect(yield* obj.retryForAuthor(42, 7, HEAD, "main", 5)).toBe(true);
         expect([fixture.alarm, fixture.sets]).toEqual([NOW + ALARM_FLOOR_MS, []]);
       }),
     ),
@@ -1358,7 +1360,7 @@ describe("arming the alarm for review work that appears outside it", () => {
           yield* failedReview(Context.get(stores, Store.ReviewStore));
           fixture.alarm = NOW - 5_000;
           fixture.sets = [];
-          expect(yield* obj.retryForAuthor(42, 7, HEAD, 5)).toBe(true);
+          expect(yield* obj.retryForAuthor(42, 7, HEAD, "main", 5)).toBe(true);
           expect([fixture.alarm, fixture.sets]).toEqual([NOW - 5_000, []]);
         }),
       ),
@@ -1378,7 +1380,7 @@ describe("arming the alarm for review work that appears outside it", () => {
           // A retry while the queue's steps run, its alarm's set failing: the retry not kept.
           fixture.afterRan = Effect.gen(function* () {
             fixture.setFails = true;
-            const retried = yield* Effect.exit(obj.retryForAuthor(42, 7, HEAD, 5));
+            const retried = yield* Effect.exit(obj.retryForAuthor(42, 7, HEAD, "main", 5));
             fixture.setFails = false;
             expect(retried._tag).toBe("Failure");
           });
@@ -1429,7 +1431,7 @@ describe("arming the alarm for review work that appears outside it", () => {
           // That one fires; a retry lands as the review's wake runs.
           yield* TestClock.setTime(NOW + 5_000);
           yield* failedReview(Context.get(stores, Store.ReviewStore));
-          fixture.answer = Effect.as(obj.retryForAuthor(42, 7, HEAD, 5), quiet);
+          fixture.answer = Effect.as(obj.retryForAuthor(42, 7, HEAD, "main", 5), quiet);
           fixture.sets = [];
           yield* obj.alarm();
           fixture.answer = undefined;
@@ -1461,7 +1463,7 @@ describe("arming the alarm for review work that appears outside it", () => {
             yield* queueNextAt(stores, NOW + 600_000);
             yield* failedReview(Context.get(stores, Store.ReviewStore));
             fixture.alarm = NOW - 4_000;
-            expect(yield* obj.retryForAuthor(42, 7, HEAD, 5)).toBe(true);
+            expect(yield* obj.retryForAuthor(42, 7, HEAD, "main", 5)).toBe(true);
             yield* again(obj);
             expect(fixture.alarm).toBe(NOW - 4_000);
           }),
@@ -1474,7 +1476,7 @@ describe("arming the alarm for review work that appears outside it", () => {
             yield* queueNextAt(stores, NOW + 600_000);
             yield* failedReview(Context.get(stores, Store.ReviewStore));
             fixture.answer = Effect.gen(function* () {
-              yield* obj.retryForAuthor(42, 7, HEAD, 5);
+              yield* obj.retryForAuthor(42, 7, HEAD, "main", 5);
               yield* TestClock.adjust(5_000);
               yield* again(obj);
               return { next: Option.none(), limitedUntil: Option.none() };

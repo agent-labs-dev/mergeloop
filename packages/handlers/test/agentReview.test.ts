@@ -611,6 +611,28 @@ describe("a retry of a review's given-up post", () => {
       }),
   );
 
+  // A review is of the PR on the branch it merges into: one made for another is no review to
+  // retry here, whoever asks, and no retry is spent. One from before the branch was kept is.
+  it.effect("a review made for another branch than the PR merges into: 400, nothing spent", () =>
+    Effect.gen(function* () {
+      for (const r of [review(1, HEAD), sentBack(givenUp)]) {
+        const reviews = [{ ...r, trunk: Option.some("release") }];
+        const before = JSON.stringify(reviews);
+        const out = yield* retryAs(world(reviews));
+        expect([out.status, out.text, out.retried]).toEqual([
+          400,
+          "Its review was made for `release`, not `main`, the branch the PR merges into now: push a new commit to have it reviewed for `main`.",
+          [],
+        ]);
+        expect(JSON.stringify(reviews)).toBe(before);
+      }
+      for (const trunk of [Option.some("main"), Option.none()]) {
+        const out = yield* retryAs(world([review(1, HEAD, { trunk })]));
+        expect([out.status, out.retried]).toEqual([200, [RAN]]);
+      }
+    }),
+  );
+
   it.effect("a failed review it can run again is run again, whatever its post", () =>
     Effect.gen(function* () {
       for (const post of [

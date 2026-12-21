@@ -8,7 +8,7 @@ import { StatementSync } from "node:sqlite";
 import * as Cloudflare from "@alchemy.run/cloudflare";
 import * as SqliteClient from "@effect/sql-sqlite-node/SqliteClient";
 import { describe, expect, it } from "@effect/vitest";
-import { RepoName } from "@mergeloop/core";
+import { Job, Lane, RepoName } from "@mergeloop/core";
 import { type GitData, type GitHub, GitHubRateLimited } from "@mergeloop/github";
 import {
   FIRST,
@@ -43,8 +43,9 @@ import { TestClock } from "effect/testing";
 import { vi } from "vitest";
 import { begun } from "../../../packages/requester/src/stackMachine.ts";
 import { HEAD, rebaseJob, TRUNK_SHA } from "../../../packages/requester/test/support.ts";
-import { ALARM_FLOOR_MS, RETRY_FIRST_MS } from "../src/Hosted.ts";
+import { ALARM_FLOOR_MS, FAILING_AFTER, FAILURES, RETRY_FIRST_MS } from "../src/Hosted.ts";
 import type { AppNow } from "../src/QueueEnv.ts";
+import { FAILING } from "../src/RepoQueue.ts";
 import { ReviewWake } from "../src/ReviewAlarm.ts";
 import {
   notDueBefore,
@@ -96,6 +97,10 @@ const fixture = vi.hoisted(() => ({
   failingUnreadable: false,
   /** Each write of the sweep's count of failures, in order. */
   failingWrites: [] as Array<string>,
+  /** Each write of the queue's own count of failures, in order. */
+  queueFailingWrites: [] as Array<string>,
+  /** Whether the queue's reads of the repo meet the queue's own defect, which comes each tick. */
+  holds: false,
 }));
 
 vi.mock("@alchemy.run/cloudflare", async (original) => {
@@ -170,6 +175,9 @@ vi.mock("../src/Services.ts", () => ({
 vi.mock("../src/QueueEnv.ts", async (original) => {
   const actual = await original<typeof import("../src/QueueEnv.ts")>();
   const Effect = await import("effect/Effect");
+  const Layer = await import("effect/Layer");
+  const { GitHub: GitHubTag } = await import("@mergeloop/github");
+  const { Loop } = await import("@mergeloop/queue");
   const call = (what: string) => Effect.sync(() => void fixture.calls.push(what));
   return {
     ...actual,
@@ -204,8 +212,25 @@ vi.mock("../src/QueueEnv.ts", async (original) => {
         nodeIdOf: () => Effect.succeed("R"),
       })),
     onPlanOf: () => () => Effect.succeed(false),
-    // No step of the queue's runs: what the alarm commits is its own, the sweep's after it.
-    queueEnv: () => actual.doorEnv,
+    // No step of the queue's runs: what the alarm commits is its own, the sweep's after it. Where a
+    // test says, the tick's first read meets the queue's own defect.
+    queueEnv: () =>
+      Layer.provideMerge(
+        Layer.effect(
+          GitHubTag,
+          Effect.gen(function* () {
+            const gh = yield* GitHubTag;
+            return {
+              ...gh,
+              configFile: (repo: never) =>
+                fixture.holds
+                  ? Effect.fail(new Loop.QueueFailed({ reason: "what it holds is of two kinds" }))
+                  : gh.configFile(repo),
+            } as never;
+          }),
+        ),
+        actual.doorEnv,
+      ) as unknown as typeof actual.doorEnv,
     runCountsOf: () => ({
       counted: (run: string) => Effect.sync(() => void fixture.calls.push(`counted ${run}`)),
       takenBack: (run: string, _private: boolean, why: string) =>
@@ -223,6 +248,11 @@ import "../src/RepoQueue.ts";
 type Obj = {
   readonly alarm: () => Effect.Effect<void>;
   readonly deliver: (m: unknown) => Effect.Effect<unknown, unknown>;
+  readonly read: (
+    repoId: number,
+    repo: string,
+    prs: ReadonlyArray<number>,
+  ) => Effect.Effect<{ readonly lanes: ReadonlyArray<{ readonly unavailable?: string | null }> }>;
 };
 
 const JOB = { ...rebaseJob(), stacked: true, private: false };
@@ -320,6 +350,7 @@ const objectWith = <A>(
               Effect.andThen(
                 Effect.sync(() => {
                   if (key === SWEEP_FAILING) fixture.failingWrites.push(value);
+                  if (key === FAILING) fixture.queueFailingWrites.push(value);
                 }),
                 store.setMeta(key, value),
               ),
@@ -427,6 +458,8 @@ const reset = () => {
     liveGone: false,
     failingUnreadable: false,
     failingWrites: [],
+    holds: false,
+    queueFailingWrites: [],
     dies: [],
     gone: [],
     limitedRefs: [],
@@ -1058,6 +1091,294 @@ describe("the alarm's sweep of a stack's run", () => {
           }),
       );
     }),
+  );
+});
+
+describe("a repo whose queue holds what it cannot act on", () => {
+  /** The failing row's count, 0 for none. */
+  const counted = Effect.map(meta, (m) => (m[FAILING] ? JSON.parse(m[FAILING]).count : 0));
+  /** The tick's alarms, from 1 000, each the next the object armed, until `n` ran. */
+  const ticks = (obj: Obj, n: number) =>
+    Effect.gen(function* () {
+      let at = 1_000;
+      for (let i = 0; i < n; i++) {
+        yield* alarmAt(obj, at);
+        at = fixture.alarm ?? 0;
+      }
+      return at;
+    });
+  const shown = (obj: Obj) =>
+    Effect.map(obj.read(42, "o/r", []), (r) => r.lanes.map((l) => l.unavailable));
+  const said = `its queue keeps failing, ${FAILING_AFTER} times since 1970-01-01T00:00:01.000Z: it holds something it cannot act on, which the log names`;
+  /** The tick run again without the defect: the row cleared, the line gone. */
+  const cleared = (obj: Obj, at: number) =>
+    Effect.gen(function* () {
+      fixture.holds = false;
+      yield* alarmAt(obj, at);
+      expect([yield* counted, yield* shown(obj)]).toEqual([0, []]);
+    });
+
+  /** The queue's store, as the object holds it. */
+  const queueStore = Effect.sync(() =>
+    Context.get(
+      (fixture.store as { context: Context.Context<Store.QueueStore> }).context,
+      Store.QueueStore,
+    ),
+  );
+  /** A job's run on `main` whose sandbox job was never recorded: its own step meets the defect. */
+  const brokenRun = (id: string) => ({
+    kind: "job" as const,
+    id: `R/main/1/${id}`,
+    unit: {
+      number: 1,
+      base: "main",
+      stacked: false,
+      layers: [{ number: 1, head: HEAD, headRefName: "pr-1", isCrossRepository: false }],
+    },
+    enqueues: [[1, null]],
+    settings: JOB.settings,
+    snap: {
+      trunkSha: TRUNK_SHA,
+      defaultBranch: "main",
+      mergeMethod: "squash",
+      mergeMethods: ["squash"],
+      private: false,
+    },
+    job: Schema.encodeSync(Job.Job)(Job.start(1 as never, 0)),
+    heads: [HEAD],
+    failing: 0,
+    unreported: [],
+    publishedAt: 0,
+    maySkipRebase: true,
+    asIs: false,
+    agent: false,
+    jobs: 0,
+    fixesCounted: true,
+    syncedAt: 0,
+    waiting: { kind: "sandbox", id, started: false },
+  });
+
+  it.effect(
+    "a lane's own step meeting it is its job's: ended as any failure, the repo's line never up",
+    () =>
+      Effect.gen(function* () {
+        reset();
+        const logs: Array<string> = [];
+        const logged = Logger.layer([
+          Logger.make((l) => void logs.push(Logger.formatLogFmt.log(l))),
+        ]);
+        yield* objectWith(
+          {},
+          (s) => Effect.andThen(s.repo.saveLane("main", Lane.emptyLane), Effect.void),
+          (obj) =>
+            Effect.gen(function* () {
+              const q = yield* queueStore;
+              for (const [i, at] of [1_000, 61_000, 121_000].entries()) {
+                yield* q.saveRun("main", brokenRun(`missing-${i}`) as never);
+                yield* q.arm("lane:main", at);
+                yield* alarmAt(obj, at);
+                // Its run ended by the lane's failure path, the tick armed to take the lane up.
+                expect(Option.isNone(yield* q.run("main"))).toBe(true);
+                expect((yield* q.wakeups).map((w) => w.key)).toContain("tick");
+                expect((yield* meta)[FAILING] ?? "").toBe("");
+              }
+              // Each met the queue's own defect, and the lane says nothing of the repo.
+              expect(logs.filter((l) => l.includes("was never recorded"))).toHaveLength(3);
+              expect(yield* shown(obj)).toEqual([undefined]);
+            }).pipe(Effect.provide(logged)),
+        );
+      }),
+  );
+
+  it.effect(
+    "a lane's step clean in the alarm whose tick fails otherwise leaves nothing counted",
+    () =>
+      Effect.gen(function* () {
+        reset();
+        yield* objectWith(
+          {},
+          (s) =>
+            Effect.gen(function* () {
+              yield* s.repo.setMeta(
+                FAILING,
+                JSON.stringify({ since: 1_000, count: FAILING_AFTER, failure: "holds" }),
+              );
+              yield* s.store.arm("lane:main", 180_000);
+              yield* s.store.arm("tick", 181_000);
+            }),
+          (obj) =>
+            Effect.gen(function* () {
+              expect(yield* shown(obj)).toEqual([said]);
+              yield* alarmAt(obj, 181_000);
+              expect([yield* counted, yield* shown(obj)]).toEqual([0, []]);
+            }),
+        );
+      }),
+  );
+
+  it.effect("counts on through the review's wake between its ticks, and says so", () =>
+    Effect.gen(function* () {
+      reset();
+      fixture.holds = true;
+      let woken = 0;
+      yield* objectWith(
+        {},
+        (s) => s.store.arm("tick", 1_000),
+        (obj) =>
+          Effect.gen(function* () {
+            // The review asks for an alarm half a poll on, each time: between every two ticks.
+            const counts: Array<number> = [];
+            let at = 1_000;
+            while ((yield* counted) < FAILING_AFTER) {
+              yield* alarmAt(obj, at);
+              counts.push(yield* counted);
+              at = fixture.alarm ?? 0;
+            }
+            expect(counts).toEqual([1, 1, 2, 2, 3]);
+            expect(woken).toBe(5);
+            expect(yield* shown(obj)).toEqual([said]);
+            // The review's next alarm, the tick not due: the line stays.
+            yield* alarmAt(obj, at);
+            expect([yield* counted, yield* shown(obj)]).toEqual([3, [said]]);
+            yield* cleared(obj, fixture.alarm ?? 0);
+          }).pipe(
+            Effect.provideService(ReviewWake, {
+              wake: Option.some(() =>
+                Effect.sync(() => {
+                  woken++;
+                  return { next: Option.some(1_000 + woken * 30_000), limitedUntil: Option.none() };
+                }),
+              ),
+            }),
+          ),
+      );
+    }),
+  );
+
+  it.effect("keeps its line through an alarm that runs no step", () =>
+    Effect.gen(function* () {
+      reset();
+      fixture.holds = true;
+      yield* objectWith(
+        {},
+        (s) => s.store.arm("tick", 1_000),
+        (obj) =>
+          Effect.gen(function* () {
+            const next = yield* ticks(obj, FAILING_AFTER);
+            expect(yield* shown(obj)).toEqual([said]);
+            const row = (yield* meta)[FAILING];
+            const writes = fixture.queueFailingWrites.length;
+            yield* alarmAt(obj, next - 50_000);
+            // As it was: count, since and kind, and not written again.
+            expect((yield* meta)[FAILING]).toBe(row);
+            expect(fixture.queueFailingWrites).toHaveLength(writes);
+            expect(yield* shown(obj)).toEqual([said]);
+            yield* cleared(obj, next);
+          }),
+      );
+    }),
+  );
+
+  it.effect("counts on through a webhook's wake inside the tick's gap", () =>
+    Effect.gen(function* () {
+      reset();
+      fixture.holds = true;
+      yield* objectWith(
+        {},
+        (s) => s.store.arm("tick", 1_000),
+        (obj) =>
+          Effect.gen(function* () {
+            yield* alarmAt(obj, 1_000);
+            // A webhook within the gap: its wake runs, the tick put off to the gap's end.
+            yield* TestClock.setTime(5_000);
+            yield* Effect.orDie(obj.deliver(Schema.encodeSync(DoorMessage)(QUIET)));
+            yield* alarmAt(obj, fixture.alarm ?? 0);
+            expect(yield* counted).toBe(1);
+            yield* alarmAt(obj, fixture.alarm ?? 0);
+            yield* alarmAt(obj, fixture.alarm ?? 0);
+            expect([yield* counted, yield* shown(obj)]).toEqual([3, [said]]);
+            yield* cleared(obj, fixture.alarm ?? 0);
+          }),
+      );
+    }),
+  );
+
+  it.effect("counts on through a running job's own step between its ticks", () =>
+    Effect.gen(function* () {
+      reset();
+      fixture.holds = true;
+      yield* objectWith(
+        {},
+        (s) =>
+          Effect.gen(function* () {
+            yield* s.store.arm("tick", 1_000);
+            yield* s.store.arm("lane:main", 16_000);
+          }),
+        (obj) =>
+          Effect.gen(function* () {
+            yield* alarmAt(obj, 1_000);
+            // The lane's own step, between two ticks.
+            yield* alarmAt(obj, 16_000);
+            expect(yield* counted).toBe(1);
+            yield* alarmAt(obj, fixture.alarm ?? 0);
+            yield* alarmAt(obj, fixture.alarm ?? 0);
+            expect([yield* counted, yield* shown(obj)]).toEqual([3, [said]]);
+            yield* cleared(obj, fixture.alarm ?? 0);
+          }),
+      );
+    }),
+  );
+  it.effect(
+    "its lanes say so after three alarms in a row, on the queue's own timing, its runs swept as before; an alarm without it clears it",
+    () =>
+      Effect.gen(function* () {
+        reset();
+        fixture.holds = true;
+        const logs: Array<string> = [];
+        const logged = Logger.layer([
+          Logger.make((l) => void logs.push(Logger.formatLogFmt.log(l))),
+        ]);
+        yield* objectWith(
+          {},
+          (s) => Effect.andThen(seed(true, {})(s), s.store.arm("tick", 1_000)),
+          (obj) =>
+            Effect.gen(function* () {
+              const times: Array<number> = [];
+              let at = 1_000;
+              for (let i = 1; i <= FAILING_AFTER; i++) {
+                yield* alarmAt(obj, at);
+                expect(JSON.parse((yield* meta)[FAILING] ?? "")).toEqual({
+                  since: 1_000,
+                  count: i,
+                  failure: "holds",
+                });
+                at = fixture.alarm ?? 0;
+                times.push(at);
+              }
+              // The queue's own next wakeup each time, its tick a poll on: never backed off.
+              expect(times).toEqual([61_000, 121_000, 181_000]);
+              // The stack's run swept at its due time, as on any alarm.
+              expect(fixture.calls).toEqual(expect.arrayContaining(["start"]));
+              // The log says it each alarm, an error from the third.
+              const said = logs.filter((l) => l.includes("a repo's queue"));
+              expect(said.map((l) => /level=(\w+)/.exec(l)?.[1])).toEqual([
+                "WARN",
+                "WARN",
+                "ERROR",
+              ]);
+              expect(said[2]).toContain("what it holds is of two kinds");
+              const read = yield* obj.read(42, "o/r", []);
+              expect(read.lanes.map((l) => l.unavailable)).toEqual([
+                `its queue keeps failing, ${FAILING_AFTER} times since 1970-01-01T00:00:01.000Z: ${FAILURES.holds}`,
+              ]);
+              // An alarm whose tick fails otherwise, as the door's GitHub fails it: counted no more.
+              fixture.holds = false;
+              yield* alarmAt(obj, at);
+              expect((yield* meta)[FAILING] ?? "").toBe("");
+              expect((yield* obj.read(42, "o/r", [])).lanes).toEqual([]);
+            }).pipe(Effect.provide(logged)),
+        );
+      }),
   );
 });
 

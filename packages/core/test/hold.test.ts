@@ -2,6 +2,7 @@ import { describe, expect, it } from "@effect/vitest";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Hold from "../src/hold.ts";
+import * as Lane from "../src/lane.ts";
 import * as ReviewStatus from "../src/reviewStatus.ts";
 
 const toJson = (hold: Hold.Hold): string => JSON.stringify(Schema.encodeSync(Hold.Hold)(hold));
@@ -166,5 +167,6 @@ describe("a review whose post was given up", () => {
     );
     expect(Schema.decodeUnknownSync(Hold.Hold)(Schema.encodeSync(Hold.Hold)(hold))).toEqual(hold);
     expect(Schema.encodeSync(Hold.Hold)(hold)).toEqual({ kind: "review_unposted" });
+    expect(Lane.stage({ kind: "held", hold })).toEqual(Option.some("review"));
   });
 });

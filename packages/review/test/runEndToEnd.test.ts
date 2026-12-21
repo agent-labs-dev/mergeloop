@@ -9,7 +9,6 @@ import type { PrNumber } from "@mergeloop/core";
 import {
   App,
   GitHub,
-  GitHubBudgetExceeded,
   MAX_RATE_LIMIT_SECS,
   RequestCount,
   Reviewing,
@@ -33,7 +32,7 @@ import { openedMark, postMark } from "../src/Post.ts";
 import { type RunOf, reviewRun } from "../src/Run.ts";
 import { POST_RETRY_MS } from "../src/Sending.ts";
 import { wake } from "../src/Wake.ts";
-import { LEASE_MS, RETRY_AFTER_MS } from "../src/Worker.ts";
+import { LEASE_MS, RETRY_AFTER_MS, type RunAsk } from "../src/Worker.ts";
 
 const DAY = 86_400_000;
 
@@ -57,6 +56,7 @@ const makeRun = (
   o: {
     start?: "started" | "for now";
     started?: Array<string>;
+    asks?: Array<RunAsk>;
     botLogin?: Effect.Effect<string, unknown>;
   } = {},
 ) =>
@@ -79,6 +79,7 @@ const makeRun = (
         start: (ask) =>
           Effect.gen(function* () {
             o.started?.push(`start ${ask.repo} ${ask.pr} ${ask.attempt}`);
+            o.asks?.push(ask);
             if ((o.start ?? "started") === "for now")
               return { kind: "for now", why: "the runner is busy" } as const;
             yield* store.attemptAwaited(
@@ -125,12 +126,17 @@ describe("a review, end to end", () => {
     Effect.gen(function* () {
       const world = makeWorld();
       const started: Array<string> = [];
+      const asks: Array<RunAsk> = [];
       const store = yield* Store.ReviewStore;
       const r = yield* store.startReview(PR, HEAD, Option.none(), Option.none(), 0);
-      const run = yield* makeRun(world, { started });
+      const run = yield* makeRun(world, { started, asks });
       // The first wake: taken, read and started; no post owed, so the App's login not read.
       const first = yield* wake(run, store);
       expect(started).toEqual(["start o/r 7 1"]);
+      // The run is asked where to report: the App's installation, the repo and the public URL.
+      expect(asks.map((a) => a.place)).toEqual([
+        { installationId: 1, repoId: 2, publicUrl: "https://example.com" },
+      ]);
       expect(world.seen).toEqual([
         "graphql pull",
         "graphql config",
@@ -473,12 +479,19 @@ describe("a rate limit, a spent budget or a failure at each stage", () => {
     Effect.gen(function* () {
       const world = makeWorld();
       const f1 = finding("f1", "Asked", "src/a.ts", 10, true);
-      const { store, r, run } = yield* delivered(
-        world,
-        { kind: "reviewed", output: { summary: "S.", findings: [f1] } },
-        { botLogin: Effect.fail(new GitHubBudgetExceeded(900)) },
-      );
-      const woke = yield* wake(run, store);
+      const { store, r, run } = yield* delivered(world, {
+        kind: "reviewed",
+        output: { summary: "S.", findings: [f1] },
+      });
+      // The budget holds every request before the App's login, and not the login.
+      const LOGIN_AT = 10;
+      world.seen.length = 0;
+      const budget = { count: 0, limit: LOGIN_AT };
+      const woke = yield* wake(run, store).pipe(Effect.provideService(RequestCount, budget));
+      expect(world.seen).toHaveLength(LOGIN_AT);
+      expect(world.seen.at(-1)).toBe("GET /repos/o/r/pulls/7/files?per_page=1");
+      expect(world.seen).not.toContain("GET /app");
+      expect(budget.count).toBe(LOGIN_AT);
       expect(woke.passes).toHaveLength(1);
       expect(woke.passes[0]?.limited).toEqual(Option.none());
       expect((yield* store.postsDue).map((p) => [p.review, p.triedAt])).toEqual([

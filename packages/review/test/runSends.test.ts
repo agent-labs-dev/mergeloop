@@ -196,6 +196,7 @@ describe("what each send asks of GitHub", () => {
       const reply = over([done]);
       yield* reply.run((s) => s.reply(PR, 5, "hi"));
       expect(reply.lines()).toEqual(["POST /repos/o/r/pulls/7/comments/5/replies"]);
+      expect(JSON.parse(reply.calls[0]?.body ?? "{}")).toEqual({ body: "hi" });
       for (const resolved of [true, false]) {
         const resolve = over([ok({ data: {} })]);
         yield* resolve.run((s) => s.resolve("T1", resolved));
@@ -213,7 +214,8 @@ describe("what each send asks of GitHub", () => {
         reviewers: ["ada"],
         team_reviewers: ["team"],
       });
-      // MergeLoop's own request for changes, by its review mark: dismissed.
+      // MergeLoop's own requests for changes, by its review mark or the one it had before:
+      // each dismissed, with the message it is given.
       const dismiss = over([
         ok([
           {
@@ -222,8 +224,15 @@ describe("what each send asks of GitHub", () => {
             body: "sent back <!-- mergeloop-review -->",
             user: { login: "mergeloop[bot]", type: "Bot" },
           },
+          {
+            id: 4,
+            state: "CHANGES_REQUESTED",
+            body: "sent back earlier <!-- mergepatrol-review -->",
+            user: { login: "mergeloop[bot]", type: "Bot" },
+          },
         ]),
         ok({ slug: "mergeloop" }),
+        done,
         done,
       ]);
       yield* dismiss.run((s) => s.dismiss(PR, "superseded"));
@@ -231,7 +240,11 @@ describe("what each send asks of GitHub", () => {
         "GET /repos/o/r/pulls/7/reviews?per_page=100&page=1",
         "GET /app",
         "PUT /repos/o/r/pulls/7/reviews/3/dismissals",
+        "PUT /repos/o/r/pulls/7/reviews/4/dismissals",
       ]);
+      for (const call of dismiss.calls.slice(2)) {
+        expect(JSON.parse(call.body)).toEqual({ message: "superseded", event: "DISMISS" });
+      }
       const review = over([done]);
       expect(
         yield* review.run((s) => s.reviewLines(PR, "abc", "REQUEST_CHANGES", "body", [COMMENT])),

@@ -673,6 +673,9 @@ describe("arming the alarm for review work that appears outside it", () => {
             yield* TestClock.setTime(NOW);
             yield* failedReview(Context.get(stores, Store.ReviewStore));
             fixture.alarm = null;
+            // For another branch than its review was made for: not run, nothing armed.
+            expect(yield* obj.retryForAuthor(42, 7, HEAD, "release", 5)).toBe(false);
+            expect(fixture.alarm).toBeNull();
             expect(yield* obj.retryForAuthor(42, 7, HEAD, "main", 5)).toBe(true);
             expect(fixture.alarm, JSON.stringify(env)).toBe(armed);
           }),

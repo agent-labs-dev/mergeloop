@@ -7,7 +7,7 @@ license.workspace = true
 [dependencies]
 anyhow = "1.0.104"
 base64 = "0.23.1"
-tokio = { version = "1.54.1", features = ["process", "fs", "io-util", "rt", "time"] }
+tokio = { version = "1.54.1", features = ["process", "fs", "io-util", "rt", "sync", "time"] }
 
 [dev-dependencies]
 serde_json = "1.0.154"

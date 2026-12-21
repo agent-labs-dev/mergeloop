@@ -822,11 +822,12 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
             );
             const now = yield* Clock.currentTimeMillis;
             const due = notDueBefore(kept, owing.value, now);
-            if (due !== undefined) {
+            // The limit unreadable: swept in full, which arms as on any failure.
+            const until = due === undefined ? undefined : yield* Effect.exit(limitKept);
+            if (due !== undefined && until !== undefined && Exit.isSuccess(until)) {
               // No row written: the alarm alone, with no transaction around it.
-              const until = yield* limitKept;
               const pending = yield* alarms.pending(now);
-              const at = keepEarlier(Math.max(due, until), pending.live);
+              const at = keepEarlier(heldUntil(Math.max(due, until.value), now), pending.live);
               if (at !== null && at !== pending.at) yield* alarms.set(at);
               return;
             }
@@ -841,7 +842,12 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
           const wait = retryWait(
             Option.match(was, { onNone: () => 1, onSome: (f) => f.count + 1 }),
           );
-          const failures: { count: number; detail?: string; limited?: number } = { count: 0 };
+          const failures: {
+            count: number;
+            detail?: string;
+            limited?: number;
+            settled: Set<string>;
+          } = { count: 0, settled: new Set() };
           let held = false;
           const planned = yield* Effect.exit(
             Effect.gen(function* () {
@@ -863,10 +869,13 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
           );
           // From the clock as it ends, as the review's: never an alarm already past.
           const after = yield* Clock.currentTimeMillis;
-          // GitHub's rate limit met: kept as the review keeps one, and waited out as held.
-          const limit = failures.limited;
+          // GitHub's rate limit met: under the kept limit's ceiling, kept as the review keeps one,
+          // and waited out as held.
+          const limit =
+            failures.limited === undefined ? undefined : limitCeiling(failures.limited, after);
           if (limit !== undefined) held = true;
-          const failed = Exit.isFailure(planned) || failures.count > 0;
+          // Held, it failed nothing of its own, whatever else in its pass failed.
+          const failed = !held && (Exit.isFailure(planned) || failures.count > 0);
           const next =
             limit !== undefined
               ? heldUntil(limit, after)
@@ -878,12 +887,15 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
           yield* store.transaction(
             Effect.gen(function* () {
               if (limit !== undefined) yield* keepLimit(limit, after);
-              // When it is next due, for the runs it saw: a later alarm before it sweeps nothing.
-              if (Exit.isSuccess(owing))
+              // When it is next due, for the runs it saw still owing: a later alarm before it, those
+              // runs the ones owing, sweeps nothing.
+              if (Exit.isSuccess(owing)) {
+                const runs = owing.value.filter((id) => !failures.settled.has(id));
                 yield* store.setMeta(
                   SWEEP_NEXT,
-                  next === null ? "" : JSON.stringify({ at: next, runs: owing.value }),
+                  next === null || runs.length === 0 ? "" : JSON.stringify({ at: next, runs }),
                 );
+              }
               // Written only where it changed: none before and none now writes nothing.
               if (failing !== was && (Option.isSome(failing) || Option.isSome(was)))
                 yield* store.setMeta(

@@ -104,6 +104,60 @@ describe("a stack's run, swept by the alarm", () => {
       }),
   );
 
+  it.effect("never gives a run up at GitHub's rate limit: at its bound's sweep it stays owed", () =>
+    Effect.gen(function* () {
+      const w = world();
+      yield* w.run.begin(stack());
+      yield* w.deliver(1, out(C1));
+      close(w);
+      w.refusing.set(restackRef(ID, 1), 100);
+      w.runner.delivery(rid(2), failure("Cancelled"));
+      yield* w.run.cancel(ID);
+      w.refusing.delete(restackRef(ID, 1));
+      const r = w.records.get(ID);
+      if (r === undefined) throw new Error("no record");
+      w.records.set(ID, { ...r, swept: { count: SWEEPS_MAX - 1, at: 0, closed: true } });
+      w.limit.until = 600_000;
+      const s = yield* w.run.sweepDue(ID, SWEEP_WAIT_MAX_MS);
+      expect([s.ran, s.limited, s.next !== undefined]).toEqual([true, 600_000, true]);
+      expect([w.records.get(ID)?.givenUp, yield* w.owing]).toEqual([undefined, [ID]]);
+    }),
+  );
+
+  it.effect(
+    "a give-up that meets GitHub's rate limit stops there: not given up, the limit said",
+    () =>
+      Effect.gen(function* () {
+        const w = world();
+        yield* w.run.begin(stack());
+        close(w);
+        const r = w.records.get(ID);
+        if (r === undefined) throw new Error("no record");
+        w.records.set(ID, { ...r, swept: { count: SWEEPS_MAX, at: 0, closed: true } });
+        w.limit.until = 600_000;
+        const s = yield* w.run.sweepDue(ID, SWEEP_WAIT_MAX_MS);
+        expect([s.ran, s.limited, s.next !== undefined]).toEqual([true, 600_000, true]);
+        expect([w.records.get(ID)?.givenUp, yield* w.owing]).toEqual([undefined, [ID]]);
+      }),
+  );
+
+  it.effect(
+    "at GitHub's rate limit on a ref's delete, a live layer is still stopped: the runner's alone",
+    () =>
+      Effect.gen(function* () {
+        const w = world();
+        yield* w.run.begin(stack());
+        yield* w.deliver(1, out(C1));
+        const cancels = () => w.runner.calls.filter((c) => c.startsWith("cancel")).length;
+        const before = cancels();
+        w.limit.until = 600_000;
+        yield* w.run.cancel(ID);
+        expect(cancels()).toBeGreaterThan(before);
+        // Its ref still owed, for once the limit lifts.
+        expect(w.records.get(ID)?.refs.gone.length).toBeGreaterThan(0);
+      }),
+  );
+
   it.effect("deletes a restack ref GitHub refused to delete, once it will", () =>
     Effect.gen(function* () {
       const w = world();

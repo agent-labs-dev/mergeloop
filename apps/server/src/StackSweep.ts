@@ -32,6 +32,7 @@ import * as Exit from "effect/Exit";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { ALARM_FLOOR_MS, detail, RETRY_FIRST_MS, RETRY_MAX_MS } from "./Hosted.ts";
+import { limitCeiling } from "./ReviewAlarm.ts";
 
 /** How long a sweep may run in an alarm, after the queue's 5 minutes and the review's 2. */
 export const SWEEP_WALL_MS = 60_000;
@@ -72,7 +73,10 @@ export const decodeSweepNext = Schema.decodeUnknownOption(
   Schema.fromJsonString(Schema.Struct({ at: Schema.Number, runs: Schema.Array(Schema.String) })),
 );
 
-/** The time `kept` holds the sweep to at `now`, where `owing` are the runs it was for: none past it. */
+/**
+ * The time `kept` holds the sweep to at `now`, where `owing` are the runs it was for: none past
+ * it, or past the longest a limit is kept, which no time it keeps is.
+ */
 export const notDueBefore = (
   kept: Option.Option<SweepNext>,
   owing: ReadonlyArray<string>,
@@ -80,6 +84,7 @@ export const notDueBefore = (
 ): number | undefined =>
   Option.isSome(kept) &&
   kept.value.at > now &&
+  kept.value.at <= limitCeiling(Number.POSITIVE_INFINITY, now) &&
   kept.value.runs.length === owing.length &&
   kept.value.runs.every((id, i) => id === owing[i])
     ? kept.value.at
@@ -127,9 +132,12 @@ export const runStackSweep = <R>(
   wait: number = RETRY_FIRST_MS,
   /**
    * Counted up for each read or sweep that failed, and for a pass cut short: the last's cause;
-   * and when GitHub's rate limit one met lifts, which ends the pass: nothing is asked past it.
+   * when GitHub's rate limit one met lifts, which ends the pass: nothing is asked past it; and the
+   * runs it settled, or gave up, owing no more.
    */
-  failures: { count: number; detail?: string; limited?: number } = { count: 0 },
+  failures: { count: number; detail?: string; limited?: number; settled?: Set<string> } = {
+    count: 0,
+  },
 ): Effect.Effect<Option.Option<number>, never, R> =>
   Effect.gen(function* () {
     const answered = new Map<string, number | undefined>();
@@ -144,8 +152,10 @@ export const runStackSweep = <R>(
           failures.count++;
           failures.detail = detail(at.cause);
           yield* failed(id, at.cause);
-        } else if (at.value === undefined || at.value > now) answered.set(id, at.value);
-        else due.push([id, at.value]);
+        } else if (at.value === undefined || at.value > now) {
+          answered.set(id, at.value);
+          if (at.value === undefined) failures.settled?.add(id);
+        } else due.push([id, at.value]);
       }
       // The oldest due first, so the runs past the bound wait at most their turn.
       due.sort((a, b) => a[1] - b[1]);
@@ -165,6 +175,7 @@ export const runStackSweep = <R>(
           continue;
         }
         answered.set(id, s.value.next);
+        if (s.value.next === undefined) failures.settled?.add(id);
         if (s.value.ran) swept++;
         if (s.value.limited !== undefined) failures.limited = s.value.limited;
       }

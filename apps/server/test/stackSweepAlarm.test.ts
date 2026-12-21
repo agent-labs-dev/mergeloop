@@ -43,10 +43,11 @@ import { TestClock } from "effect/testing";
 import { vi } from "vitest";
 import { begun } from "../../../packages/requester/src/stackMachine.ts";
 import { HEAD, rebaseJob, TRUNK_SHA } from "../../../packages/requester/test/support.ts";
-import { RETRY_FIRST_MS } from "../src/Hosted.ts";
+import { ALARM_FLOOR_MS, RETRY_FIRST_MS } from "../src/Hosted.ts";
 import type { AppNow } from "../src/QueueEnv.ts";
 import { ReviewWake } from "../src/ReviewAlarm.ts";
 import {
+  notDueBefore,
   retryWait,
   SWEEP_FAILING,
   SWEEP_NEXT,
@@ -73,6 +74,8 @@ const fixture = vi.hoisted(() => ({
   calls: [] as Array<string>,
   /** How many more deletes of a ref GitHub refuses. */
   refusing: 0,
+  /** The `meta` rows whose read dies, by key. */
+  dies: [] as Array<string>,
   /** The plan's counts: whether a take-back fails, and each made. */
   backDown: false,
   back: [] as Array<string>,
@@ -300,7 +303,7 @@ const objectWith = <A>(
             // The sweep's count of failures unreadable, where a test says so.
             meta: (key: string) =>
               Effect.suspend(() =>
-                fixture.failingUnreadable && key === SWEEP_FAILING
+                (fixture.failingUnreadable && key === SWEEP_FAILING) || fixture.dies.includes(key)
                   ? Effect.die(new Error("the row is unreadable"))
                   : store.meta(key),
               ),
@@ -415,6 +418,7 @@ const reset = () => {
     liveGone: false,
     failingUnreadable: false,
     failingWrites: [],
+    dies: [],
   });
 };
 
@@ -1045,6 +1049,20 @@ describe("the alarm's sweep of a stack's run", () => {
   );
 });
 
+const DAY = 86_400_000;
+
+/** The object's repo store, as the test's fixture holds it. */
+const store0 = () => (fixture.store as { store: Store.RepoStore["Service"] }).store;
+
+/** Run `id`'s record settled outside the sweep, as a delivery settles one. */
+const settleRun = (id: string) =>
+  Effect.suspend(() =>
+    (fixture.sql as SqlClient.SqlClient).unsafe(
+      "UPDATE stack_records SET settled = 1 WHERE id = ?",
+      [id],
+    ),
+  );
+
 /** `n` stacks' jobs, closed, each run's record owing a stop it has yet to be seen for. */
 const seedRuns =
   (n: number) =>
@@ -1099,7 +1117,7 @@ const statementsOf = <A, E, R>(run: Effect.Effect<A, E, R>) =>
 describe("the sweep's next time, kept", () => {
   for (const n of [1, 5])
     it.effect(
-      `an alarm before it reads one row more than idle, whatever the runs owing: ${n} owing`,
+      `an alarm before it reads two rows more than idle, whatever the runs owing: ${n} owing`,
       () =>
         Effect.gen(function* () {
           reset();
@@ -1116,6 +1134,8 @@ describe("the sweep's next time, kept", () => {
               expect(before.length).toBe(22);
               expect(fixture.calls.filter((c) => !c.startsWith("branch"))).toEqual([]);
               expect(fixture.alarm).toBe(1_000 + SWEEP_FIRST_MS);
+              // The alarm already its time: not set again.
+              expect(fixture.sets).toEqual([1_000 + SWEEP_FIRST_MS]);
             }),
           );
         }),
@@ -1190,6 +1210,166 @@ describe("the sweep's next time, kept", () => {
   );
 });
 
+describe("the sweep's next time, as it is kept", () => {
+  const DUE_NOW = { ...STOP, swept: { count: 0, at: -SWEEP_FIRST_MS } };
+  for (const [what, row] of [
+    ["not a time", JSON.stringify({ at: 9e18, runs: [ID] })],
+    ["further ahead than a limit is kept", JSON.stringify({ at: 1_000 + 3 * DAY, runs: [ID] })],
+    ["that does not decode", JSON.stringify({ at: 999_999 })],
+  ] as const)
+    it.effect(`one ${what} is none: swept in full, and the row written again`, () =>
+      Effect.gen(function* () {
+        reset();
+        yield* objectWith({}, seed(false, DUE_NOW), (obj) =>
+          Effect.gen(function* () {
+            yield* store0().setMeta(SWEEP_NEXT, row);
+            yield* obj.alarm();
+            expect(fixture.calls).toContain("status");
+            expect((yield* meta)[SWEEP_NEXT]).not.toBe(row);
+          }),
+        );
+      }),
+    );
+
+  it.effect("one whose read dies is none: swept in full, and its alarm armed", () =>
+    Effect.gen(function* () {
+      reset();
+      yield* objectWith({}, seed(false, DUE_NOW), (obj) =>
+        Effect.gen(function* () {
+          fixture.dies = [SWEEP_NEXT];
+          yield* obj.alarm();
+          expect(fixture.calls).toContain("status");
+          expect(fixture.alarm).not.toBeNull();
+        }),
+      );
+    }),
+  );
+
+  it.effect(
+    "its runs are the ones the pass left owing: one settled beside one failing keeps its back-off",
+    () =>
+      Effect.gen(function* () {
+        reset();
+        yield* objectWith({}, seedRuns(2), (obj) =>
+          Effect.gen(function* () {
+            yield* obj.alarm();
+            const tried: Array<string> = [];
+            fixture.sweepDue = (id: string) =>
+              Effect.suspend(() => {
+                tried.push(id);
+                return id === `${ID}-0`
+                  ? Effect.succeed({ next: undefined, ran: true } satisfies Swept)
+                  : Effect.fail(new Error("the record cannot be settled"));
+              });
+            yield* alarmAt(obj, 1_000 + SWEEP_FIRST_MS);
+            expect(tried).toEqual([`${ID}-0`, `${ID}-1`]);
+            expect(JSON.parse((yield* meta)[SWEEP_NEXT] ?? "{}").runs).toEqual([`${ID}-1`]);
+            // A wake 15 s on, the settled one no longer owing: nothing tried.
+            yield* settleRun(`${ID}-0`);
+            yield* alarmAt(obj, 1_000 + SWEEP_FIRST_MS + 15_000);
+            expect(tried).toEqual([`${ID}-0`, `${ID}-1`]);
+          }),
+        );
+      }),
+  );
+
+  it.effect("compares the runs by id, not by their number", () => {
+    const kept = Option.some({ at: 100_000, runs: ["a", "b"] });
+    expect(notDueBefore(kept, ["a", "b"], 1_000)).toBe(100_000);
+    expect(notDueBefore(kept, ["a", "c"], 1_000)).toBeUndefined();
+    expect(notDueBefore(kept, ["b", "a"], 1_000)).toBeUndefined();
+    expect(notDueBefore(kept, ["a"], 1_000)).toBeUndefined();
+    return Effect.void;
+  });
+
+  it.effect("the skip keeps the floor from now, and the limit kept unreadable sweeps in full", () =>
+    Effect.gen(function* () {
+      reset();
+      yield* objectWith({}, seedRuns(1), (obj) =>
+        Effect.gen(function* () {
+          yield* obj.alarm();
+          const due = 1_000 + SWEEP_FIRST_MS;
+          fixture.alarm = null;
+          yield* alarmAt(obj, due - 1);
+          expect(fixture.alarm).toBe(due - 1 + ALARM_FLOOR_MS);
+          fixture.alarm = null;
+          fixture.dies = ["rate_limit_until"];
+          yield* alarmAt(obj, due - 500);
+          expect(fixture.alarm).not.toBeNull();
+        }),
+      );
+    }),
+  );
+
+  it.effect("is cleared once nothing owes", () =>
+    Effect.gen(function* () {
+      reset();
+      yield* objectWith({}, seedRuns(1), (obj) =>
+        Effect.gen(function* () {
+          yield* obj.alarm();
+          expect((yield* meta)[SWEEP_NEXT]).not.toBe("");
+          fixture.sweepDue = () => Effect.succeed({ next: undefined, ran: true } satisfies Swept);
+          yield* alarmAt(obj, 1_000 + SWEEP_FIRST_MS);
+          expect((yield* meta)[SWEEP_NEXT]).toBe("");
+        }),
+      );
+    }),
+  );
+});
+
+describe("GitHub's rate limit the sweep meets, bounded", () => {
+  const DUE_NOW = { ...STOP, swept: { count: 0, at: -SWEEP_FIRST_MS } };
+  it.effect("is capped as a kept limit is, for the limit, the alarm and the next time alike", () =>
+    Effect.gen(function* () {
+      reset();
+      yield* objectWith({}, seed(false, DUE_NOW), (obj) =>
+        Effect.gen(function* () {
+          const at = 10 * DAY;
+          fixture.sweepDue = () =>
+            Effect.succeed({ next: 999_999, ran: true, limited: at + 10 * DAY } satisfies Swept);
+          yield* alarmAt(obj, at);
+          const capped = at + DAY;
+          expect((yield* meta).rate_limit_until).toBe(String(capped));
+          expect(fixture.alarm).toBe(capped);
+          expect(JSON.parse((yield* meta)[SWEEP_NEXT] ?? "{}").at).toBe(capped);
+          // One under the cap, from the clock as it is.
+          fixture.sweepDue = () =>
+            Effect.succeed({
+              next: 999_999,
+              ran: true,
+              limited: capped + 600_000,
+            } satisfies Swept);
+          yield* alarmAt(obj, capped);
+          expect((yield* meta).rate_limit_until).toBe(String(capped + 600_000));
+        }),
+      );
+    }),
+  );
+
+  it.effect("a pass it holds is no failed pass, though a run before it failed", () =>
+    Effect.gen(function* () {
+      reset();
+      const logs: Array<string> = [];
+      const logged = Logger.layer([Logger.make((l) => void logs.push(Logger.formatLogFmt.log(l)))]);
+      yield* objectWith({}, seedRuns(2), (obj) =>
+        Effect.gen(function* () {
+          yield* obj.alarm();
+          yield* store0().setMeta(SWEEP_FAILING, JSON.stringify({ since: 1, count: 3 }));
+          fixture.failingWrites = [];
+          fixture.sweepDue = (id: string) =>
+            id === `${ID}-0`
+              ? Effect.fail(new Error("the record cannot be settled"))
+              : Effect.succeed({ next: 999_999, ran: true, limited: 600_000 } satisfies Swept);
+          logs.length = 0;
+          yield* alarmAt(obj, 1_000 + SWEEP_FIRST_MS);
+          expect(fixture.failingWrites).toEqual([]);
+          expect(logs.filter((l) => l.includes("stack sweep"))).toEqual([]);
+        }).pipe(Effect.provide(logged)),
+      );
+    }),
+  );
+});
+
 describe("GitHub's rate limit the sweep meets", () => {
   it.effect(
     "ends the pass: no other run is asked, a count of failures stands, a later limit kept stays",
@@ -1217,6 +1397,8 @@ describe("GitHub's rate limit the sweep meets", () => {
             yield* store.setMeta(SWEEP_NEXT, "");
             yield* alarmAt(obj, 900_000);
             expect((yield* meta).rate_limit_until).toBe("900000");
+            // A limit met that lifted already: the next alarm no sooner than the floor.
+            expect(fixture.alarm).toBe(900_000 + ALARM_FLOOR_MS);
           }),
         );
       }),

@@ -383,6 +383,24 @@ describe("a review wake that gave a post up", () => {
 });
 
 describe("a time armed while the alarm runs, and the stack sweep's commit after it", () => {
+  it.effect(
+    "an author's retry as the review wakes, the sweep not due: kept, the sweep's later time not set",
+    () =>
+      objectWith((obj, stores) =>
+        Effect.gen(function* () {
+          yield* failedReview(Context.get(stores, Store.ReviewStore));
+          sweepWants((now) => now + 120_000);
+          yield* fired(obj);
+          expect(fixture.alarm).toBe(NOW + 120_000);
+          // Ten seconds on: the sweep's kept time is ahead, and the retry arms the floor.
+          fixture.wake = Effect.as(obj.retryForAuthor(42, 7, HEAD, 5), NOTHING);
+          yield* TestClock.adjust(10_000);
+          yield* obj.alarm();
+          expect(fixture.alarm).toBe(NOW + 10_000 + ALARM_FLOOR_MS);
+        }),
+      ),
+  );
+
   it.effect("an author's retry as the review wakes: kept where the sweep wants later", () =>
     objectWith((obj, stores) =>
       Effect.gen(function* () {

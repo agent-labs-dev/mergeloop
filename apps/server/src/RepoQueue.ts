@@ -123,11 +123,14 @@ import { secretKeyAtRuntime } from "./Secrets.ts";
 import { storesOn } from "./Services.ts";
 import {
   decodeSweepFailing,
+  decodeSweepNext,
   failingAfter,
   heldUntil,
+  notDueBefore,
   retryWait,
   runStackSweep,
   SWEEP_FAILING,
+  SWEEP_NEXT,
   type SweepFailing,
 } from "./StackSweep.ts";
 
@@ -731,6 +734,17 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
       /** `rate_limit_until`, read as a time: 0 for none, or for anything that is not one. */
       const limitKept = Effect.map(store.meta(META.rateLimitUntil), finiteOrZero);
 
+      /**
+       * GitHub's rate limit a step met, lifting at `until`, kept for the queue's steps and the
+       * review's and the sweep's to wait out: only ever later than one kept, and never past its
+       * ceiling from `now`. The review's and the sweep's one rule.
+       */
+      const keepLimit = (until: number, now: number) =>
+        Effect.gen(function* () {
+          const kept = limitCeiling(until, now);
+          if (kept > (yield* limitKept)) yield* store.setMeta(META.rateLimitUntil, String(kept));
+        });
+
       /** The repo's id, for a log line: none where it cannot be read, however that fails. */
       const repoIdLogged = Effect.catchCause(
         Effect.map(store.meta(REPO_ID), (id) => Option.getOrNull(number(id))),
@@ -758,11 +772,8 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
                 const review = reviewAlarmAfter(now, woke, was);
                 if (failingRow(review.failing) !== failingRow(was))
                   yield* store.setMeta(REVIEW_FAILING, failingRow(review.failing));
-                if (woke.kind === "woke" && Option.isSome(woke.limitedUntil)) {
-                  const until = limitCeiling(woke.limitedUntil.value, now);
-                  if (until > (yield* limitKept))
-                    yield* store.setMeta(META.rateLimitUntil, String(until));
-                }
+                if (woke.kind === "woke" && Option.isSome(woke.limitedUntil))
+                  yield* keepLimit(woke.limitedUntil.value, now);
                 // Only ever earlier: an alarm the queue's commit left, or one set since, stands.
                 // A post given up: the queue's tick at once, after GitHub's limit kept for it.
                 const tick = woke.kind === "woke" && woke.tick === true;
@@ -821,6 +832,27 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
           if (Option.isNone(asked)) return;
           const owing = yield* Effect.exit(Context.get(context, Store.QueueStore).unsettledStacks);
           if (Exit.isSuccess(owing) && owing.value.length === 0) return;
+          // Not due before the time its last pass left, for the same runs: the alarm is brought
+          // to it, after GitHub's limit kept, and nothing more is read or asked.
+          if (Exit.isSuccess(owing)) {
+            const kept = yield* Effect.catchCause(
+              Effect.map(store.meta(SWEEP_NEXT), (row) => Option.flatMap(row, decodeSweepNext)),
+              () => Effect.succeed(Option.none()),
+            );
+            const now = yield* Clock.currentTimeMillis;
+            const due = notDueBefore(kept, owing.value, now);
+            if (due !== undefined) {
+              // The limit unreadable: swept in full, which arms as on any failure.
+              const until = yield* Effect.exit(limitKept);
+              if (Exit.isSuccess(until)) {
+                // No row written: the alarm alone, with no transaction around it.
+                const pending = yield* alarms.pending(now);
+                const at = keepEarlier(heldUntil(Math.max(due, until.value), now), pending.live);
+                if (at !== null && at !== pending.at) yield* alarms.set(at);
+                return;
+              }
+            }
+          }
           const repoId = yield* repoIdLogged;
           // Its failures in a row so far: a read of them that fails is taken as none.
           const was = yield* Effect.catchCause(
@@ -831,7 +863,12 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
           const wait = retryWait(
             Option.match(was, { onNone: () => 1, onSome: (f) => f.count + 1 }),
           );
-          const failures: { count: number; detail?: string } = { count: 0 };
+          const failures: {
+            count: number;
+            detail?: string;
+            limited?: number;
+            settled: Set<string>;
+          } = { count: 0, settled: new Set() };
           let held = false;
           const planned = yield* Effect.exit(
             Effect.gen(function* () {
@@ -853,12 +890,33 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
           );
           // From the clock as it ends, as the review's: never an alarm already past.
           const after = yield* Clock.currentTimeMillis;
-          const failed = Exit.isFailure(planned) || failures.count > 0;
-          const next = Exit.isSuccess(planned) ? Option.getOrNull(planned.value) : after + wait;
+          // GitHub's rate limit met: under the kept limit's ceiling, kept as the review keeps one,
+          // and waited out as held.
+          const limit =
+            failures.limited === undefined ? undefined : limitCeiling(failures.limited, after);
+          if (limit !== undefined) held = true;
+          // Held, it failed nothing of its own, whatever else in its pass failed.
+          const failed = !held && (Exit.isFailure(planned) || failures.count > 0);
+          const next =
+            limit !== undefined
+              ? heldUntil(limit, after)
+              : Exit.isSuccess(planned)
+                ? Option.getOrNull(planned.value)
+                : after + wait;
           // Held by the limit, it neither failed nor ran: its count stands as it was.
           const failing = held ? was : failingAfter(was, failed, after);
           yield* store.transaction(
             Effect.gen(function* () {
+              if (limit !== undefined) yield* keepLimit(limit, after);
+              // When it is next due, for the runs it saw still owing: a later alarm before it, those
+              // runs the ones owing, sweeps nothing.
+              if (Exit.isSuccess(owing)) {
+                const runs = owing.value.filter((id) => !failures.settled.has(id));
+                yield* store.setMeta(
+                  SWEEP_NEXT,
+                  next === null ? "" : JSON.stringify({ at: next, runs }),
+                );
+              }
               // Written only where it changed: none before and none now writes nothing.
               if (failing !== was && (Option.isSome(failing) || Option.isSome(was)))
                 yield* store.setMeta(

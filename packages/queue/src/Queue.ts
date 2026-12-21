@@ -77,12 +77,17 @@ const WAKE_RETRY = 15_000;
 
 /**
  * Several failures of one alarm, as one: the first the queue could not record, if any, else the
- * first. The alarm counts as having run only if every failure in it was recorded, so no fold of
- * them may hide an unrecorded one behind another (`runDue` over its wakeups, a tick over its
- * trunks and its delivery).
+ * first the tick met the queue's own defect with (`QueueFailed`), which the alarm counts as
+ * failing, else the first. The alarm counts as having run only if every failure in it was
+ * recorded, so no fold of them may hide an unrecorded one behind another (`runDue` over its
+ * wakeups, a tick over its trunks and its delivery).
  */
 export const oneFailure = (failures: ReadonlyArray<StepFailed>): StepFailed | undefined =>
-  failures.find((f) => !f.recorded) ?? failures[0];
+  failures.find((f) => !f.recorded) ??
+  failures.find(
+    (f) => f.failure?._tag === "QueueFailed" && (f.key === TICK || f.key.startsWith(`${TICK}:`)),
+  ) ??
+  failures[0];
 
 /** What a step ran for, and what it did. */
 export interface StepReport {
@@ -101,6 +106,11 @@ export class StepFailed extends Schema.TaggedError<StepFailed>()("StepFailed", {
   key: Schema.String,
   error: Schema.Defect(),
   recorded: Schema.Boolean,
+  /**
+   * On an alarm's one failure (`runDue`): the wakeups whose steps ran in it, clean or failed, the
+   * tick's parts as the tick. So the one failure reported hides no step that ran beside it.
+   */
+  ran: Schema.optionalKey(Schema.Array(Schema.String)),
 }) {
   /** The failure itself, as the step raised it. */
   get failure(): LoopError | GitHubError | SandboxError | StoreError {
@@ -384,7 +394,13 @@ export class Queue extends Context.Service<
               reports.push(report.success.value);
             }
             const answer = oneFailure(failures);
-            if (answer !== undefined) return yield* answer;
+            if (answer !== undefined)
+              return yield* new StepFailed({
+                key: answer.key,
+                error: answer.error,
+                recorded: answer.recorded,
+                ran: [...reports.map((r) => r.key), ...failed],
+              });
             return reports;
           }),
           nextAlarm: Effect.gen(function* () {

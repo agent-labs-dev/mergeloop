@@ -921,16 +921,20 @@ const oneKindEach = (
 ): Effect.Effect<void, QueueFailed | StoreError, QueueStore> =>
   Effect.gen(function* () {
     const entries = lanes.flatMap(([, lane]) => lane.entries);
+    const merges = lanes.flatMap(([, lane]) => Option.toArray(lane.merging));
     const rows = (yield* (yield* QueueStore).jobsUnder(PREP_KEY)).flatMap((row) => {
       // A row whose record does not say which it is for is of neither kind.
       const asked = askedOf(row.spec);
       return typeof asked?.stacked === "boolean" ? [{ pr: row.pr, asked }] : [];
     });
-    // A stack's: a stacked unit of this read; a lane's entry with layers; a stacked row's own.
+    // A stack's: a stacked unit of this read, or the stack a failed PR of it says it is in; a lane's
+    // entry with layers; a stacked row's own; a pending merge's of layers.
     const stacks = [
       ...all.filter((u) => u.stacked).map((u) => u.number),
+      ...snap.failed.flatMap((pr) => Option.toArray(pr.stack).map((stack) => stack.number)),
       ...entries.filter((e) => e.layers.length > 0).map((e) => e.number),
       ...rows.filter((r) => r.asked.stacked).map((r) => r.pr),
+      ...merges.filter((m) => m.prs.join() !== String(m.number)).map((m) => m.number),
     ];
     // A PR's: GitHub's PRs of the read, the merges remembered, and every unit's, entry's or row's.
     const prs = new Set<number>([
@@ -940,6 +944,7 @@ const oneKindEach = (
       ...all.flatMap((u) => u.layers.map((l) => l.number)),
       ...entries.flatMap(Lane.prs),
       ...rows.flatMap((r) => (r.asked.stacked ? r.asked.layers : [r.pr])),
+      ...merges.flatMap((m) => m.prs),
     ]);
     const clash = stacks.find((n) => prs.has(n));
     if (clash !== undefined)
@@ -982,13 +987,29 @@ export const readRepo = (
       ...(yield* (yield* QueueStore).mergedRecently(p.now)),
       ...(yield* settlingLayers),
     ];
+    const lanes = yield* p.allLanes;
+    // The repo's units, checked one of a kind each before the tick writes anything on GitHub. A
+    // stack whose read still lists a layer seen merged waits for the read to catch up: one queued
+    // keeps its entry as it was.
+    const unitsOf = (read: typeof snap) =>
+      Effect.tap(
+        units(
+          repo,
+          read.labeled.filter((pr) => !merged.includes(pr.number)),
+        ),
+        ({ all }) => oneKindEach(read, merged, all, lanes),
+      );
+    let { all, behind } = yield* unitsOf(snap);
     let moreToRequeue = false;
     if (tick) {
       const failed = snap.failed.filter((pr) => !merged.includes(pr.number));
       const pass = yield* requeue(repo, failed, labels, p);
       moreToRequeue = pass.more;
       // So a PR queued again joins on this tick, read with its new labels, and not on the next.
-      if (pass.requeued) snap = yield* gh.snapshot(repo, labels);
+      if (pass.requeued) {
+        snap = yield* gh.snapshot(repo, labels);
+        ({ all, behind } = yield* unitsOf(snap));
+      }
       // So people find the labels in GitHub's picker, not only in the docs.
       for (const spec of RepoConfig.labelSpecs(labels)) {
         if (snap.missingLabels.includes(spec.name)) yield* gh.createLabel(repo, spec);
@@ -996,7 +1017,6 @@ export const readRepo = (
       p.forgetMerged(p.now);
     }
     const labeled = snap.labeled.filter((pr) => !merged.includes(pr.number));
-    const lanes = yield* p.allLanes;
     // A fork PR labeled again waits afresh for its pin.
     p.keepForkWaits(labeled.map((pr) => pr.number));
     // Housekeeping only: whether a pin stands is asked of the PR's timeline. The table holds the
@@ -1020,10 +1040,6 @@ export const readRepo = (
       const old = !shown.includes(failing.pr) && p.now - failing.since >= ms(KEEP_FOR);
       if (old) p.clearFailing(FORK_FAILURES, failing.pr);
     }
-    // A stack whose read still lists a layer seen merged waits for the read to catch up: one queued
-    // keeps its entry as it was.
-    const { all, behind } = yield* units(repo, labeled);
-    yield* oneKindEach(snap, merged, all, lanes);
     // So are getting ready's marks: kept while their PR, or stack, is queued, whatever their age;
     // one of a PR no longer queued goes a day after it was set.
     const queued = new Set<number>([...shown, ...all.map((u) => u.number)]);

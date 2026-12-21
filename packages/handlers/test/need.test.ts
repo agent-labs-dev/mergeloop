@@ -280,6 +280,19 @@ describe("what next_need reads, and of whom", () => {
     );
   });
 
+  it.effect("the layer that holds it whose review's post is owed: it waits for the post", () => {
+    const a = world({ queueRead: () => ({ ...heldOn9("review_changes"), posting: [9] }) });
+    return a.run(
+      Effect.gen(function* () {
+        yield* seed;
+        yield* known(1, 501, "o/r");
+        const v = yield* next(a);
+        expect([v.needs, v.layer]).toEqual(["wait", 9]);
+        expect(v.brief).toContain("MergeLoop is posting its review on GitHub");
+      }),
+    );
+  });
+
   it.effect("for_daemon tells the daemon's agent what to change, files only", () => {
     const a = world({ queueRead: () => heldOn9("review_changes") });
     return a.run(

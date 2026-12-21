@@ -36,7 +36,10 @@ export interface RunOf extends ReadsOf {
       | "comment"
     >;
   /** What the repo's object heard of people's replies, and its clear of those taken. */
-  readonly heard: Pick<RepliesDeps, "replied" | "replies" | "clear" | "expire">;
+  readonly heard: Pick<
+    RepliesDeps,
+    "replied" | "replies" | "clear" | "expire" | "stillReplied" | "pace" | "setPace"
+  >;
   /** The App's bot's login, `<slug>[bot]`: the App is called into a thread as `@<slug>`. */
   readonly botLogin: Effect.Effect<string, unknown>;
   readonly place: WorkerDeps["place"];
@@ -68,6 +71,7 @@ export const repliesOf = (i: RunOf) => {
   const read = reads(i);
   return replies({
     ...i.heard,
+    repo: i.repo.toString(),
     store: i.store,
     pull: read.pullAuthor,
     told: read.told,

@@ -16,7 +16,7 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import type { SqlError } from "effect/sql/SqlError";
 import type * as Statement from "effect/sql/Statement";
-import { REPLY_KINDS } from "./Heard.ts";
+import { paceOf, REPLIES_PACE_KEY, REPLY_KINDS, repliesDueAt } from "./Heard.ts";
 import {
   bit,
   capped as cappedText,
@@ -486,12 +486,14 @@ export class ReviewStore extends Context.Service<
     /**
      * The earliest time any of the repo's review work falls due: `dueAt`'s, each post owed when
      * it may next be tried, `postRetry` milliseconds after its last try at the soonest (never
-     * tried: now, 0), and a person's reply kept and not yet taken (`Heard`): now, 0. One read.
-     * None where nothing will.
+     * tried: now, 0), and a person's reply kept and not yet taken (`Heard`): when the replies'
+     * pace lets its PR be read, the step's hold and the PR's back-off, each no further than
+     * `REPLIES_HOLD_MOST_MS` past `now` (none: 0). One read. None where nothing will.
      */
     readonly workDueAt: (
       stale: number,
       postRetry: number,
+      now: number,
     ) => Effect.Effect<Option.Option<number>, StoreError>;
     /**
      * Takes the next review to run: a pending one due by `now`, or one a worker took `stale`
@@ -1145,17 +1147,28 @@ export class ReviewStore extends Context.Service<
             return Option.fromNullishOr(row?.at);
           }).pipe(wrap("read when the reviews fall due")),
 
-        workDueAt: (stale, postRetry) =>
+        workDueAt: (stale, postRetry, now) =>
           Effect.gen(function* () {
-            yield* naturals({ stale, postRetry });
-            const [row] = yield* sql<{ at: number | null }>`SELECT min(at) AS at FROM (
-                ${reviewsDue(stale)}
-                UNION ALL
-                SELECT coalesce(post_tried_at + ${postRetry}, 0) FROM reviews WHERE post_due = 1
-                UNION ALL
-                SELECT 0 FROM heard_facts WHERE kind IN ${sql.in(REPLY_KINDS)}
-              )`;
-            return Option.fromNullishOr(row?.at);
+            yield* naturals({ stale, postRetry, now });
+            // One read: the reviews' and the posts' soonest, the PRs replied on, and the pace,
+            // whose meaning `paceOf` alone decides.
+            const [row] = yield* sql<{ at: number | null; prs: string; pace: string | null }>`
+              SELECT (SELECT min(at) FROM (
+                  ${reviewsDue(stale)}
+                  UNION ALL
+                  SELECT coalesce(post_tried_at + ${postRetry}, 0) FROM reviews WHERE post_due = 1
+                )) AS at,
+                (SELECT json_group_array(DISTINCT pr) FROM heard_facts
+                  WHERE kind IN ${sql.in(REPLY_KINDS)}) AS prs,
+                (SELECT value FROM meta WHERE key = ${REPLIES_PACE_KEY}) AS pace`;
+            const prs = JSON.parse(row?.prs ?? "[]") as Array<PrNumber>;
+            const replies = repliesDueAt(
+              row?.pace == null ? undefined : paceOf(row.pace),
+              prs,
+              now,
+            );
+            const times = [row?.at, replies].filter((t): t is number => t != null);
+            return times.length === 0 ? Option.none() : Option.some(Math.min(...times));
           }).pipe(wrap("read when the review work falls due")),
 
         // One transaction: the claim returns the very row it wrote. A run claimed `stale` ms ago

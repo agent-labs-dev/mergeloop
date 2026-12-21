@@ -10,7 +10,7 @@ import * as Exit from "effect/Exit";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Statement from "effect/sql/Statement";
-import { Heard } from "../src/Heard.ts";
+import { Heard, REPLIES_HOLD_MOST_MS, REPLIES_PACE_KEY } from "../src/Heard.ts";
 import { RepoStore } from "../src/RepoStore.ts";
 import {
   MAX_POST_ROUNDS,
@@ -658,24 +658,24 @@ describe("when the repo's reviews fall due", () => {
       Effect.gen(function* () {
         const store = yield* ReviewStore;
         const RETRY = 60_000;
-        expect(yield* store.workDueAt(LEASE, RETRY)).toEqual(Option.none());
+        expect(yield* store.workDueAt(LEASE, RETRY, T0)).toEqual(Option.none());
         // A post owed, never tried: due now, where the reviews alone have nothing.
         const id = yield* owed();
         expect(yield* store.dueAt(LEASE)).toEqual(Option.none());
-        expect(yield* store.workDueAt(LEASE, RETRY)).toEqual(Option.some(0));
+        expect(yield* store.workDueAt(LEASE, RETRY, T0)).toEqual(Option.some(0));
         // Tried and left owed: a retry on at the soonest.
         expect(yield* store.postTried(id, 1, T0 + 5)).toBe(true);
-        expect(yield* store.workDueAt(LEASE, RETRY)).toEqual(Option.some(T0 + 5 + RETRY));
+        expect(yield* store.workDueAt(LEASE, RETRY, T0)).toEqual(Option.some(T0 + 5 + RETRY));
         // A running review whose lease runs out first: that.
         yield* store.startReview(8 as PrNumber, "b".repeat(40), Option.none(), Option.none(), T0);
         yield* store.claimReview(LEASE, T0 - LEASE + 10);
-        expect(yield* store.workDueAt(LEASE, RETRY)).toEqual(Option.some(T0 + 10));
+        expect(yield* store.workDueAt(LEASE, RETRY, T0)).toEqual(Option.some(T0 + 10));
         // Each part found by its own index: the posts owed by their partial one.
         const plan = (yield* exec(
           `EXPLAIN QUERY PLAN SELECT coalesce(post_tried_at + 60000, 0) FROM reviews WHERE post_due = 1`,
         )) as ReadonlyArray<{ detail: string }>;
         expect(plan.map((p) => p.detail).join("\n")).toContain("reviews_post_due");
-        for (const call of [store.workDueAt(-1, RETRY), store.workDueAt(LEASE, -1)])
+        for (const call of [store.workDueAt(-1, RETRY, T0), store.workDueAt(LEASE, -1, T0)])
           expect(yield* Effect.flip(call)).toBeInstanceOf(StoreError);
       }).pipe(Effect.provide(Stores)),
   );
@@ -687,10 +687,10 @@ describe("when the repo's reviews fall due", () => {
       const RETRY = 60_000;
       yield* store.startReview(8 as PrNumber, "b".repeat(40), Option.none(), Option.none(), T0);
       yield* store.claimReview(LEASE, T0);
-      expect(yield* store.workDueAt(LEASE, RETRY)).toEqual(Option.some(T0 + LEASE));
+      expect(yield* store.workDueAt(LEASE, RETRY, T0)).toEqual(Option.some(T0 + LEASE));
       yield* exec("UPDATE reviews SET status = 'asks' WHERE number = 8");
       yield* heard.keep("d", [{ kind: "thread", pr: 8 as PrNumber, by: "ann" }], T0);
-      expect(yield* store.workDueAt(LEASE, RETRY)).toEqual(Option.some(0));
+      expect(yield* store.workDueAt(LEASE, RETRY, T0)).toEqual(Option.some(0));
       // A reply of each kind counts, alone.
       for (const reply of [
         { kind: "approved", pr: 8 as PrNumber, by: "bo", commit: "c" },
@@ -698,15 +698,181 @@ describe("when the repo's reviews fall due", () => {
         { kind: "said", pr: 8 as PrNumber, by: "bo" },
       ] as const) {
         yield* heard.clear(yield* heard.replies(8 as PrNumber));
-        expect(yield* store.workDueAt(LEASE, RETRY), reply.kind).toEqual(Option.none());
+        expect(yield* store.workDueAt(LEASE, RETRY, T0), reply.kind).toEqual(Option.none());
         yield* heard.keep(`d-${reply.kind}`, [reply], T0);
-        expect(yield* store.workDueAt(LEASE, RETRY), reply.kind).toEqual(Option.some(0));
+        expect(yield* store.workDueAt(LEASE, RETRY, T0), reply.kind).toEqual(Option.some(0));
       }
       // The queue's facts are not the review's work; once taken, the reply is none either.
       yield* heard.clear(yield* heard.replies(8 as PrNumber));
       yield* heard.keep("e", [{ kind: "pushed", pr: 8 as PrNumber, head: "c" }], T0);
-      expect(yield* store.workDueAt(LEASE, RETRY)).toEqual(Option.none());
+      expect(yield* store.workDueAt(LEASE, RETRY, T0)).toEqual(Option.none());
     }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect(
+    "a reply held by the replies' pace is due when the pace lets its PR be read, no further than the most",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* ReviewStore;
+        const heard = yield* Heard;
+        const RETRY = 60_000;
+        for (const pr of [8, 9]) {
+          yield* store.startReview(
+            pr as PrNumber,
+            "b".repeat(40),
+            Option.none(),
+            Option.none(),
+            T0,
+          );
+          yield* exec(`UPDATE reviews SET status = 'asks' WHERE number = ${pr}`);
+        }
+        yield* heard.keep("d", [{ kind: "thread", pr: 8 as PrNumber, by: "ann" }], T0);
+        const due = store.workDueAt(LEASE, RETRY, T0);
+        // The step held: the hold's end.
+        yield* heard.setPace({ start: T0, spent: 171, hold: T0 + 30_000, backoff: [] });
+        expect(yield* due).toEqual(Option.some(T0 + 30_000));
+        // Its PR backing off past the hold: its back-off's end.
+        yield* heard.setPace({
+          start: T0,
+          spent: 171,
+          hold: T0 + 30_000,
+          backoff: [{ pr: 8 as PrNumber, n: 1, until: T0 + 120_000 }],
+        });
+        expect(yield* due).toEqual(Option.some(T0 + 120_000));
+        // Another PR's reply, not backing off: the hold's end, the sooner.
+        yield* heard.keep("e", [{ kind: "thread", pr: 9 as PrNumber, by: "ann" }], T0);
+        expect(yield* due).toEqual(Option.some(T0 + 30_000));
+        // Ended: due at that time, past.
+        yield* heard.setPace({ start: T0, spent: 0, hold: T0 - 5, backoff: [] });
+        expect(yield* due).toEqual(Option.some(T0 - 5));
+        // A time past the most, as a clock stepped back leaves: the most.
+        yield* heard.setPace({
+          start: T0,
+          spent: 0,
+          hold: T0 + 9 * REPLIES_HOLD_MOST_MS,
+          backoff: [],
+        });
+        expect(yield* due).toEqual(Option.some(T0 + REPLIES_HOLD_MOST_MS));
+        // A back-off past the most, the step not held: the most too.
+        const far = T0 + 9 * REPLIES_HOLD_MOST_MS;
+        yield* heard.setPace({
+          start: T0,
+          spent: 0,
+          hold: 0,
+          backoff: [
+            { pr: 8 as PrNumber, n: 1, until: far },
+            { pr: 9 as PrNumber, n: 1, until: far },
+          ],
+        });
+        expect(yield* due).toEqual(Option.some(T0 + REPLIES_HOLD_MOST_MS));
+        // A time that is none: refused.
+        expect(yield* Effect.flip(store.workDueAt(LEASE, RETRY, -1))).toBeInstanceOf(StoreError);
+        // A pace that is not one: due now.
+        yield* exec(`UPDATE meta SET value = '{' WHERE key = '${REPLIES_PACE_KEY}'`);
+        expect(yield* due).toEqual(Option.some(0));
+      }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("a reply held, and other review work due sooner: the sooner", () =>
+    Effect.gen(function* () {
+      const store = yield* ReviewStore;
+      const heard = yield* Heard;
+      yield* store.startReview(8 as PrNumber, "b".repeat(40), Option.none(), Option.none(), T0);
+      yield* exec("UPDATE reviews SET status = 'asks' WHERE number = 8");
+      yield* heard.keep("d", [{ kind: "thread", pr: 8 as PrNumber, by: "ann" }], T0);
+      yield* heard.setPace({ start: T0, spent: 171, hold: T0 + 30_000, backoff: [] });
+      expect(yield* store.workDueAt(LEASE, 60_000, T0)).toEqual(Option.some(T0 + 30_000));
+      // A review pending, never tried: due now, before the hold.
+      yield* store.startReview(10 as PrNumber, "c".repeat(40), Option.none(), Option.none(), T0);
+      expect(yield* store.workDueAt(LEASE, 60_000, T0)).toEqual(Option.some(0));
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect(
+    "the pace row read one way by the step and by the due time, whatever it holds: never a throw",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* ReviewStore;
+        const heard = yield* Heard;
+        const repo = yield* RepoStore;
+        yield* store.startReview(8 as PrNumber, "b".repeat(40), Option.none(), Option.none(), T0);
+        yield* exec("UPDATE reviews SET status = 'asks' WHERE number = 8");
+        yield* heard.keep("d", [{ kind: "thread", pr: 8 as PrNumber, by: "ann" }], T0);
+        const shapes = [
+          "{",
+          "",
+          "null",
+          "[]",
+          "123",
+          '"hello"',
+          "true",
+          "{}",
+          '{"start":0,"spent":0,"hold":"abc","backoff":[]}',
+          '{"start":0,"spent":0,"hold":[],"backoff":[]}',
+          '{"start":0,"spent":0,"hold":{},"backoff":[]}',
+          '{"start":0,"spent":0,"hold":null,"backoff":[]}',
+          '{"start":0,"spent":0,"hold":true,"backoff":[]}',
+          `{"start":0,"spent":0,"hold":${T0 + 1000.5},"backoff":[]}`,
+          `{"start":-1,"spent":0,"hold":${T0 + 50000},"backoff":[]}`,
+          '{"start":0,"spent":-5,"hold":0,"backoff":[]}',
+          '{"start":0,"spent":0,"hold":-5,"backoff":[]}',
+          '{"start":0,"spent":0,"hold":0,"backoff":"bad"}',
+          '{"start":0,"spent":0,"hold":0,"backoff":123}',
+          '{"start":0,"spent":0,"hold":0,"backoff":null}',
+          '{"start":0,"spent":0,"hold":0,"backoff":["{"]}',
+          '{"start":0,"spent":0,"hold":0,"backoff":["abc"]}',
+          '{"start":0,"spent":0,"hold":0,"backoff":[123]}',
+          `{"start":0,"spent":0,"hold":0,"backoff":{"a":{"pr":8,"n":1,"until":${T0 + 99999}}}}`,
+          '{"start":0,"spent":0,"hold":0,"backoff":[{"pr":8,"n":1,"until":"bad"}]}',
+          `{"start":0,"spent":0,"hold":0,"backoff":[{"pr":0,"n":1,"until":${T0 + 5000}}]}`,
+          `{"start":0,"spent":0,"hold":0,"backoff":[{"pr":8,"n":-1,"until":${T0 + 5000}}]}`,
+          `{"start":0,"spent":0,"hold":0,"backoff":[{"pr":8,"n":1.5,"until":${T0 + 5000}}]}`,
+          `{"start":0,"spent":0,"hold":0,"backoff":[{"pr":8,"n":1000000000000,"until":${T0 + 5000}}]}`,
+          JSON.stringify({
+            start: T0,
+            spent: 0,
+            hold: 0,
+            backoff: Array.from({ length: 101 }, (_, i) => ({ pr: i + 1, n: 1, until: T0 + 5000 })),
+          }),
+          JSON.stringify({
+            start: T0,
+            spent: 0,
+            hold: 0,
+            backoff: [
+              { pr: 8, n: 1, until: T0 - 10 },
+              { pr: 8, n: 2, until: T0 + 500_000 },
+            ],
+          }),
+          JSON.stringify({
+            start: 1e15,
+            spent: 0,
+            hold: 1e15,
+            backoff: [{ pr: 8, n: 1, until: 1e15 }],
+          }),
+          JSON.stringify({ start: T0, spent: 0, hold: T0 + 5000, backoff: [], extra: "ignored" }),
+        ];
+        // One read, the pace's with it: no statement more for a reply kept.
+        const reads: Array<unknown> = [];
+        yield* store.workDueAt(LEASE, 60_000, T0).pipe(
+          Effect.provideService(Statement.CurrentTransformer, (self) =>
+            Effect.sync(() => {
+              reads.push(self.compile());
+              return self;
+            }),
+          ),
+        );
+        expect(reads).toHaveLength(1);
+        for (const text of shapes) {
+          yield* repo.setMeta(REPLIES_PACE_KEY, text);
+          const pace = yield* heard.pace;
+          const due = yield* store.workDueAt(LEASE, 60_000, T0);
+          // No pace: due now. A pace: PR 8's later of the hold and its back-off, at most the most.
+          const of8 = pace?.backoff.find((b) => b.pr === 8)?.until ?? 0;
+          const meant =
+            pace === undefined ? 0 : Math.min(Math.max(pace.hold, of8), T0 + REPLIES_HOLD_MOST_MS);
+          expect(due, text).toEqual(Option.some(meant));
+        }
+      }).pipe(Effect.provide(Stores)),
   );
 
   it.effect("an end a delivery handed on is due now, while its review is open", () =>

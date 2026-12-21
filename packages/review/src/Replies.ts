@@ -42,12 +42,25 @@ import {
   type KeptReply,
   MAX_REPLIES_PER_PR,
   type Replied,
+  type RepliedOrder,
+  type RepliesPace,
   type ReviewAnswers,
   type ReviewRecord,
   type ReviewStore,
 } from "@mergeloop/store";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
+import {
+  BACKOFF_PRUNE_AT,
+  backedOff,
+  clamped,
+  cooled,
+  heldPrs,
+  paceAt,
+  REPLY_WINDOW_MS,
+  released,
+  soonest,
+} from "./Pace.ts";
 import { limitOf, type PullNow, RETRY_AFTER_MS, said, type Told } from "./Worker.ts";
 
 /** The most PRs whose replies one pass takes. */
@@ -82,8 +95,23 @@ export const ANSWER_NOTE_CHARS = 4_000;
 
 /** What the step reads and writes. */
 export interface RepliesDeps {
-  /** The PRs with replies kept, the earliest heard first, at most `limit`. */
-  readonly replied: (limit: number) => Effect.Effect<ReadonlyArray<PrNumber>, unknown>;
+  /**
+   * The PRs with replies kept, the earliest heard first, at most `limit`; in `order`, without the
+   * PRs it holds, and those that overran after the rest (`Heard.replied`).
+   */
+  readonly replied: (
+    limit: number,
+    order?: RepliedOrder,
+  ) => Effect.Effect<ReadonlyArray<PrNumber>, unknown>;
+  /** Which of `prs` still have replies kept. */
+  readonly stillReplied: (
+    prs: ReadonlyArray<PrNumber>,
+  ) => Effect.Effect<ReadonlyArray<PrNumber>, unknown>;
+  /** The step's pace, kept with the repo (`Pace.ts`). */
+  readonly pace: Effect.Effect<RepliesPace | undefined, unknown>;
+  readonly setPace: (pace: RepliesPace) => Effect.Effect<void, unknown>;
+  /** The repo, as its warnings name it. */
+  readonly repo: string;
   readonly replies: (pr: PrNumber) => Effect.Effect<ReadonlyArray<KeptReply>, unknown>;
   readonly clear: (taken: ReadonlyArray<KeptReply>) => Effect.Effect<number, unknown>;
   /** Drops the replies kept too long (`Heard.expireReplies`). */
@@ -137,8 +165,10 @@ export type ReplyOutcome =
   | { readonly kind: "unanswered"; readonly pr: PrNumber }
   /** Taken: the PR told, once for its review, how to answer it. */
   | { readonly kind: "nudged"; readonly pr: PrNumber }
-  /** Kept: the step's share of the wake's requests spent before it, for the next wake. */
-  | { readonly kind: "spent"; readonly pr: PrNumber }
+  /** Kept: the step's share spent before it, read from `until`. */
+  | { readonly kind: "spent"; readonly pr: PrNumber; readonly until: number }
+  /** Kept: backing off, not read before `until`. */
+  | { readonly kind: "held"; readonly pr: PrNumber; readonly until: number }
   | { readonly kind: "limited"; readonly pr: PrNumber; readonly until: Option.Option<number> }
   /** Kept, for a pass at `next`. */
   | { readonly kind: "failed"; readonly pr: PrNumber; readonly next: number };
@@ -447,39 +477,87 @@ export const replies = (d: RepliesDeps) => {
   const onePr = (pr: PrNumber, kept: ReadonlyArray<KeptReply>, now: number) =>
     Effect.tap(decide(pr, kept, now), () => d.clear(kept));
 
-  /**
-   * The step's requests so far in the wake; whether it dropped the replies kept too long; the
-   * failed read of a PR past one PR's bound, which ends the step for the wake.
-   */
-  let spent = 0;
+  /** Whether the step dropped the replies kept too long this wake. */
   let expired = false;
-  let overran: ReplyOutcome | undefined;
+
+  /** Said once, as a hold begins: why, until when, and the PR where it is one's. */
+  const holding = (why: string, until: number, pr?: PrNumber) =>
+    Effect.logWarning("people's replies to the agent's review are held").pipe(
+      Effect.annotateLogs({ repo: d.repo, why, until, ...(pr === undefined ? {} : { pr }) }),
+    );
+
+  /**
+   * The pace a pass read and what it has come to: kept by the pass's end where it changed, or a
+   * time read was taken as less; one that fails or is cut short keeps it too, as it can.
+   */
+  let passing: { readonly changed: () => boolean; readonly pace: () => RepliesPace } | undefined;
+  const kept = Effect.suspend(() =>
+    passing?.changed() === true ? d.setPace(passing.pace()) : Effect.void,
+  );
 
   return (now: number): Effect.Effect<ReadonlyArray<ReplyOutcome>, unknown> =>
     Effect.gen(function* () {
-      // The replies kept too long dropped once a wake, and only where any is kept.
+      passing = undefined;
       let prs = yield* d.replied(REPLY_PRS_PER_PASS);
-      if (!expired && prs.length > 0) {
+      // None kept: the pace neither read nor written.
+      if (prs.length === 0) return [];
+      const stored = yield* d.pace;
+      const read = paceAt(stored, now);
+      const capped = clamped(stored, now);
+      let pace = read;
+      passing = {
+        changed: () => capped || JSON.stringify(pace) !== JSON.stringify(read),
+        pace: () => pace,
+      };
+      // The replies kept too long dropped once a wake; a PR backing off with none left released.
+      let dropped = 0;
+      if (!expired) {
         expired = true;
-        if ((yield* d.expire(now)) > 0) prs = yield* d.replied(REPLY_PRS_PER_PASS);
+        dropped = yield* d.expire(now);
+        if (dropped > 0 && pace.backoff.length > 0) {
+          const still = new Set(yield* d.stillReplied(pace.backoff.map((b) => b.pr)));
+          pace = released(pace, (pr) => !still.has(pr));
+        }
       }
-      const wake = yield* RequestCount;
       const out: Array<ReplyOutcome> = [];
-      for (const pr of prs) {
-        // Its share of the wake's requests, never what the take keeps.
+      /** The window's share spent: the step, not held now, held to its end, said as it begins. */
+      const cool = Effect.gen(function* () {
+        pace = cooled(pace);
+        yield* holding("this minute's share is spent", pace.hold);
+        return pace.hold;
+      });
+      if (pace.hold > now) {
+        out.push({ kind: "spent", pr: prs[0] as PrNumber, until: pace.hold });
+        prs = [];
+      } else if (dropped > 0 || pace.backoff.length > 0)
+        prs = yield* d.replied(REPLY_PRS_PER_PASS, {
+          held: heldPrs(pace, now),
+          // Of those that ran out, the one whose back-off ended first.
+          overran: [...pace.backoff].sort((a, b) => a.until - b.until).map((b) => b.pr),
+        });
+      const wake = yield* RequestCount;
+      for (const [i, pr] of prs.entries()) {
+        // Its share of the window's requests, never what the take keeps of the wake's.
+        const left = REPLY_REQUESTS_PER_WAKE - pace.spent;
         const room = Math.min(
-          REPLY_REQUESTS_PER_WAKE - spent,
+          left,
           wake.limit === undefined
             ? Number.POSITIVE_INFINITY
             : wake.limit - TAKE_RESERVE_REQUESTS - wake.count,
         );
         if (room <= 0) {
-          // After a PR past its bound, its minute stands: nothing sooner.
-          out.push(overran ?? { kind: "spent", pr });
+          // The window's share spent: held to its end. Only the wake's: the next wake's.
+          out.push({ kind: "spent", pr, until: left <= 0 ? yield* cool : now });
           break;
         }
-        // Its whole share to itself: nothing spent before it in this step, this wake.
+        // Its whole share to itself: nothing spent before it in this window. One that ran out
+        // so before is read with nothing less: at the next window, or the next wake's.
         const whole = room === REPLY_REQUESTS_PER_WAKE;
+        if (!whole && pace.backoff.some((b) => b.pr === pr)) {
+          const until = left < REPLY_REQUESTS_PER_WAKE ? pace.start + REPLY_WINDOW_MS : now;
+          out.push({ kind: "spent", pr, until });
+          break;
+        }
         const share: Counter = { count: wake.count, limit: wake.count + room };
         const r = yield* Effect.result(
           Effect.flatMap(d.replies(pr), (kept) =>
@@ -496,26 +574,45 @@ export const replies = (d: RepliesDeps) => {
               ),
             ),
           ),
-        ).pipe(Effect.provideService(RequestCount, share));
-        spent += share.count - wake.count;
-        wake.count = share.count;
+        ).pipe(
+          Effect.provideService(RequestCount, share),
+          // What it sent counted, however it ends: cut short or dying too.
+          Effect.ensuring(
+            Effect.sync(() => {
+              pace = { ...pace, spent: pace.spent + share.count - wake.count };
+              wake.count = share.count;
+            }),
+          ),
+        );
         if (r._tag === "Success") {
           out.push(r.success);
+          pace = released(pace, (p) => p === pr);
           continue;
         }
-        // Its share spent mid-PR: kept, for the next wake's share, and the pass goes on. With the
-        // whole share to itself, more than one PR's bound: a failed read, tried a minute on, and
-        // the step done for the wake.
+        // Its share run out mid-PR: kept, the step held to the window's end, which is whole
+        // then. With the whole share to itself, more than one PR's bound: that PR backed off,
+        // and those after it read at the window's end.
         if (isBudgetExceeded(r.failure)) {
           if (!whole) {
-            out.push({ kind: "spent", pr });
+            out.push({ kind: "spent", pr, until: yield* cool });
             break;
           }
-          yield* Effect.logWarning(
-            "a PR's replies cost more than one PR's bound: tried again",
-          ).pipe(Effect.annotateLogs({ pr }));
-          overran = { kind: "failed", pr, next: now + RETRY_AFTER_MS };
-          out.push(overran);
+          // Past the threshold, a PR with no reply kept stops backing off before one is added,
+          // and this one is added only if a reply of it is still kept.
+          if (pace.backoff.length >= BACKOFF_PRUNE_AT && !pace.backoff.some((b) => b.pr === pr)) {
+            const still = new Set(yield* d.stillReplied([...pace.backoff.map((b) => b.pr), pr]));
+            pace = released(pace, (p) => !still.has(p));
+            if (!still.has(pr)) {
+              out.push({ kind: "spent", pr, until: yield* cool });
+              break;
+            }
+          }
+          const off = backedOff(pace, pr, now);
+          pace = off.pace;
+          yield* holding("a PR's replies cost more than one PR's bound", off.until, pr);
+          out.push({ kind: "failed", pr, next: off.until });
+          const next = prs[i + 1];
+          if (next !== undefined) out.push({ kind: "spent", pr: next, until: pace.hold });
           break;
         }
         const limit = limitOf(r.failure);
@@ -528,6 +625,12 @@ export const replies = (d: RepliesDeps) => {
         );
         out.push({ kind: "failed", pr, next: now + RETRY_AFTER_MS });
       }
+      // A PR backing off, not read: when it may be, where nothing said of it.
+      const first = soonest(pace, now);
+      const held = pace.backoff.find((b) => b.until === first);
+      if (held !== undefined && !out.some((o) => o.pr === held.pr))
+        out.push({ kind: "held", pr: held.pr, until: held.until });
+      yield* kept;
       return out;
-    });
+    }).pipe(Effect.onExit((exit) => (exit._tag === "Success" ? Effect.void : Effect.ignore(kept))));
 };

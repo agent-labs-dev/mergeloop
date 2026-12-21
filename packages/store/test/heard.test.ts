@@ -5,7 +5,14 @@ import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Statement from "effect/sql/Statement";
-import { deliveryKey, type Fact, Heard, type KeptFact } from "../src/Heard.ts";
+import {
+  deliveryKey,
+  type Fact,
+  Heard,
+  type KeptFact,
+  REPLIES_BACKOFF_MOST,
+  REPLIES_PACE_KEY,
+} from "../src/Heard.ts";
 import { RepoStore } from "../src/RepoStore.ts";
 import { exec, Stores, T0 } from "./support.ts";
 
@@ -517,6 +524,71 @@ describe("a person's word on a PR, kept for the agent's review", () => {
       for (const limit of [0, -1, 1.5])
         expect((yield* Effect.exit(heard.replied(limit)))._tag, String(limit)).toBe("Failure");
     }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect(
+    "names them in an order: without the PRs held, those that overran after the rest, as given",
+    () =>
+      Effect.gen(function* () {
+        const heard = yield* Heard;
+        for (const pr of [4, 5, 6, 7]) yield* reviewed(pr);
+        for (const [i, pr] of [4, 5, 6, 7].entries())
+          yield* heard.keep(`d-${pr}`, [thread(pr, "ann")], T0 + i);
+        expect(yield* heard.replied(10, { held: [], overran: [] })).toEqual([4, 5, 6, 7]);
+        expect(yield* heard.replied(10, { held: [5], overran: [6, 4] })).toEqual([7, 6, 4]);
+        expect(yield* heard.replied(2, { held: [7], overran: [4] })).toEqual([5, 6]);
+        expect(yield* heard.stillReplied([4, 9, 6])).toEqual([4, 6]);
+        expect(yield* heard.stillReplied([])).toEqual([]);
+      }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("keeps the replies' pace, and reads one that is not a pace as none", () =>
+    Effect.gen(function* () {
+      const heard = yield* Heard;
+      const store = yield* RepoStore;
+      expect(yield* heard.pace).toBeUndefined();
+      const pace = { start: T0, spent: 9, hold: T0 + 1, backoff: [{ pr: 4, n: 2, until: T0 + 2 }] };
+      yield* heard.setPace(pace);
+      expect(yield* heard.pace).toEqual(pace);
+      expect(yield* store.meta(REPLIES_PACE_KEY)).toEqual(Option.some(JSON.stringify(pace)));
+      for (const text of [
+        "{",
+        "[]",
+        '{"start":-1,"spent":0,"hold":0,"backoff":[]}',
+        '{"start":1,"spent":0,"hold":0,"backoff":[{"pr":1}]}',
+      ]) {
+        yield* store.setMeta(REPLIES_PACE_KEY, text);
+        expect(yield* heard.pace, text).toBeUndefined();
+      }
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect(
+    "reads as no pace one whose back-off holds a PR twice, a PR none, a step not whole, or more PRs than replies can be kept for",
+    () =>
+      Effect.gen(function* () {
+        const heard = yield* Heard;
+        const store = yield* RepoStore;
+        const at = (backoff: ReadonlyArray<object>) =>
+          JSON.stringify({ start: T0, spent: 0, hold: 0, backoff });
+        const one = (pr: number, n: number) => ({ pr, n, until: T0 });
+        for (const text of [
+          at([one(4, 1), one(4, 2)]),
+          at([one(0, 1)]),
+          at([one(4, -1)]),
+          at([one(4, 1.5)]),
+          at(Array.from({ length: REPLIES_BACKOFF_MOST + 1 }, (_, i) => one(i + 1, 1))),
+        ]) {
+          yield* store.setMeta(REPLIES_PACE_KEY, text);
+          expect(yield* heard.pace, text.slice(0, 80)).toBeUndefined();
+        }
+        // As many PRs as replies can be kept for, each once: a pace.
+        yield* store.setMeta(
+          REPLIES_PACE_KEY,
+          at(Array.from({ length: REPLIES_BACKOFF_MOST }, (_, i) => one(i + 1, 1))),
+        );
+        expect((yield* heard.pace)?.backoff.length).toBe(REPLIES_BACKOFF_MOST);
+      }).pipe(Effect.provide(Stores)),
   );
 
   it.effect("drops the replies heard a day ago or longer, and no queue fact", () =>

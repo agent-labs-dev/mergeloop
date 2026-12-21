@@ -20,10 +20,10 @@
 // The platform (Cloudflare's documentation, read 2026-12-11): this needs the Workers Paid plan,
 // as the sandbox does. Free allows 50 external subrequests an invocation; an alarm here may send
 // `GITHUB_REQUESTS_PER_ALARM` (900) to GitHub, every page, retry and token mint counted
-// (`RequestCount`), under Paid's 10,000. Paid gives an invocation 30 s of CPU by default and an
-// alarm 15 minutes of wall time, under which `ALARM_WALL_MS` stops the steps; an alarm is
-// delivered at least once, one at a time per object, and retried six times after a throw, which
-// this never does.
+// (`RequestCount`), under Paid's 10,000. Paid gives an invocation 30 s of CPU by default, raised to
+// its most, 5 minutes, for the Api's objects (`Api.ts`), and an alarm 15 minutes of wall time,
+// under which `ALARM_WALL_MS` stops the steps; an alarm is delivered at least once, one at a time
+// per object, and retried six times after a throw, which this never does.
 import type { Views } from "@mergeloop/api/routes";
 import type { Queue } from "@mergeloop/queue";
 import type { DoorMessage } from "@mergeloop/webhooks";

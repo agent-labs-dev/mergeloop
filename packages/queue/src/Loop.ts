@@ -5255,7 +5255,10 @@ const keepCheckListings = (
     }
   });
 
-/** What MergeLoop cannot yet do, for a feature this port has yet to bring. */
+/**
+ * What MergeLoop cannot yet do, for a feature this port has yet to bring or this deployment
+ * switched off.
+ */
 const cannotYet = (feature: string): string => {
   switch (feature) {
     case "fixes":
@@ -5266,10 +5269,11 @@ const cannotYet = (feature: string): string => {
       return "run a PR's checks again on a new commit";
     case "sandbox":
       return "run a job here: this deployment has no sandbox for one";
+    // Switched off on this deployment, not missing: "cannot yet" until it is switched on.
     case "sandbox switched off":
-      return "run a job here while this deployment's sandbox is switched off";
+      return "run a job on this PR: this deployment's sandbox is switched off. Queue it again once it is back on";
     case "review":
-      return "review a PR with its agent here";
+      return "review this PR with its agent: this deployment runs no agent review now. Queue it again once it does, or have a maintainer turn the review off for this repo";
     case "billing":
       return "check this workspace's plan here";
     default:

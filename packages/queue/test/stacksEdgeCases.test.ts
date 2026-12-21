@@ -7,7 +7,7 @@ import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import { TestClock } from "effect/testing";
 import { FAILED, Fake, TRIGGER } from "./support/FakeGitHub.ts";
-import { type Env, REPO, Run, seed } from "./support/Run.ts";
+import { type Env, intentsStoredBefore, REPO, Run, seed } from "./support/Run.ts";
 
 const MIN = 60_000;
 const now = TestClock.testClockWith((c) => Effect.succeed(c.currentTimeMillisUnsafe()));
@@ -431,9 +431,12 @@ describe("a stack's edge cases", () => {
     );
   });
 
-  // As the Rust's: the heads a resumed stack merge checks.
+  // As the Rust's, for a merge intent stored before a stack's kept its layers' heads: the heads a
+  // resumed stack merge checks. The fake's merge takes the stack as it is (`linearStacks` off), as
+  // the layer pushed here is not one its top holds.
   it.effect("aResumedMergeChecksOnlyTheTopsHead", () => {
     const run = Run.new(new Fake((s) => s.addStack(10, [1, 2], [2])));
+    run.repoStore = intentsStoredBefore;
     return against(
       run,
       Effect.gen(function* () {

@@ -687,7 +687,7 @@ pub struct Budget {
     pub effort: String,
     pub depth: Depth,
     pub timeout_secs: u64,
-    /// The turns the job gives it: its base turns, plus three for each file the PR changes.
+    /// The turns the job gives it: its base turns, and one for each file the PR changes.
     pub max_turns: u32,
 }
 

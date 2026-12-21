@@ -19,7 +19,14 @@ import { type AppOptions, app, github, req, T0 } from "./support.ts";
 import { seed } from "./walk.ts";
 
 const NEXT = "/api/w/1/repos/o/r/pulls/7/next";
-type View = { needs: string; id: string; brief: string; then: string; exit_code: number };
+type View = {
+  needs: string;
+  id: string;
+  brief: string;
+  then: string;
+  exit_code: number;
+  layer: number | null;
+};
 
 const world = (o: AppOptions = {}) =>
   app({

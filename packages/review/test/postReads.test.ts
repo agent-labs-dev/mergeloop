@@ -71,7 +71,7 @@ const world = (o: {
 /** A review of `head`, pending. */
 const start = (head: string) =>
   Effect.flatMap(Store.ReviewStore, (s) =>
-    s.startReview(PR, head, Option.none(), Option.none(), T0),
+    s.startReview(PR, head, "main", Option.none(), Option.none(), T0),
   );
 
 /** A review of `head`, ended approved: its first end, its post owed. */

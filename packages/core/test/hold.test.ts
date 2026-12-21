@@ -3,6 +3,7 @@ import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Hold from "../src/hold.ts";
 import * as Lane from "../src/lane.ts";
+import type { PrNumber } from "../src/pr.ts";
 import * as ReviewStatus from "../src/reviewStatus.ts";
 
 const toJson = (hold: Hold.Hold): string => JSON.stringify(Schema.encodeSync(Hold.Hold)(hold));
@@ -167,6 +168,30 @@ describe("a review whose post was given up", () => {
     );
     expect(Schema.decodeUnknownSync(Hold.Hold)(Schema.encodeSync(Hold.Hold)(hold))).toEqual(hold);
     expect(Schema.encodeSync(Hold.Hold)(hold)).toEqual({ kind: "review_unposted" });
+    expect(Lane.stage({ kind: "held", hold })).toEqual(Option.some("review"));
+  });
+});
+
+describe("a review made for another branch", () => {
+  it("is a review's hold, said as made for that branch with what has it reviewed for this one, kept as the queue keeps one", () => {
+    const hold: Hold.Hold = { kind: "review_retargeted", reviewed_for: "main", trunk: "release" };
+    expect(Hold.ofReview(hold)).toBe(true);
+    expect(Hold.ofReview({ kind: "layer", number: 3 as PrNumber, hold })).toBe(true);
+    expect(Hold.ofPrep(hold)).toBe(false);
+    expect(Hold.display(hold)).toBe(
+      "its review was for `main`, not `release`: push a new commit to have it reviewed for `release`",
+    );
+    expect(Schema.encodeSync(Hold.Hold)(hold)).toEqual({
+      kind: "review_retargeted",
+      reviewed_for: "main",
+      trunk: "release",
+    });
+    expect(Schema.decodeUnknownSync(Hold.Hold)(Schema.encodeSync(Hold.Hold)(hold))).toEqual(hold);
+    // Each branch is named: a hold without either is none.
+    for (const part of [{ reviewed_for: "main" }, { trunk: "release" }])
+      expect(() =>
+        Schema.decodeUnknownSync(Hold.Hold)({ kind: "review_retargeted", ...part }),
+      ).toThrow();
     expect(Lane.stage({ kind: "held", hold })).toEqual(Option.some("review"));
   });
 });

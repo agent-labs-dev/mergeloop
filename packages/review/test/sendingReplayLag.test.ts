@@ -20,7 +20,7 @@ it.effect(
     Effect.gen(function* () {
       const store = yield* Store.ReviewStore;
       const repo = yield* Store.RepoStore;
-      const r = yield* store.startReview(PR, HEAD, Option.none(), Option.none(), T0);
+      const r = yield* store.startReview(PR, HEAD, "main", Option.none(), Option.none(), T0);
       const claim = Option.getOrThrow(yield* store.claimReview(600_000, T0));
       const finding = Schema.decodeUnknownSync(Review.Judged)({
         id: "f1",

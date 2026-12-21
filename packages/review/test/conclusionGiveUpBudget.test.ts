@@ -32,7 +32,7 @@ describe("a known exhausted budget when the conclusion gives up", () => {
         Effect.gen(function* () {
           const store = yield* Store.ReviewStore;
           const repo = yield* Store.RepoStore;
-          yield* store.startReview(7 as PrNumber, HEAD, Option.none(), Option.none(), T0);
+          yield* store.startReview(7 as PrNumber, HEAD, "main", Option.none(), Option.none(), T0);
           const r = Option.getOrThrow(yield* store.claimReview(600_000, T0));
           const why = "ran out of time";
           if (origin === "delivery") {

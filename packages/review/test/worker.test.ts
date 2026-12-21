@@ -167,7 +167,7 @@ const saidOn = Effect.map(
 const started = (since: Option.Option<string> = Option.none()) =>
   Effect.gen(function* () {
     const store = yield* Store.ReviewStore;
-    return { store, r: yield* store.startReview(PR, HEAD, Option.none(), since, T0) };
+    return { store, r: yield* store.startReview(PR, HEAD, "main", Option.none(), since, T0) };
   });
 
 describe("the worker's take of a review", () => {
@@ -237,7 +237,7 @@ describe("the worker's take of a review", () => {
         });
         yield* store.staleReview(r.id, 1, T0);
         const big = world({ pull: { changedFiles: 151 } });
-        yield* store.startReview(8 as PrNumber, HEAD, Option.none(), Option.none(), T0);
+        yield* store.startReview(8 as PrNumber, HEAD, "main", Option.none(), Option.none(), T0);
         expect(yield* (yield* big.deps(store)).take(T0)).toMatchObject({
           kind: "unreviewed",
           unreviewed: { refused: true, why: expect.stringContaining("changes 151 files") },
@@ -295,7 +295,14 @@ describe("the worker's take of a review", () => {
       expect((yield* (yield* told.deps(store)).take(T0)).kind).toBe("retried");
       const files = world();
       files.fails.add(`files ${"a".repeat(40)}..${HEAD}`);
-      yield* store.startReview(8 as PrNumber, HEAD, Option.none(), Option.some("a".repeat(40)), T0);
+      yield* store.startReview(
+        8 as PrNumber,
+        HEAD,
+        "main",
+        Option.none(),
+        Option.some("a".repeat(40)),
+        T0,
+      );
       expect((yield* (yield* files.deps(store)).take(T0)).kind).toBe("retried");
     }).pipe(Effect.provide(stores)),
   );
@@ -345,6 +352,7 @@ describe("the worker's take of a review", () => {
         const r = yield* store.startReview(
           (how === "its claim over" ? 30 : 31) as PrNumber,
           HEAD,
+          "main",
           Option.none(),
           Option.none(),
           T0,
@@ -441,7 +449,14 @@ describe("how a review keeps a failure", () => {
         w.fails.add("pull");
         w.failing.set("pull", e);
         const store = yield* Store.ReviewStore;
-        const r = yield* store.startReview(pr as PrNumber, HEAD, Option.none(), Option.none(), T0);
+        const r = yield* store.startReview(
+          pr as PrNumber,
+          HEAD,
+          "main",
+          Option.none(),
+          Option.none(),
+          T0,
+        );
         let now = T0;
         for (let i = 1; i < ATTEMPTS; i++) {
           yield* (yield* w.deps(store)).take(now);
@@ -474,7 +489,7 @@ describe("the worker's bounds, as the Rust's", () => {
         [51, 151, "unreviewed"],
       ] as const) {
         const w = world({ pull: { changedFiles: files } });
-        yield* store.startReview(pr as PrNumber, HEAD, Option.none(), Option.none(), T0);
+        yield* store.startReview(pr as PrNumber, HEAD, "main", Option.none(), Option.none(), T0);
         expect((yield* (yield* w.deps(store)).take(T0)).kind, `${files}`).toBe(kind);
       }
     }).pipe(Effect.provide(stores)),
@@ -507,7 +522,7 @@ const finished = (
 ) =>
   Effect.gen(function* () {
     const store = yield* Store.ReviewStore;
-    yield* store.startReview(pr, head, Option.none(), Option.none(), T0 - 10);
+    yield* store.startReview(pr, head, "main", Option.none(), Option.none(), T0 - 10);
     const r = Option.getOrThrow(yield* store.claimReview(LEASE_MS, T0 - 10));
     yield* store.finishReview(
       r.id,
@@ -646,7 +661,7 @@ describe("what a ready review's run is asked from", () => {
         yield* finished("e".repeat(40), { ranOut: Option.some(ranOut) });
         const w = world();
         const store = yield* Store.ReviewStore;
-        yield* store.startReview(PR, HEAD, Option.none(), Option.none(), T0);
+        yield* store.startReview(PR, HEAD, "main", Option.none(), Option.none(), T0);
         expect(yield* prepared(w, store)).toMatchObject({
           kind: "unreviewed",
           unreviewed: { refused: false, ranOut, why: expect.stringContaining("on eeeeeeeeeeee;") },
@@ -654,11 +669,11 @@ describe("what a ready review's run is asked from", () => {
         // On the same PR, against the same earlier head: one file more is another budget, and
         // runs; a later head of the same size does not.
         const thirteen = "d".repeat(40);
-        yield* store.startReview(PR, thirteen, Option.none(), Option.none(), T0);
+        yield* store.startReview(PR, thirteen, "main", Option.none(), Option.none(), T0);
         const more = world({ pull: { head: thirteen, changedFiles: 13 } });
         expect((yield* prepared(more, store)).kind).toBe("asking");
         const twelve = "c".repeat(40);
-        yield* store.startReview(PR, twelve, Option.none(), Option.none(), T0);
+        yield* store.startReview(PR, twelve, "main", Option.none(), Option.none(), T0);
         const same = world({ pull: { head: twelve, changedFiles: 12 } });
         expect((yield* prepared(same, store)).kind).toBe("unreviewed");
       }).pipe(Effect.provide(stores)),
@@ -671,12 +686,12 @@ describe("what a ready review's run is asked from", () => {
       // PR 7's earlier head ran out on this budget: PR 8, of the same size, still runs.
       yield* finished("e".repeat(40), { ranOut: Option.some(ranOut) });
       const store = yield* Store.ReviewStore;
-      yield* store.startReview(other, HEAD, Option.none(), Option.none(), T0);
+      yield* store.startReview(other, HEAD, "main", Option.none(), Option.none(), T0);
       expect((yield* prepared(world(), store)).kind).toBe("asking");
       // PR 8's own earlier head ran out on it: its next head fails without running.
       yield* finished("f".repeat(40), { ranOut: Option.some(ranOut) }, undefined, other);
       const later = "b".repeat(40);
-      yield* store.startReview(other, later, Option.none(), Option.none(), T0 + 1);
+      yield* store.startReview(other, later, "main", Option.none(), Option.none(), T0 + 1);
       expect(yield* prepared(world({ pull: { head: later } }), store, T0 + 1)).toMatchObject({
         kind: "unreviewed",
         review: { number: other },
@@ -694,6 +709,7 @@ describe("what a ready review's run is asked from", () => {
         const r = yield* store.startReview(
           (failing === "credential" ? 20 : 21) as PrNumber,
           HEAD,
+          "main",
           Option.none(),
           Option.none(),
           T0,
@@ -723,7 +739,14 @@ describe("what a ready review's run is asked from", () => {
         const w = world();
         w.fails.add("threads");
         w.failing.set("threads", e);
-        const r = yield* store.startReview(pr as PrNumber, HEAD, Option.none(), Option.none(), T0);
+        const r = yield* store.startReview(
+          pr as PrNumber,
+          HEAD,
+          "main",
+          Option.none(),
+          Option.none(),
+          T0,
+        );
         const logs: Array<string> = [];
         const p = yield* prepared(w, store).pipe(
           Effect.provide(
@@ -758,6 +781,7 @@ describe("what a ready review's run is asked from", () => {
             const r = yield* store.startReview(
               pr as PrNumber,
               HEAD,
+              "main",
               Option.none(),
               Option.none(),
               T0,
@@ -814,7 +838,7 @@ describe("what a ready review's run is asked from", () => {
             const w = world({ recordFails });
             w.fails.add("pull");
             w.failing.set("pull", new GitHubRateLimited({ until: DateTime.makeUnsafe(LIFTS) }));
-            const r = yield* real.startReview(PR, HEAD, Option.none(), Option.none(), T0);
+            const r = yield* real.startReview(PR, HEAD, "main", Option.none(), Option.none(), T0);
             const logs: Array<string> = [];
             const logged = Logger.layer([
               Logger.make((l) => void logs.push(Logger.formatLogFmt.log(l))),
@@ -1163,7 +1187,7 @@ describe("what a ready review's run is asked from", () => {
       w.fails.add("head of main");
       w.failing.set("head of main", new GitHubFailed({ reason: "502 Bad Gateway" }));
       const store = yield* Store.ReviewStore;
-      yield* store.startReview(64 as PrNumber, HEAD, Option.none(), Option.none(), T0);
+      yield* store.startReview(64 as PrNumber, HEAD, "main", Option.none(), Option.none(), T0);
       let now = T0;
       for (let i = 1; i < ATTEMPTS; i++) {
         yield* prepared(w, store, now);
@@ -1343,7 +1367,14 @@ describe("a review's run, started", () => {
         });
         // Failed for now with a reason past the bound: retried, its reason kept cut.
         const long = world({ started: { kind: "for now", why: "x".repeat(SAID_MAX + 9) } });
-        const r = yield* store.startReview(91 as PrNumber, HEAD, Option.none(), Option.none(), T0);
+        const r = yield* store.startReview(
+          91 as PrNumber,
+          HEAD,
+          "main",
+          Option.none(),
+          Option.none(),
+          T0,
+        );
         expect((yield* startedRun(long, store)).kind).toBe("retried");
         expect(Option.getOrThrow(yield* store.review(r.id)).error).toEqual(
           Option.some(`${"x".repeat(SAID_MAX)}…`),
@@ -1369,6 +1400,7 @@ describe("a review's run, started", () => {
           const r = yield* store.startReview(
             pr as PrNumber,
             HEAD,
+            "main",
             Option.none(),
             Option.none(),
             T0,
@@ -1457,7 +1489,14 @@ describe("a review's run, started", () => {
         [82, { kind: "lost", why: "the claim is over" }],
       ] as const) {
         const w = world({ started: answer });
-        const r = yield* store.startReview(pr as PrNumber, HEAD, Option.none(), Option.none(), T0);
+        const r = yield* store.startReview(
+          pr as PrNumber,
+          HEAD,
+          "main",
+          Option.none(),
+          Option.none(),
+          T0,
+        );
         const deps = yield* w.deps(store);
         const t = yield* deps.take(T0);
         if (t.kind !== "ready") throw new Error(t.kind);
@@ -1476,7 +1515,14 @@ describe("a review's run, started", () => {
   const notYetPast = (w: ReturnType<typeof world>, pr: number) =>
     Effect.gen(function* () {
       const store = yield* Store.ReviewStore;
-      const r = yield* store.startReview(pr as PrNumber, HEAD, Option.none(), Option.none(), T0);
+      const r = yield* store.startReview(
+        pr as PrNumber,
+        HEAD,
+        "main",
+        Option.none(),
+        Option.none(),
+        T0,
+      );
       const deps = yield* w.deps(store);
       const t = yield* deps.take(T0);
       if (t.kind !== "ready") throw new Error(t.kind);
@@ -1535,7 +1581,14 @@ describe("a review's run, started", () => {
         const store = yield* Store.ReviewStore;
         const w = world();
         w.fails.add("pull");
-        const r = yield* store.startReview(92 as PrNumber, HEAD, Option.none(), Option.none(), T0);
+        const r = yield* store.startReview(
+          92 as PrNumber,
+          HEAD,
+          "main",
+          Option.none(),
+          Option.none(),
+          T0,
+        );
         // The claim ended while the read was in flight: the store's writes under it do nothing.
         const fenced = {
           ...store,

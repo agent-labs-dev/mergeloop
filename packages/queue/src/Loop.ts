@@ -728,9 +728,22 @@ const told = (state: Lane.EntryState): Lane.EntryState =>
       ? { kind: "waiting" }
       : { kind: "held", hold: state.hold.over };
 
-/** Whether a PR was told, of `state`, that its review's post was given up. */
+/** The review holds a PR is told of, unlike the rest, which its review's own post says. */
+const SAID_OF_REVIEW: ReadonlyArray<Hold.Hold["kind"]> = [
+  "unresolved_threads",
+  "review_failed",
+  "review_unposted",
+  "review_retargeted",
+];
+
+/**
+ * Whether a PR was told, of `state`, that its review's post was given up, or that its review was
+ * made for another branch.
+ */
 const unpostedIn = (state: Lane.EntryState): boolean =>
-  state.kind === "held" && Hold.innermost(state.hold).kind === "review_unposted";
+  state.kind === "held" &&
+  (Hold.innermost(state.hold).kind === "review_unposted" ||
+    Hold.innermost(state.hold).kind === "review_retargeted");
 
 /** Whether a PR told `a` is told nothing new by `b`: the same hold, getting ready again, waiting. */
 const toldAlready = (a: Lane.EntryState, b: Lane.EntryState): boolean =>
@@ -2932,8 +2945,8 @@ const syncLane = (
           number = change.number;
           kind = "held";
           message = Hold.display(reason);
-          // What it was told before: a post given up, which a review hold it moves to unsaid
-          // would leave standing in its comment.
+          // What it was told before: a post given up or a review for another branch, which a
+          // review hold it moves to unsaid would leave standing in its comment.
           const was = lane0.entries.find((e) => e.number === number);
           const toldUnposted = was !== undefined && unpostedIn(told(was.state));
           // The queue's own move: nothing for its author to do, and nothing said.
@@ -2943,9 +2956,7 @@ const syncLane = (
             said = Option.some(gate.value.comment);
           } else if (
             Hold.ofReview(reason) &&
-            Hold.innermost(reason).kind !== "unresolved_threads" &&
-            Hold.innermost(reason).kind !== "review_failed" &&
-            Hold.innermost(reason).kind !== "review_unposted" &&
+            !SAID_OF_REVIEW.includes(Hold.innermost(reason).kind) &&
             !toldUnposted
           ) {
             said = Option.none();

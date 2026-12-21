@@ -577,3 +577,31 @@ describe("a PR held by a review whose post is owed", () => {
       }),
   );
 });
+
+describe("a review made for another branch", () => {
+  const retargeted = status(held("review_retargeted"));
+
+  it.effect("needs a person's push, begins as the queue logs it held, and waits on no post", () =>
+    Effect.gen(function* () {
+      expect(needOf(retargeted, Option.none())).toEqual({
+        kind: "human",
+        layer: null,
+        detail: "the hold",
+      });
+      const heldAt = logged("00:10", "held", "the hold");
+      const ended = logged("00:00", "review-sent-back", "sent back");
+      const first = yield* full(retargeted, null, [heldAt, ended], null, null, null);
+      expect(first.id).not.toBe((yield* full(retargeted, null, [ended], null, null, null)).id);
+      const owed = yield* decide(
+        retargeted,
+        Option.none(),
+        [],
+        Option.none(),
+        Option.none(),
+        Option.none(),
+        [6],
+      );
+      expect(owed.need.kind).toBe("human");
+    }),
+  );
+});

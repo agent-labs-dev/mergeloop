@@ -398,6 +398,7 @@ describe("a review's run, over the object's port", () => {
       const r = yield* store.startReview(
         1 as never,
         "a".repeat(40),
+        "main",
         Option.none(),
         Option.none(),
         0,
@@ -412,7 +413,7 @@ describe("a review's run, over the object's port", () => {
       // Concluded, then started again and claimed anew: the first claim's start, replayed,
       // still acts on nothing.
       yield* store.attemptConcluded({ review: r.id, kind: "review", attempt: first.claim }, 2);
-      yield* store.startReview(1 as never, "a".repeat(40), Option.none(), Option.none(), 3);
+      yield* store.startReview(1 as never, "a".repeat(40), "main", Option.none(), Option.none(), 3);
       const second = Option.getOrThrow(yield* store.claimReview(600_000, 3));
       expect(yield* t.port.review.startFor(ask, false)).toMatchObject({ kind: "lost" });
       expect(t.counted).toEqual([`R r/1/${r.id}/${first.claim}`]);
@@ -436,6 +437,7 @@ describe("a review's run, over the object's port", () => {
       const r = yield* store.startReview(
         1 as never,
         "a".repeat(40),
+        "main",
         Option.none(),
         Option.none(),
         0,
@@ -495,6 +497,7 @@ describe("a review's run, over the object's port", () => {
         const r = yield* store.startReview(
           1 as never,
           "a".repeat(40),
+          "main",
           Option.none(),
           Option.none(),
           0,
@@ -1076,7 +1079,14 @@ describe("a runner's notice, read over the port", () => {
         /** A review of `pr`, claimed and its attempt recorded; its delivery, ending as `ending`. */
         const sent = (pr: number, ending: Parameters<typeof delivered>[1], recorded = true) =>
           Effect.gen(function* () {
-            const r = yield* store.startReview(pr as never, head, Option.none(), Option.none(), 0);
+            const r = yield* store.startReview(
+              pr as never,
+              head,
+              "main",
+              Option.none(),
+              Option.none(),
+              0,
+            );
             const c = Option.getOrThrow(yield* store.claimReview(600_000, 0));
             const built = ReviewRequests.reviewRequest({
               place: PLACE,

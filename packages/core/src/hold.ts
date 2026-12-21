@@ -52,6 +52,11 @@ export type Hold =
   /** Its review's post was given up: its author can post it again, or push. */
   | { readonly kind: "review_unposted" }
   /**
+   * Its review at this head was made for `reviewed_for`, the branch it merged into then, not
+   * `trunk`, the one it merges into now: a push has it reviewed for `trunk`.
+   */
+  | { readonly kind: "review_retargeted"; readonly reviewed_for: string; readonly trunk: string }
+  /**
    * The agent sent findings back to the author, or a human answering its review asked for
    * changes: it waits for a push, or for the author to resolve the review's threads.
    */
@@ -113,6 +118,11 @@ export const Hold: Schema.Codec<Hold, HoldEncoded> = Schema.Union([
   unit("review_asks"),
   unit("review_failed"),
   unit("review_unposted"),
+  Schema.Struct({
+    kind: Schema.Literal("review_retargeted"),
+    reviewed_for: Schema.String,
+    trunk: Schema.String,
+  }),
   unit("review_changes"),
   Schema.Struct({ kind: Schema.Literal("unresolved_threads"), count: U32 }),
   Schema.Struct({
@@ -143,6 +153,7 @@ export const ofReview = (hold: Hold): boolean => {
     case "review_asks":
     case "review_failed":
     case "review_unposted":
+    case "review_retargeted":
     case "review_changes":
     case "unresolved_threads":
       return true;
@@ -232,6 +243,8 @@ export const display = (hold: Hold): string => {
       return "the agent's review failed, and `get_agent_review` says why: unless it `refused` the PR or `ran_out` of its time or turns, its author can retry it with `retry_agent_review`, or a human reviews the PR on GitHub instead, approving it or requesting changes";
     case "review_unposted":
       return "MergeLoop's review of this PR's head could not be posted in full: its author can post it again with `retry_agent_review`, or push, and it is reviewed again";
+    case "review_retargeted":
+      return `its review was for \`${hold.reviewed_for}\`, not \`${hold.trunk}\`: push a new commit to have it reviewed for \`${hold.trunk}\``;
     case "review_changes":
       return "its review sent changes back to the author: it goes on once they resolve each comment, or push and it is reviewed again";
     case "unresolved_threads":

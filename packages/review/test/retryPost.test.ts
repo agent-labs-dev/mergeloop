@@ -23,7 +23,7 @@ const stores = Layer.mergeAll(Store.ReviewStore.layer, Store.RepoStore.layer).pi
 /** A review of `HEAD` that sent changes back, its post given up. */
 const givenUp = Effect.gen(function* () {
   const store = yield* Store.ReviewStore;
-  const r = yield* store.startReview(PR, HEAD, Option.none(), Option.none(), T0);
+  const r = yield* store.startReview(PR, HEAD, "main", Option.none(), Option.none(), T0);
   const c = Option.getOrThrow(yield* store.claimReview(600_000, T0));
   yield* store.concludeReview(
     c.id,

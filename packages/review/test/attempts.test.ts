@@ -23,7 +23,14 @@ describe("the review worker's record of the runs it sends", () => {
       Effect.gen(function* () {
         const store = yield* Store.ReviewStore;
         const attempts = reviewAttemptsOf(store);
-        const r = yield* store.startReview(7 as PrNumber, "h", Option.none(), Option.none(), T0);
+        const r = yield* store.startReview(
+          7 as PrNumber,
+          "h",
+          "main",
+          Option.none(),
+          Option.none(),
+          T0,
+        );
         const held = Option.getOrThrow(yield* store.claimReview(LEASE, T0));
         const one: AttemptNamed = { kind: "review", pr: 7, review: r.id, attempt: held.claim };
         yield* attempts.awaited(one, "r/7/1/1");
@@ -44,7 +51,14 @@ describe("the review worker's record of the runs it sends", () => {
       Effect.gen(function* () {
         const store = yield* Store.ReviewStore;
         const attempts = reviewAttemptsOf(store);
-        const r = yield* store.startReview(7 as PrNumber, "h", Option.none(), Option.none(), T0);
+        const r = yield* store.startReview(
+          7 as PrNumber,
+          "h",
+          "main",
+          Option.none(),
+          Option.none(),
+          T0,
+        );
         const first = Option.getOrThrow(yield* store.claimReview(LEASE, T0));
         const one: AttemptNamed = { kind: "review", pr: 7, review: r.id, attempt: first.claim };
         yield* attempts.awaited(one, "r/7/1/1");
@@ -78,7 +92,14 @@ describe("the review worker's record of the runs it sends", () => {
       Effect.gen(function* () {
         const store = yield* Store.ReviewStore;
         const attempts = reviewAttemptsOf(store);
-        const r = yield* store.startReview(7 as PrNumber, "h", Option.none(), Option.none(), T0);
+        const r = yield* store.startReview(
+          7 as PrNumber,
+          "h",
+          "main",
+          Option.none(),
+          Option.none(),
+          T0,
+        );
         const held = Option.getOrThrow(yield* store.claimReview(LEASE, T0));
         yield* store.finishReview(
           r.id,
@@ -124,7 +145,14 @@ describe("the review worker's record of the runs it sends", () => {
       Effect.gen(function* () {
         const store = yield* Store.ReviewStore;
         const attempts = reviewAttemptsOf(store);
-        const r = yield* store.startReview(7 as PrNumber, "h", Option.none(), Option.none(), T0);
+        const r = yield* store.startReview(
+          7 as PrNumber,
+          "h",
+          "main",
+          Option.none(),
+          Option.none(),
+          T0,
+        );
         const held = Option.getOrThrow(yield* store.claimReview(LEASE, T0));
         const one: AttemptNamed = { kind: "review", pr: 7, review: r.id, attempt: held.claim };
         yield* attempts.awaited(one, "r/7/1/1");

@@ -525,7 +525,7 @@ describe("the review gate", () => {
     it.effect(name, () =>
       Effect.gen(function* () {
         const store = yield* Store.ReviewStore;
-        yield* store.startReview(1 as never, "h", Option.none(), Option.none(), 1);
+        yield* store.startReview(1 as never, "h", "main", Option.none(), Option.none(), 1);
         const c = Option.getOrThrow(yield* store.claimReview(600_000, 2));
         yield* store.finishReview(
           c.id,

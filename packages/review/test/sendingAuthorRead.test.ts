@@ -17,7 +17,7 @@ it.effect("an author's retry during the author read before the first write sends
   Effect.gen(function* () {
     const store = yield* Store.ReviewStore;
     const repo = yield* Store.RepoStore;
-    const r = yield* store.startReview(PR, HEAD, Option.none(), Option.none(), T0);
+    const r = yield* store.startReview(PR, HEAD, "main", Option.none(), Option.none(), T0);
     const claim = Option.getOrThrow(yield* store.claimReview(600_000, T0));
     expect(
       yield* store.concludeReview(

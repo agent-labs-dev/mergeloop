@@ -55,8 +55,9 @@ const settled = (a: PassAnswer, now: number): Next | undefined => {
   // An answer lets the PR go: the queue runs at the alarm's next, the soonest it takes.
   if (a.replies?.some((r) => r.kind === "answered")) return { kind: "at", at: now };
   if (
-    ((a.replies?.length ?? 0) >= REPLY_PRS_PER_PASS &&
-      !a.replies?.some((r) => r.kind === "failed" || r.kind === "spent" || r.kind === "held")) ||
+    // A full page of PRs read (one held by its back-off is none read), none failed nor spent.
+    ((a.replies?.filter((r) => r.kind !== "held").length ?? 0) >= REPLY_PRS_PER_PASS &&
+      !a.replies?.some((r) => r.kind === "failed" || r.kind === "spent")) ||
     a.own?.kind === "concluded" ||
     a.own?.kind === "stale" ||
     (a.ran !== undefined && PROGRESS.has(a.ran.kind))

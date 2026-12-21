@@ -23,13 +23,7 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
-import {
-  BACKOFF_ENTRIES,
-  BACKOFF_FIRST_MS,
-  backedOff,
-  paceAt,
-  REPLY_WINDOW_MS,
-} from "../src/Pace.ts";
+import { BACKOFF_FIRST_MS, paceAt, REPLY_WINDOW_MS } from "../src/Pace.ts";
 import {
   mentions,
   plain,
@@ -1924,6 +1918,132 @@ describe("the replies' pace, kept with the repo", () => {
         }),
     );
 
+  for (const k of [101, 150])
+    it.effect(
+      `behind ${k} PRs past one PR's bound: none gives way, a PR never run out so read within ${k} windows, and each one's back-off only rises`,
+      () =>
+        Effect.gen(function* () {
+          const over = Array.from({ length: k }, (_, i) => (i + 1) as PrNumber);
+          const fresh = 1_000 as PrNumber;
+          const r = repo((pr) => (pr === fresh ? 50 : 300), [...over, fresh]);
+          const steps = new Map<PrNumber, number>();
+          for (let t = NOW; t < NOW + 8 * 3_600_000; t += REPLY_WINDOW_MS) {
+            yield* r.wake(t);
+            for (const b of r.box.value?.backoff ?? []) {
+              expect(b.n, `PR ${b.pr}`).toBeGreaterThanOrEqual(steps.get(b.pr) ?? 0);
+              steps.set(b.pr, b.n);
+            }
+          }
+          expect(r.done.get(fresh)).toBeLessThanOrEqual(NOW + k * REPLY_WINDOW_MS);
+          // Every over-bound PR keeps its place, and its back-off rose.
+          expect(r.box.value?.backoff.length).toBe(k);
+          for (const pr of over) expect(steps.get(pr), `PR ${pr}`).toBeGreaterThanOrEqual(2);
+          // Each of its tries with the whole share no sooner than its back-off.
+          const gaps = [2, 4, 8, 16, 32, 60].map((m) => m * 60_000);
+          const sent = new Map<string, number>();
+          for (const x of r.sent)
+            sent.set(`${x.pr}@${x.at}`, (sent.get(`${x.pr}@${x.at}`) ?? 0) + 1);
+          const tries = new Map<PrNumber, Array<number>>();
+          for (const [key, n] of sent) {
+            const [pr, at] = key.split("@").map(Number) as [PrNumber, number];
+            if (n === REPLY_REQUESTS_PER_WAKE) tries.set(pr, [...(tries.get(pr) ?? []), at]);
+          }
+          for (const [pr, at] of tries)
+            for (const [i, gap] of gaps.entries()) {
+              const [was, next] = [at[i], at[i + 1]];
+              if (was === undefined || next === undefined) break;
+              expect(next - was, `PR ${pr}, try ${i + 2}`).toBeGreaterThanOrEqual(gap);
+            }
+        }),
+      60_000,
+    );
+
+  for (const [what, then] of [
+    ["an hour", NOW + REPLIES_HOLD_MOST_MS],
+    ["a day", NOW + 24 * REPLIES_HOLD_MOST_MS],
+    ["to a time far past any", 1e15],
+  ] as const)
+    it.effect(
+      `a clock stepped back ${what}, holding or backing off: the most kept as first read, the replies read an hour on`,
+      () =>
+        Effect.gen(function* () {
+          for (const holding of [true, false]) {
+            const w = world({ review: ONE_ASK, prs: [PR], writers: ["ann"] });
+            w.kept.value = holding
+              ? { start: then, spent: 171, hold: then + REPLY_WINDOW_MS, backoff: [] }
+              : { start: NOW, spent: 0, hold: 0, backoff: [{ pr: PR, n: 3, until: then }] };
+            const first = yield* replies(w.d)(NOW);
+            expect(first.map((o) => o.kind)).toEqual([holding ? "spent" : "held"]);
+            // Kept as read: an hour from when it was first read, not from each read after.
+            expect(holding ? w.kept.value?.hold : w.kept.value?.backoff[0]?.until).toBe(
+              NOW + REPLIES_HOLD_MOST_MS,
+            );
+            const second = yield* replies(w.d)(NOW + REPLIES_HOLD_MOST_MS);
+            expect(
+              second.map((o) => o.kind),
+              String(holding),
+            ).toEqual(["unanswered"]);
+          }
+        }),
+    );
+
+  it.effect("a PR past its bound again: the window cooled, backed off four minutes", () =>
+    Effect.gen(function* () {
+      const r = repo(() => 300, [1 as PrNumber]);
+      yield* r.wake(NOW);
+      const again = NOW + BACKOFF_FIRST_MS;
+      const [out] = yield* r.wake(again);
+      expect(out).toEqual([{ kind: "failed", pr: 1, next: again + 2 * BACKOFF_FIRST_MS }]);
+      expect(r.box.value).toMatchObject({
+        start: again,
+        hold: again + REPLY_WINDOW_MS,
+        backoff: [{ pr: 1, n: 2, until: again + 2 * BACKOFF_FIRST_MS }],
+      });
+    }),
+  );
+
+  it.effect(
+    "a PR that ran out before, its back-off ended, the window whole but the wake's room not: the next wake's, nothing read",
+    () =>
+      Effect.gen(function* () {
+        const w = world({ review: ONE_ASK, prs: [PR], writers: ["ann"], counted: true });
+        w.kept.value = {
+          start: NOW,
+          spent: 0,
+          hold: 0,
+          backoff: [{ pr: PR, n: 1, until: NOW - 1 }],
+        };
+        const wake = { count: 200, limit: 400 };
+        expect(yield* Effect.provideService(w.run, RequestCount, wake)).toEqual([
+          { kind: "spent", pr: PR, until: NOW },
+        ]);
+        expect(wake.count).toBe(200);
+      }),
+  );
+
+  for (const [how, cut] of [
+    ["fails", Effect.die("cut short")],
+    ["is interrupted", Effect.interrupt],
+  ] as const)
+    it.effect(`a pass that ${how} part way: what it spent kept`, () =>
+      Effect.gen(function* () {
+        const w = world({
+          review: ONE_ASK,
+          prs: [PR, 8 as PrNumber],
+          writers: ["ann"],
+          counted: true,
+          costs: () => ({ pull: 0, told: 0, threads: 99 }),
+        });
+        const d = { ...w.d, replies: (pr: PrNumber) => (pr === 8 ? cut : w.d.replies(pr)) };
+        const exit = yield* Effect.exit(
+          Effect.provideService(replies(d)(NOW), RequestCount, { count: 0, limit: 400 }),
+        );
+        expect(exit._tag).toBe("Failure");
+        expect(w.kept.value).toMatchObject({ start: NOW, spent: 100 });
+        expect(w.kept.writes).toBe(1);
+      }),
+    );
+
   it.effect("a clock stepped back: no hold or back-off kept past the most, no window ahead", () =>
     Effect.gen(function* () {
       const w = world({ review: ONE_ASK, prs: [PR, 8 as PrNumber], writers: ["ann"] });
@@ -1960,45 +2080,6 @@ describe("the replies' pace, kept with the repo", () => {
       expect(w.kept.value).toMatchObject({ start: NOW, hold: past, backoff: [] });
     }),
   );
-
-  it("the list full: one ended gives way, the earliest; none ended, no PR read before its own", () => {
-    const full = (until: (i: number) => number) => ({
-      start: NOW,
-      spent: 0,
-      hold: 0,
-      backoff: Array.from({ length: BACKOFF_ENTRIES }, (_, i) => ({
-        pr: (i + 1) as PrNumber,
-        n: 1,
-        until: until(i),
-      })),
-    });
-    // Two ended: the earlier ended gives way.
-    const some = backedOff(
-      full((i) => (i === 4 ? NOW - 5 : i === 9 ? NOW - 9 : NOW + 1_000 + i)),
-      500 as PrNumber,
-      NOW,
-    );
-    expect(some.pace.backoff.map((b) => b.pr)).not.toContain(10);
-    expect(some.pace.backoff.map((b) => b.pr)).toContain(5);
-    expect(some.pace.backoff.at(-1)).toEqual({ pr: 500, n: 1, until: NOW + BACKOFF_FIRST_MS });
-    expect(some.pace.backoff.length).toBe(BACKOFF_ENTRIES);
-    // None ended: none gives way, the newcomer not kept; the step held until the soonest ends,
-    // and no sooner than the newcomer's own back-off would.
-    const none = backedOff(
-      full((i) => NOW + 10_000 + i),
-      500 as PrNumber,
-      NOW,
-    );
-    expect(none.pace.backoff.map((b) => b.pr)).not.toContain(500);
-    expect(none.pace.backoff.length).toBe(BACKOFF_ENTRIES);
-    expect([none.pace.hold, none.until]).toEqual([NOW + BACKOFF_FIRST_MS, NOW + BACKOFF_FIRST_MS]);
-    const later = backedOff(
-      full((i) => NOW + 5 * 60_000 + i),
-      500 as PrNumber,
-      NOW,
-    );
-    expect(later.pace.hold).toBe(NOW + 5 * 60_000);
-  });
 
   it.effect("a PR backing off whose replies all expired: released, the pace written once", () =>
     Effect.gen(function* () {

@@ -16,7 +16,7 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import type { SqlError } from "effect/sql/SqlError";
 import type * as Statement from "effect/sql/Statement";
-import { REPLIES_HOLD_MOST_MS, REPLIES_PACE_KEY, REPLY_KINDS } from "./Heard.ts";
+import { paceOf, REPLIES_PACE_KEY, REPLY_KINDS, repliesDueAt } from "./Heard.ts";
 import {
   bit,
   capped as cappedText,
@@ -1150,22 +1150,24 @@ export class ReviewStore extends Context.Service<
         workDueAt: (stale, postRetry, now) =>
           Effect.gen(function* () {
             yield* naturals({ stale, postRetry, now });
-            const most = now + REPLIES_HOLD_MOST_MS;
-            const [row] = yield* sql<{ at: number | null }>`SELECT min(at) AS at FROM (
-                ${reviewsDue(stale)}
-                UNION ALL
-                SELECT coalesce(post_tried_at + ${postRetry}, 0) FROM reviews WHERE post_due = 1
-                UNION ALL
-                SELECT max(
-                    min(coalesce(json_extract(m.value, '$.hold'), 0), ${most}),
-                    coalesce((SELECT min(json_extract(b.value, '$.until'), ${most})
-                      FROM json_each(m.value, '$.backoff') AS b
-                      WHERE json_extract(b.value, '$.pr') = h.pr), 0))
-                  FROM (SELECT DISTINCT pr FROM heard_facts
-                    WHERE kind IN ${sql.in(REPLY_KINDS)}) AS h
-                  LEFT JOIN meta AS m ON m.key = ${REPLIES_PACE_KEY} AND json_valid(m.value)
-              )`;
-            return Option.fromNullishOr(row?.at);
+            // One read: the reviews' and the posts' soonest, the PRs replied on, and the pace,
+            // whose meaning `paceOf` alone decides.
+            const [row] = yield* sql<{ at: number | null; prs: string; pace: string | null }>`
+              SELECT (SELECT min(at) FROM (
+                  ${reviewsDue(stale)}
+                  UNION ALL
+                  SELECT coalesce(post_tried_at + ${postRetry}, 0) FROM reviews WHERE post_due = 1
+                )) AS at,
+                (SELECT json_group_array(DISTINCT pr) FROM heard_facts
+                  WHERE kind IN ${sql.in(REPLY_KINDS)}) AS prs,
+                (SELECT value FROM meta WHERE key = ${REPLIES_PACE_KEY}) AS pace`;
+            const prs = JSON.parse(row?.prs ?? "[]") as Array<PrNumber>;
+            const replies =
+              prs.length === 0
+                ? undefined
+                : repliesDueAt(row?.pace == null ? undefined : paceOf(row.pace), prs, now);
+            const times = [row?.at, replies].filter((t): t is number => t != null);
+            return times.length === 0 ? Option.none() : Option.some(Math.min(...times));
           }).pipe(wrap("read when the review work falls due")),
 
         // One transaction: the claim returns the very row it wrote. A run claimed `stale` ms ago

@@ -44,38 +44,6 @@ export const FACT_KEEP_MS = 30 * DAY_MS;
  */
 export const REPLY_KEEP_MS = DAY_MS;
 
-/** The `meta` key of the review's pace of taking replies (`RepliesPace`). */
-export const REPLIES_PACE_KEY = "review.replies.pace";
-
-/** The furthest ahead any time of the pace is taken to be: past it, a clock stepped back. */
-export const REPLIES_HOLD_MOST_MS = 60 * 60_000;
-
-/**
- * The review's pace of taking replies, kept with the repo: the minute's window it spends in (its
- * `start`, and the requests `spent` in it), the time the step is `hold` until, none before it, and
- * the PRs backed off, each with its overruns (`n`) and the time it is held `until`.
- */
-export const RepliesPace = Schema.Struct({
-  start: Schema.Natural,
-  spent: Schema.Natural,
-  hold: Schema.Natural,
-  backoff: Schema.Array(Schema.Struct({ pr: PrNumber, n: Schema.Natural, until: Schema.Natural })),
-});
-export type RepliesPace = typeof RepliesPace.Type;
-
-/**
- * The order `replied` reads in: without the PRs `held`, and those that `overran` after the rest,
- * in the order given.
- */
-export interface RepliedOrder {
-  readonly held: ReadonlyArray<PrNumber>;
-  readonly overran: ReadonlyArray<PrNumber>;
-}
-
-/** `text` as a pace, where it reads as one: anything else is none, the pace begun afresh. */
-export const paceOf = (text: string): RepliesPace | undefined =>
-  Option.getOrUndefined(Schema.decodeUnknownOption(Schema.fromJsonString(RepliesPace))(text));
-
 /** The most deliveries kept as applied. */
 export const MAX_DELIVERIES = 1_000;
 
@@ -117,6 +85,78 @@ export const QUEUE_KINDS = ["pushed", "labeled"] as const;
 
 /** The kinds of fact, each kept within `MAX_FACTS` of its own. */
 export const KINDS = [...QUEUE_KINDS, ...REPLY_KINDS] as const;
+
+/** The `meta` key of the review's pace of taking replies (`RepliesPace`). */
+export const REPLIES_PACE_KEY = "review.replies.pace";
+
+/** The furthest ahead any time of the pace is taken to be: past it, a clock stepped back. */
+export const REPLIES_HOLD_MOST_MS = 60 * 60_000;
+
+/**
+ * The most PRs backing off a pace holds: one each with replies kept, which are at most
+ * `MAX_FACTS` of each kind of reply.
+ */
+export const REPLIES_BACKOFF_MOST = MAX_FACTS * REPLY_KINDS.length;
+
+const Backoff = Schema.Struct({
+  pr: PrNumber.check(Schema.isGreaterThan(0)),
+  n: Schema.Natural,
+  until: Schema.Natural,
+});
+
+/**
+ * The review's pace of taking replies, kept with the repo: the minute's window it spends in (its
+ * `start`, and the requests `spent` in it), the time the step is `hold` until, none before it, and
+ * the PRs backed off, each once, with its overruns (`n`) and the time it is held `until`.
+ */
+export const RepliesPace = Schema.Struct({
+  start: Schema.Natural,
+  spent: Schema.Natural,
+  hold: Schema.Natural,
+  backoff: Schema.Array(Backoff).check(
+    Schema.makeFilter((b) =>
+      b.length > REPLIES_BACKOFF_MOST
+        ? `more than ${REPLIES_BACKOFF_MOST} PRs backing off`
+        : new Set(b.map((e) => e.pr)).size < b.length
+          ? "a PR backing off twice"
+          : undefined,
+    ),
+  ),
+});
+export type RepliesPace = typeof RepliesPace.Type;
+
+/**
+ * The order `replied` reads in: without the PRs `held`, and those that `overran` after the rest,
+ * in the order given.
+ */
+export interface RepliedOrder {
+  readonly held: ReadonlyArray<PrNumber>;
+  readonly overran: ReadonlyArray<PrNumber>;
+}
+
+/**
+ * `text` as a pace, where it reads as one: anything else is none, the pace begun afresh. The one
+ * reading of the row, for the step and for when its replies fall due.
+ */
+export const paceOf = (text: string): RepliesPace | undefined =>
+  Option.getOrUndefined(Schema.decodeUnknownOption(Schema.fromJsonString(RepliesPace))(text));
+
+/**
+ * When the replies kept on `prs` fall due, by the pace kept: the soonest of each PR's later of
+ * the step's hold and its own back-off, none further ahead than `REPLIES_HOLD_MOST_MS` past
+ * `now`. No PR, none; no pace, now (0).
+ */
+export const repliesDueAt = (
+  pace: RepliesPace | undefined,
+  prs: ReadonlyArray<PrNumber>,
+  now: number,
+): number | undefined => {
+  if (prs.length === 0) return undefined;
+  if (pace === undefined) return 0;
+  const most = now + REPLIES_HOLD_MOST_MS;
+  const until = new Map(pace.backoff.map((b) => [b.pr, b.until]));
+  return Math.min(...prs.map((pr) => Math.min(Math.max(pace.hold, until.get(pr) ?? 0), most)));
+};
 
 /**
  * The most replies of one kind kept on one PR, the oldest of that PR's dropped past it: a few

@@ -498,6 +498,8 @@ describe("a review that asks a human, answered in its thread through the reposit
         Effect.gen(function* () {
           const w = yield* worldWith({ review: "true" });
           yield* askedAndPosted(w);
+          // A clock past the most a pace's time is taken to be, as every real one is.
+          yield* TestClock.adjust(Store.REPLIES_HOLD_MOST_MS);
           const now = yield* Clock.currentTimeMillis;
           const hold = now + 40_000;
           const heard = Context.get(w.context, Store.Heard);

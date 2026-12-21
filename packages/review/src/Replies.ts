@@ -50,7 +50,17 @@ import {
 } from "@mergeloop/store";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
-import { backedOff, cooled, heldPrs, paceAt, REPLY_WINDOW_MS, released, soonest } from "./Pace.ts";
+import {
+  BACKOFF_PRUNE_AT,
+  backedOff,
+  clamped,
+  cooled,
+  heldPrs,
+  paceAt,
+  REPLY_WINDOW_MS,
+  released,
+  soonest,
+} from "./Pace.ts";
 import { limitOf, type PullNow, RETRY_AFTER_MS, said, type Told } from "./Worker.ts";
 
 /** The most PRs whose replies one pass takes. */
@@ -476,13 +486,29 @@ export const replies = (d: RepliesDeps) => {
       Effect.annotateLogs({ repo: d.repo, why, until, ...(pr === undefined ? {} : { pr }) }),
     );
 
+  /**
+   * The pace a pass read and what it has come to: kept by the pass's end where it changed, or a
+   * time read was taken as less; one that fails or is cut short keeps it too, as it can.
+   */
+  let passing: { readonly changed: () => boolean; readonly pace: () => RepliesPace } | undefined;
+  const kept = Effect.suspend(() =>
+    passing?.changed() === true ? d.setPace(passing.pace()) : Effect.void,
+  );
+
   return (now: number): Effect.Effect<ReadonlyArray<ReplyOutcome>, unknown> =>
     Effect.gen(function* () {
+      passing = undefined;
       let prs = yield* d.replied(REPLY_PRS_PER_PASS);
       // None kept: the pace neither read nor written.
       if (prs.length === 0) return [];
-      const read = paceAt(yield* d.pace, now);
+      const stored = yield* d.pace;
+      const read = paceAt(stored, now);
+      const capped = clamped(stored, now);
       let pace = read;
+      passing = {
+        changed: () => capped || JSON.stringify(pace) !== JSON.stringify(read),
+        pace: () => pace,
+      };
       // The replies kept too long dropped once a wake; a PR backing off with none left released.
       let dropped = 0;
       if (!expired) {
@@ -564,6 +590,11 @@ export const replies = (d: RepliesDeps) => {
             out.push({ kind: "spent", pr, until: yield* cool });
             break;
           }
+          // Past the threshold, a PR with no reply kept stops backing off before one is added.
+          if (pace.backoff.length >= BACKOFF_PRUNE_AT && !pace.backoff.some((b) => b.pr === pr)) {
+            const still = new Set(yield* d.stillReplied(pace.backoff.map((b) => b.pr)));
+            pace = released(pace, (p) => !still.has(p));
+          }
           const off = backedOff(pace, pr, now);
           pace = off.pace;
           yield* holding("a PR's replies cost more than one PR's bound", off.until, pr);
@@ -587,7 +618,8 @@ export const replies = (d: RepliesDeps) => {
       const held = pace.backoff.find((b) => b.until === first);
       if (held !== undefined && !out.some((o) => o.pr === held.pr))
         out.push({ kind: "held", pr: held.pr, until: held.until });
-      if (JSON.stringify(pace) !== JSON.stringify(read)) yield* d.setPace(pace);
+      yield* kept;
+      passing = undefined;
       return out;
-    });
+    }).pipe(Effect.onExit((exit) => (exit._tag === "Success" ? Effect.void : Effect.ignore(kept))));
 };

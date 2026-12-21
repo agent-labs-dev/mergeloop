@@ -7,12 +7,13 @@
 // - A PR run out with the whole share to itself backs off: 2, 4, 8, 16, 32 minutes, then 60
 //   each time. Not read while it is held, read after every PR that never ran out so (of those
 //   that did, the one whose back-off ended first), and read only with the whole share to itself,
-//   so each try it makes is one of its back-off's. At
-//   most `BACKOFF_ENTRIES` are kept: one whose back-off has ended gives way, the earliest ended
-//   first; none ended, the PR is not kept and the step is held until the soonest ends and until
-//   this PR's own would, so no PR is read before its back-off ends.
+//   so each try it makes is one of its back-off's. It keeps its place until its replies are taken
+//   or expire: no other PR's back-off makes room, and none comes back ahead of those that never
+//   ran out. Past `BACKOFF_PRUNE_AT`, those with no reply kept are dropped before one is added, so
+//   the list holds at most one each of the PRs with replies kept (`REPLIES_BACKOFF_MOST`).
 // - Every time is taken as no further ahead than `REPLIES_HOLD_MOST_MS`, and a window that opens
-//   after now is opened anew: a clock stepped back never holds the step longer.
+//   after now is opened anew: a clock stepped back never holds the step longer. A time so taken is
+//   kept as taken, so the most counts from when it was first read.
 import type { PrNumber } from "@mergeloop/core";
 import { REPLIES_HOLD_MOST_MS, type RepliesPace } from "@mergeloop/store";
 
@@ -22,8 +23,8 @@ export const REPLY_WINDOW_MS = 60_000;
 /** The first back-off of a PR run out with the whole share; doubled each time, to the most. */
 export const BACKOFF_FIRST_MS = 2 * 60_000;
 
-/** The most PRs kept backing off. */
-export const BACKOFF_ENTRIES = 100;
+/** The PRs backing off past which those with no reply kept are dropped first. */
+export const BACKOFF_PRUNE_AT = 100;
 
 /** The pace as `now` reads it: no time further ahead than the most, the window open at now. */
 export const paceAt = (p: RepliesPace | undefined, now: number): RepliesPace => {
@@ -35,6 +36,14 @@ export const paceAt = (p: RepliesPace | undefined, now: number): RepliesPace => 
     hold: Math.min(p?.hold ?? 0, most),
     backoff: (p?.backoff ?? []).map((b) => ({ ...b, until: Math.min(b.until, most) })),
   };
+};
+
+/** Whether `p` holds a time the read at `now` took as less: a window ahead, a time past the most. */
+export const clamped = (p: RepliesPace | undefined, now: number): boolean => {
+  const most = now + REPLIES_HOLD_MOST_MS;
+  return (
+    p !== undefined && (p.start > now || p.hold > most || p.backoff.some((b) => b.until > most))
+  );
 };
 
 /** The PRs held at `now`, not to be read. */
@@ -69,21 +78,7 @@ export const backedOff = (
   const n = (was?.n ?? 0) + 1;
   const until = now + Math.min(BACKOFF_FIRST_MS * 2 ** (n - 1), REPLIES_HOLD_MOST_MS);
   const entry = { pr, n, until };
-  const cool = cooled(p);
-  if (was !== undefined)
-    return { pace: { ...cool, backoff: p.backoff.map((b) => (b.pr === pr ? entry : b)) }, until };
-  if (p.backoff.length < BACKOFF_ENTRIES)
-    return { pace: { ...cool, backoff: [...p.backoff, entry] }, until };
-  // Full: the earliest whose back-off has ended gives way; none ended, the step is held until
-  // the soonest does and this one's would, so no PR is read before its back-off ends.
-  const ended = p.backoff.filter((b) => b.until <= now);
-  if (ended.length === 0) {
-    const hold = Math.max(cool.hold, soonest(p, now) ?? now, until);
-    return { pace: { ...cool, hold }, until: hold };
-  }
-  const gone = ended.reduce((a, b) => (b.until < a.until ? b : a));
-  return {
-    pace: { ...cool, backoff: [...p.backoff.filter((b) => b !== gone), entry] },
-    until,
-  };
+  const backoff =
+    was === undefined ? [...p.backoff, entry] : p.backoff.map((b) => (b.pr === pr ? entry : b));
+  return { pace: { ...cooled(p), backoff }, until };
 };

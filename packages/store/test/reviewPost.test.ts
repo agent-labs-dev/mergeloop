@@ -753,9 +753,110 @@ describe("when the repo's reviews fall due", () => {
           backoff: [],
         });
         expect(yield* due).toEqual(Option.some(T0 + REPLIES_HOLD_MOST_MS));
+        // A back-off past the most, the step not held: the most too.
+        const far = T0 + 9 * REPLIES_HOLD_MOST_MS;
+        yield* heard.setPace({
+          start: T0,
+          spent: 0,
+          hold: 0,
+          backoff: [
+            { pr: 8 as PrNumber, n: 1, until: far },
+            { pr: 9 as PrNumber, n: 1, until: far },
+          ],
+        });
+        expect(yield* due).toEqual(Option.some(T0 + REPLIES_HOLD_MOST_MS));
+        // A time that is none: refused.
+        expect(yield* Effect.flip(store.workDueAt(LEASE, RETRY, -1))).toBeInstanceOf(StoreError);
         // A pace that is not one: due now.
         yield* exec(`UPDATE meta SET value = '{' WHERE key = '${REPLIES_PACE_KEY}'`);
         expect(yield* due).toEqual(Option.some(0));
+      }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect(
+    "the pace row read one way by the step and by the due time, whatever it holds: never a throw",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* ReviewStore;
+        const heard = yield* Heard;
+        const repo = yield* RepoStore;
+        yield* store.startReview(8 as PrNumber, "b".repeat(40), Option.none(), Option.none(), T0);
+        yield* exec("UPDATE reviews SET status = 'asks' WHERE number = 8");
+        yield* heard.keep("d", [{ kind: "thread", pr: 8 as PrNumber, by: "ann" }], T0);
+        const shapes = [
+          "{",
+          "",
+          "null",
+          "[]",
+          "123",
+          '"hello"',
+          "true",
+          "{}",
+          '{"start":0,"spent":0,"hold":"abc","backoff":[]}',
+          '{"start":0,"spent":0,"hold":[],"backoff":[]}',
+          '{"start":0,"spent":0,"hold":{},"backoff":[]}',
+          '{"start":0,"spent":0,"hold":null,"backoff":[]}',
+          '{"start":0,"spent":0,"hold":true,"backoff":[]}',
+          `{"start":0,"spent":0,"hold":${T0 + 1000.5},"backoff":[]}`,
+          `{"start":-1,"spent":0,"hold":${T0 + 50000},"backoff":[]}`,
+          '{"start":0,"spent":-5,"hold":0,"backoff":[]}',
+          '{"start":0,"spent":0,"hold":-5,"backoff":[]}',
+          '{"start":0,"spent":0,"hold":0,"backoff":"bad"}',
+          '{"start":0,"spent":0,"hold":0,"backoff":123}',
+          '{"start":0,"spent":0,"hold":0,"backoff":null}',
+          '{"start":0,"spent":0,"hold":0,"backoff":["{"]}',
+          '{"start":0,"spent":0,"hold":0,"backoff":["abc"]}',
+          '{"start":0,"spent":0,"hold":0,"backoff":[123]}',
+          `{"start":0,"spent":0,"hold":0,"backoff":{"a":{"pr":8,"n":1,"until":${T0 + 99999}}}}`,
+          '{"start":0,"spent":0,"hold":0,"backoff":[{"pr":8,"n":1,"until":"bad"}]}',
+          `{"start":0,"spent":0,"hold":0,"backoff":[{"pr":0,"n":1,"until":${T0 + 5000}}]}`,
+          `{"start":0,"spent":0,"hold":0,"backoff":[{"pr":8,"n":-1,"until":${T0 + 5000}}]}`,
+          `{"start":0,"spent":0,"hold":0,"backoff":[{"pr":8,"n":1.5,"until":${T0 + 5000}}]}`,
+          `{"start":0,"spent":0,"hold":0,"backoff":[{"pr":8,"n":1000000000000,"until":${T0 + 5000}}]}`,
+          JSON.stringify({
+            start: T0,
+            spent: 0,
+            hold: 0,
+            backoff: Array.from({ length: 101 }, (_, i) => ({ pr: i + 1, n: 1, until: T0 + 5000 })),
+          }),
+          JSON.stringify({
+            start: T0,
+            spent: 0,
+            hold: 0,
+            backoff: [
+              { pr: 8, n: 1, until: T0 - 10 },
+              { pr: 8, n: 2, until: T0 + 500_000 },
+            ],
+          }),
+          JSON.stringify({
+            start: 1e15,
+            spent: 0,
+            hold: 1e15,
+            backoff: [{ pr: 8, n: 1, until: 1e15 }],
+          }),
+          JSON.stringify({ start: T0, spent: 0, hold: T0 + 5000, backoff: [], extra: "ignored" }),
+        ];
+        // One read, the pace's with it: no statement more for a reply kept.
+        const reads: Array<unknown> = [];
+        yield* store.workDueAt(LEASE, 60_000, T0).pipe(
+          Effect.provideService(Statement.CurrentTransformer, (self) =>
+            Effect.sync(() => {
+              reads.push(self.compile());
+              return self;
+            }),
+          ),
+        );
+        expect(reads).toHaveLength(1);
+        for (const text of shapes) {
+          yield* repo.setMeta(REPLIES_PACE_KEY, text);
+          const pace = yield* heard.pace;
+          const due = yield* store.workDueAt(LEASE, 60_000, T0);
+          // No pace: due now. A pace: PR 8's later of the hold and its back-off, at most the most.
+          const of8 = pace?.backoff.find((b) => b.pr === 8)?.until ?? 0;
+          const meant =
+            pace === undefined ? 0 : Math.min(Math.max(pace.hold, of8), T0 + REPLIES_HOLD_MOST_MS);
+          expect(due, text).toEqual(Option.some(meant));
+        }
       }).pipe(Effect.provide(Stores)),
   );
 

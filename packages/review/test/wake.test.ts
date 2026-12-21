@@ -146,6 +146,20 @@ describe("when the next pass is due", () => {
     expect(nextPass(failedOne, Option.some(NOW + 20_000), NOW)).toEqual(at(NOW + 20_000));
   });
 
+  it("a full page taken with a PR held by its back-off: at once; less than a page: not", () => {
+    const taken = Array.from({ length: REPLY_PRS_PER_PASS }, (_, i) => ({
+      kind: "unanswered" as const,
+      pr: (i + 1) as PrNumber,
+    }));
+    const held = { kind: "held" as const, pr: 99 as PrNumber, until: NOW + 3_600_000 };
+    expect(nextPass(answer({ replies: [...taken, held] }), Option.none(), NOW)).toEqual({
+      kind: "now",
+    });
+    expect(nextPass(answer({ replies: [...taken.slice(1), held] }), Option.none(), NOW)).toEqual(
+      at(NOW + 3_600_000),
+    );
+  });
+
   it("a take that waited, retried, lost or found none: the store's due time", () => {
     for (const ran of [
       { kind: "waiting", review: R },

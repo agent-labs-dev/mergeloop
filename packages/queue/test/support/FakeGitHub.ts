@@ -346,9 +346,13 @@ export class State {
     labeled: ReadonlyArray<PrNumber>,
   ): void {
     let base = "main";
+    let below: string | undefined;
     for (const n of layers) {
       this.addPr(n);
       const pr = this.pr(n);
+      // Each layer as the stack began sits on the layer below.
+      if (below !== undefined) this.sitsOn.set(pr.headRefOid, below);
+      below = pr.headRefOid;
       pr.baseRefName = base;
       pr.stack = Option.some({ number, baseRefName: "main" });
       if (!labeled.includes(n)) pr.labels = [];
@@ -513,10 +517,11 @@ export class State {
   }
 
   /**
-   * Whether `upper` holds `lower` in its history: it sits on it, or on a commit whose parents lead
-   * to it. A head whose push the fake never saw sits on whatever is below it.
+   * Whether `upper` holds `lower` in its history: it is it, sits on it, or on a commit whose
+   * parents lead to it. A head whose push the fake never saw sits on whatever is below it.
    */
   holds(upper: string, lower: string): boolean {
+    if (upper === lower) return true;
     let at = this.sitsOn.get(upper);
     if (at === undefined) return true;
     for (let hops = 0; at !== undefined && hops < 100; hops++) {

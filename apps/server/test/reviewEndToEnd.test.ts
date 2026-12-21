@@ -121,6 +121,12 @@ type Obj = {
     head: string,
     max: number,
   ) => Effect.Effect<boolean, unknown>;
+  readonly retryPostForAuthor: (
+    repoId: number,
+    pr: number,
+    head: string,
+    max: number,
+  ) => Effect.Effect<string, unknown>;
 };
 
 const REPO = Option.getOrThrow(RepoName.parse("o/r"));
@@ -164,7 +170,9 @@ const worldWith = (env: { readonly review?: string }) =>
     });
     /** The review's requests GitHub answers with a 500, by name, as the test adds them. */
     const failing = new Set<string>();
-    const scripted = makeWorld({ fail500On: failing });
+    /** The review's writes GitHub refuses for what they ask (422), by name, as the test adds them. */
+    const refusing = new Set<string>();
+    const scripted = makeWorld({ fail500On: failing, fail422On: refusing });
     /** Each call the fake GitHub took: the request ceiling of the counter it ran under, and its name. */
     const calls: Array<readonly [number | undefined, string]> = [];
     const github = Context.get(
@@ -267,6 +275,7 @@ const worldWith = (env: { readonly review?: string }) =>
       gh,
       scripted,
       failing,
+      refusing,
       runners,
       context,
       workspace,
@@ -654,6 +663,46 @@ describe("the review, end to end, things going wrong: each a stated outcome, an 
           expect(yield* tell(w, 3, CLEAN)).toBe("acked");
           yield* until(w, () => w.gh.state.merged.length > 0);
           expect(w.gh.state.mergedHeads).toEqual([[PR, HEAD]]);
+          expect(yield* owed(w)).toEqual(NOTHING_OWED);
+        }),
+      ),
+  );
+
+  it.effect(
+    "its post given up: held saying so, once; its author's retry posts it, and the hold is the review's own, said once",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const w = yield* worldWith({ review: "true" });
+          yield* Effect.orDie(w.obj.deliver(labelled(PR, "d1")));
+          yield* until(w, () => w.runners.asked.length > 0);
+          // GitHub refuses the review for what it asks: given up at once.
+          w.refusing.add("POST /repos/o/r/pulls/7/reviews");
+          expect(yield* tell(w, 0, ONE_TO_FIX)).toBe("acked");
+          const given = yield* until(w, () => false, 3);
+          const unposted =
+            "stickyComment 7 On hold: MergeLoop's review of this PR's head could not be posted in full: its author can post it again with `retry_agent_review`, or push, and it is reviewed again. It keeps its place in the queue, and goes on once GitHub would merge it.";
+          expect(lines(given)).toEqual([unposted]);
+          const r = Option.getOrThrow(
+            yield* Context.get(w.context, Store.ReviewStore).latestReview(PR),
+          );
+          expect([r.status, r.postEnded]).toEqual(["changes", "given_up"]);
+          // Held, said once: the next ticks say nothing more.
+          expect(lines(yield* until(w, () => false, 2))).toEqual([]);
+          // Its author posts it again; GitHub takes it now.
+          w.refusing.clear();
+          expect(yield* w.obj.retryPostForAuthor(42, 7, HEAD, 3)).toBe("done");
+          const after = yield* until(w, () => false, 3);
+          expect(after.flatMap((f) => f.reviewHttp)).toContain("POST /repos/o/r/pulls/7/reviews");
+          expect(w.scripted.threads.map((t) => [t.id, t.isResolved])).toEqual([
+            ["T_NEW_500", false],
+          ]);
+          // The hold is the review's own now: its line said once, the one of a post given up gone.
+          const said = lines(after).filter((l) => l.startsWith("stickyComment"));
+          expect(said).toEqual([
+            "stickyComment 7 On hold: its review sent changes back to the author: it goes on once they resolve each comment, or push and it is reviewed again. It keeps its place in the queue, and goes on once GitHub would merge it.",
+          ]);
+          expect(lines(yield* until(w, () => false, 2))).toEqual([]);
           expect(yield* owed(w)).toEqual(NOTHING_OWED);
         }),
       ),

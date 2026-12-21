@@ -159,6 +159,28 @@ describe("Codex", () => {
     ]);
   });
 
+  // `commentary_and_final_messages_do_not_exhaust_codex_turns`
+  it("commentaryAndFinalMessagesDoNotExhaustCodexTurns", () => {
+    const r = Codex.run();
+    for (const e of [
+      item("agent_message", "Inspecting diff."),
+      item("command_execution", ""),
+      item("agent_message", "Checking callers."),
+      item("command_execution", ""),
+      item("file_change", ""),
+      item("agent_message", '{"summary":"ok","findings":[]}'),
+      { type: "turn.completed" },
+    ]) {
+      expect(r.on(e, 3)).toBeUndefined();
+    }
+    const end = priced(r, "gpt-6.1-sol");
+    expect([end.turns, end.text, end.outcome]).toEqual([
+      6,
+      '{"summary":"ok","findings":[]}',
+      { _tag: "Resolved" },
+    ]);
+  });
+
   // `a_failed_or_unfinished_turn_fails_the_run`
   it("aFailedOrUnfinishedTurnFailsTheRun", () => {
     const failed = Codex.run();

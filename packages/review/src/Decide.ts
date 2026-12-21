@@ -29,8 +29,9 @@ export const ROUNDS = 3;
 /** How long a review's run may take, in seconds: the Rust's `RESOLVER_TIMEOUT`. Owner's to set. */
 export const REVIEW_TIME_SECS = 15 * 60;
 
-/** The turns a review's run gets besides one per file: the Rust's `RESOLVER_MAX_TURNS`. */
-export const REVIEW_BASE_TURNS = 100;
+/** Base turns for a review, plus turns per changed file: the Rust's `REVIEW_BASE_TURNS` and `REVIEW_TURNS_PER_FILE`. */
+export const REVIEW_BASE_TURNS = 250;
+export const REVIEW_TURNS_PER_FILE = 3;
 
 /** Why the agent does not review a PR, of whose files it reads `changed`, if it does not. */
 export const refused = (fork: boolean, changed: number): Option.Option<string> => {
@@ -55,7 +56,7 @@ export const budgetOf = (
 ): Review.Budget => ({
   ...agent,
   timeout_secs: REVIEW_TIME_SECS,
-  max_turns: REVIEW_BASE_TURNS + files,
+  max_turns: REVIEW_BASE_TURNS + files * REVIEW_TURNS_PER_FILE,
 });
 
 /**

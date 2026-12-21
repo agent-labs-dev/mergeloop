@@ -5,7 +5,7 @@ import * as Cloudflare from "@alchemy.run/cloudflare";
 import * as SqliteClient from "@effect/sql-sqlite-node/SqliteClient";
 import { describe, expect, it } from "@effect/vitest";
 import { RepoName } from "@mergeloop/core";
-import { type GitHub, MAX_RATE_LIMIT_SECS } from "@mergeloop/github";
+import { type GitHub, GitHubRateLimited, MAX_RATE_LIMIT_SECS } from "@mergeloop/github";
 import { Job, Sender } from "@mergeloop/sandbox";
 import * as Store from "@mergeloop/store";
 import { SecretRows } from "@mergeloop/vault";
@@ -14,6 +14,7 @@ import { Projection, Workspaces } from "@mergeloop/workspace";
 import { RuntimeContext } from "alchemy/RuntimeContext";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Context from "effect/Context";
+import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -43,6 +44,8 @@ import {
 } from "../src/ReviewAlarm.ts";
 
 const fixture = vi.hoisted(() => ({
+  /** A delivery's failure, as its settle meets it, where a test makes one: none, taken. */
+  deliverFails: undefined as (() => unknown) | undefined,
   construct: undefined as unknown,
   store: undefined as unknown,
   sql: undefined as unknown,
@@ -114,7 +117,12 @@ vi.mock("../src/SandboxPort.ts", async (original) => {
     portOf: (deps: Parameters<typeof actual.portOf>[0]) => {
       fixture.starts.push(deps.starts);
       fixture.deps = deps;
-      return actual.portOf(deps);
+      const port = actual.portOf(deps);
+      const delivered: typeof port.adapter.delivered = (d) =>
+        fixture.deliverFails === undefined
+          ? port.adapter.delivered(d)
+          : Effect.fail(fixture.deliverFails() as never);
+      return { ...port, adapter: { ...port.adapter, delivered } };
     },
   };
 });
@@ -429,6 +437,69 @@ describe("the switch, as a repository's alarm reads it", () => {
       );
       fixture.told = "gone";
       expect([...result, fixture.asked]).toEqual(["acked", "stale", ["result 1", "ack 1"]]);
+    }),
+  );
+
+  it.effect(
+    "keeps GitHub's rate limit a delivery met, unacked; nothing earlier; and takes it once the limit lifts",
+    () =>
+      Effect.gen(function* () {
+        fixture.told = "delivered";
+        fixture.deliverFails = () => new GitHubRateLimited({ until: DateTime.makeUnsafe(600_000) });
+        yield* objectWith({ sandbox: "false", runners: true }, (obj) =>
+          Effect.gen(function* () {
+            const store = (fixture.store as { store: Store.RepoStore["Service"] }).store;
+            const met = yield* Effect.exit(obj.notice(NOTICE));
+            expect(met._tag).toBe("Failure");
+            expect(fixture.asked).toEqual(["result 1"]);
+            expect(Option.getOrUndefined(yield* store.meta("rate_limit_until"))).toBe("600000");
+            // The alarm's steps wait it out: none brings the alarm before it.
+            yield* obj.alarm();
+            expect(fixture.alarm ?? 600_000).toBeGreaterThanOrEqual(600_000);
+            // Lifted, delivered again: taken and acked.
+            fixture.deliverFails = undefined;
+            yield* TestClock.setTime(600_000);
+            expect(yield* obj.notice(NOTICE)).toBe("acked");
+          }),
+        );
+        fixture.told = "gone";
+      }),
+  );
+
+  it.effect("keeps a delivery's limit under its ceiling from the clock as it is", () =>
+    Effect.gen(function* () {
+      const day = 86_400_000;
+      fixture.told = "delivered";
+      fixture.deliverFails = () =>
+        new GitHubRateLimited({ until: DateTime.makeUnsafe(10 * day + 600_000) });
+      yield* objectWith({ sandbox: "false", runners: true }, (obj) =>
+        Effect.gen(function* () {
+          yield* TestClock.setTime(10 * day);
+          const store = (fixture.store as { store: Store.RepoStore["Service"] }).store;
+          yield* Effect.exit(obj.notice(NOTICE));
+          expect(Option.getOrUndefined(yield* store.meta("rate_limit_until"))).toBe(
+            String(10 * day + 600_000),
+          );
+        }),
+      );
+      fixture.deliverFails = undefined;
+      fixture.told = "gone";
+    }),
+  );
+
+  it.effect("keeps no limit for a delivery that failed otherwise", () =>
+    Effect.gen(function* () {
+      fixture.told = "delivered";
+      fixture.deliverFails = () => new Error("the store is busy");
+      yield* objectWith({ sandbox: "false", runners: true }, (obj) =>
+        Effect.gen(function* () {
+          const store = (fixture.store as { store: Store.RepoStore["Service"] }).store;
+          expect((yield* Effect.exit(obj.notice(NOTICE)))._tag).toBe("Failure");
+          expect(Option.getOrUndefined(yield* store.meta("rate_limit_until"))).toBeUndefined();
+        }),
+      );
+      fixture.deliverFails = undefined;
+      fixture.told = "gone";
     }),
   );
 

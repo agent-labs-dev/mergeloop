@@ -4,7 +4,7 @@ import * as Schema from "effect/Schema";
 import type * as Hold from "../src/hold.ts";
 import * as L from "../src/lane.ts";
 import type { PrNumber } from "../src/pr.ts";
-import * as ReviewStatus from "../src/reviewStatus.ts";
+import type { ReviewStatus } from "../src/reviewStatus.ts";
 
 const toJson = (lane: L.Lane): string => JSON.stringify(Schema.encodeSync(L.Lane)(lane));
 const fromJson = (json: string): L.Lane => Schema.decodeUnknownSync(L.Lane)(JSON.parse(json));
@@ -191,11 +191,7 @@ describe("lane", () => {
     // Each case: the saved state, the newest review's status of each PR (#9 alone, or the stack
     // #7 then #8), and the state shown.
     const cases: ReadonlyArray<
-      readonly [
-        L.EntryState,
-        ReadonlyArray<readonly [PrNumber, ReviewStatus.ReviewStatus]>,
-        L.EntryState,
-      ]
+      readonly [L.EntryState, ReadonlyArray<readonly [PrNumber, ReviewStatus]>, L.EntryState]
     > = [
       // A review that has cleared leaves the saved hold until the next tick.
       [held(reviewAsks), [[9, "approved"]], held(reviewAsks)],
@@ -240,9 +236,7 @@ describe("lane", () => {
       const stacked = state.kind === "held" && state.hold.kind === "layer";
       const e = entry(stacked ? 8 : 9, state, stacked ? [7, 8] : []);
       const status = (n: PrNumber) =>
-        Option.fromNullishOr(statuses.find(([m]) => m === n)).pipe(
-          Option.map(([, s]) => ReviewStatus.standing(s)),
-        );
+        Option.fromNullishOr(statuses.find(([m]) => m === n)).pipe(Option.map(([, s]) => s));
       expect(L.withReview(e, status).state, `${JSON.stringify(state)} with ${statuses}`).toEqual(
         shown,
       );
@@ -606,12 +600,12 @@ describe("lane", () => {
     expect(asked).toEqual([]);
     L.withReview(entry(8, held({ kind: "reviewing" }), [7, 8]), (n) => {
       asked.push(n);
-      return Option.some(ReviewStatus.standing("approved"));
+      return Option.some("approved");
     });
     expect(asked).toEqual([7, 8]);
     L.withReview(entry(8, held({ kind: "reviewing" }), [7, 8]), (n) => {
       asked.push(n);
-      return Option.some(ReviewStatus.standing("asks"));
+      return Option.some("asks");
     });
     expect(asked).toEqual([7, 8, 7]);
     const pr: L.PrSummary = {
@@ -644,5 +638,19 @@ describe("the agent's give-up on a PR's heads", () => {
     const gave = L.setGaveUp(lane([1]), 1, ["h1"], 0, ["ci"]);
     expect(L.gaveUp(gave, 1)).toEqual(Option.some({ heads: ["h1"], layer: 0, failed: ["ci"] }));
     expect(L.gaveUp(L.setRecheck(gave, 1, "h1-c", ["ci"]), 1)).toEqual(Option.none());
+  });
+});
+
+describe("a saved hold for a review's post given up", () => {
+  it("stays as the tick saved it, whatever the newest review says: only the gate lets it go", () => {
+    const unposted: Hold.Hold = { kind: "review_unposted" };
+    for (const [state, layers] of [
+      [{ kind: "held", hold: unposted }, []],
+      [{ kind: "held", hold: { kind: "layer", number: 8, hold: unposted } }, [7, 8]],
+    ] as const) {
+      const e = entry(9 as PrNumber, state as L.EntryState, layers as ReadonlyArray<PrNumber>);
+      for (const status of ["changes", "asks", "failed", "approved", "pending"] as const)
+        expect(L.withReview(e, () => Option.some(status)).state, status).toEqual(state);
+    }
   });
 });

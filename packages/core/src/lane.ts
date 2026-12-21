@@ -322,14 +322,16 @@ export const prs = (entry: Entry): Array<PrNumber> =>
  */
 export const withReview = (
   entry: Entry,
-  review: (number: PrNumber) => Option.Option<ReviewStatus.Standing>,
+  status: (number: PrNumber) => Option.Option<ReviewStatus.ReviewStatus>,
 ): Entry => {
   if (entry.state.kind !== "held" || !Hold.ofReview(entry.state.hold)) return entry;
+  // A post given up is the gate's to hold, of the head it reviewed, and to let go: never a view's.
+  if (Hold.innermost(entry.state.hold).kind === "review_unposted") return entry;
   // Lazy, as the Rust iterator: `status` runs only up to the first layer that holds.
   // A layer without a review gets one at the next tick.
   function* layers(): Generator<readonly [PrNumber, ReviewStatus.Standing]> {
     for (const n of prs(entry))
-      yield [n, Option.getOrElse(review(n), () => ReviewStatus.standing("pending"))];
+      yield [n, ReviewStatus.standing(Option.getOrElse(status(n), () => "pending" as const))];
   }
   return Option.match(Hold.ofReviews(entry.layers.length > 0, layers()), {
     onSome: (hold) => ({ ...entry, state: { kind: "held", hold } }),

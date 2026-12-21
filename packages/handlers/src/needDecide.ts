@@ -156,8 +156,11 @@ const POSTED: ReadonlyArray<V1.HoldReasonView> = [
 /** How a review's post ends where it does not go out, as the review logs it. */
 const POST_ENDS = ["review-post-given-up", "review-post-dropped"];
 
-/** What owes a review's post, or ends it unposted, as the review logs it. */
-const OWES = [...REVIEW_ENDS, "review-post-retried", ...POST_ENDS];
+/**
+ * What begins the wait for a review's post, as the review logs it: its end, which owes the post,
+ * or the post's last end unposted, after which only a retry or the gate owes it again.
+ */
+const OWES = [...REVIEW_ENDS, ...POST_ENDS];
 
 /**
  * The newest of `events`, newest first, that began `hold`. A hold the agent's review ended in

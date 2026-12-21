@@ -236,17 +236,20 @@ describe("the table is ROUTES", () => {
     });
   });
 
-  it("eachIntendedDifferenceIsOneSentenceOfTheRustsReplaced", () => {
-    // Each names a tool of both tables, whose Rust description holds the sentence once and whose
-    // own holds the replacement once: the list cannot outlive what it excuses.
-    for (const [name, d] of Object.entries(INTENDED)) {
+  it("eachIntendedDifferenceIsSentencesOfTheRustsReplaced", () => {
+    // Each names a tool of both tables, whose Rust description holds each of its sentences once
+    // and whose own holds each replacement once: the list cannot outlive what it excuses.
+    for (const [name, replaced] of Object.entries(INTENDED)) {
       const rust = ROUTES.find((r) => r.agent._tag === "Tool" && r.agent.name === name);
       const ours = toolsOf(RoutesApi).find((t) => t.tool.name === name);
       expect(rust, name).toBeDefined();
       expect(ours, name).toBeDefined();
+      expect(replaced.length, name).toBeGreaterThan(0);
       const theirs = rust?.agent._tag === "Tool" ? rust.agent.description : "";
-      expect(theirs.split(d.rust).length - 1, name).toBe(1);
-      expect((ours?.tool.description ?? "").split(d.ours).length - 1, name).toBe(1);
+      for (const d of replaced) {
+        expect(theirs.split(d.rust).length - 1, name).toBe(1);
+        expect((ours?.tool.description ?? "").split(d.ours).length - 1, name).toBe(1);
+      }
     }
   });
 

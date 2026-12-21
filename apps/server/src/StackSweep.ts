@@ -18,7 +18,8 @@
 //   count kept in a `meta` row of its own (`SWEEP_FAILING`) and logged as an error from
 //   `FAILING_AFTER` on. Every time it answers is past the clock as the pass ends.
 import { RequestCount } from "@mergeloop/github";
-import type { Swept } from "@mergeloop/requester";
+import { limitIn, type Swept } from "@mergeloop/requester";
+import type * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -47,6 +48,36 @@ export interface SweepFailing {
 export const decodeSweepFailing = Schema.decodeUnknownOption(
   Schema.fromJsonString(Schema.Struct({ since: Schema.Number, count: Schema.Number })),
 );
+
+/**
+ * When the sweep is next due, as its last pass left it, for the runs it saw owing then: an alarm
+ * before it, those runs still the ones owing, sweeps nothing and reads nothing more. A run
+ * settled or one new to owing makes the next alarm sweep again.
+ */
+export const SWEEP_NEXT = "stack.sweep.next";
+
+/** The sweep's next time, and the runs owing it was for, as `meta` keeps them. */
+export interface SweepNext {
+  readonly at: number;
+  readonly runs: ReadonlyArray<string>;
+}
+
+export const decodeSweepNext = Schema.decodeUnknownOption(
+  Schema.fromJsonString(Schema.Struct({ at: Schema.Number, runs: Schema.Array(Schema.String) })),
+);
+
+/** The time `kept` holds the sweep to at `now`, where `owing` are the runs it was for: none past it. */
+export const notDueBefore = (
+  kept: Option.Option<SweepNext>,
+  owing: ReadonlyArray<string>,
+  now: number,
+): number | undefined =>
+  Option.isSome(kept) &&
+  kept.value.at > now &&
+  kept.value.runs.length === owing.length &&
+  kept.value.runs.every((id, i) => id === owing[i])
+    ? kept.value.at
+    : undefined;
 
 /** How long a sweep that is the `count`th in a row to fail waits: a minute, doubling, to the bound. */
 export const retryWait = (count: number): number =>
@@ -88,8 +119,11 @@ export const runStackSweep = <R>(
   of: Effect.Effect<Sweeper, unknown, R>,
   /** How long a run waits that failed, or that a pass cut short did not reach. */
   wait: number = RETRY_FIRST_MS,
-  /** Counted up for each read or sweep that failed, and for a pass cut short: the last's cause. */
-  failures: { count: number; detail?: string } = { count: 0 },
+  /**
+   * Counted up for each read or sweep that failed, and for a pass cut short: the last's cause;
+   * and when GitHub's rate limit one met lifts, which ends the pass: nothing is asked past it.
+   */
+  failures: { count: number; detail?: string; limited?: number } = { count: 0 },
 ): Effect.Effect<Option.Option<number>, never, R> =>
   Effect.gen(function* () {
     const answered = new Map<string, number | undefined>();
@@ -99,8 +133,10 @@ export const runStackSweep = <R>(
       const sweeper = yield* of;
       const due: Array<readonly [string, number]> = [];
       for (const id of owing) {
+        if (failures.limited !== undefined) break;
         const at = yield* Effect.exit(sweeper.dueAt(id, now));
         if (Exit.isFailure(at)) {
+          if (limited(failures, at.cause)) break;
           failures.count++;
           failures.detail = detail(at.cause);
           yield* failed(id, at.cause);
@@ -111,12 +147,14 @@ export const runStackSweep = <R>(
       due.sort((a, b) => a[1] - b[1]);
       let swept = 0;
       for (const [id] of due) {
+        if (failures.limited !== undefined) break;
         if (swept >= SWEEP_RUNS) {
           capped.add(id);
           continue;
         }
         const s = yield* Effect.exit(sweeper.sweepDue(id, now));
         if (Exit.isFailure(s)) {
+          if (limited(failures, s.cause)) break;
           failures.count++;
           failures.detail = detail(s.cause);
           yield* failed(id, s.cause);
@@ -124,17 +162,18 @@ export const runStackSweep = <R>(
         }
         answered.set(id, s.value.next);
         if (s.value.ran) swept++;
+        if (s.value.limited !== undefined) failures.limited = s.value.limited;
       }
     }).pipe(
       Effect.provideService(RequestCount, { count: 0, limit: SWEEP_GITHUB_REQUESTS }),
       Effect.timeoutOrElse({ duration: SWEEP_WALL_MS, orElse: () => Effect.die(SLOW) }),
     );
     const exit = yield* Effect.exit(pass);
-    if (Exit.isFailure(exit)) {
+    if (Exit.isFailure(exit) && !limited(failures, exit.cause)) {
       failures.count++;
       failures.detail = detail(exit.cause);
     }
-    if (Exit.isFailure(exit))
+    if (Exit.isFailure(exit) && failures.limited === undefined)
       yield* Effect.logWarning("a repo's stack sweep stopped short").pipe(
         Effect.annotateLogs({ detail: detail(exit.cause) }),
       );
@@ -150,6 +189,13 @@ export const runStackSweep = <R>(
       ? Option.none()
       : Option.some(Math.max(Math.min(...times), done + ALARM_FLOOR_MS));
   });
+
+/** Whether `cause` is GitHub's rate limit: kept in `failures` as when it lifts, not as a failure. */
+const limited = (failures: { limited?: number }, cause: Cause.Cause<unknown>): boolean => {
+  const until = limitIn(cause);
+  if (until !== undefined) failures.limited = until;
+  return until !== undefined;
+};
 
 const failed = (id: string, cause: Parameters<typeof detail>[0]) =>
   Effect.logWarning("a stack run's sweep failed").pipe(

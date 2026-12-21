@@ -30,9 +30,11 @@ import {
   Spend,
   Trailers,
 } from "@mergeloop/core";
-import type { GitData, GitHub } from "@mergeloop/github";
+import { type GitData, type GitHub, GitHubRateLimited } from "@mergeloop/github";
 import type { JobResult, SandboxJob } from "@mergeloop/queue";
 import { Front } from "@mergeloop/sandbox";
+import * as Cause from "effect/Cause";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Option from "effect/Option";
@@ -142,7 +144,17 @@ export const sweepDueAt = (swept: { readonly count: number; readonly at: number 
 export interface Swept {
   readonly next: number | undefined;
   readonly ran: boolean;
+  /** GitHub's rate limit met settling it: when it lifts, for the alarm to keep. */
+  readonly limited?: number;
 }
+
+/** When GitHub's rate limit `cause` holds lifts, where it is one. */
+export const limitIn = (cause: Cause.Cause<unknown>): number | undefined => {
+  const e = Cause.findErrorOption(cause);
+  return Option.isSome(e) && e.value instanceof GitHubRateLimited
+    ? DateTime.toEpochMillis(e.value.until)
+    : undefined;
+};
 
 /** Every restack ref the run of queue job `id`, on `layers`, could ever make: ours, by name. */
 export const restackRefsOf = (id: string, layers: ReadonlyArray<number>): ReadonlyArray<string> =>
@@ -801,9 +813,11 @@ export const make = (deps: StackDeps) => {
         const after = yield* records.read(id);
         if (after === undefined || settled(after)) return { next: undefined, ran: true };
         if (closed && (after.swept?.count ?? 0) >= SWEEPS_MAX) return yield* givingUp(id, after);
+        const limited = Exit.isFailure(tried) ? limitIn(tried.cause) : undefined;
         return {
           next: sweepDueAt(after.swept ?? marked.swept ?? { count: 0, at: now }),
           ran: true,
+          ...(limited === undefined ? {} : { limited }),
         };
       }),
     );

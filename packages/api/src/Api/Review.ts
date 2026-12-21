@@ -251,6 +251,20 @@ export const QuestionView: Schema.Codec<QuestionView> = Schema.Struct({
   error: Schema.NullOr(Schema.String),
 });
 
+/**
+ * People's replies to the review kept and not yet read, and until when: `held` while the replies
+ * step holds (the minute's share spent, or the installation's allowance low), `backed_off` while
+ * this PR backs off. The TypeScript's alone.
+ */
+export interface RepliesHeldView {
+  readonly until: string;
+  readonly reason: "held" | "backed_off";
+}
+export const RepliesHeldView: Schema.Codec<RepliesHeldView> = Schema.Struct({
+  until: Schema.String,
+  reason: Schema.Literals(["held", "backed_off"]),
+});
+
 export interface AgentReviewView {
   readonly status: AgentReviewStatusView;
   readonly head_sha: string;
@@ -266,6 +280,8 @@ export interface AgentReviewView {
   readonly questions: ReadonlyArray<QuestionView>;
   readonly created_at: string;
   readonly updated_at: string;
+  /** Absent where no reply to it is kept, or those kept are read at the next wake. */
+  readonly replies_held?: RepliesHeldView;
 }
 export const AgentReviewView: Schema.Codec<AgentReviewView> = Schema.Struct({
   status: AgentReviewStatusView,
@@ -282,6 +298,7 @@ export const AgentReviewView: Schema.Codec<AgentReviewView> = Schema.Struct({
   questions: Schema.Array(QuestionView),
   created_at: Schema.String,
   updated_at: Schema.String,
+  replies_held: Schema.optionalKey(RepliesHeldView),
 });
 
 /** A PR's review, and its retry. */
@@ -298,7 +315,7 @@ export class AgentReviewGroup extends group(
       name: "get_agent_review",
       effect: "reads",
       description:
-        "The agent's review of a queued PR, the queue's first gate: its newest review of the exact GitHub head currently published for the PR, or null before its first. Each finding says what the agent saw, how sure it was, and where it went: back to the PR's author (`sent_back`), to a human (`asked`, for a call the author cannot make from the PR, `needs_human`), withdrawn on the author's reply (`withdrawn`), or cleared. A change it asked for carries its `outcome` once known: `fixed`, `wrong`, `intended` or `dismissed`, as `get_review_stats` counts them. A finding that holds the PR has a review thread on its line (`threaded`): the author fixes it or replies why not, then resolves the thread. A bug that recurs is one finding: `also_at` lists each other place it is, with its code, and a fix settles every one. A finding's `evidence` is the command MergeLoop ran on the PR's head, what it printed, and the whole test the agent wrote for it as a patch, also when GitHub's comment had no room for it: `failed` says MergeLoop saw it fail, the only evidence that sends a change back. `status` is `changes` while it waits for the author, `asks` while it waits for a human's answers, `failed` when the agent could not review or its review could not be kept (`error` says why: its author may retry it with `retry_agent_review`, or a human reviews the PR on GitHub; a review with `ran_out` reached its time (`time`) or turns (`turns`), which a retry on the same budget reaches again, so it is not retried, and a later head on the same budget fails the same way without running; `refused` says the agent does not review this PR at all, as one from a fork or too large, so no retry is offered: it is split, or a human reviews it), and `approved` once the author resolved every thread, or nothing held the PR.",
+        "The agent's review of a queued PR, the queue's first gate: its newest review of the exact GitHub head currently published for the PR, or null before its first. Each finding says what the agent saw, how sure it was, and where it went: back to the PR's author (`sent_back`), to a human (`asked`, for a call the author cannot make from the PR, `needs_human`), withdrawn on the author's reply (`withdrawn`), or cleared. A change it asked for carries its `outcome` once known: `fixed`, `wrong`, `intended` or `dismissed`, as `get_review_stats` counts them. A finding that holds the PR has a review thread on its line (`threaded`): the author fixes it or replies why not, then resolves the thread. A bug that recurs is one finding: `also_at` lists each other place it is, with its code, and a fix settles every one. A finding's `evidence` is the command MergeLoop ran on the PR's head, what it printed, and the whole test the agent wrote for it as a patch, also when GitHub's comment had no room for it: `failed` says MergeLoop saw it fail, the only evidence that sends a change back. `status` is `changes` while it waits for the author, `asks` while it waits for a human's answers, `failed` when the agent could not review or its review could not be kept (`error` says why: its author may retry it with `retry_agent_review`, or a human reviews the PR on GitHub; a review with `ran_out` reached its time (`time`) or turns (`turns`), which a retry on the same budget reaches again, so it is not retried, and a later head on the same budget fails the same way without running; `refused` says the agent does not review this PR at all, as one from a fork or too large, so no retry is offered: it is split, or a human reviews it), and `approved` once the author resolved every thread, or nothing held the PR. `replies_held`, present only while people's replies to the review are kept and not yet read, says until when (`until`) and why: `held` while MergeLoop paces the reading of replies (its share of this minute spent, or the installation's GitHub allowance low), `backed_off` while this PR's replies cost more than one PR's share and wait their turn.",
     },
   ),
   tool(

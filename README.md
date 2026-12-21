@@ -363,7 +363,7 @@ A GitHub token reaches only the repos GitHub lets it read: MergeLoop cannot tell
 | `next_need` | What a PR needs next from the agent that queued it, with what to do: waits for a newer one with `after` and `wait` | |
 | `queue_pull` | Queues a PR, or its stack. `priority` puts it at the front. Says when it goes on hold whatever the PR, or the agent has no model key | |
 | `dequeue_pull` | Takes a PR, and its stack, out of the queue | |
-| `get_agent_review` | The agent's review of the exact GitHub head currently published for a queued PR: what it found, what it sent back to the author, and what it asks a human | |
+| `get_agent_review` | The agent's review of the exact GitHub head currently published for a queued PR: what it found, what it sent back to the author, what it asks a human, and whether people's replies to it are held | |
 | `retry_agent_review` | Retry a failed automatic review of the exact current head, as its author, within the retry limit; refused when the agent refused the PR (a fork, or too large) or the review ran out of its time or turns. For a review it cannot run again whose post MergeLoop gave up, post that review again without running it, while the PR is open and queued | Yes |
 | `get_repo_config` | A repo's queue settings | |
 | `propose_repo_config` | Opens a PR that changes a repo's queue settings: needs push access to the repo | Yes |

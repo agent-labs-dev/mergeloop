@@ -19,7 +19,14 @@ import { type AppOptions, app, github, req, T0 } from "./support.ts";
 import { seed } from "./walk.ts";
 
 const NEXT = "/api/w/1/repos/o/r/pulls/7/next";
-type View = { needs: string; id: string; brief: string; then: string; exit_code: number };
+type View = {
+  needs: string;
+  id: string;
+  brief: string;
+  then: string;
+  exit_code: number;
+  layer: number | null;
+};
 
 const world = (o: AppOptions = {}) =>
   app({
@@ -276,6 +283,19 @@ describe("what next_need reads, and of whom", () => {
         const v = yield* next(a);
         expect([v.needs, asked]).toEqual(["threads", [9]]);
         expect(v.brief).toContain("on #9, a layer of its stack");
+      }),
+    );
+  });
+
+  it.effect("the layer that holds it whose review's post is owed: it waits for the post", () => {
+    const a = world({ queueRead: () => ({ ...heldOn9("review_changes"), posting: [9] }) });
+    return a.run(
+      Effect.gen(function* () {
+        yield* seed;
+        yield* known(1, 501, "o/r");
+        const v = yield* next(a);
+        expect([v.needs, v.layer]).toEqual(["wait", 9]);
+        expect(v.brief).toContain("MergeLoop is posting its review on GitHub");
       }),
     );
   });

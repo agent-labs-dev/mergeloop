@@ -914,9 +914,11 @@ const oneKindEach = (
       const asked = askedOf(row.spec);
       return typeof asked?.stacked === "boolean" ? [{ pr: row.pr, asked }] : [];
     });
-    // A stack's: a stacked unit of this read; a lane's entry with layers; a stacked row's own.
+    // A stack's: a stacked unit of this read, or the stack a failed PR of it says it is in; a lane's
+    // entry with layers; a stacked row's own; a pending merge's of layers.
     const stacks = [
       ...all.filter((u) => u.stacked).map((u) => u.number),
+      ...snap.failed.flatMap((pr) => Option.toArray(pr.stack).map((stack) => stack.number)),
       ...entries.filter((e) => e.layers.length > 0).map((e) => e.number),
       ...rows.filter((r) => r.asked.stacked).map((r) => r.pr),
       ...merges.filter((m) => m.prs.join() !== String(m.number)).map((m) => m.number),

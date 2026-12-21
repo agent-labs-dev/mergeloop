@@ -25,7 +25,7 @@
 // under which `ALARM_WALL_MS` stops the steps; an alarm is delivered at least once, one at a time
 // per object, and retried six times after a throw, which this never does.
 import type { Views } from "@mergeloop/api/routes";
-import type { Queue, StepFailed } from "@mergeloop/queue";
+import { Loop, type Queue, type StepFailed } from "@mergeloop/queue";
 import type { DoorMessage } from "@mergeloop/webhooks";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
@@ -90,30 +90,54 @@ export const FAILURES = {
 } as const;
 export type Failure = keyof typeof FAILURES;
 
-/** A repo whose alarms keep failing: since when, how many in a row, and the last failure. */
+/**
+ * A repo whose alarms keep failing: since when, how many in a row, and the last failure. With
+ * `step`, the queue's own defect, of that step (its wakeup's key): only that step ran again clears
+ * it.
+ */
 export interface Failing {
   readonly since: number;
   readonly count: number;
   readonly failure: Failure;
+  readonly step?: string;
 }
 
 /** What one alarm came to. */
 export type Ran =
   /**
    * The steps ran (their wakeups' keys), or none was due; the queue's next wakeup. With `failing`,
-   * a failure the queue recorded that comes again each alarm until what it holds changes: counted
-   * as the repo's failing, on the queue's own timing, its other work going on.
+   * a failure the queue recorded that comes again each alarm until what it holds changes, of its
+   * step: counted as the repo's failing, on the queue's own timing, its other work going on. With
+   * `failedOtherwise`, the step whose failure the queue recorded, which was not that.
    */
   | {
       readonly kind: "ran";
       readonly steps: ReadonlyArray<string>;
       readonly next: Option.Option<number>;
-      readonly failing?: { readonly failure: Failure; readonly detail: string };
+      readonly failing?: {
+        readonly failure: Failure;
+        readonly detail: string;
+        readonly step: string;
+      };
+      readonly failedOtherwise?: string;
     }
   /** What the queue did not handle: what, as the lanes say it, and its detail for the log. */
   | { readonly kind: "failed"; readonly failure: Failure; readonly detail: string }
   /** Nothing to run: the switch off, no repository held, or its queue off. No alarm. */
   | { readonly kind: "idle"; readonly why: string };
+
+/**
+ * Whether an alarm that `ran` clears `failing`: the queue's own defect, only once its step ran
+ * again without it, so an alarm that ran no step, or only others, leaves it as it was; any other
+ * failure, as the queue ran.
+ */
+const clears = (ran: Extract<Ran, { readonly kind: "ran" }>, failing: Failing): boolean => {
+  const ranSteps = [
+    ...ran.steps,
+    ...(ran.failedOtherwise === undefined ? [] : [ran.failedOtherwise]),
+  ];
+  return failing.step === undefined || ranSteps.includes(failing.step);
+};
 
 /**
  * The alarm after one that `ran` at `now`, and what the repo's failures say now. Nothing to run
@@ -135,8 +159,8 @@ export const alarmAfter = (
         }),
         failing:
           ran.failing === undefined
-            ? Option.none()
-            : Option.some({ since, count, failure: ran.failing.failure }),
+            ? Option.filter(failing, (f) => !clears(ran, f))
+            : Option.some({ since, count, failure: ran.failing.failure, step: ran.failing.step }),
       };
     case "failed": {
       const wait = Math.min(RETRY_FIRST_MS * 2 ** Math.min(count - 1, 30), RETRY_MAX_MS);
@@ -291,13 +315,15 @@ export const ranAlarm = (queue: Queue["Service"]): Effect.Effect<Ran> =>
       return { kind: "failed", failure: what === SLOW ? "slow" : "unrecorded", detail: what };
     }
     const failed = Option.getOrUndefined(Cause.findErrorOption(steps.cause)) as StepFailed;
+    // A part of a tick fails under the tick's key and its trunk's: it is the tick's step.
+    const step = failed.key.startsWith(`${Loop.TICK}:`) ? Loop.TICK : failed.key;
     // The queue's own defect: counted as failing, so the lanes say it.
-    if ((failed.failure as { readonly _tag?: unknown })._tag === "QueueFailed") {
-      const failing = { failure: "holds", detail: detail(steps.cause) } as const;
+    if ((failed.failure as { readonly _tag?: unknown } | undefined)?._tag === "QueueFailed") {
+      const failing = { failure: "holds", detail: detail(steps.cause), step } as const;
       return { kind: "ran", steps: [], next: next.value, failing } as const;
     }
     yield* Effect.logWarning(`a queue step failed: ${detail(steps.cause)}`);
-    return { kind: "ran", steps: [], next: next.value } as const;
+    return { kind: "ran", steps: [], next: next.value, failedOtherwise: step } as const;
   });
 
 /**

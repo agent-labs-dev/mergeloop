@@ -95,11 +95,8 @@ it.effect("a stack numbered as a PR fails the read however the read has the PR",
       const failed = yield* Effect.provide(run.tryTick(), run.layer);
       const error = Result.isFailure(failed) ? (failed.failure as StepFailed).failure : undefined;
       expect(error && "reason" in error ? error.reason : "", name).toContain("stack #20 ");
-      // The repo's missing labels are made before the read builds its units: nothing of a PR.
-      expect(
-        run.gh.log.filter(([call]) => call !== "createLabel"),
-        name,
-      ).toEqual([]);
+      // Nothing written on GitHub: not even the repo's missing labels.
+      expect(run.gh.log, name).toEqual([]);
     }
   }),
 );
@@ -466,11 +463,80 @@ describe("a read refused for a stack numbered as a PR", () => {
     );
   });
 
+  it.effect("writes nothing when the clash is through a failed PR's stack", () => {
+    const run = Run.new(
+      new Fake((s) => {
+        s.required = ["ci"];
+        s.stackNumbersOfPrs = true;
+        s.addPr(20);
+        s.addStack(30, [10], []);
+        s.pr(10).labels = ["mergeloop:failed"];
+        s.checksOn.set(s.head(10), new Map([["ci", "Failed"]]));
+      }),
+    );
+    return Effect.provide(
+      Effect.gen(function* () {
+        // The failed PR's stack is numbered as the queued PR: GitHub says so in its snapshot.
+        const s = run.gh.state;
+        s.stacks.set(20, s.stacks.get(30) ?? []);
+        s.stacks.delete(30);
+        s.pr(10).stack = Option.some({ number: 20, baseRefName: "main" });
+        const store = yield* RepoStore;
+        yield* seed(store.setLabelHead(10 as never, "retry-checks:mergeloop:failed", s.head(10)));
+        s.push(10, "pr-10-fixed");
+        s.checksOn.set("pr-10-fixed", new Map([["ci", "Passed"]]));
+        const failed = yield* run.tryTick();
+        expect(reasonOf(failed)).toContain("stack #20 ");
+        expect(run.gh.log.map(([name]) => name).filter((n) => /Label$/.test(n))).toEqual([]);
+        expect(run.labels(10)).toEqual(["mergeloop:failed"]);
+      }),
+      run.layer,
+    );
+  });
+
+  it.effect("is refused for a clash GitHub shows only as the re-queue reads it again", () => {
+    const run = Run.new(
+      new Fake((s) => {
+        s.required = ["ci"];
+        s.addPr(10);
+        s.checksOn.set(s.head(10), new Map([["ci", "Failed"]]));
+        s.pr(10).labels = ["mergeloop:failed"];
+      }),
+    );
+    return Effect.provide(
+      Effect.gen(function* () {
+        const s = run.gh.state;
+        const store = yield* RepoStore;
+        yield* seed(store.setLabelHead(10 as never, "retry-checks:mergeloop:failed", s.head(10)));
+        s.push(10, "pr-10-fixed");
+        s.checksOn.set("pr-10-fixed", new Map([["ci", "Passed"]]));
+        // A stack numbered as a labelled PR, made between the read and its read again.
+        let snapshots = 0;
+        run.onCall = (_, name) =>
+          Effect.sync(() => {
+            if (name !== "snapshot" || ++snapshots !== 2) return;
+            s.stackNumbersOfPrs = true;
+            s.addPr(20);
+            s.addStack(20, [15], [15]);
+          });
+        const failed = yield* run.tryTick();
+        expect(snapshots).toBe(2);
+        expect(reasonOf(failed)).toContain("stack #20 ");
+      }),
+      run.layer,
+    );
+  });
+
   for (const [what, merging, more] of [
     [
       "a stack's pending merge, as a lone PR of its number is labelled",
       { number: 20, prs: [15, 16], top: 16, head: "pr-16-v0" },
       (s: State) => s.addPr(20),
+    ],
+    [
+      "a stack's pending merge with a layer of the number, not its top, as a stack of it is labelled",
+      { number: 30, prs: [20, 16], top: 16, head: "pr-16-v0" },
+      (s: State) => s.addStack(20, [15], [15]),
     ],
     [
       "a one-layer stack's pending merge, as a lone PR of its number is labelled",

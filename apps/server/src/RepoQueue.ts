@@ -172,6 +172,7 @@ const decodeFailing = Schema.decodeUnknownOption(
       since: Schema.Number,
       count: Schema.Number,
       failure: Schema.Literals(Object.keys(FAILURES) as Array<Failure>),
+      step: Schema.optionalKey(Schema.String),
     }),
   ),
 );
@@ -979,9 +980,10 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
             Effect.gen(function* () {
               const was = Option.flatMap(yield* store.meta(FAILING), decodeFailing);
               const next = alarmAfter(now, ran, was);
-              if (Option.isSome(next.failing)) {
-                yield* store.setMeta(FAILING, JSON.stringify(next.failing.value));
-              } else if (Option.isSome(was)) yield* store.setMeta(FAILING, "");
+              // Written only as it changes: an alarm that leaves it writes nothing.
+              const row = Option.match(next.failing, { onNone: () => "", onSome: JSON.stringify });
+              const before = Option.match(was, { onNone: () => "", onSome: JSON.stringify });
+              if (row !== before) yield* store.setMeta(FAILING, row);
               // A pending alarm set while this one ran stands, however soon; any other is its own.
               const pending = yield* alarms.pending(now);
               const at = keepEarlier(next.at, pending.live);

@@ -230,10 +230,12 @@ describe("what an alarm ran", () => {
       yield* at(10_000);
       for (const next of [10_000 + 1_000, 10_000, 70_000]) {
         const keyed = recording(["runDueKeyed"], Option.some(next));
+        // The step that failed, named as its wakeup: a part of a tick is the tick's.
         expect(yield* ranAlarm(keyed.queue)).toEqual({
           kind: "ran",
           steps: [],
           next: Option.some(next),
+          failedOtherwise: "tick",
         });
       }
     }),
@@ -305,28 +307,50 @@ describe("a repo whose queue keeps failing", () => {
     );
   });
 
-  it("countsTheQueuesOwnDefectOnItsOwnTimeAndClearsOnAnAlarmWithout", () => {
-    const failing = { failure: "holds" as const, detail: "d" };
+  it("countsTheQueuesOwnDefectOnItsOwnTimeAndClearsOnlyOnceItsStepRanWithout", () => {
+    const failing = { failure: "holds" as const, detail: "d", step: "tick" };
     const ran = { kind: "ran" as const, steps: [], next: Option.some(70_000), failing };
     const first = alarmAfter(10_000, ran, Option.none());
-    expect(first).toEqual({
-      at: 70_000,
-      failing: Option.some({ since: 10_000, count: 1, failure: "holds" }),
-    });
-    const third = alarmAfter(
-      130_000,
-      { ...ran, next: Option.some(190_000) },
-      Option.some({ since: 10_000, count: 2, failure: "holds" }),
-    );
-    expect(third).toEqual({
-      at: 190_000,
-      failing: Option.some({ since: 10_000, count: 3, failure: "holds" }),
-    });
+    const row = (count: number) =>
+      Option.some({ since: 10_000, count, failure: "holds" as const, step: "tick" });
+    expect(first).toEqual({ at: 70_000, failing: row(1) });
+    const third = alarmAfter(130_000, { ...ran, next: Option.some(190_000) }, row(2));
+    expect(third).toEqual({ at: 190_000, failing: row(3) });
     const { failing: _, ...clean } = ran;
-    expect(alarmAfter(190_000, { ...clean, next: Option.some(250_000) }, third.failing)).toEqual({
-      at: 250_000,
-      failing: Option.none(),
-    });
+    // An alarm that ran no step, or only others, or the same step failing otherwise but another's:
+    // the row as it was.
+    for (const other of [
+      { ...clean, steps: [] },
+      { ...clean, steps: ["wake", "lane:main"] },
+      { ...clean, steps: [], failedOtherwise: "lane:main" },
+    ])
+      expect(alarmAfter(150_000, { ...other, next: Option.some(160_000) }, row(3))).toEqual({
+        at: 160_000,
+        failing: row(3),
+      });
+    // Its step ran again, cleanly or failing otherwise: cleared.
+    for (const again of [
+      { ...clean, steps: ["tick"] },
+      { ...clean, steps: [], failedOtherwise: "tick" },
+    ])
+      expect(alarmAfter(190_000, { ...again, next: Option.some(250_000) }, row(3))).toEqual({
+        at: 250_000,
+        failing: Option.none(),
+      });
+  });
+
+  // Any other failure, as before: an alarm the queue ran clears it, whatever steps it ran.
+  it("forgetsAnyOtherFailureOnAnAlarmTheQueueRan", () => {
+    const row = Option.some({ since: 0, count: 2, failure: "unrecorded" as const });
+    const ran = { kind: "ran" as const, steps: [], next: Option.some(70_000) };
+    expect(alarmAfter(10_000, ran, row).failing).toEqual(Option.none());
+    expect(alarmAfter(10_000, { ...ran, failedOtherwise: "lane:main" }, row).failing).toEqual(
+      Option.none(),
+    );
+  });
+
+  it("namesTheQueuesOwnDefectInItsOwnWords", () => {
+    expect(FAILURES.holds).toBe("it holds something it cannot act on, which the log names");
   });
 
   it("saysNothingBeforeItsFailuresInARowReachTheBound", () => {

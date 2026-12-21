@@ -1091,6 +1091,139 @@ describe("the alarm's sweep of a stack's run", () => {
 });
 
 describe("a repo whose queue holds what it cannot act on", () => {
+  /** The failing row's count, 0 for none. */
+  const counted = Effect.map(meta, (m) => (m[FAILING] ? JSON.parse(m[FAILING]).count : 0));
+  /** The tick's alarms, from 1 000, each the next the object armed, until `n` ran. */
+  const ticks = (obj: Obj, n: number) =>
+    Effect.gen(function* () {
+      let at = 1_000;
+      for (let i = 0; i < n; i++) {
+        yield* alarmAt(obj, at);
+        at = fixture.alarm ?? 0;
+      }
+      return at;
+    });
+  const shown = (obj: Obj) =>
+    Effect.map(obj.read(42, "o/r", []), (r) => r.lanes.map((l) => l.unavailable));
+  const said = `its queue keeps failing, ${FAILING_AFTER} times since 1970-01-01T00:00:01.000Z: it holds something it cannot act on, which the log names`;
+  /** The tick run again without the defect: the row cleared, the line gone. */
+  const cleared = (obj: Obj, at: number) =>
+    Effect.gen(function* () {
+      fixture.holds = false;
+      yield* alarmAt(obj, at);
+      expect([yield* counted, yield* shown(obj)]).toEqual([0, []]);
+    });
+
+  it.effect("counts on through the review's wake between its ticks, and says so", () =>
+    Effect.gen(function* () {
+      reset();
+      fixture.holds = true;
+      let woken = 0;
+      yield* objectWith(
+        {},
+        (s) => s.store.arm("tick", 1_000),
+        (obj) =>
+          Effect.gen(function* () {
+            // The review asks for an alarm half a poll on, each time: between every two ticks.
+            const counts: Array<number> = [];
+            let at = 1_000;
+            while ((yield* counted) < FAILING_AFTER) {
+              yield* alarmAt(obj, at);
+              counts.push(yield* counted);
+              at = fixture.alarm ?? 0;
+            }
+            expect(counts).toEqual([1, 1, 2, 2, 3]);
+            expect(woken).toBe(5);
+            expect(yield* shown(obj)).toEqual([said]);
+            // The review's next alarm, the tick not due: the line stays.
+            yield* alarmAt(obj, at);
+            expect([yield* counted, yield* shown(obj)]).toEqual([3, [said]]);
+            yield* cleared(obj, fixture.alarm ?? 0);
+          }).pipe(
+            Effect.provideService(ReviewWake, {
+              wake: Option.some(() =>
+                Effect.sync(() => {
+                  woken++;
+                  return { next: Option.some(1_000 + woken * 30_000), limitedUntil: Option.none() };
+                }),
+              ),
+            }),
+          ),
+      );
+    }),
+  );
+
+  it.effect("keeps its line through an alarm that runs no step", () =>
+    Effect.gen(function* () {
+      reset();
+      fixture.holds = true;
+      yield* objectWith(
+        {},
+        (s) => s.store.arm("tick", 1_000),
+        (obj) =>
+          Effect.gen(function* () {
+            const next = yield* ticks(obj, FAILING_AFTER);
+            expect(yield* shown(obj)).toEqual([said]);
+            const writes = (yield* meta)[FAILING];
+            yield* alarmAt(obj, next - 50_000);
+            // As it was: count, since and kind, not written again.
+            expect((yield* meta)[FAILING]).toBe(writes);
+            expect(yield* shown(obj)).toEqual([said]);
+            yield* cleared(obj, next);
+          }),
+      );
+    }),
+  );
+
+  it.effect("counts on through a webhook's wake inside the tick's gap", () =>
+    Effect.gen(function* () {
+      reset();
+      fixture.holds = true;
+      yield* objectWith(
+        {},
+        (s) => s.store.arm("tick", 1_000),
+        (obj) =>
+          Effect.gen(function* () {
+            yield* alarmAt(obj, 1_000);
+            // A webhook within the gap: its wake runs, the tick put off to the gap's end.
+            yield* TestClock.setTime(5_000);
+            yield* Effect.orDie(obj.deliver(Schema.encodeSync(DoorMessage)(QUIET)));
+            yield* alarmAt(obj, fixture.alarm ?? 0);
+            expect(yield* counted).toBe(1);
+            yield* alarmAt(obj, fixture.alarm ?? 0);
+            yield* alarmAt(obj, fixture.alarm ?? 0);
+            expect([yield* counted, yield* shown(obj)]).toEqual([3, [said]]);
+            yield* cleared(obj, fixture.alarm ?? 0);
+          }),
+      );
+    }),
+  );
+
+  it.effect("counts on through a running job's own step between its ticks", () =>
+    Effect.gen(function* () {
+      reset();
+      fixture.holds = true;
+      yield* objectWith(
+        {},
+        (s) =>
+          Effect.gen(function* () {
+            yield* s.store.arm("tick", 1_000);
+            yield* s.store.arm("lane:main", 16_000);
+          }),
+        (obj) =>
+          Effect.gen(function* () {
+            yield* alarmAt(obj, 1_000);
+            // The lane's own step, between two ticks.
+            yield* alarmAt(obj, 16_000);
+            expect(yield* counted).toBe(1);
+            yield* alarmAt(obj, fixture.alarm ?? 0);
+            yield* alarmAt(obj, fixture.alarm ?? 0);
+            expect([yield* counted, yield* shown(obj)]).toEqual([3, [said]]);
+            yield* cleared(obj, fixture.alarm ?? 0);
+          }),
+      );
+    }),
+  );
   it.effect(
     "its lanes say so after three alarms in a row, on the queue's own timing, its runs swept as before; an alarm without it clears it",
     () =>
@@ -1114,6 +1247,7 @@ describe("a repo whose queue holds what it cannot act on", () => {
                   since: 1_000,
                   count: i,
                   failure: "holds",
+                  step: "tick",
                 });
                 at = fixture.alarm ?? 0;
                 times.push(at);

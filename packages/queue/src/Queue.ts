@@ -106,6 +106,11 @@ export class StepFailed extends Schema.TaggedError<StepFailed>()("StepFailed", {
   key: Schema.String,
   error: Schema.Defect(),
   recorded: Schema.Boolean,
+  /**
+   * On an alarm's one failure (`runDue`): the wakeups whose steps ran in it, clean or failed, the
+   * tick's parts as the tick. So the one failure reported hides no step that ran beside it.
+   */
+  ran: Schema.optionalKey(Schema.Array(Schema.String)),
 }) {
   /** The failure itself, as the step raised it. */
   get failure(): LoopError | GitHubError | SandboxError | StoreError {
@@ -389,7 +394,13 @@ export class Queue extends Context.Service<
               reports.push(report.success.value);
             }
             const answer = oneFailure(failures);
-            if (answer !== undefined) return yield* answer;
+            if (answer !== undefined)
+              return yield* new StepFailed({
+                key: answer.key,
+                error: answer.error,
+                recorded: answer.recorded,
+                ran: [...reports.map((r) => r.key), ...failed],
+              });
             return reports;
           }),
           nextAlarm: Effect.gen(function* () {

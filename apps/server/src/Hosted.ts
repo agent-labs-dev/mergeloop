@@ -106,15 +106,15 @@ export type Ran =
    * The steps ran (their wakeups' keys), or none was due; the queue's next wakeup. With `failing`,
    * the tick met the queue's own defect, which comes again each tick until what the queue holds
    * changes: counted as the repo's failing, on the queue's own timing, its other work going on.
-   * With `tickFailedOtherwise`, the tick ran and failed with something else, which the queue
-   * recorded.
+   * With `tickRan`, a step failed with something the queue recorded and the tick ran in that alarm
+   * without the defect: clean, or failing with something else.
    */
   | {
       readonly kind: "ran";
       readonly steps: ReadonlyArray<string>;
       readonly next: Option.Option<number>;
       readonly failing?: { readonly failure: Failure; readonly detail: string };
-      readonly tickFailedOtherwise?: true;
+      readonly tickRan?: true;
     }
   /** What the queue did not handle: what, as the lanes say it, and its detail for the log. */
   | { readonly kind: "failed"; readonly failure: Failure; readonly detail: string }
@@ -127,7 +127,7 @@ export type Ran =
  * queue ran.
  */
 const clears = (ran: Extract<Ran, { readonly kind: "ran" }>, failing: Failing): boolean =>
-  failing.failure !== "holds" || ran.steps.includes(Loop.TICK) || ran.tickFailedOtherwise === true;
+  failing.failure !== "holds" || ran.steps.includes(Loop.TICK) || ran.tickRan === true;
 
 /**
  * The alarm after one that `ran` at `now`, and what the repo's failures say now. Nothing to run
@@ -317,8 +317,10 @@ export const ranAlarm = (queue: Queue["Service"]): Effect.Effect<Ran> =>
       return { kind: "ran", steps: [], next: next.value, failing } as const;
     }
     yield* Effect.logWarning(`a queue step failed: ${detail(steps.cause)}`);
-    return tick
-      ? ({ kind: "ran", steps: [], next: next.value, tickFailedOtherwise: true } as const)
+    // The tick ran beside the failure reported, or is it: the alarm's one failure names every
+    // step that ran in it.
+    return tick || (failed.ran ?? []).some(isTick)
+      ? ({ kind: "ran", steps: [], next: next.value, tickRan: true } as const)
       : ({ kind: "ran", steps: [], next: next.value } as const);
   });
 

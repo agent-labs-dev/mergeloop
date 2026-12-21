@@ -235,7 +235,7 @@ describe("what an alarm ran", () => {
           kind: "ran",
           steps: [],
           next: Option.some(next),
-          tickFailedOtherwise: true,
+          tickRan: true,
         });
       }
     }),
@@ -270,7 +270,7 @@ describe("what an alarm ran", () => {
       // trunk's: a trunk's part failing otherwise is the tick having run, and clears a count of the
       // defect another trunk's part met, the next tick to meet it counting again from one.
       const otherwise = yield* ranAlarm(failing("tick:main", "502"));
-      expect(otherwise).toEqual({ kind: "ran", steps: [], next, tickFailedOtherwise: true });
+      expect(otherwise).toEqual({ kind: "ran", steps: [], next, tickRan: true });
       const counted = Option.some({ since: 0, count: 2, failure: "holds" as const });
       expect(alarmAfter(10_000, otherwise, counted).failing).toEqual(Option.none());
     }),
@@ -363,7 +363,7 @@ describe("a repo whose queue keeps failing", () => {
     // The tick ran, cleanly or failing otherwise: cleared.
     for (const again of [
       { ...clean, steps: ["tick"] },
-      { ...clean, steps: [], tickFailedOtherwise: true as const },
+      { ...clean, steps: [], tickRan: true as const },
     ])
       expect(alarmAfter(190_000, { ...again, next: Option.some(250_000) }, row(3))).toEqual({
         at: 250_000,

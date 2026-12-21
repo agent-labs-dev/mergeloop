@@ -152,6 +152,12 @@ export const sweptAt = (r: StackRecord, at: number, closed: boolean): StackRecor
   return next(r, { swept: closed ? { count, at, closed: true } : { count, at } });
 };
 
+/**
+ * A sweep that met GitHub's rate limit is no sweep: its count and its time as they were `before`
+ * it, so it neither counts toward the bound nor moves the run's next sweep out.
+ */
+export const unswept = (r: StackRecord, before: Swept): StackRecord => next(r, { swept: before });
+
 /** Given up by the sweep: nothing more is asked of it. */
 export const givenUp = (r: StackRecord): StackRecord => next(r, { givenUp: true });
 

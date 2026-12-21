@@ -11,6 +11,7 @@ export * from "./reviewTake.ts";
 export * from "./stack.ts";
 export { type StackOutcome, type StackRecord, settled } from "./stackMachine.ts";
 export {
+  limitIn,
   memoryStackRecords,
   restackRefsOf,
   type StackRecords,

@@ -7,6 +7,7 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import { MAX_ROW_BYTES } from "../src/internal.ts";
 import { ReviewStore } from "../src/ReviewStore.ts";
 import { exec, Stores, T0 } from "./support.ts";
 
@@ -74,6 +75,27 @@ describe("a review's branch", () => {
       );
       expect(Exit.isFailure(refused)).toBe(true);
       expect(yield* store.latestReview(8)).toEqual(Option.none());
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  // A row a Durable Object would refuse is refused before it is written, its branch counted.
+  it.effect("countsTheBranchInTheRowsItWrites", () =>
+    Effect.gen(function* () {
+      const store = yield* ReviewStore;
+      const long = "t".repeat(MAX_ROW_BYTES);
+      const refused = (e: Effect.Effect<unknown, unknown>) =>
+        Effect.map(Effect.flip(e), (error) => expect(error).toMatchObject({ table: "reviews" }));
+      yield* refused(store.startReview(PR, "h1", long, Option.none(), Option.none(), T0));
+      expect(yield* store.latestReview(PR)).toEqual(Option.none());
+      // Carried from a review for any branch, to one past the limit.
+      const id = yield* ended("h1", "main", "approved", T0);
+      yield* fromBefore(id);
+      yield* refused(store.carryReview(PR, "h1", "h2", long, T0 + 10));
+      expect(yield* store.reviewAtHead(PR, "h2")).toEqual(Option.none());
+      // A queue change of a review whose branch is near the limit.
+      yield* exec("UPDATE reviews SET trunk = ? WHERE id = ?", long.slice(100), id);
+      yield* refused(store.reviewQueueChange(PR, "h1", "h3", T0 + 20));
+      expect(yield* store.reviewAtHead(PR, "h3")).toEqual(Option.none());
     }).pipe(Effect.provide(Stores)),
   );
 

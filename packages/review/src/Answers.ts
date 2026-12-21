@@ -14,8 +14,8 @@
 // - Sent, dropped or given up, it is settled with one line on the PR's activity (`answerKey`), in
 //   one commit.
 //
-// Unlike the Rust, on purpose: the Rust sends the reply once and logs a failure; here it is owed,
-// tried again and never doubled, and it says nothing about an earlier head on the PR.
+// Differs from the Rust on purpose: the reply is owed until it is sent, dropped or given up, and
+// it is sent only for the PR's latest review at the PR's head.
 import { type PrNumber, Review, ReviewStatus } from "@mergeloop/core";
 import type { CommentedThread } from "@mergeloop/github";
 import type { EndSaid, QuestionReplyDue, ReviewStore } from "@mergeloop/store";

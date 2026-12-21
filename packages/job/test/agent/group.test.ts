@@ -59,7 +59,8 @@ describe("Group", () => {
     expect(alive(sleeper)).toBe(true);
     const started = performance.now();
     await Group.stop(g);
-    expect(Group.exists(g), "the group outlived stop").toBe(false);
+    // None of it can run: a process killed may stay a zombie, still signalled, until PID 1 reaps it.
+    expect(Group.alive(g), "the group outlived stop").toBe(false);
     // Not its leader alone: the child it started too.
     expect(alive(sleeper)).toBe(false);
     expect(performance.now() - started).toBeLessThan(Group.STOP_WAIT_MS);

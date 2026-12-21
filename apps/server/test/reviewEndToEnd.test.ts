@@ -679,10 +679,17 @@ describe("the review, end to end, things going wrong: each a stated outcome, an 
           // GitHub refuses the review for what it asks: given up at once.
           w.refusing.add("POST /repos/o/r/pulls/7/reviews");
           expect(yield* tell(w, 0, ONE_TO_FIX)).toBe("acked");
-          const given = yield* until(w, () => false, 3);
+          // The alarm whose wake gives the post up asks the queue's tick at once: the next alarm,
+          // the floor on, wakes the queue, whose tick comes at its least gap after its last (at
+          // 10 s), not at its minute (70 s), and holds the PR as that, saying so.
+          const gaveUp = yield* fire(w);
+          expect(gaveUp.reviewHttp).toContain("POST /repos/o/r/pulls/7/reviews");
+          const given = [gaveUp, ...(yield* until(w, () => false, 2))];
+          expect(times(given)).toEqual([11_000, 11_000 + ALARM_FLOOR_MS, 10_000 + 10_000]);
           const unposted =
             "stickyComment 7 On hold: MergeLoop's review of this PR's head could not be posted in full: its author can post it again with `retry_agent_review`, or push, and it is reviewed again. It keeps its place in the queue, and goes on once GitHub would merge it.";
           expect(lines(given)).toEqual([unposted]);
+          expect(lines(given.slice(2))).toEqual([unposted]);
           const r = Option.getOrThrow(
             yield* Context.get(w.context, Store.ReviewStore).latestReview(PR),
           );
@@ -691,8 +698,17 @@ describe("the review, end to end, things going wrong: each a stated outcome, an 
           expect(lines(yield* until(w, () => false, 2))).toEqual([]);
           // Its author posts it again; GitHub takes it now.
           w.refusing.clear();
+          const asked = yield* Clock.currentTimeMillis;
           expect(yield* w.obj.retryPostForAuthor(42, 7, HEAD, 3)).toBe("done");
-          const after = yield* until(w, () => false, 3);
+          // The retry asks the queue's tick at once: the next alarm, the floor on, wakes the queue
+          // and posts the review; its tick comes at its least gap after its last (just now), not
+          // its minute, and holds the PR as its review's own.
+          expect(fixture.alarm).toBe(asked + ALARM_FLOOR_MS);
+          const after = yield* until(w, () => false, 2);
+          expect(times(after)).toEqual([asked + ALARM_FLOOR_MS, asked + 10_000]);
+          expect(lines(after.slice(1))).toContain(
+            "stickyComment 7 On hold: its review sent changes back to the author: it goes on once they resolve each comment, or push and it is reviewed again. It keeps its place in the queue, and goes on once GitHub would merge it.",
+          );
           expect(after.flatMap((f) => f.reviewHttp)).toContain("POST /repos/o/r/pulls/7/reviews");
           // Posted again, not run again.
           expect(w.runners.asked).toHaveLength(1);

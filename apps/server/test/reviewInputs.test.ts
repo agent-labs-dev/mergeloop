@@ -319,7 +319,7 @@ describe("the review's inputs for one repository", () => {
 
 describe("a wake's answer, as the alarm takes it", () => {
   const woke = (limited: PassAnswer["limited"]): Woke => ({
-    passes: [{ limited } as PassAnswer],
+    passes: [{ limited, posts: [] } as unknown as PassAnswer],
     next: Option.some(T0 + 60_000),
   });
 
@@ -339,11 +339,23 @@ describe("a wake's answer, as the alarm takes it", () => {
     expect(
       wakeAnswerOf({
         passes: [
-          { limited: Option.some(T0 + 1) } as PassAnswer,
-          { limited: undefined } as PassAnswer,
+          { limited: Option.some(T0 + 1), posts: [] } as unknown as PassAnswer,
+          { limited: undefined, posts: [] } as unknown as PassAnswer,
         ],
         next: Option.none(),
       }),
     ).toEqual({ next: Option.none(), limitedUntil: Option.none() });
+  });
+
+  it("asks for the queue's tick where a pass of it gave a post up, and only there", () => {
+    const pass = (kind: string) =>
+      ({ limited: undefined, posts: [{ kind, review: 1 }] }) as unknown as PassAnswer;
+    expect(
+      wakeAnswerOf({ passes: [pass("posted"), pass("given up")], next: Option.none() }).tick,
+    ).toBe(true);
+    for (const kind of ["posted", "dropped", "superseded", "not owed", "left owed", "failed"])
+      expect(wakeAnswerOf({ passes: [pass(kind)], next: Option.none() }).tick, kind).toBe(
+        undefined,
+      );
   });
 });

@@ -91,3 +91,40 @@ describe("the lane views", () => {
     expect(asked.sort()).toEqual(expected.sort());
   });
 });
+
+describe("a review whose post was given up, in the lane's view", () => {
+  const brief: Brief = {
+    status: "changes",
+    findings: [],
+    asked: [],
+    answeredBy: Option.none(),
+  };
+  const view = (hold: unknown) =>
+    laneView(
+      "o/r",
+      "main",
+      decodeLane({
+        entries: [{ number: 7, priority: false, state: { Held: hold } }],
+        merging: null,
+      }),
+      { kinds: () => Effect.succeed([]), review: () => Option.some(brief) },
+    );
+
+  it.effect(
+    "shows the hold the tick saved, its line the comment's; a status hold, by the status",
+    () =>
+      Effect.gen(function* () {
+        const saved = (yield* view({ kind: "review_unposted" })).entries[0];
+        expect(saved?.hold).toEqual({
+          reason: "review_unposted",
+          layer: null,
+          message:
+            "MergeLoop's review of this PR's head could not be posted in full: its author can post it again with `retry_agent_review`, or push, and it is reviewed again",
+        });
+        expect(saved?.detail).toBe(saved?.hold?.message);
+        expect((yield* view({ kind: "reviewing" })).entries[0]?.hold?.reason).toBe(
+          "review_changes",
+        );
+      }),
+  );
+});

@@ -139,10 +139,8 @@ export const runStackSweep = <R>(
       const sweeper = yield* of;
       const due: Array<readonly [string, number]> = [];
       for (const id of owing) {
-        if (failures.limited !== undefined) break;
         const at = yield* Effect.exit(sweeper.dueAt(id, now));
         if (Exit.isFailure(at)) {
-          if (limited(failures, at.cause)) break;
           failures.count++;
           failures.detail = detail(at.cause);
           yield* failed(id, at.cause);
@@ -179,7 +177,7 @@ export const runStackSweep = <R>(
       failures.count++;
       failures.detail = detail(exit.cause);
     }
-    if (Exit.isFailure(exit) && failures.limited === undefined)
+    if (Exit.isFailure(exit))
       yield* Effect.logWarning("a repo's stack sweep stopped short").pipe(
         Effect.annotateLogs({ detail: detail(exit.cause) }),
       );

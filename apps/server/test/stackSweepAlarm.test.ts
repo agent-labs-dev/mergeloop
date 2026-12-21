@@ -1115,6 +1115,24 @@ describe("the sweep's next time, kept", () => {
         }),
     );
 
+  it.effect("an alarm before it is brought no sooner than GitHub's limit kept since", () =>
+    Effect.gen(function* () {
+      reset();
+      yield* objectWith({}, seedRuns(1), (obj) =>
+        Effect.gen(function* () {
+          yield* obj.alarm();
+          expect(fixture.alarm).toBe(1_000 + SWEEP_FIRST_MS);
+          // The review keeps a limit past the sweep's time: the sweep's alarm waits for it.
+          const store = (fixture.store as { store: Store.RepoStore["Service"] }).store;
+          yield* store.setMeta("rate_limit_until", "600000");
+          fixture.alarm = null;
+          yield* alarmAt(obj, 16_000);
+          expect(fixture.alarm ?? 0).toBeGreaterThanOrEqual(600_000);
+        }),
+      );
+    }),
+  );
+
   it.effect("a run new to owing, or one settled, makes the next alarm sweep again", () =>
     Effect.gen(function* () {
       reset();

@@ -2105,6 +2105,34 @@ describe("the replies' pace, kept with the repo", () => {
     }),
   );
 
+  it.effect(
+    "a later pass of the wake that fails before reading the pace writes nothing of an earlier one's",
+    () =>
+      Effect.gen(function* () {
+        const w = world({
+          review: ONE_ASK,
+          prs: [PR],
+          writers: ["ann"],
+          counted: true,
+          costs: () => ({ pull: 1, told: 1, threads: 1 }),
+        });
+        let calls = 0;
+        const d = {
+          ...w.d,
+          replied: (limit: number, order?: Parameters<RepliesDeps["replied"]>[1]) =>
+            ++calls > 1
+              ? Effect.fail(new GitHubFailed({ reason: "down" }))
+              : w.d.replied(limit, order),
+        };
+        const step = replies(d);
+        const wake = { count: 0, limit: 400 };
+        yield* Effect.provideService(step(NOW), RequestCount, wake);
+        expect(w.kept.writes).toBe(1);
+        const exit = yield* Effect.exit(Effect.provideService(step(NOW + 1), RequestCount, wake));
+        expect([exit._tag, w.kept.writes]).toEqual(["Failure", 1]);
+      }),
+  );
+
   it.effect("PRs backing off, none read: the wake's time the soonest back-off's end", () =>
     Effect.gen(function* () {
       const w = world({ review: ONE_ASK, prs: [PR, 8 as PrNumber], writers: ["ann"] });

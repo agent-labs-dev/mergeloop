@@ -61,6 +61,7 @@ import {
   released,
   soonest,
 } from "./Pace.ts";
+import { askTheAgent } from "./ReviewBody.ts";
 import { limitOf, type PullNow, RETRY_AFTER_MS, said, type Told } from "./Worker.ts";
 
 /** The most PRs whose replies one pass takes. */
@@ -312,7 +313,7 @@ export const nudgeText = (
   const answer =
     asks === 0
       ? "Approve the PR, or request changes"
-      : `Answer each ask in its thread: resolve it if it's fine as it is, or reply with the change it needs. Reply there with ${mention} to ask the agent about it first. Approving the PR answers them all as fine, and requesting changes sends them all to the author`;
+      : `Answer each ask in its thread: resolve it if it's fine as it is, or reply with the change it needs.${askTheAgent(`Reply there with ${mention} to ask the agent about it first.`)} Approving the PR answers them all as fine, and requesting changes sends them all to the author`;
   const how =
     missed.kind === "said"
       ? `Comments here don't answer it. ${answer}.`

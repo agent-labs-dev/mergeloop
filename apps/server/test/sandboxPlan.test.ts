@@ -20,6 +20,7 @@ import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import { STACK } from "../../../alchemy.run.ts";
+import { CPU_MS as API_CPU_MS } from "../src/Api.ts";
 import { DEV_ROUTES } from "../src/DevRoutes.ts";
 import { JOBBOX, PUBLISHER } from "../src/Images.ts";
 import { NOTICE_RETRIES, NOTICE_RETRY_DELAY } from "../src/Notices.ts";
@@ -192,6 +193,10 @@ describe("the stack's Sandbox, planned", () => {
         for (const address of ["routes", "domain", "domains", "previews"])
           expect(props, `${id} ${address}`).not.toHaveProperty(address);
       }
+      // Each computes as long as the platform lets one invocation: the Api's repo objects run
+      // their alarms under it.
+      expect(plan.resources.Api?.props.limits).toEqual({ cpuMs: API_CPU_MS });
+      expect(API_CPU_MS).toBe(300_000);
       // The Api keeps the platform's own address; the Sandbox has none.
       expect(plan.resources.Api?.props).not.toHaveProperty("workersDev");
       expect(plan.resources.Sandbox?.props.workersDev).toBe(false);

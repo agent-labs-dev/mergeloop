@@ -107,7 +107,8 @@ describe("a gate this deployment cannot check", () => {
       run,
       Effect.gen(function* () {
         yield* ticks(run, 5);
-        const said = "Ejected: MergeLoop cannot yet review a PR with its agent here.";
+        const said =
+          "Ejected: MergeLoop cannot yet review this PR with its agent: this deployment runs no agent review now. Queue it again once it does, or have a maintainer turn the review off for this repo.";
         expect(yield* run.messages(1, "ejected")).toEqual([said]);
         expect(run.commentsOn(1).filter((c) => c.startsWith(said))).toHaveLength(1);
         expect(run.labels(1)).toEqual([FAILED]);
@@ -224,7 +225,7 @@ describe("a gate this deployment cannot check", () => {
                 const at = said.findIndex((c) => c.startsWith("Ejected"));
                 expect(said.slice(at)).toHaveLength(1);
                 expect(said[at]).toMatch(
-                  /^Ejected: MergeLoop cannot yet review a PR with its agent here\./,
+                  /^Ejected: MergeLoop cannot yet review this PR with its agent: /,
                 );
                 expect(run.labels(n)).toEqual([FAILED]);
               }

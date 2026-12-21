@@ -14,7 +14,8 @@ import { FAILED, Fake } from "./support/FakeGitHub.ts";
 import { type Env, Run, seed } from "./support/Run.ts";
 
 const against = <A, E>(run: Run, body: Effect.Effect<A, E, Env>) => Effect.provide(body, run.layer);
-const REVIEW = "Ejected: MergeLoop cannot yet review a PR with its agent here.";
+const REVIEW =
+  "Ejected: MergeLoop cannot yet review this PR with its agent: this deployment runs no agent review now. Queue it again once it does, or have a maintainer turn the review off for this repo.";
 const refuses = Effect.fail(new NotPorted({ feature: "review", where: "this deployment" }));
 const MIN = 60_000;
 

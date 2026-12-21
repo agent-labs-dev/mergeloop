@@ -14,7 +14,8 @@
 // - An alarm makes at most `QueueConfig.writeBudget` writes, shared by all its deliveries, and a
 //   step that fails does not end it: the alarm fails at its end, with the first failure.
 // - An alarm does at most `QueueConfig.stepBudget` steps and about `callBudget` GitHub calls, a
-//   Worker invocation's subrequests being about 1,000; the rest stays due, for the next alarm.
+//   bounded well under an invocation's 10,000 subrequests on Workers Paid (`GITHUB_REQUESTS_PER_ALARM`
+//   in the server); the rest stays due, for the next alarm.
 import { type PrNumber, RepoConfig, type RepoName } from "@mergeloop/core";
 import { GitHub, type GitHubError } from "@mergeloop/github";
 import { QueueStore, RepoStore, type StoreError } from "@mergeloop/store";

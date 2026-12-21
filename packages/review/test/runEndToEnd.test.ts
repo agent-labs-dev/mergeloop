@@ -232,8 +232,8 @@ describe("a review, end to end", () => {
           ["src/a.ts", 10],
           ["src/b.ts", 20],
         ]);
-        // The App by its slug, as a person would call it.
-        expect(review?.body).toContain("@mergeloop ");
+        // No question offered to the agent, which nothing answers yet: the App is not named.
+        expect(review?.body).not.toContain("@mergeloop");
         expect(review?.body).not.toContain("mergeloop[bot]");
         expect(review?.body).toContain(openedMark([0, 1]));
         expect(review?.body).toContain(postMark(r.id, 1));

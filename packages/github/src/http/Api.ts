@@ -12,6 +12,7 @@ import * as Allowance from "./Allowance.ts";
 import { MAX_REST_PAGES } from "./paging.ts";
 import {
   githubRequest,
+  type Heard,
   isSuccess,
   jsonOf,
   type Method,
@@ -112,6 +113,7 @@ export class Api extends Context.Service<
         pool: Allowance.Pool,
         send: (
           build: Effect.Effect<HttpClientRequest.HttpClientRequest, GitHubError>,
+          heard: (answer: Heard) => void,
         ) => Effect.Effect<Sent<B>, GitHubError>,
         make: (t: Token) => HttpClientRequest.HttpClientRequest,
       ) =>
@@ -123,17 +125,17 @@ export class Api extends Context.Service<
             return make(t);
           });
           const refused = (sent: Sent<B>) => sent.status === 401 && sent.carriedToken;
-          // What GitHub says of the installation's allowance: only from an answer to its token
-          // that took it. A refused token is answered as no installation's, its allowance not this.
-          const heard = (sent: Sent<B>) => {
-            if (sent.carriedToken && sent.status !== 401)
-              Allowance.record(tokens.installationId, sent.headers);
-            return sent;
+          // What GitHub says of the installation's allowance, from every answer to its token that
+          // took it, as each arrives: a limit or a retried one too. A refused token is answered
+          // as no installation's, its allowance not this.
+          const heard = (answer: Heard) => {
+            if (answer.carriedToken && answer.status !== 401)
+              Allowance.record(tokens.installationId, answer.headers);
           };
-          const sent = heard(yield* send(build));
+          const sent = yield* send(build, heard);
           if (!refused(sent) || used === undefined) return sent;
           yield* tokens.invalidate(used);
-          const again = heard(yield* send(build));
+          const again = yield* send(build, heard);
           if (refused(again) && used !== undefined) yield* tokens.invalidate(used);
           return again;
         });
@@ -143,7 +145,7 @@ export class Api extends Context.Service<
         const retries = options?.retries ?? method !== "POST";
         return withToken(
           "core",
-          (build) => sendText(client, what, build, { retries }),
+          (build, heard) => sendText(client, what, build, { retries, heard }),
           (t) => githubRequest(method, path, t, body),
         ).pipe(
           Effect.flatMap((sent) => jsonOf(what, sent)),
@@ -163,7 +165,7 @@ export class Api extends Context.Service<
           Effect.flatMap(
             withToken(
               "graphql",
-              (build) => sendText(client, "POST /graphql", build, { retries: true }),
+              (build, heard) => sendText(client, "POST /graphql", build, { retries: true, heard }),
               (t) => githubRequest("POST", "/graphql", t, graphqlBody(query, variables)),
             ),
             (sent) => graphqlData(name, missingOk, sent.status, sent.body),
@@ -198,7 +200,7 @@ export class Api extends Context.Service<
         stream: (path, consume) =>
           withToken(
             "core",
-            (build) => sendStream(client, `GET ${path}`, build, consume),
+            (build, heard) => sendStream(client, `GET ${path}`, build, consume, heard),
             (t) => githubRequest("GET", path, t),
           ),
         graphql: graphqlWith(false),

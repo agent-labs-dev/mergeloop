@@ -22,7 +22,7 @@ import {
   type QueueEnv,
   type Sandbox,
 } from "@mergeloop/queue";
-import { memoryJobLock, type RunCounts } from "@mergeloop/requester";
+import { limitIn, memoryJobLock, type RunCounts } from "@mergeloop/requester";
 import {
   LEASE_MS,
   POST_RETRY_MS,
@@ -685,7 +685,14 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
           if (Option.isNone(asked)) return "off" as const;
           const port = yield* portNow(asked.value);
           if (Option.isNone(port)) return "dropped" as const;
-          return yield* noticeOver(port.value)(text);
+          return yield* noticeOver(port.value)(text).pipe(
+            // GitHub's rate limit its delivery met, unacked: kept as the review's and the sweep's.
+            Effect.tapCause((cause) => {
+              const until = limitIn(cause);
+              if (until === undefined) return Effect.void;
+              return Effect.flatMap(Clock.currentTimeMillis, (now) => keepLimit(until, now));
+            }),
+          );
         }).pipe(Effect.scoped, Effect.provide(world));
 
       /**

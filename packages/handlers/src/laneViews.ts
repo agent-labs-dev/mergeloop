@@ -199,6 +199,16 @@ export const STEP_EVENTS = 20;
 export const repoLanes = (
   repo: RepoName,
 ): Effect.Effect<Array<ApiViews.LaneView>, StoreError, RepoStore | ReviewStore> =>
+  Effect.map(lanesRead(repo), (r) => r.lanes);
+
+/** `repoLanes`, with the PRs in them whose newest review's post is owed, from the same read. */
+export const lanesRead = (
+  repo: RepoName,
+): Effect.Effect<
+  { readonly lanes: Array<ApiViews.LaneView>; readonly posting: Array<PrNumber> },
+  StoreError,
+  RepoStore | ReviewStore
+> =>
   Effect.gen(function* () {
     const store = yield* RepoStore;
     const saved = yield* store.lanes;
@@ -212,5 +222,8 @@ export const repoLanes = (
         ),
       review: (pr) => Option.fromNullishOr(reviews.get(pr)),
     };
-    return yield* Effect.forEach(saved, (s) => laneView(repo.toString(), s.trunk, s.lane, reads));
+    const lanes = yield* Effect.forEach(saved, (s) =>
+      laneView(repo.toString(), s.trunk, s.lane, reads),
+    );
+    return { lanes, posting: newest.filter((r) => r.postDue === true).map((r) => r.number) };
   });

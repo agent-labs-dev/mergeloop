@@ -60,6 +60,7 @@ describe("a repository object's read for a PR's status", () => {
       const store = yield* Store.RepoStore;
       expect(yield* store.transaction(objectRead(42, "o/r", [4]))).toEqual({
         lanes: [],
+        posting: [],
         exits: [],
       });
     }).pipe(Effect.provide(stores)),
@@ -203,7 +204,7 @@ describe("a repository object's read of a PR for its need", () => {
       const store = yield* Store.RepoStore;
       yield* store.setMeta(REPO_ID, "42");
       expect(yield* store.transaction(objectNeed(42, "o/r", 8, 10))).toEqual({
-        read: { lanes: [], exits: [] },
+        read: { lanes: [], posting: [], exits: [] },
         exit: null,
         events: [],
         enqueued: null,

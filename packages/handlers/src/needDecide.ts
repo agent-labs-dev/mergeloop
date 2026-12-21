@@ -145,6 +145,9 @@ const kindOfHold = (reason: V1.HoldReasonView): NeedKind => {
 /** How the agent's review ends, as the review logs it. */
 const REVIEW_ENDS = ["review-sent-back", "review-asks", "review-failed"];
 
+/** The holds of a review that are its post's to show: each waits while the post is owed. */
+const POSTED: ReadonlyArray<V1.HoldReasonView> = ["review_changes", "review_asks", "review_failed"];
+
 /** How a review's post ends where it does not go out, as the review logs it. */
 const POST_ENDS = ["review-post-given-up", "review-post-dropped"];
 
@@ -241,6 +244,8 @@ export const decide = (
   enqueued: Option.Option<string>,
   head: Option.Option<string>,
   after: Option.Option<string>,
+  /** The PRs whose newest review's post is owed, not yet on GitHub. */
+  posting: ReadonlyArray<number> = [],
 ): Effect.Effect<Decided> =>
   Effect.gen(function* () {
     // The queue logs `enqueued` as it takes the PR back, before its lane is saved: an exit older
@@ -254,10 +259,17 @@ export const decide = (
     const judged = Option.flatMap(exit, (e) => e.head);
     const stale = Option.isSome(judged) && Option.isSome(head) && judged.value !== head.value;
     const kept = Option.filter(exit, () => status.queue === null && !joining && !stale);
+    const hold = status.queue?.hold ?? null;
+    // Held by a review whose post is still on its way: what it asks is not on GitHub yet.
+    const unposted =
+      hold !== null &&
+      POSTED.includes(hold.reason) &&
+      posting.includes(hold.layer ?? status.number);
     let need: Need = joining
       ? { kind: "wait", layer: null, detail: "it is joining the queue" }
-      : needOf(status, kept);
-    const hold = status.queue?.hold ?? null;
+      : unposted
+        ? { kind: "wait", layer: hold.layer, detail: "MergeLoop is posting its review on GitHub" }
+        : needOf(status, kept);
     let id = yield* needId(need, kept, hold === null ? Option.none() : began(hold, events));
     // The agent saw it ejected, and runs `then`: it queues it again, and waits on that until the
     // queue takes it. Not one someone took out: only they, or the user, queue it again.

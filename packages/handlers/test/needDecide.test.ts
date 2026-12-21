@@ -488,3 +488,45 @@ describe("a review whose post was given up", () => {
       }),
   );
 });
+
+describe("a PR held by a review whose post is owed", () => {
+  const ask = (
+    reason: V1.HoldReasonView,
+    posting: ReadonlyArray<number>,
+    layer: number | null = null,
+  ) =>
+    decide(
+      status(held(reason, layer)),
+      Option.none(),
+      [],
+      Option.none(),
+      Option.none(),
+      Option.none(),
+      posting,
+    );
+
+  it.effect(
+    "waits where the review's hold is its post's to show, and only on that review's PR",
+    () =>
+      Effect.gen(function* () {
+        for (const reason of ["review_changes", "review_asks", "review_failed"] as const) {
+          expect((yield* ask(reason, [6])).need, reason).toEqual({
+            kind: "wait",
+            layer: null,
+            detail: "MergeLoop is posting its review on GitHub",
+          });
+          // A stack's layer: that layer's post.
+          expect((yield* ask(reason, [4], 4)).need, reason).toMatchObject({
+            kind: "wait",
+            layer: 4,
+          });
+          expect((yield* ask(reason, [6], 4)).need.kind, reason).not.toBe("wait");
+          // Nothing owed: the review's own need.
+          expect((yield* ask(reason, [])).need.kind, reason).not.toBe("wait");
+        }
+        // A hold that is no review's post to show: as before.
+        for (const reason of ["unresolved_threads", "draft", "review_unposted"] as const)
+          expect((yield* ask(reason, [6])).need.kind, reason).not.toBe("wait");
+      }),
+  );
+});

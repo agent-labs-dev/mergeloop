@@ -603,8 +603,7 @@ export const replies = (d: RepliesDeps) => {
         // The installation's allowance low: its replies kept, the step held to the pool's reset (no
         // further than the most), said as the hold begins; no back-off, and the take goes on.
         if (isFloored(r.failure)) {
-          const until = Math.min(r.failure.reset, now + REPLIES_HOLD_MOST_MS);
-          pace = { ...pace, hold: Math.max(pace.hold, until) };
+          pace = { ...pace, hold: Math.min(r.failure.reset, now + REPLIES_HOLD_MOST_MS) };
           yield* holding("the installation's allowance is low", pace.hold, pr, {
             pool: r.failure.pool,
             remaining: r.failure.remaining,

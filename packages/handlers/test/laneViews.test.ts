@@ -47,6 +47,9 @@ const views = (c: Case) =>
         findings: r.findings,
         asked: r.asked,
         answeredBy: Option.fromNullishOr(r.answered_by),
+        // The Rust keeps no post's end, so none was given up.
+        refused: false,
+        ranOut: Option.none(),
       });
     }
     return laneView(repo, trunk, decodeLane(lane), {

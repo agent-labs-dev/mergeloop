@@ -49,6 +49,8 @@ export type Hold =
   | { readonly kind: "review_asks" }
   /** The agent's review failed: its author may retry it, or a human reviews the PR instead. */
   | { readonly kind: "review_failed" }
+  /** Its review's post was given up: its author can post it again, or push. */
+  | { readonly kind: "review_unposted" }
   /**
    * The agent sent findings back to the author, or a human answering its review asked for
    * changes: it waits for a push, or for the author to resolve the review's threads.
@@ -110,6 +112,7 @@ export const Hold: Schema.Codec<Hold, HoldEncoded> = Schema.Union([
   unit("reviewing"),
   unit("review_asks"),
   unit("review_failed"),
+  unit("review_unposted"),
   unit("review_changes"),
   Schema.Struct({ kind: Schema.Literal("unresolved_threads"), count: U32 }),
   Schema.Struct({
@@ -139,6 +142,7 @@ export const ofReview = (hold: Hold): boolean => {
     case "reviewing":
     case "review_asks":
     case "review_failed":
+    case "review_unposted":
     case "review_changes":
     case "unresolved_threads":
       return true;
@@ -174,10 +178,10 @@ export const ofPrep = (hold: Hold): boolean => {
  */
 export const ofReviews = (
   stacked: boolean,
-  layers: Iterable<readonly [PrNumber, ReviewStatus.ReviewStatus]>,
+  layers: Iterable<readonly [PrNumber, ReviewStatus.Standing]>,
 ): Option.Option<Hold> => {
-  for (const [number, status] of layers) {
-    const hold = ReviewStatus.hold(status);
+  for (const [number, review] of layers) {
+    const hold = ReviewStatus.holdOf(review);
     if (Option.isSome(hold)) {
       return Option.some(stacked ? { kind: "layer", number, hold: hold.value } : hold.value);
     }
@@ -226,6 +230,8 @@ export const display = (hold: Hold): string => {
       return "the agent's review asks a human, in its threads on GitHub, about what it was not sure of";
     case "review_failed":
       return "the agent's review failed, and `get_agent_review` says why: unless it `refused` the PR or `ran_out` of its time or turns, its author can retry it with `retry_agent_review`, or a human reviews the PR on GitHub instead, approving it or requesting changes";
+    case "review_unposted":
+      return "MergeLoop's review of this PR's head could not be posted in full: its author can post it again with `retry_agent_review`, or push, and it is reviewed again";
     case "review_changes":
       return "its review sent changes back to the author: it goes on once they resolve each comment, or push and it is reviewed again";
     case "unresolved_threads":

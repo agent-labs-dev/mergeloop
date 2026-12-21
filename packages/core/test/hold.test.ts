@@ -2,6 +2,7 @@ import { describe, expect, it } from "@effect/vitest";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Hold from "../src/hold.ts";
+import * as ReviewStatus from "../src/reviewStatus.ts";
 
 const toJson = (hold: Hold.Hold): string => JSON.stringify(Schema.encodeSync(Hold.Hold)(hold));
 const fromJson = (json: string): Hold.Hold => Schema.decodeUnknownSync(Hold.Hold)(JSON.parse(json));
@@ -139,16 +140,18 @@ describe("hold", () => {
 
   // Not in the Rust suite: `of_reviews`.
   it("ofReviewsHoldsForTheFirstLayerItsReviewDoesNotLetOn", () => {
-    const layers = [
-      [1, "approved"],
-      [2, "changes"],
-      [3, "asks"],
-    ] as const;
+    const layers = (
+      [
+        [1, "approved"],
+        [2, "changes"],
+        [3, "asks"],
+      ] as const
+    ).map(([n, status]) => [n, ReviewStatus.standing(status)] as const);
     expect(Hold.ofReviews(true, layers)).toEqual(
       Option.some({ kind: "layer", number: 2, hold: { kind: "review_changes" } }),
     );
     expect(Hold.ofReviews(false, layers)).toEqual(Option.some({ kind: "review_changes" }));
-    expect(Hold.ofReviews(true, [[1, "approved"]])).toEqual(Option.none());
+    expect(Hold.ofReviews(true, [[1, ReviewStatus.standing("approved")]])).toEqual(Option.none());
     expect(Hold.ofReviews(false, [])).toEqual(Option.none());
   });
 });

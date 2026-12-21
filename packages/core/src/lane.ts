@@ -13,7 +13,7 @@ import * as Schema from "effect/Schema";
 import * as SchemaGetter from "effect/SchemaGetter";
 import * as Hold from "./hold.ts";
 import { PrNumber } from "./pr.ts";
-import type { ReviewStatus } from "./reviewStatus.ts";
+import * as ReviewStatus from "./reviewStatus.ts";
 import { defaultArray, defaultFalse, defaultZero, nullishOr, skipNone, U64 } from "./serde.ts";
 
 export const Person = Schema.Struct({
@@ -259,6 +259,7 @@ export const stage = (state: EntryState): Option.Option<Stage> => {
         case "reviewing":
         case "review_asks":
         case "review_failed":
+        case "review_unposted":
         case "review_changes":
         case "unresolved_threads":
         case "other_queue":
@@ -321,13 +322,14 @@ export const prs = (entry: Entry): Array<PrNumber> =>
  */
 export const withReview = (
   entry: Entry,
-  status: (number: PrNumber) => Option.Option<ReviewStatus>,
+  review: (number: PrNumber) => Option.Option<ReviewStatus.Standing>,
 ): Entry => {
   if (entry.state.kind !== "held" || !Hold.ofReview(entry.state.hold)) return entry;
   // Lazy, as the Rust iterator: `status` runs only up to the first layer that holds.
   // A layer without a review gets one at the next tick.
-  function* layers(): Generator<readonly [PrNumber, ReviewStatus]> {
-    for (const n of prs(entry)) yield [n, Option.getOrElse(status(n), () => "pending" as const)];
+  function* layers(): Generator<readonly [PrNumber, ReviewStatus.Standing]> {
+    for (const n of prs(entry))
+      yield [n, Option.getOrElse(review(n), () => ReviewStatus.standing("pending"))];
   }
   return Option.match(Hold.ofReviews(entry.layers.length > 0, layers()), {
     onSome: (hold) => ({ ...entry, state: { kind: "held", hold } }),

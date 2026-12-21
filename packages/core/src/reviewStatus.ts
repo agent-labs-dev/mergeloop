@@ -57,3 +57,37 @@ export const hold = (status: ReviewStatus): Option.Option<Hold> => {
       return Option.some({ kind: "review_changes" });
   }
 };
+
+/** What of a review its hold is read from, wherever the hold is reached. */
+export interface Standing {
+  readonly status: ReviewStatus;
+  /** How its post ended where it did not go out: absent where it went out, or is owed. */
+  readonly postEnded?: "dropped" | "given_up";
+  readonly answeredBy: Option.Option<string>;
+  readonly refused: boolean;
+  readonly ranOut: Option.Option<unknown>;
+}
+
+/** A review of `status` alone: one nothing more is known of, as one the gate starts. */
+export const standing = (status: ReviewStatus): Standing => ({
+  status,
+  answeredBy: Option.none(),
+  refused: false,
+  ranOut: Option.none(),
+});
+
+/**
+ * Whether its post was given up and its author's retry would owe it again: one that sent findings
+ * back, asks, or failed so that a retry gives the same answer, no person answered. A failed review
+ * the agent can run again is run again instead; an approval holds nothing.
+ */
+export const unposted = (r: Standing): boolean =>
+  r.postEnded === "given_up" &&
+  Option.isNone(r.answeredBy) &&
+  (r.status === "changes" ||
+    r.status === "asks" ||
+    (r.status === "failed" && (r.refused || Option.isSome(r.ranOut))));
+
+/** What the queue's first gate holds a PR for while its review stands as `r`: `hold`, but a post given up. */
+export const holdOf = (r: Standing): Option.Option<Hold> =>
+  unposted(r) ? Option.some({ kind: "review_unposted" }) : hold(r.status);

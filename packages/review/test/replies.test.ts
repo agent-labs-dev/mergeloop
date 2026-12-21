@@ -1916,7 +1916,12 @@ describe("the replies' pace, kept with the repo", () => {
   it.effect("a pool's reset past the most: held no further than the most, kept as held", () =>
     Effect.gen(function* () {
       const { w, d } = floored({ on: true }, NOW + 9 * REPLIES_HOLD_MOST_MS);
-      yield* Effect.provideService(replies(d)(NOW), RequestCount, { count: 0, limit: 400 });
+      const out = yield* Effect.provideService(replies(d)(NOW), RequestCount, {
+        count: 0,
+        limit: 400,
+      });
+      // The wake's time too, not only the hold kept.
+      expect(out).toEqual([{ kind: "spent", pr: PR, until: NOW + REPLIES_HOLD_MOST_MS }]);
       expect(w.kept.value?.hold).toBe(NOW + REPLIES_HOLD_MOST_MS);
     }),
   );
@@ -1939,6 +1944,7 @@ describe("the replies' pace, kept with the repo", () => {
         expect(held.length).toBe(1);
         for (const part of [
           "repo=o/r",
+          `pr=${PR}`,
           "pool=graphql",
           "remaining=9",
           "limit=5000",

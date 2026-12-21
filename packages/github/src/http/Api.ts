@@ -123,9 +123,11 @@ export class Api extends Context.Service<
             return make(t);
           });
           const refused = (sent: Sent<B>) => sent.status === 401 && sent.carriedToken;
-          // What GitHub says of the installation's allowance: only from an answer to its token.
+          // What GitHub says of the installation's allowance: only from an answer to its token
+          // that took it. A refused token is answered as no installation's, its allowance not this.
           const heard = (sent: Sent<B>) => {
-            if (sent.carriedToken) Allowance.record(tokens.installationId, sent.headers);
+            if (sent.carriedToken && sent.status !== 401)
+              Allowance.record(tokens.installationId, sent.headers);
             return sent;
           };
           const sent = heard(yield* send(build));

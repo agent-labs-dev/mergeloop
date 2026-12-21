@@ -4,8 +4,10 @@
 // token (`Api.ts`), never from the App's, nor from a hop that no longer carried the token.
 //
 // Held in memory, one reading a pool for each installation, shared by every client of it in the
-// isolate: the queue's and the review's alike. A reading is only a hint. One lost (a new isolate)
-// is no reading yet, and the next answer of that pool gives one; one past its reset is none.
+// isolate: the queue's and the review's alike, for at most `TOKENS_CAP` installations, as the
+// tokens are, the least recently used dropped first. A reading is only a hint. One lost (a new
+// isolate, or dropped) is no reading yet, and the next answer of that pool gives one; one past its
+// reset is none.
 //
 // Where a caller asks for the floor (`AllowanceFloor`), a request is refused before it is sent
 // while its pool's reading says less than `ALLOWANCE_FLOOR` of the allowance is left
@@ -13,6 +15,7 @@
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import { TOKENS_CAP } from "../auth/Tokens.ts";
 import { GitHubFloored } from "../errors.ts";
 import type { HeaderValues } from "./rateLimit.ts";
 
@@ -54,14 +57,30 @@ export const record = (installationId: number, headers: HeaderValues): void => {
     natural(headers, "x-ratelimit-reset"),
   ];
   if (remaining === undefined || limit === undefined || reset === undefined) return;
-  const of = readings.get(installationId) ?? new Map<Pool, Reading>();
+  if (!Number.isSafeInteger(reset * 1000)) return;
+  const of = used(installationId) ?? new Map<Pool, Reading>();
   of.set(pool, { remaining, limit, reset: reset * 1000 });
   readings.set(installationId, of);
+  // Past the cap, the least recently used installation's readings go.
+  for (const id of readings.keys()) {
+    if (readings.size <= TOKENS_CAP) break;
+    readings.delete(id);
+  }
+};
+
+/** `installationId`'s readings, kept as the most recently used. */
+const used = (installationId: number): Map<Pool, Reading> | undefined => {
+  const of = readings.get(installationId);
+  if (of !== undefined) {
+    readings.delete(installationId);
+    readings.set(installationId, of);
+  }
+  return of;
 };
 
 /** What is kept of `installationId`'s pool, as `now` reads it: none past its reset. */
 export const reading = (installationId: number, pool: Pool, now: number): Reading | undefined => {
-  const r = readings.get(installationId)?.get(pool);
+  const r = used(installationId)?.get(pool);
   return r !== undefined && r.reset > now ? r : undefined;
 };
 

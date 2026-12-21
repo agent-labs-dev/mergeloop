@@ -393,7 +393,7 @@ describe("a time armed while the alarm runs, and the stack sweep's commit after 
           yield* fired(obj);
           expect(fixture.alarm).toBe(NOW + 120_000);
           // Ten seconds on: the sweep's kept time is ahead, and the retry arms the floor.
-          fixture.wake = Effect.as(obj.retryForAuthor(42, 7, HEAD, 5), NOTHING);
+          fixture.wake = Effect.as(obj.retryForAuthor(42, 7, HEAD, "main", 5), NOTHING);
           yield* TestClock.adjust(10_000);
           yield* obj.alarm();
           expect(fixture.alarm).toBe(NOW + 10_000 + ALARM_FLOOR_MS);

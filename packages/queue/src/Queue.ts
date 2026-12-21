@@ -13,9 +13,9 @@
 //   them, before it commits, as the Rust writes them before it saves.
 // - An alarm makes at most `QueueConfig.writeBudget` writes, shared by all its deliveries, and a
 //   step that fails does not end it: the alarm fails at its end, with the first failure.
-// - An alarm does at most `QueueConfig.stepBudget` steps and about `callBudget` GitHub calls, a
-//   bounded well under an invocation's 10,000 subrequests on Workers Paid (`GITHUB_REQUESTS_PER_ALARM`
-//   in the server); the rest stays due, for the next alarm.
+// - An alarm does at most `QueueConfig.stepBudget` steps and about `callBudget` GitHub calls,
+//   bounded well under an invocation's 10,000 subrequests on Workers Paid
+//   (`GITHUB_REQUESTS_PER_ALARM` in the server); the rest stays due, for the next alarm.
 import { type PrNumber, RepoConfig, type RepoName } from "@mergeloop/core";
 import { GitHub, type GitHubError } from "@mergeloop/github";
 import { QueueStore, RepoStore, type StoreError } from "@mergeloop/store";

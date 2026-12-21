@@ -5255,7 +5255,10 @@ const keepCheckListings = (
     }
   });
 
-/** What MergeLoop cannot yet do, for a feature this port has yet to bring or this deployment switched off. */
+/**
+ * What MergeLoop cannot yet do, for a feature this port has yet to bring or this deployment
+ * switched off.
+ */
 const cannotYet = (feature: string): string => {
   switch (feature) {
     case "fixes":

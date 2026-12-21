@@ -30,9 +30,11 @@ import {
   Spend,
   Trailers,
 } from "@mergeloop/core";
-import type { GitData, GitHub } from "@mergeloop/github";
+import { type GitData, type GitHub, GitHubRateLimited } from "@mergeloop/github";
 import type { JobResult, SandboxJob } from "@mergeloop/queue";
 import { Front } from "@mergeloop/sandbox";
+import * as Cause from "effect/Cause";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Option from "effect/Option";
@@ -98,6 +100,7 @@ import {
   sweptAt,
   taken,
   told,
+  unswept,
 } from "./stackMachine.ts";
 
 /**
@@ -142,7 +145,17 @@ export const sweepDueAt = (swept: { readonly count: number; readonly at: number 
 export interface Swept {
   readonly next: number | undefined;
   readonly ran: boolean;
+  /** GitHub's rate limit met settling it: when it lifts, for the alarm to keep. */
+  readonly limited?: number;
 }
+
+/** When GitHub's rate limit `cause` holds lifts, where it is one. */
+export const limitIn = (cause: Cause.Cause<unknown>): number | undefined => {
+  const e = Cause.findErrorOption(cause);
+  return Option.isSome(e) && e.value instanceof GitHubRateLimited
+    ? DateTime.toEpochMillis(e.value.until)
+    : undefined;
+};
 
 /** Every restack ref the run of queue job `id`, on `layers`, could ever make: ours, by name. */
 export const restackRefsOf = (id: string, layers: ReadonlyArray<number>): ReadonlyArray<string> =>
@@ -264,9 +277,11 @@ export const make = (deps: StackDeps) => {
       const refused = new Set<string>();
       /** The asks settled, or tried, in this step: not tried again until the next. */
       const owing = new Set<string>();
+      /** GitHub's rate limit a delete met: what asks GitHub nothing goes on, then it fails. */
+      let limit: GitHubRateLimited | undefined;
       for (let step = 0; step < STEPS; step++) {
         let r = yield* records.read(id);
-        if (r === undefined) return;
+        if (r === undefined) return limit === undefined ? undefined : yield* limit;
         const o = owed(r);
         // Switched off, a run with a layer still to do ends before anything is made for it: a
         // re-check's commit, a ref the next layer would go onto, an ask the runner would refuse.
@@ -290,8 +305,11 @@ export const make = (deps: StackDeps) => {
           r = yield* write(id, r, made(r, m.ref));
         }
         for (const ref of o.gone.filter((g) => !refused.has(g))) {
+          if (limit !== undefined) break;
           const deleted = yield* Effect.result(refs.deleteRef(repo, ref));
           if (deleted._tag === "Success") r = yield* write(id, r, gone(r, ref));
+          // GitHub's rate limit: still owed, and nothing more asked of GitHub until it lifts.
+          else if (deleted.failure._tag === "GitHubRateLimited") limit = deleted.failure;
           else {
             // Still owed: whatever next settles the run, or the sweep, deletes it.
             refused.add(ref);
@@ -318,12 +336,19 @@ export const make = (deps: StackDeps) => {
           r = yield* write(id, r, askSettled(r, ask));
         }
         const a = o.action;
+        // Held by the limit: a stop, the runner's alone, still asked; anything else waits.
+        if (limit !== undefined && a.kind !== "halt") return yield* limit;
         switch (a.kind) {
           case "wait":
             return;
           case "halt": {
-            // Unconfirmed, or the runner not reached: the stop stays owed, for the next step.
-            if (!(yield* stopOf(id, a.stop))) return;
+            // Unconfirmed, or the runner not reached: the stop stays owed, for the next step. A
+            // limit met ends the step as it is, whatever the runner answered.
+            const confirmed =
+              limit === undefined
+                ? yield* stopOf(id, a.stop)
+                : yield* Effect.orElseSucceed(stopOf(id, a.stop), () => false);
+            if (!confirmed) return limit === undefined ? undefined : yield* limit;
             yield* write(id, r, halted(r));
             continue;
           }
@@ -758,8 +783,17 @@ export const make = (deps: StackDeps) => {
   const givingUp = (id: string, r: StackRecord) =>
     Effect.gen(function* () {
       const refused: Array<string> = [];
-      for (const ref of restackRefsOf(id, r.layers))
-        if ((yield* Effect.result(refs.deleteRef(repo, ref)))._tag === "Failure") refused.push(ref);
+      for (const ref of restackRefsOf(id, r.layers)) {
+        const deleted = yield* Effect.result(refs.deleteRef(repo, ref));
+        // GitHub's rate limit: not given up, nothing more asked; tried again once it lifts.
+        if (deleted._tag === "Failure" && deleted.failure._tag === "GitHubRateLimited")
+          return {
+            next: sweepDueAt(r.swept ?? { count: 0, at: 0 }),
+            ran: true,
+            limited: DateTime.toEpochMillis(deleted.failure.until),
+          };
+        if (deleted._tag === "Failure") refused.push(ref);
+      }
       yield* write(id, r, givenUp(r));
       yield* Effect.logError("a stack run's sweep gave up: what it still owes is left").pipe(
         Effect.annotateLogs({
@@ -772,6 +806,20 @@ export const make = (deps: StackDeps) => {
       );
       return { next: undefined, ran: true };
     });
+
+  /** A sweep of `id`'s run `after` that met GitHub's rate limit, `limited`: no sweep, as `before`. */
+  const notASweep = (
+    id: string,
+    after: StackRecord,
+    before: NonNullable<StackRecord["swept"]>,
+    limited: number,
+  ) =>
+    Effect.map(write(id, after, unswept(after, before)), () => ({
+      // Due as it was before, which it was: as the limit lifts.
+      next: limited,
+      ran: true,
+      limited,
+    }));
 
   /**
    * The alarm's sweep of queue job `id`'s run at `now`, where it is due (`sweepDueAt`): settled
@@ -800,7 +848,16 @@ export const make = (deps: StackDeps) => {
           yield* Effect.logWarning("a stack run's sweep left it owing", tried.cause);
         const after = yield* records.read(id);
         if (after === undefined || settled(after)) return { next: undefined, ran: true };
-        if (closed && (after.swept?.count ?? 0) >= SWEEPS_MAX) return yield* givingUp(id, after);
+        // GitHub's rate limit never gives a run up, nor counts as a sweep: it is tried again as
+        // the limit lifts.
+        const limited = Exit.isFailure(tried) ? limitIn(tried.cause) : undefined;
+        if (limited !== undefined) return yield* notASweep(id, after, r.swept, limited);
+        if (closed && (after.swept?.count ?? 0) >= SWEEPS_MAX) {
+          const gave = yield* givingUp(id, after);
+          return gave.limited === undefined
+            ? gave
+            : yield* notASweep(id, after, r.swept, gave.limited);
+        }
         return {
           next: sweepDueAt(after.swept ?? marked.swept ?? { count: 0, at: now }),
           ran: true,

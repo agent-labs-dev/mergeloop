@@ -138,7 +138,7 @@ describe("a stack's run, swept by the alarm", () => {
         w.records.set(ID, { ...r, swept: { count: SWEEPS_MAX, at: 0, closed: true } });
         w.limit.until = 600_000;
         const s = yield* w.run.sweepDue(ID, SWEEP_WAIT_MAX_MS);
-        expect([s.ran, s.limited, s.next !== undefined]).toEqual([true, 600_000, true]);
+        expect([s.ran, s.limited, s.next]).toEqual([true, 600_000, 600_000]);
         expect([w.records.get(ID)?.givenUp, yield* w.owing]).toEqual([undefined, [ID]]);
       }),
   );
@@ -430,11 +430,35 @@ describe("a stack's run at GitHub's rate limit, its live layer's stop owed", () 
             expect([s.ran, s.limited]).toEqual([true, 600_000]);
             expect(w.limit.asked).toBe(1);
             if (runner === "live") expect(cancels()).toBeGreaterThan(before);
+            // Unconfirmed, the runner not reached or not stopped yet: the stop stays owed.
+            expect(w.records.get(ID)?.stop).toEqual({ layer: 2, variant: FIRST });
             // No sweep: neither given up, nor counted, nor its next time moved out.
             expect(w.records.get(ID)?.givenUp).toBeUndefined();
             expect(w.records.get(ID)?.swept).toEqual({ count, at: 0, closed: true });
           }),
       );
+
+  it.effect(
+    "a record removed between the settle's steps leaves the settle ending with the limit",
+    () =>
+      Effect.gen(function* () {
+        const w = world();
+        yield* stopOwed(w, 0);
+        // The layer stopped already: its stop confirmed, then its record pruned, as a settled one is.
+        w.runner.delivery(rid(2), failure("Cancelled"));
+        const set = w.records.set.bind(w.records);
+        w.records.set = (id, r) => {
+          set(id, r);
+          if (r.stop === null) w.records.delete(id);
+          return w.records;
+        };
+        w.limit.until = 600_000;
+        const swept = yield* Effect.exit(w.run.sweep(ID));
+        expect(swept._tag).toBe("Failure");
+        expect(String(swept._tag === "Failure" ? swept.cause : "")).toContain("GitHubRateLimited");
+        expect(w.records.get(ID)).toBeUndefined();
+      }),
+  );
 
   it.effect("a delivery in that state fails unacknowledged with the limit", () =>
     Effect.gen(function* () {

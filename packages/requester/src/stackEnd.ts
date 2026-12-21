@@ -54,12 +54,16 @@ export const movesOf = (job: SandboxJob, o: Created): ReadonlyArray<BranchMove> 
 
 /**
  * A created run's result, its branches at its commits: the top's head, on the trunk's, or after a
- * fix or a re-check, the top's head as the fix and the restack left it.
+ * fix or a re-check, the top's head as the fix and the restack left it. With every layer's head as
+ * published, which the queue tests: a branch elsewhere after it was pushed to.
  */
 export const rebasedOf = (o: Created): JobResult => {
-  const head = o.progress.rebased.at(-1) as string;
+  const heads = o.progress.rebased;
+  const head = heads.at(-1) as string;
   return event(
-    o.fixed === null ? { kind: "Rebased", head, base: o.trunkSha } : { kind: "Fixed", head },
+    o.fixed === null
+      ? { kind: "Rebased", head, base: o.trunkSha, heads }
+      : { kind: "Fixed", head, heads },
   );
 };
 

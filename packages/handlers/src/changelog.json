@@ -1,5 +1,11 @@
 [
   {
+    "slug": "reviews-get-more-turns",
+    "title": "Reviews get a turn budget sized for reviewing",
+    "date": "2026-12-21",
+    "kind": "fixed"
+  },
+  {
     "slug": "large-repo-fetches",
     "title": "Reviews and rebases of large repos no longer fail on a slow start",
     "date": "2026-12-18",

@@ -34,7 +34,13 @@ describe("a stack's rebase, through the queue's adapter", () => {
       expect(yield* told(w, 2, out(C2))).toBe("acked");
       expect(yield* told(w, 3, out(C3))).toBe("acked");
       expect(w.finished).toEqual([
-        [ID, { kind: "event", event: { kind: "Rebased", head: C3, base: TRUNK_SHA } }],
+        [
+          ID,
+          {
+            kind: "event",
+            event: { kind: "Rebased", head: C3, base: TRUNK_SHA, heads: [C1, C2, C3] },
+          },
+        ],
       ]);
       expect([w.refs.get("refs/heads/pr-1"), w.refs.get("refs/heads/pr-3")]).toEqual([C1, C3]);
     }),

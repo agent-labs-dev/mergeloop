@@ -98,7 +98,7 @@ describe("crates/mergepatrol/src/queue.rs fix and restack: a fix on a stack's la
           { branch: "pr-3", before: H3, after: C3, force: true },
         ],
       ]);
-      expect(told(w)).toEqual([{ kind: "Fixed", head: C3 }]);
+      expect(told(w)).toEqual([{ kind: "Fixed", head: C3, heads: [F1, C2, C3] }]);
       expect([branches(w), w.restacks()]).toEqual([[F1, C2, C3], []]);
       // What the fix spent is a fix's.
       expect(w.spent.map((s) => [s.pr, s.task])).toEqual([
@@ -176,7 +176,7 @@ describe("crates/mergepatrol/src/queue.rs fix and restack: a fix on a stack's la
         ],
       ]);
       expect([told(w), w.starts(), w.restacks()]).toEqual([
-        [{ kind: "Fixed", head: F1 }],
+        [{ kind: "Fixed", head: F1, heads: [H1, H2, F1] }],
         [`start ${rid(3)}`],
         [],
       ]);
@@ -396,7 +396,9 @@ describe("crates/mergepatrol/src/queue.rs fix_and_publish: a fix of a bottom beh
       yield* w.take(w.runner.delivery(asBeforeFix(1), out(F1), null, null));
       yield* w.take(w.runner.delivery(asBeforeFix(2), out(C2), null, null));
       yield* w.take(w.runner.delivery(asBeforeFix(3), out(C3), null, null));
-      expect(told(w)).toEqual([{ kind: "Rebased", head: C3, base: TRUNK_SHA }]);
+      expect(told(w)).toEqual([
+        { kind: "Rebased", head: C3, base: TRUNK_SHA, heads: [F1, C2, C3] },
+      ]);
       expect(w.updates).toHaveLength(1);
     }),
   );
@@ -460,7 +462,7 @@ describe("crates/mergepatrol/src/queue.rs recheck and restack: a re-check of a s
         ontoRef: ref(2),
       });
       yield* w.deliver(3, out(C3));
-      expect(told(w)).toEqual([{ kind: "Fixed", head: C3 }]);
+      expect(told(w)).toEqual([{ kind: "Fixed", head: C3, heads: [H1, recheckOn(H2), C3] }]);
       expect(w.updates[0]?.map((m) => [m.before, m.after, m.force])).toEqual([
         [H1, H1, false],
         [H2, r, false],
@@ -495,7 +497,9 @@ describe("crates/mergepatrol/src/queue.rs recheck and restack: a re-check of a s
       expect(w.restacks()).toEqual([]);
       yield* w.run.sweep(ID);
       expect(w.log.filter((l) => l === "create commit")).toHaveLength(2);
-      expect(told(w)).toEqual([{ kind: "Fixed", head: recheckOn(H3) }]);
+      expect(told(w)).toEqual([
+        { kind: "Fixed", head: recheckOn(H3), heads: [H1, H2, recheckOn(H3)] },
+      ]);
       expect(branches(w)).toEqual([H1, H2, recheckOn(H3)]);
     }),
   );
@@ -627,7 +631,7 @@ describe("a stack's fix beside the lane", () => {
       yield* w.deliver(2, out(C2));
       yield* w.deliver(3, out(C3));
       expect(w.updates).toHaveLength(1);
-      expect(told(w)).toEqual([{ kind: "Fixed", head: C3 }]);
+      expect(told(w)).toEqual([{ kind: "Fixed", head: C3, heads: [F1, C2, C3] }]);
     }),
   );
 });
@@ -682,7 +686,9 @@ describe("a fix or a re-check of a stack's layer, the sandbox switched off", () 
         w.switched(false);
         yield* w.deliver(3, out(C3));
         expect(branches(w)).toEqual([C1, C2, C3]);
-        expect(told(w)).toEqual([{ kind: "Rebased", head: C3, base: TRUNK_SHA }]);
+        expect(told(w)).toEqual([
+          { kind: "Rebased", head: C3, base: TRUNK_SHA, heads: [C1, C2, C3] },
+        ]);
       }),
   );
 

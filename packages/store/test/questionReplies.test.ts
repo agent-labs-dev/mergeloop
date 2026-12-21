@@ -249,6 +249,26 @@ describe("an answer's reply owed", () => {
     }).pipe(Effect.provide(Stores)),
   );
 
+  it.effect("listsThePostsOwedAsPostsDueListsThem", () =>
+    Effect.gen(function* () {
+      const store = yield* ReviewStore;
+      const one = yield* concluded("h1", "changes", [judged("f1", "sent_back")]);
+      yield* exec("UPDATE reviews SET number = 8 WHERE id = ?", one);
+      const two = yield* concluded("h2", "changes", [judged("f1", "sent_back")], T0 + 100);
+      // One begun and tried; one dropped and owed again at a later round.
+      yield* store.postBegun(one, 1);
+      yield* store.postTried(one, 1, T0 + 50);
+      yield* store.postDone(two, 1, T0 + 110, "dropped");
+      yield* store.reowePost(two, T0 + 120);
+      const owed = yield* store.owedDue;
+      expect(owed.posts).toEqual(yield* store.postsDue);
+      expect(owed.posts).toEqual([
+        { review: one, end: 1, triedAt: T0 + 50, begun: true },
+        { review: two, end: 1, round: 1, owedAt: T0 + 120 },
+      ]);
+    }).pipe(Effect.provide(Stores)),
+  );
+
   it.effect("fallsDueAsAPostDoesAndNotOnceDone", () =>
     Effect.gen(function* () {
       const store = yield* ReviewStore;

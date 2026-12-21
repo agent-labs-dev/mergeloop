@@ -215,9 +215,13 @@ describe("an answer's delivery", () => {
       const store = Store.ReviewStore;
       const id = yield* concluded("h1");
       const named = yield* asked(id);
-      const d = yield* consumer({ n: 0 });
+      const armed = { n: 0 };
+      const d = yield* consumer(armed);
       const why = "the agent failed: out of turns";
       expect(yield* d.answered(named, { kind: "failed", why }, "{}")).toBe("concluded");
+      // Its reply owed: armed, nothing withdrawn, no line.
+      expect(armed.n).toBe(1);
+      expect(yield* kinds).not.toContain("review-withdrew: withdrew f1 on the author's reply");
       const q = get(yield* Effect.flatMap(store, (s) => s.review(id))).questions[0];
       expect([q?.error, q?.answer]).toEqual([Option.some(why), Option.none()]);
     }).pipe(Effect.provide(stores)),

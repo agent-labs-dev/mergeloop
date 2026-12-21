@@ -467,20 +467,25 @@ export class ReviewStore extends Context.Service<
     ) => Effect.Effect<ReviewRecord, StoreError>;
     /**
      * Review `id`'s post, given up, owed again as its author asked: only of `head`, only a review
-     * concluded and answered by no one, while nothing is owed, and below `maxAttempts` of its
+     * for `trunk` or for any branch, concluded and answered by no one, while nothing is owed, and below `maxAttempts` of its
      * author's retries, which runs and posts share. Writes the post's columns and that count alone:
      * the review is as it concluded. Its round moves on, and its bound is reckoned from `now`.
      */
     readonly reowePostForAuthor: (
       id: number,
       head: string,
+      trunk: string,
       maxAttempts: number,
       now: number,
     ) => Effect.Effect<PostRetried, StoreError>;
-    /** Re-queues a failed review when its author requests another bounded attempt. */
+    /**
+     * Re-queues a failed review when its author requests another bounded attempt, of a PR merging
+     * into `trunk`: only a review for it, or for any branch.
+     */
     readonly retryAuthorReview: (
       id: number,
       head: string,
+      trunk: string,
       maxAttempts: number,
       now: number,
     ) => Effect.Effect<boolean, StoreError>;
@@ -1119,12 +1124,12 @@ export class ReviewStore extends Context.Service<
             );
           }).pipe(wrap("start a review")),
 
-        reowePostForAuthor: (id, head, maxAttempts, now) =>
+        reowePostForAuthor: (id, head, trunk, maxAttempts, now) =>
           Effect.gen(function* () {
             yield* naturals({ id, maxAttempts, now });
             // A post given up is neither owed nor tried: `postDone` ends both.
             const given = sql`id = ${id} AND head_sha = ${head}
-              AND post_ended = 'given_up' AND answered_by IS NULL
+              AND (trunk IS NULL OR trunk = ${trunk}) AND post_ended = 'given_up' AND answered_by IS NULL
               AND status IN ('approved', 'changes', 'asks', 'failed')`;
             const [owed] = yield* sql<{ ends: number; post_round: number }>`UPDATE reviews
               SET post_due = 1, post_ended = NULL, post_begun = NULL,
@@ -1141,7 +1146,7 @@ export class ReviewStore extends Context.Service<
               : ({ kind: "limit" } as const);
           }).pipe(wrap("owe a given-up post again")),
 
-        retryAuthorReview: (id, head, maxAttempts, now) =>
+        retryAuthorReview: (id, head, trunk, maxAttempts, now) =>
           Effect.gen(function* () {
             yield* naturals({ id, maxAttempts, now });
             return one(
@@ -1150,7 +1155,8 @@ export class ReviewStore extends Context.Service<
                     claimed_at = NULL, retry_at = NULL, updated_at = ${now}, post_due = 0,
                     waiting_since = ${now},
                     post_tried_at = NULL, post_ended = NULL, post_owed_at = NULL, post_round = 0
-                WHERE id = ${id} AND head_sha = ${head} AND status = 'failed' AND refused = 0
+                WHERE id = ${id} AND head_sha = ${head} AND (trunk IS NULL OR trunk = ${trunk})
+                  AND status = 'failed' AND refused = 0
                   AND ran_out IS NULL AND author_attempts < ${maxAttempts}
                 RETURNING id`,
             );

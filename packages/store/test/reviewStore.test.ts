@@ -251,18 +251,18 @@ describe("ReviewStore", () => {
         Option.none(),
         now(),
       );
-      expect(yield* store.retryAuthorReview(review.id, "head-a", 3, now())).toBe(false);
+      expect(yield* store.retryAuthorReview(review.id, "head-a", "main", 3, now())).toBe(false);
       for (let attempt = 0; attempt <= 3; attempt++) {
         const claimed = get(yield* store.claimReview(STALE, now()));
-        expect(yield* store.retryAuthorReview(review.id, "head-a", 3, now())).toBe(false);
+        expect(yield* store.retryAuthorReview(review.id, "head-a", "main", 3, now())).toBe(false);
         const failed = done("failed", [], {
           error: Option.some("worker timeout"),
           summary: "",
         });
         expect(yield* store.finishReview(review.id, claimed.claim, failed, now())).toBe(true);
-        expect(yield* store.retryAuthorReview(review.id, "head-b", 3, now())).toBe(false);
-        const first = yield* store.retryAuthorReview(review.id, "head-a", 3, now());
-        const duplicate = yield* store.retryAuthorReview(review.id, "head-a", 3, now());
+        expect(yield* store.retryAuthorReview(review.id, "head-b", "main", 3, now())).toBe(false);
+        const first = yield* store.retryAuthorReview(review.id, "head-a", "main", 3, now());
+        const duplicate = yield* store.retryAuthorReview(review.id, "head-a", "main", 3, now());
         expect(Number(first) + Number(duplicate)).toBe(attempt < 3 ? 1 : 0);
       }
       const fresh = yield* store.startReview(
@@ -276,7 +276,7 @@ describe("ReviewStore", () => {
       const claim = get(yield* store.claimReview(STALE, now()));
       expect(claim.id).toBe(fresh.id);
       expect(yield* store.finishReview(fresh.id, claim.claim, done("approved"), now())).toBe(true);
-      expect(yield* store.retryAuthorReview(fresh.id, "approved", 3, now())).toBe(false);
+      expect(yield* store.retryAuthorReview(fresh.id, "approved", "main", 3, now())).toBe(false);
     }).pipe(Effect.provide(Stores)),
   );
 

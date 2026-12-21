@@ -119,12 +119,14 @@ type Obj = {
     repoId: number,
     pr: number,
     head: string,
+    trunk: string,
     max: number,
   ) => Effect.Effect<boolean, unknown>;
   readonly retryPostForAuthor: (
     repoId: number,
     pr: number,
     head: string,
+    trunk: string,
     max: number,
   ) => Effect.Effect<string, unknown>;
 };
@@ -657,7 +659,7 @@ describe("the review, end to end, things going wrong: each a stated outcome, an 
           expect(yield* owed(w)).toEqual(NOTHING_OWED);
           // The author's retry: armed at the floor, not at the queue's next minute.
           const now = yield* Clock.currentTimeMillis;
-          expect(yield* w.obj.retryForAuthor(42, 7, HEAD, 3)).toBe(true);
+          expect(yield* w.obj.retryForAuthor(42, 7, HEAD, "main", 3)).toBe(true);
           expect(fixture.alarm).toBe(now + ALARM_FLOOR_MS);
           const rerun = yield* fire(w);
           expect(rerun.asked).toBe(1);
@@ -700,7 +702,7 @@ describe("the review, end to end, things going wrong: each a stated outcome, an 
           // Its author posts it again; GitHub takes it now.
           w.refusing.clear();
           const asked = yield* Clock.currentTimeMillis;
-          expect(yield* w.obj.retryPostForAuthor(42, 7, HEAD, 3)).toBe("done");
+          expect(yield* w.obj.retryPostForAuthor(42, 7, HEAD, "main", 3)).toBe("done");
           // The retry asks the queue's tick at once: the next alarm, the floor on, wakes the queue
           // and posts the review; its tick comes at its least gap after its last (just now), not
           // its minute, and holds the PR as its review's own.

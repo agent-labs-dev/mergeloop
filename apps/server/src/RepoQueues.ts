@@ -157,6 +157,7 @@ export class RepoQueues extends Context.Service<
       repoId: number,
       pr: number,
       head: string,
+      trunk: string,
       max: number,
     ) => Effect.Effect<boolean, QueueUnavailable>;
     /** Its author's retry of PR `pr`'s given-up post of `head` (`objectRetryPostForAuthor`). */
@@ -164,6 +165,7 @@ export class RepoQueues extends Context.Service<
       repoId: number,
       pr: number,
       head: string,
+      trunk: string,
       max: number,
     ) => Effect.Effect<PostRetry, QueueUnavailable>;
     /**
@@ -207,11 +209,13 @@ export class RepoQueues extends Context.Service<
             ),
             (r) => Option.fromNullishOr(r as ReviewRead | null),
           ),
-        retryForAuthor: (repoId, pr, head, max) =>
-          onRepo(repoId)((name) => queues.getByName(name).retryForAuthor(repoId, pr, head, max)),
-        retryPostForAuthor: (repoId, pr, head, max) =>
+        retryForAuthor: (repoId, pr, head, trunk, max) =>
           onRepo(repoId)((name) =>
-            queues.getByName(name).retryPostForAuthor(repoId, pr, head, max),
+            queues.getByName(name).retryForAuthor(repoId, pr, head, trunk, max),
+          ),
+        retryPostForAuthor: (repoId, pr, head, trunk, max) =>
+          onRepo(repoId)((name) =>
+            queues.getByName(name).retryPostForAuthor(repoId, pr, head, trunk, max),
           ),
         dev: (repoId) => {
           const on = onRepo(repoId);
@@ -350,14 +354,14 @@ export class RepoQueues extends Context.Service<
             queues.review(repoId, repo, pr, head),
             (cause) => new QueueLanesFailed({ repoId, cause }),
           ),
-        retryForAuthor: (repoId, pr, head, max) =>
+        retryForAuthor: (repoId, pr, head, trunk, max) =>
           Effect.mapError(
-            queues.retryForAuthor(repoId, pr, head, max),
+            queues.retryForAuthor(repoId, pr, head, trunk, max),
             (cause) => new QueueLanesFailed({ repoId, cause }),
           ),
-        retryPostForAuthor: (repoId, pr, head, max) =>
+        retryPostForAuthor: (repoId, pr, head, trunk, max) =>
           Effect.mapError(
-            queues.retryPostForAuthor(repoId, pr, head, max),
+            queues.retryPostForAuthor(repoId, pr, head, trunk, max),
             (cause) => new QueueLanesFailed({ repoId, cause }),
           ),
       }),

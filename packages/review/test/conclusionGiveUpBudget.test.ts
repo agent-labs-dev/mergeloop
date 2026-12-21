@@ -69,7 +69,7 @@ describe("a known exhausted budget when the conclusion gives up", () => {
             ).toBe("concluded");
           }
           // The failure to read GitHub does not restore a budget already known to be spent.
-          expect(yield* store.retryAuthorReview(r.id, HEAD, 5, now + 1)).toBe(false);
+          expect(yield* store.retryAuthorReview(r.id, HEAD, "main", 5, now + 1)).toBe(false);
           expect(Option.getOrThrow(yield* store.review(r.id)).ranOut).toEqual(Option.some(RAN_OUT));
         }).pipe(Effect.provide(stores)),
       );

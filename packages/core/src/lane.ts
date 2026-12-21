@@ -317,24 +317,36 @@ export const prs = (entry: Entry): Array<PrNumber> =>
   entry.layers.length === 0 ? [entry.number] : [...entry.layers];
 
 /**
- * The entry as its PRs' newest reviews, by `status`, hold it now. A review that holds the entry
- * now shows at once. One that no longer holds it leaves the saved hold for the tick to clear, so
- * the view matches what the queue acts on.
+ * The entry, in the lane into `trunk`, as its PRs' newest reviews (`review`: each one's status and
+ * the branch it was made for) hold it now. A review that holds the entry now shows at once, one
+ * made for another branch as that (`ReviewStatus.onBranch`), as the gate holds it. One that no
+ * longer holds it leaves the saved hold for the tick to clear, so the view matches what the queue
+ * acts on.
  */
 export const withReview = (
   entry: Entry,
-  status: (number: PrNumber) => Option.Option<ReviewStatus.ReviewStatus>,
+  trunk: string,
+  review: (number: PrNumber) => Option.Option<{
+    readonly status: ReviewStatus.ReviewStatus;
+    readonly trunk: Option.Option<string>;
+  }>,
 ): Entry => {
   if (entry.state.kind !== "held" || !Hold.ofReview(entry.state.hold)) return entry;
   // A post given up, or a review made for another branch, is the gate's to hold and to let go:
   // never a view's, whose status is of that review.
   const own = Hold.innermost(entry.state.hold).kind;
   if (own === "review_unposted" || own === "review_retargeted") return entry;
-  // Lazy, as the Rust iterator: `status` runs only up to the first layer that holds.
+  // Lazy, as the Rust iterator: `review` runs only up to the first layer that holds.
   // A layer without a review gets one at the next tick.
   function* layers(): Generator<readonly [PrNumber, ReviewStatus.Standing]> {
     for (const n of prs(entry))
-      yield [n, ReviewStatus.standing(Option.getOrElse(status(n), () => "pending" as const))];
+      yield [
+        n,
+        Option.match(review(n), {
+          onNone: () => ReviewStatus.standing("pending"),
+          onSome: (r) => ReviewStatus.onBranch(r, trunk),
+        }),
+      ];
   }
   return Option.match(Hold.ofReviews(entry.layers.length > 0, layers()), {
     onSome: (hold) => ({ ...entry, state: { kind: "held", hold } }),

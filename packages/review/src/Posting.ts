@@ -15,7 +15,7 @@
 // Once: the threads are read before the reviews. This end's review is posted where a review of
 // MergeLoop's bot ends in its mark, or a thread MergeLoop started does: the threads a review opens
 // go out with it, so a lag of the reviews' read behind the threads' never posts it twice.
-import type { PrNumber, RepoName, ReviewStatus } from "@mergeloop/core";
+import { type PrNumber, type RepoName, ReviewStatus } from "@mergeloop/core";
 import {
   COMMENTS_IN_BODY,
   type CommentedThread,
@@ -74,7 +74,7 @@ export type PostRead =
   /** Its review is no longer at the end the post was listed for, or not ended: nothing sent. */
   | { readonly kind: "moved"; readonly review: ReviewRecord }
   /** Its PR no longer told to merge: closed, its label gone, or in no lane. Nothing is sent. */
-  | { readonly kind: "left"; readonly review: ReviewRecord }
+  | { readonly kind: "left"; readonly review: ReviewRecord; readonly retargeted?: true }
   /** No longer the PR's newest: it writes nothing. */
   | { readonly kind: "superseded"; readonly review: ReviewRecord }
   /**
@@ -188,6 +188,10 @@ export const readPost =
       const r = found.value;
       if (r.ends !== due.end || !ENDED.has(r.status)) return { kind: "moved", review: r } as const;
       const pull = yield* deps.pull(r.number);
+      // Nothing is posted to a PR merging into another branch than its review was made for: owed
+      // again once it is back on that branch, at this head.
+      if (!ReviewStatus.answersFor(r, pull.trunk))
+        return { kind: "left", review: r, retargeted: true } as const;
       // Nothing is posted to a PR no longer asking to be merged, as nothing is concluded for one.
       if (!(yield* deps.told(r.number, pull)).requested)
         return { kind: "left", review: r } as const;

@@ -13,7 +13,14 @@
 //
 // Every write is the store's, fenced by the claim: one made after its review was claimed again,
 // or ended, writes nothing. Nothing here runs a review yet: the worker is woken in a later step.
-import { type PrNumber, Provider, RepoConfig, Review, type ReviewSettings } from "@mergeloop/core";
+import {
+  type PrNumber,
+  Provider,
+  RepoConfig,
+  Review,
+  type ReviewSettings,
+  ReviewStatus,
+} from "@mergeloop/core";
 import {
   describeGitHub,
   GitHubRateLimited,
@@ -159,11 +166,15 @@ export interface Unreviewed {
   readonly ranOut?: Review.RanOut;
 }
 
-/** The reviews of earlier heads a run goes on from, newest first: the Rust's `earlier_reviews`. */
+/**
+ * The reviews of earlier heads a run goes on from, newest first: the Rust's `earlier_reviews`,
+ * kept to the review's branch.
+ */
 export const earlierOf = (r: ReviewRecord, all: ReadonlyArray<ReviewRecord>): Array<ReviewRecord> =>
   all.filter(
     (e) =>
       e.id !== r.id &&
+      Option.match(r.trunk, { onNone: () => true, onSome: (t) => ReviewStatus.answersFor(e, t) }) &&
       e.headSha !== r.headSha &&
       e.status !== "pending" &&
       e.status !== "running" &&
@@ -531,6 +542,8 @@ export const worker = (deps: WorkerDeps) => {
       const pull = pulled.a;
       // A fork's head is its pull ref's, which its GraphQL lags behind: it is not checked.
       if (!pull.fork && pull.head !== r.headSha) return yield* stale();
+      // Made for another branch than the PR merges into now: the gate starts it again for that one.
+      if (!ReviewStatus.answersFor(r, pull.trunk)) return yield* stale();
       const read = yield* outside(r, now, deps.told(r.number, pull), from);
       if (!read.ok) return read.t;
       // No longer told to merge: dropped, nothing run, nothing posted.

@@ -181,20 +181,19 @@ describe("a review whose post was given up, as the gate and every view hold it",
                 step: { decide: () => true, record: () => {}, writeRows: () => {} },
               });
               expect(gate.hold, cell).toEqual(want);
-              const status = (n: number) =>
-                Option.fromNullishOr(latest.get(n)).pipe(Option.map((r) => r.status));
+              const status = (n: number) => Option.fromNullishOr(latest.get(n));
               const layered = (h: Hold.Hold): Hold.Hold =>
                 stacked ? { kind: "layer", number: pr(2), hold: h } : h;
               // The hold the tick saved: the view shows it, post-specific kind and all.
               for (const hold of Option.toArray(want)) {
                 const saved = { ...savedEntry(stacked), state: { kind: "held", hold } as const };
-                expect(Lane.withReview(saved, status).state, cell).toEqual(saved.state);
+                expect(Lane.withReview(saved, "main", status).state, cell).toEqual(saved.state);
               }
               // From a saved hold of the review's that names no post: by the status alone, as the
               // view did before, never as a post given up.
               const saved = savedEntry(stacked);
               const byStatus = Option.map(ReviewStatus.hold(c.status), layered);
-              expect(Lane.withReview(saved, status).state, cell).toEqual(
+              expect(Lane.withReview(saved, "main", status).state, cell).toEqual(
                 Option.match(byStatus, {
                   onNone: () => saved.state,
                   onSome: (hold) => ({ kind: "held", hold }),

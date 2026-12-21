@@ -61,7 +61,14 @@ const judged = (id: string, o: { asked?: boolean; sentBack?: boolean; threaded?:
   }) as unknown as Review.Judged;
 
 const record = (findings: ReadonlyArray<Review.Judged>, status = "asks"): ReviewRecord =>
-  ({ id: 3, number: PR, status, findings, headSha: HEAD_SHA }) as unknown as ReviewRecord;
+  ({
+    id: 3,
+    number: PR,
+    status,
+    findings,
+    headSha: HEAD_SHA,
+    trunk: Option.some("main"),
+  }) as unknown as ReviewRecord;
 
 const thread = (
   id: string,
@@ -116,6 +123,8 @@ const world = (o: {
   perPr?: boolean;
   /** What the PR's own read fails with, if it fails. */
   pullFails?: Error;
+  /** The branch the PR merges into now: `main` unless given. */
+  trunk?: string;
   /** The reviews that stand on GitHub; unless given, each review of the PR kept, as kept. */
   standing?: ReadonlyArray<Standing>;
   /** When the review came to ask: none for never said; 0 unless given. */
@@ -247,7 +256,7 @@ const world = (o: {
         return o.pullFails !== undefined
           ? Effect.fail(o.pullFails)
           : Effect.as(paid, {
-              now: {} as never,
+              now: { trunk: o.trunk ?? "main" } as never,
               author: Option.fromNullishOr(o.author ?? "ada"),
               standing,
             });
@@ -739,6 +748,40 @@ const FAILED = record([], "failed");
 const approval = (by: string, commit = HEAD_SHA) => kept(by, "approved", PR, { commit });
 const changes = (by: string, note: string, commit = HEAD_SHA) =>
   kept(by, "changes_requested", PR, { commit, note });
+
+// A review is of the PR on the branch it merges into: on another branch, a person's word answers
+// nothing of the review made for the first, and the PR is not told how to answer it.
+describe("a review made for another branch than the PR merges into now", () => {
+  for (const [label, o] of [
+    ["an approval", { replies: [approval("bo")] }],
+    [
+      "a thread resolved",
+      { replies: [kept("ann")], threads: [thread("f1", { resolvedBy: "bo" })] },
+    ],
+    ["something said", { replies: [kept("bo", "said")] }],
+  ] as const)
+    it.effect(`answers nothing, tells nothing: ${label}`, () =>
+      Effect.gen(function* () {
+        const w = world({ review: ONE_ASK, trunk: "release", ...o });
+        expect(yield* w.run).toEqual([{ kind: "dropped", pr: PR, why: "for another branch" }]);
+        expect(w.answers).toEqual([]);
+        expect(w.comments).toEqual([]);
+        expect(w.seen).not.toContain("told");
+        expect(w.cleared.length).toBe(1);
+      }),
+    );
+
+  it.effect("one from before the branch was kept is answered on any", () =>
+    Effect.gen(function* () {
+      const w = world({
+        review: { ...ONE_ASK, trunk: Option.none() },
+        trunk: "release",
+        replies: [approval("bo")],
+      });
+      expect(yield* w.run).toEqual([{ kind: "answered", pr: PR, status: "approved" }]);
+    }),
+  );
+});
 
 describe("a review of the PR by someone who may write, at the head the agent reviewed", () => {
   it.effect("an approval answers every ask as fine: approved, by them", () =>
@@ -1745,7 +1788,8 @@ describe("the replies' pace, kept with the repo", () => {
         nudgeReview: () => Effect.succeed(false),
         releaseNudge: () => Effect.void,
       } as unknown as RepliesDeps["store"],
-      pull: () => Effect.succeed({ now: {} as never, author: Option.none(), standing: [] }),
+      pull: () =>
+        Effect.succeed({ now: { trunk: "main" } as never, author: Option.none(), standing: [] }),
       told: () => Effect.succeed({ requested: true } as never),
       // A writer's word, then the threads: the rest of the PR's cost.
       threads: (pr) => Effect.as(spend(need(pr) - 1), []),

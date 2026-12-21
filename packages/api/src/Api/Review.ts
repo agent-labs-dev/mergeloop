@@ -330,7 +330,7 @@ export class AgentReviewGroup extends group(
       name: "retry_agent_review",
       effect: "writes",
       description:
-        "Retry a failed automatic review of the current pull request head, or, for a review it cannot run again whose post MergeLoop gave up, post that review again without running it, while the pull request is open and queued. Only the pull request author may call this, with their own sign-in or token: an App's installation token names no user and is refused. Retries are bounded. A review the agent refused (a fork, or too large) or one that ran out of its time or turns is not retried, as a retry gives the same answer: the answer says why. It never answers findings or bypasses human decisions.",
+        "Retry a failed automatic review of the current pull request head, or, for a review it cannot run again whose post MergeLoop gave up, post that review again without running it, while the pull request is open and queued. Neither is done for a review made for another branch than the pull request merges into now: a review is of a pull request on the branch it merges into, and a push has it reviewed for this one. Only the pull request author may call this, with their own sign-in or token: an App's installation token names no user and is refused. Retries are bounded. A review the agent refused (a fork, or too large) or one that ran out of its time or turns is not retried, as a retry gives the same answer: the answer says why. It never answers findings or bypasses human decisions.",
     },
   ),
 ) {}

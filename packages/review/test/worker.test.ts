@@ -211,6 +211,31 @@ describe("the worker's take of a review", () => {
     }).pipe(Effect.provide(stores)),
   );
 
+  // A review is of the PR on the branch it merges into: retargeted before the claim, it is not
+  // run, and the gate starts it again for the new one. One from before the branch was kept runs.
+  it.effect("goes stale on a PR merging into another branch than it was made for", () =>
+    Effect.gen(function* () {
+      for (const [fork, before, kind] of [
+        [false, false, "stale"],
+        [true, false, "stale"],
+        [false, true, "ready"],
+      ] as const) {
+        const w = world({ pull: { base: "release", trunk: "release", fork } });
+        const { store, r } = yield* started();
+        if (before)
+          yield* Effect.flatMap(SqlClient.SqlClient, (sql) =>
+            sql.unsafe("UPDATE reviews SET trunk = NULL WHERE id = ?", [r.id]),
+          );
+        const label = JSON.stringify({ fork, before });
+        expect((yield* (yield* w.deps(store)).take(T0)).kind, label).toBe(kind);
+        expect(w.starts, label).toEqual([]);
+        const now = Option.getOrThrow(yield* store.review(r.id));
+        expect(now.status, label).toBe(kind === "stale" ? "stale" : "running");
+        yield* store.staleReview(r.id, now.claim, T0);
+      }
+    }).pipe(Effect.provide(stores)),
+  );
+
   it.effect("drops nothing where its claim ended or its end was handed on: said as lost", () =>
     Effect.gen(function* () {
       const w = world({ pull: { head: "x".repeat(40) } });
@@ -1142,7 +1167,7 @@ describe("what a ready review's run is asked from", () => {
           "UPDATE reviews SET status = 'failed', claimed_at = NULL, error = 'x' WHERE id = ?",
           c.id,
         );
-        expect(yield* store.retryAuthorReview(r.id, HEAD, 5, T0 + HELD_FOR_MS)).toBe(true);
+        expect(yield* store.retryAuthorReview(r.id, HEAD, "main", 5, T0 + HELD_FOR_MS)).toBe(true);
         w.fails.add("pull");
         w.failing.set(
           "pull",
@@ -1264,7 +1289,7 @@ describe("what a ready review's run is asked from", () => {
 describe("the earlier reviews a run goes on from", () => {
   it("are the PR's finished reviews of other heads, newest first, as the Rust's", () => {
     const rec = (id: number, headSha: string, status: string) =>
-      ({ id, headSha, status }) as unknown as Store.ReviewRecord;
+      ({ id, headSha, status, trunk: Option.none() }) as unknown as Store.ReviewRecord;
     const self = rec(9, HEAD, "running");
     const all = [
       self,
@@ -1277,6 +1302,20 @@ describe("the earlier reviews a run goes on from", () => {
       rec(2, "f", "approved"),
     ];
     expect(earlierOf(self, all).map((e) => e.id)).toEqual([4, 3, 2]);
+  });
+
+  it("are of the same branch, or either from before the branch was kept", () => {
+    const rec = (id: number, trunk: string | undefined) =>
+      ({
+        id,
+        headSha: `h${id}`,
+        status: "changes",
+        trunk: Option.fromNullishOr(trunk),
+      }) as unknown as Store.ReviewRecord;
+    const all = [rec(4, "release"), rec(3, "main"), rec(2, undefined), rec(1, "release")];
+    expect(earlierOf(rec(9, "release"), all).map((e) => e.id)).toEqual([4, 2, 1]);
+    expect(earlierOf(rec(9, "main"), all).map((e) => e.id)).toEqual([3, 2]);
+    expect(earlierOf(rec(9, undefined), all).map((e) => e.id)).toEqual([4, 3, 2, 1]);
   });
 });
 

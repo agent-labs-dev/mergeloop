@@ -13,7 +13,7 @@
 // that fails leaves the others to go on; GitHub's rate limit, or the calls' budget spent, stops
 // the pass, which says when the limit lifts. Nothing is posted here: the post owed is the post's
 // own step.
-import { Review, type ReviewStatus } from "@mergeloop/core";
+import { Review, ReviewStatus } from "@mergeloop/core";
 import { GitHubNotFound } from "@mergeloop/github";
 import {
   type ConcludeBy,
@@ -205,10 +205,12 @@ export const conclusion = (deps: ConclusionDeps) => {
         Effect.gen(function* () {
           const pull = yield* deps.pull(r.number);
           // A fork's head is its pull ref's, which its GraphQL lags behind: it is not checked.
-          // A PR merging into another trunk than its run read the diff against is moved too.
+          // A PR merging into another trunk than its run read the diff against, or than its
+          // review was made for, is moved too.
           const moved =
             (!pull.fork && pull.head !== r.headSha) ||
-            (trunk !== undefined && pull.trunk !== trunk);
+            (trunk !== undefined && pull.trunk !== trunk) ||
+            !ReviewStatus.answersFor(r, pull.trunk);
           const told = moved ? undefined : yield* deps.told(r.number, pull);
           if (told === undefined || !told.requested) return undefined;
           const all = yield* deps.store.reviewsOf(r.number, Number.MAX_SAFE_INTEGER);

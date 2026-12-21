@@ -247,6 +247,43 @@ describe("a review's branch", () => {
     }).pipe(Effect.provide(Stores)),
   );
 
+  describe("its author's retry", () => {
+    it.effect("runs again only for its own branch, or for any from before", () =>
+      Effect.gen(function* () {
+        const store = yield* ReviewStore;
+        const id = yield* ended("h1", "main", "failed", T0, []);
+        const old = yield* ended("h2", "main", "failed", T0 + 5, []);
+        yield* fromBefore(old);
+        expect(yield* store.retryAuthorReview(id, "h1", "release", 3, T0 + 10)).toBe(false);
+        expect(yield* exec("SELECT status, author_attempts FROM reviews WHERE id = ?", id)).toEqual(
+          [{ status: "failed", author_attempts: 0 }],
+        );
+        expect(yield* store.retryAuthorReview(id, "h1", "main", 3, T0 + 10)).toBe(true);
+        expect(yield* store.retryAuthorReview(old, "h2", "release", 3, T0 + 10)).toBe(true);
+      }).pipe(Effect.provide(Stores)),
+    );
+
+    it.effect("owes a post given up again only for its own branch, or for any from before", () =>
+      Effect.gen(function* () {
+        const store = yield* ReviewStore;
+        const id = yield* ended("h1", "main", "changes", T0);
+        const old = yield* ended("h2", "main", "changes", T0 + 5);
+        yield* fromBefore(old);
+        yield* exec("UPDATE reviews SET post_due = 0, post_ended = 'given_up'");
+        expect(yield* store.reowePostForAuthor(id, "h1", "release", 3, T0 + 10)).toEqual({
+          kind: "changed",
+        });
+        expect(
+          yield* exec("SELECT post_ended, author_attempts FROM reviews WHERE id = ?", id),
+        ).toEqual([{ post_ended: "given_up", author_attempts: 0 }]);
+        expect((yield* store.reowePostForAuthor(id, "h1", "main", 3, T0 + 10)).kind).toBe("done");
+        expect((yield* store.reowePostForAuthor(old, "h2", "release", 3, T0 + 10)).kind).toBe(
+          "done",
+        );
+      }).pipe(Effect.provide(Stores)),
+    );
+  });
+
   describe("what a review settles of earlier ones", () => {
     const settledFirst = (first: string, firstBefore: boolean, second: string) =>
       Effect.gen(function* () {

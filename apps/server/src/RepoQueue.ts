@@ -268,22 +268,33 @@ export const objectReview = (repoId: number, repo: string, pr: number, head: str
   });
 
 /**
- * Runs PR `pr`'s review of exactly `head` again for its author, unless it ran `max` times
- * (`retryAuthorReview`): whether it will. Refused for a repository id not the object's own.
+ * Runs PR `pr`'s review of exactly `head` for `trunk` again for its author, unless it ran `max`
+ * times (`retryAuthorReview`): whether it will. Refused for a repository id not the object's own.
  */
-export const objectRetryForAuthor = (repoId: number, pr: number, head: string, max: number) =>
-  Effect.andThen(ownRepo(repoId), retryForAuthor(pr as PrNumber, head, max));
+export const objectRetryForAuthor = (
+  repoId: number,
+  pr: number,
+  head: string,
+  trunk: string,
+  max: number,
+) => Effect.andThen(ownRepo(repoId), retryForAuthor(pr as PrNumber, head, trunk, max));
 
 /**
- * Owes PR `pr`'s given-up post of its review of exactly `head` again for its author
+ * Owes PR `pr`'s given-up post of its review of exactly `head` for `trunk` again for its author
  * (`retryPostForAuthor`), only while the PR is in a lane, which spends no retry where it is not:
  * done, limit, changed, or not queued. Refused for a repository id not the object's own.
  */
-export const objectRetryPostForAuthor = (repoId: number, pr: number, head: string, max: number) =>
+export const objectRetryPostForAuthor = (
+  repoId: number,
+  pr: number,
+  head: string,
+  trunk: string,
+  max: number,
+) =>
   Effect.gen(function* () {
     yield* ownRepo(repoId);
     if (!(yield* inAnyLane(yield* Store.RepoStore, pr as PrNumber))) return "not queued" as const;
-    return (yield* retryPostForAuthor(pr as PrNumber, head, max)).kind;
+    return (yield* retryPostForAuthor(pr as PrNumber, head, trunk, max)).kind;
   });
 
 /**
@@ -1209,19 +1220,25 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
         review: (repoId: number, repo: string, pr: number, head: string | null) =>
           provideStore(store.transaction(objectReview(repoId, repo, pr, head))),
         /** Its author's retry of PR `pr`'s failed review of `head` (`objectRetryForAuthor`). */
-        retryForAuthor: (repoId: number, pr: number, head: string, max: number) =>
+        retryForAuthor: (repoId: number, pr: number, head: string, trunk: string, max: number) =>
           provideStore(
             store.transaction(
-              Effect.tap(objectRetryForAuthor(repoId, pr, head, max), (will) =>
+              Effect.tap(objectRetryForAuthor(repoId, pr, head, trunk, max), (will) =>
                 will ? armForReviews : Effect.void,
               ),
             ),
           ),
         /** Its author's retry of PR `pr`'s given-up post of `head` (`objectRetryPostForAuthor`). */
-        retryPostForAuthor: (repoId: number, pr: number, head: string, max: number) =>
+        retryPostForAuthor: (
+          repoId: number,
+          pr: number,
+          head: string,
+          trunk: string,
+          max: number,
+        ) =>
           provideStore(
             store.transaction(
-              Effect.tap(objectRetryPostForAuthor(repoId, pr, head, max), (retried) =>
+              Effect.tap(objectRetryPostForAuthor(repoId, pr, head, trunk, max), (retried) =>
                 retried === "done" ? Effect.andThen(tickForReviews, armForReviews) : Effect.void,
               ),
             ),

@@ -16,6 +16,11 @@
 // - A repo that requires its threads resolved is held while any is open, after the review.
 // - A review whose post was given up, and whose author's retry would owe it again, holds the unit
 //   as that (`review_unposted`), not as its status: `ReviewStatus.holdOf`, as every view reads it.
+// - A review is of a PR on the branch it merges into, the lane's (`trunk`), whichever layer it is.
+//   One of the head made for another branch holds the unit as that (`review_retargeted`), nothing
+//   of it started, approved, owed again or changed: a push has the PR reviewed for this one, and
+//   back on that branch at the same head, it answers again. A review approved for another branch
+//   is never gone on from. One from before the branch was kept answers for any.
 //
 // It writes nothing itself: its rows and its events, word for word, go to the step that asked
 // (`step`), which commits them together or not at all. What each write will do is decided from
@@ -191,6 +196,8 @@ const decide = (
     const latest = yield* reads.read("latest", store.latestReview(number));
     if (Option.isSome(latest) && latest.value.headSha === head && latest.value.status !== "stale") {
       const r = latest.value;
+      const own = ReviewStatus.onBranch(r, trunk);
+      if (own.retargeted !== undefined) return retargeted(own);
       // `approveResolved` approves a review of changes no human answered, as `resolved` asks.
       if (
         resolved(r, unresolved) &&
@@ -210,6 +217,8 @@ const decide = (
     // A head with a review of its own keeps it, as `startReview` would: a stale one runs
     // again, any other stands, and nothing is read, written or told for it.
     if (atHead !== undefined && atHead.status !== "stale") {
+      const own = ReviewStatus.onBranch(atHead, trunk);
+      if (own.retargeted !== undefined) return retargeted(own);
       return {
         review: atHead,
         started: false,
@@ -251,6 +260,14 @@ const decide = (
       events,
     };
   });
+
+/** A review of the head made for another branch: it holds as that, and nothing is written. */
+const retargeted = (review: ReviewStatus.Standing): Decided => ({
+  review,
+  started: false,
+  rows: [],
+  events: [],
+});
 
 /**
  * A concluded review the gate stands on, whose post was dropped as its PR left the queue: the PR
@@ -311,7 +328,7 @@ const unreviewed = (
         r.status !== "pending" &&
         r.status !== "running" &&
         r.status !== "stale" &&
-        Option.getOrElse(r.trunk, () => trunk) === trunk,
+        ReviewStatus.answersFor(r, trunk),
     );
     if (finished === undefined || finished.status !== "approved") return { kind: "all" };
     const id = finished.diffId;

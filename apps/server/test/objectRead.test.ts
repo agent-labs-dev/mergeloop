@@ -144,8 +144,9 @@ describe("a repository object's review of a PR, as the review's routes read it",
       expect(head(yield* store.transaction(objectReview(42, "o/r", 7, null)))).toBe("b");
       expect(head(yield* store.transaction(objectReview(42, "o/r", 7, "a")))).toBe("a");
       expect(yield* store.transaction(objectReview(42, "o/r", 7, "c"))).toBeNull();
-      expect(yield* store.transaction(objectRetryForAuthor(42, 7, "c", 3))).toBe(false);
-      expect(yield* store.transaction(objectRetryForAuthor(42, 7, "a", 3))).toBe(true);
+      expect(yield* store.transaction(objectRetryForAuthor(42, 7, "c", "main", 3))).toBe(false);
+      expect(yield* store.transaction(objectRetryForAuthor(42, 7, "a", "release", 3))).toBe(false);
+      expect(yield* store.transaction(objectRetryForAuthor(42, 7, "a", "main", 3))).toBe(true);
       const again = yield* store.transaction(objectReview(42, "o/r", 7, "a"));
       expect(again?.view.status).toBe("pending");
     }).pipe(Effect.provide(stores)),
@@ -296,7 +297,8 @@ describe("a repository object's review of a PR, as the review's routes read it",
       yield* store.setMeta(REPO_ID, "42");
       const messages = [
         (yield* Effect.flip(store.transaction(objectReview(43, "o/r", 7, null)))).message,
-        (yield* Effect.flip(store.transaction(objectRetryForAuthor(43, 7, "a", 3)))).message,
+        (yield* Effect.flip(store.transaction(objectRetryForAuthor(43, 7, "a", "main", 3))))
+          .message,
       ];
       expect(messages).toEqual(Array(2).fill("the object holds repository 42, not 43"));
     }).pipe(Effect.provide(stores)),
@@ -339,7 +341,7 @@ describe("a review's retries at the object", () => {
       const ran: Array<boolean> = [];
       for (let k = 0; k < 4; k++) {
         yield* fail(10 + k);
-        ran.push(yield* store.transaction(objectRetryForAuthor(42, 7, "a", 3)));
+        ran.push(yield* store.transaction(objectRetryForAuthor(42, 7, "a", "main", 3)));
       }
       expect(ran).toEqual([true, true, true, false]);
     }).pipe(Effect.provide(stores)),

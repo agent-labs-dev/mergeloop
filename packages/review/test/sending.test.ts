@@ -129,6 +129,8 @@ const github = (o: {
   requested?: ReadonlyArray<string>;
   /** Whether the PR is still told to merge: open, labeled, in a lane. So unless said. */
   queued?: boolean;
+  /** The branch the PR merges into: `main` unless given. */
+  trunk?: string;
   /** Run as the PR is read for whether it is still told to merge: another writer meanwhile. */
   duringTold?: Effect.Effect<unknown, unknown>;
   /** Fails a call by its name on its nth time, counted from 1. */
@@ -215,7 +217,7 @@ const github = (o: {
             head: o.head ?? A,
             fork: o.fork ?? false,
             base: "main",
-            trunk: "main",
+            trunk: o.trunk ?? "main",
             private: false,
             changedFiles: 1,
             author: o.author ?? Option.some("Ada"),
@@ -960,8 +962,9 @@ describe("a post settled by what its read said", () => {
       const firstFile = gh.deps.firstFile;
       gh.deps.firstFile = (pr) =>
         Effect.tap(firstFile(pr), () =>
-          Effect.flatMap(Effect.orDie(store.retryAuthorReview(r.id, A, 5, T0 + 1)), (retried) =>
-            Effect.sync(() => expect(retried).toBe(true)),
+          Effect.flatMap(
+            Effect.orDie(store.retryAuthorReview(r.id, A, "main", 5, T0 + 1)),
+            (retried) => Effect.sync(() => expect(retried).toBe(true)),
           ),
         );
       expect(yield* (yield* sender(gh)).sendPost({ review: r.id, end: 1 }, T0 + 1)).toEqual({
@@ -1675,6 +1678,29 @@ describe("the posts owed, in a pass", () => {
   );
 
   it.effect(
+    "a PR merging into another branch than its review was made for: nothing sent, its post dropped, said once",
+    () =>
+      Effect.gen(function* () {
+        const r = yield* ended([of(7)], { pr: 7 as PrNumber, said: NOW - 30_000 });
+        const gh = github({ trunk: "release" });
+        expect(yield* (yield* posts(gh))(NOW)).toEqual([{ kind: "dropped", review: r.id }]);
+        // Read the PR, then settled: not even whether it is told to merge.
+        expect(gh.calls).toEqual(["pull 7", `settle ${r.id} 1 review-post-dropped`]);
+        expect(yield* (yield* Store.ReviewStore).postsDue).toEqual([]);
+        expect((yield* activity).at(-1)).toEqual({
+          kind: "review-post-dropped",
+          message:
+            "the post of the review of `aaaaaaa` was not finished (its PR merges into another branch than its review was made for)",
+          key: postKey(r.id, 1),
+        });
+        // Dropped, not given up: owed again once the PR is back on that branch at this head.
+        expect(Option.getOrThrow(yield* (yield* Store.ReviewStore).review(r.id)).postEnded).toBe(
+          "dropped",
+        );
+      }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect(
     "a PR no longer told to merge whose head also moved, or a fork: dropped, its head not read",
     () =>
       Effect.gen(function* () {
@@ -1859,7 +1885,7 @@ describe("the posts owed, in a pass", () => {
       const store = yield* Store.ReviewStore;
       const r = yield* ended([], { pr: 7 as PrNumber, status: "failed", said: NOW - 30_000 });
       // Retried by its author and ended again: its post owed for its second end.
-      expect(yield* store.retryAuthorReview(r.id, A, 5, NOW - 20_000)).toBe(true);
+      expect(yield* store.retryAuthorReview(r.id, A, "main", 5, NOW - 20_000)).toBe(true);
       const c = Option.getOrThrow(yield* store.claimReview(600_000, NOW - 20_000));
       expect(
         yield* store.concludeReview(

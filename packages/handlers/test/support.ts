@@ -5,7 +5,7 @@
 import { type GroupName, notImplemented, PORTS } from "@mergeloop/api/handlers";
 import { RoutesApi, type V1Budget } from "@mergeloop/api/routes";
 import { type AuthConfig, type Caller, CurrentCaller } from "@mergeloop/auth";
-import { RepoName } from "@mergeloop/core";
+import { RepoName, ReviewStatus } from "@mergeloop/core";
 import { InstallationTokens } from "@mergeloop/github";
 import type { ReviewRecord } from "@mergeloop/store";
 import type { Vault } from "@mergeloop/vault";
@@ -530,17 +530,23 @@ export const app = (options: AppOptions = {}) => {
             .at(-1);
           return Option.map(Option.fromNullishOr(found), (r) => reviewRead(r, name));
         }),
-      retryForAuthor: (repoId, pr, head, max) =>
+      retryForAuthor: (repoId, pr, head, trunk, max) =>
         Effect.sync(() => {
           retried.push(`${repoId} #${pr} ${head}`);
           const all = repoId === (options.reviewsOf ?? 501) ? (options.reviews ?? []) : [];
           const k = all.findLastIndex((r) => r.number === pr && r.headSha === head);
           const r = all[k];
-          if (r === undefined || r.status !== "failed" || r.attempts >= max) return false;
+          if (
+            r === undefined ||
+            !ReviewStatus.answersFor(r, trunk) ||
+            r.status !== "failed" ||
+            r.attempts >= max
+          )
+            return false;
           all[k] = { ...r, status: "pending", attempts: r.attempts + 1 };
           return true;
         }),
-      retryPostForAuthor: (repoId, pr, head, max) =>
+      retryPostForAuthor: (repoId, pr, head, trunk, max) =>
         Effect.sync(() => {
           retried.push(`post ${repoId} #${pr} ${head}`);
           if (options.postRetried !== undefined) return options.postRetried;
@@ -551,6 +557,7 @@ export const app = (options: AppOptions = {}) => {
           const r = all[k];
           if (
             r === undefined ||
+            !ReviewStatus.answersFor(r, trunk) ||
             r.postEnded !== "given_up" ||
             r.postDue === true ||
             Option.isSome(r.answeredBy)

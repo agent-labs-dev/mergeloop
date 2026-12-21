@@ -122,6 +122,7 @@ type Obj = {
     repoId: number,
     pr: number,
     head: string,
+    trunk: string,
     max: number,
   ) => Effect.Effect<boolean, unknown>;
 };
@@ -602,7 +603,7 @@ describe("the review end to end with billing on, a public repo", () => {
           expect(yield* status(w)).toBe("failed");
           expect(yield* fairUse(w)).toEqual({ job: 3, pr: 1 });
           // The author's retry: a run of its own, counted.
-          expect(yield* w.obj.retryForAuthor(42, 7, HEAD, 3)).toBe(true);
+          expect(yield* w.obj.retryForAuthor(42, 7, HEAD, "main", 3)).toBe(true);
           yield* until(w, () => w.runners.asked.length > 3);
           expect(yield* fairUse(w)).toEqual({ job: 4, pr: 1 });
           expect(yield* tell(w, 3, CLEAN)).toBe("acked");

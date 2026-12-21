@@ -175,7 +175,14 @@ const due = (
   Effect.gen(function* () {
     const store = yield* Store.ReviewStore;
     const head = o.head ?? HEAD;
-    const r = yield* store.startReview(pr, head, "main", Option.none(), Option.none(), T0);
+    const r = yield* store.startReview(
+      pr,
+      head,
+      o.trunk ?? "main",
+      Option.none(),
+      Option.none(),
+      T0,
+    );
     const c = Option.getOrThrow(yield* store.claimReview(LEASE, T0));
     expect(c.id).toBe(r.id);
     const at = { review: r.id, kind: "review", attempt: c.claim } as const;
@@ -684,6 +691,25 @@ describe("an end due, concluded", () => {
       }).pipe(Effect.provide(stores)),
     );
 
+  // A review is of the PR on the branch it merges into: one made for another than the PR merges
+  // into now is dropped as stale, whatever its run read; one from before the branch was kept is not.
+  it.effect(
+    "drops the review as stale where its PR merges into another branch than it was made for",
+    () =>
+      Effect.gen(function* () {
+        const w = yield* world({ trunk: "release" });
+        // Its delivery unreadable: the branch it was made for alone says it moved.
+        const r = yield* due('{"something":"else"}', 11 as PrNumber);
+        expect(yield* w.c.concludeDue(T0 + 2)).toEqual([{ kind: "stale", review: r.id }]);
+        expect(w.reads).toEqual(["pull 11"]);
+        expect(yield* seen(r.id)).toMatchObject({ status: "stale", post: 0, activity: [] });
+        const before = yield* world({ trunk: "release" });
+        const old = yield* due('{"something":"else"}', 12 as PrNumber);
+        yield* exec("UPDATE reviews SET trunk = NULL WHERE id = ?", old.id);
+        expect((yield* before.c.concludeDue(T0 + 2))[0]).toMatchObject({ kind: "concluded" });
+      }).pipe(Effect.provide(stores)),
+  );
+
   it.effect(
     "drops the review as stale where GitHub has no such PR; any other not-found is a failed read",
     () =>
@@ -954,7 +980,9 @@ describe("an end due, concluded", () => {
                 expect((yield* other.c.concludeDue(T0 + LEASE + 2))[0]).toMatchObject({
                   kind: "concluded",
                 });
-                expect(yield* store.retryAuthorReview(s0.id, HEAD, 5, T0 + LEASE + 3)).toBe(true);
+                expect(yield* store.retryAuthorReview(s0.id, HEAD, "main", 5, T0 + LEASE + 3)).toBe(
+                  true,
+                );
                 expect(
                   yield* store.attemptDelivered(
                     two,
@@ -1204,6 +1232,19 @@ describe("the worker's own end, concluded under its claim", () => {
       }).pipe(Effect.provide(stores)),
   );
 
+  it.effect("drops it as stale where its PR merges into another branch than it was made for", () =>
+    Effect.gen(function* () {
+      const w = yield* world({ trunk: "release" });
+      const r = yield* claimed(63 as PrNumber);
+      expect(yield* w.c.concludeOwn(r, refusedEnd, T0 + 1)).toEqual({
+        kind: "stale",
+        review: r.id,
+      });
+      expect(w.reads).toEqual(["pull 63"]);
+      expect(yield* seen(r.id)).toMatchObject({ status: "stale", post: 0, activity: [] });
+    }).pipe(Effect.provide(stores)),
+  );
+
   it.effect("drops it as stale where its PR moved, or is gone, nothing said", () =>
     Effect.gen(function* () {
       const moved = yield* world({ head: "x".repeat(40) });
@@ -1375,7 +1416,7 @@ describe("the worker's own end, concluded under its claim", () => {
       const r = yield* due({ kind: "failed", why: "the job did not run: lost" });
       yield* w.c.concludeDue(T0 + 2);
       // Its author retries it; the worker refuses it this time.
-      expect(yield* store.retryAuthorReview(r.id, HEAD, 5, T0 + 3)).toBe(true);
+      expect(yield* store.retryAuthorReview(r.id, HEAD, "main", 5, T0 + 3)).toBe(true);
       const again = Option.getOrThrow(yield* store.claimReview(LEASE, T0 + 3));
       expect((yield* w.c.concludeOwn(again, refusedEnd, T0 + 4)).kind).toBe("concluded");
       expect(w.reads).toEqual(["pull 7", "told 7", "asked 7 ", "pull 7", "told 7", "asked 7 "]);
@@ -2040,7 +2081,7 @@ describe("a give-up after a day, and the limit it was given up on", () => {
       const r = yield* due(reviewed());
       expect((yield* w.c.concludeDue(T0 + 1 + END_DUE_MS))[0]?.kind).toBe("concluded");
       expect(yield* seen(r.id)).toMatchObject({ status: "failed", refused: false });
-      expect(yield* store.retryAuthorReview(r.id, HEAD, 5, T0 + 2 + END_DUE_MS)).toBe(true);
+      expect(yield* store.retryAuthorReview(r.id, HEAD, "main", 5, T0 + 2 + END_DUE_MS)).toBe(true);
     }).pipe(Effect.provide(stores)),
   );
 

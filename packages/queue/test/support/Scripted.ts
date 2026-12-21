@@ -56,6 +56,9 @@ export const jobOfRun = (run: string): string => run.split(" ")[0] ?? run;
 
 const event = (e: Job.Event): JobResult => ({ kind: "event", event: e });
 
+/** A stack's publish tells every layer's head as published, as a stack's run does. */
+const told = (job: SandboxJob, heads: ReadonlyArray<string>) => (job.stacked ? { heads } : {});
+
 export class Scripted {
   rebases = 0;
   fail: string | undefined;
@@ -341,11 +344,19 @@ export class Scripted {
     const topLayer = job.layers[job.layers.length - 1];
     if (topLayer === undefined) throw new Error("a job without a layer");
     if (this.rebasesOnce && n > 1) {
-      return event({ kind: "Rebased", head: s.head(topLayer.number), base: s.trunkOf(job.trunk) });
+      const kept = job.layers.map((l) => s.head(l.number));
+      return event({
+        kind: "Rebased",
+        head: s.head(topLayer.number),
+        base: s.trunkOf(job.trunk),
+        ...told(job, kept),
+      });
     }
     let head = "";
+    const heads: Array<string> = [];
     for (const pr of job.layers) {
       head = `${pr.headRefName}-r${n}`;
+      heads.push(head);
       this.publishedFrom.set(head, pr.headRefOid);
       this.pushOf(pr.number, head);
       // Its commits replayed anew; its changes those of the head it replays, unless the agent
@@ -358,7 +369,7 @@ export class Scripted {
       // Rust's `publish_to_fork` waits for the pull ref to show its push.
       if (fork) s.stalePullRefs.delete(pr.number);
     }
-    return event({ kind: "Rebased", head, base: s.trunkOf(job.trunk) });
+    return event({ kind: "Rebased", head, base: s.trunkOf(job.trunk), ...told(job, heads) });
   }
 
   recheck(job: SandboxJob, layer: number, head: string): JobResult {
@@ -384,12 +395,14 @@ export class Scripted {
       s.skippedOn.set(commit, ["ci"]);
     }
     // The layers above go onto the re-check's commit, as onto a fix.
+    const heads = [...job.layers.slice(0, layer).map((l) => s.head(l.number)), commit];
     let top = commit;
     for (const above of job.layers.slice(layer + 1)) {
       top = `${s.head(above.number)}-s`;
       s.push(above.number, top);
+      heads.push(top);
     }
-    return event({ kind: "Fixed", head: top });
+    return event({ kind: "Fixed", head: top, ...told(job, heads) });
   }
 
   fix(job: SandboxJob, layer: number, head: string): JobResult {
@@ -414,11 +427,13 @@ export class Scripted {
     s.push(pr.number, fixed);
     if (this.fixWorks) s.checksOn.set(fixed, new Map([["ci", "Passed"]]));
     // The layers above go onto the fix.
+    const heads = [...job.layers.slice(0, layer).map((l) => s.head(l.number)), fixed];
     let top = fixed;
     for (const above of job.layers.slice(layer + 1)) {
       top = `${s.head(above.number)}-s${n}`;
       s.push(above.number, top);
+      heads.push(top);
     }
-    return event({ kind: "Fixed", head: top });
+    return event({ kind: "Fixed", head: top, ...told(job, heads) });
   }
 }

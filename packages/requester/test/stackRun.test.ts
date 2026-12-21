@@ -67,7 +67,13 @@ describe("crates/mergepatrol/src/queue.rs rebase_layers: a stack's layers, one j
           ],
         ]);
         expect(w.finished).toEqual([
-          [ID, { kind: "event", event: { kind: "Rebased", head: C3, base: TRUNK_SHA } }],
+          [
+            ID,
+            {
+              kind: "event",
+              event: { kind: "Rebased", head: C3, base: TRUNK_SHA, heads: [C1, C2, C3] },
+            },
+          ],
         ]);
       }),
   );

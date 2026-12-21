@@ -187,6 +187,11 @@ describe("a review made for another branch", () => {
       trunk: "release",
     });
     expect(Schema.decodeUnknownSync(Hold.Hold)(Schema.encodeSync(Hold.Hold)(hold))).toEqual(hold);
+    // Each branch is named: a hold without either is none.
+    for (const part of [{ reviewed_for: "main" }, { trunk: "release" }])
+      expect(() =>
+        Schema.decodeUnknownSync(Hold.Hold)({ kind: "review_retargeted", ...part }),
+      ).toThrow();
     expect(Lane.stage({ kind: "held", hold })).toEqual(Option.some("review"));
   });
 });

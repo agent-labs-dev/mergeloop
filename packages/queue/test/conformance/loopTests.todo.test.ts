@@ -9,6 +9,9 @@ import { todo } from "../support/conformance.ts";
 // the PR's head then (`packages/sandbox`): `onlyTheSandboxTakesAJobSlot`,
 // `aJobWhosePrMovedWhileItWaitedForASlotNeverStarts` and `aPushToldDropsAJobWaitingForASlot` are
 // held there. `aMergedPrLeavesNoRefsInTheCache` has no local clone to hold refs.
+//
+// Nor the Rust's tests of the review as the queue's first gate: they run over this run with the
+// real gate, which the review package holds, in its `loopReviews.test.ts`.
 
 describe("loop_tests", () => {
   todo("aSuspectOfAFailedBatchIsRebased", "batches");
@@ -16,29 +19,10 @@ describe("loop_tests", () => {
   // Its first half, a single PR, is ported in `loopTests.test.ts` under the Rust test's name.
   todo("aBatchMergesWithAMethodTheTrunksRulesetAllows", "batches");
   todo("aBatchWhoseMergeMethodWasTurnedOffMergesWithOneStillAllowed", "batches");
-  todo("theReviewWaitsForGreenChecks", "reviews");
-  todo("aConflictTheAgentResolvedNeedsAReviewAndACleanRebaseKeepsItsApproval", "reviews");
-  todo("aLayerRestackedOntoAFixBelowKeepsItsApproval", "reviews");
-  todo("anAuthorsRebaseKeepsTheApprovalAndWhatTheyPushOnItIsReviewedAlone", "reviews");
-  todo("aPushOnAnApprovedHeadTooLargeForADiffIdIsReviewedAlone", "reviews");
-  todo("anAuthorsPushThatRewritesApprovedCommitsIsReviewedWhole", "reviews");
-  todo("aPushIsComparedToTheNewestFinishedReviewOnlyOnceItApproved", "reviews");
-  todo("theAgentsFixNeedsAReviewOfItselfBeforeThePrMerges", "reviews");
-  todo("withTheReviewOnAPrKeepsItsPlaceUntilTheAgentOrAHumanApproves", "reviews");
-  todo("aFailedReviewHoldsThePrAsFailedAndSaysSo", "reviews");
-  todo("aPrGoesOnOnceItsAuthorResolvesEveryCommentWithNoHuman", "reviews");
-  todo("aReadFromBeforeTheReviewsThreadsNeverLetsThePrOn", "reviews");
-  todo("mergeloopApprovesTheHeadItsReviewApprovedOnce", "reviews");
-  todo("mergeloopApprovesAgainOnceGithubDismissesItsApprovalOnAPush", "reviews");
-  todo("mergeloopNeverApprovesAPrItOpenedOrDidNotReview", "reviews");
-  todo("anUnresolvedThreadHoldsAnApprovedPrUntilItIsResolved", "reviews");
-  todo("anAuthorPushDuringItsChecksWaitsForAReviewBeforeTheMerge", "reviews");
-  todo("withTheReviewOffNothingWaitsForIt", "reviews");
   todo("aTickKeepsWhatTheStatusTellsBeforeAPrIsQueued", "repo status");
   todo("aBatchWhoseChecksNeverFinishCountsAsFailed", "batches");
   todo("aBatchWhoseRequiredCheckNeverReportsFailsOnceCiIsDone", "batches");
   todo("aBatchWhoseChecksStartAgainAsItsMergeIsAskedForWaitsForThem", "batches");
-  todo("aPrSaysItJoinedTheQueueWhileItsReviewRuns", "reviews");
   todo("aBatchPrRunsItsChecksWithTheLabelsItsPrsCarry", "batches");
   todo("greenPrsAreTestedTogetherAndMergedWithoutARebase", "batches");
   todo("aFailedBatchIsBisectedToThePrThatBrokeIt", "batches");
@@ -61,5 +45,4 @@ describe("loop_tests", () => {
   todo("aForkPrIsNeverTestedInABatch", "batches");
   todo("prsIntoAnotherBranchAreTestedTogether", "batches");
   todo("whileAPrWaitsForChecksTheOtherLanesSyncButNotOneARestartCutShort", "batches");
-  todo("aStackStartsEveryLayerReviewBeforeReportingTheFirstHold", "reviews");
 });

@@ -348,6 +348,10 @@ export class Scripted {
       head = `${pr.headRefName}-r${n}`;
       this.publishedFrom.set(head, pr.headRefOid);
       this.pushOf(pr.number, head);
+      // Its commits replayed anew; its changes those of the head it replays, unless the agent
+      // resolved a conflict in them.
+      s.history.set(head, [head]);
+      if (!resolves) s.sameChanges.set(head, s.sameChanges.get(pr.headRefOid) ?? pr.headRefOid);
       // On the trunk, it conflicts no longer, as GitHub says once it reads the push.
       const ofPr = s.prs.get(pr.number);
       if (resolves && ofPr !== undefined) ofPr.conflicting = false;

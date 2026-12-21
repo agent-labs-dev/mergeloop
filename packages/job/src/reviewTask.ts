@@ -100,9 +100,12 @@ const queueCommits = async (
   return Git.commitsWith(dir, from, head, Trailers.AGENT_TRAILERS);
 };
 
+/** Extra turns per changed file when a review task carries no explicit `max_turns`. */
+export const REVIEW_TURNS_PER_FILE = 3;
+
 /**
- * The turns a review gets beyond `max_turns`: one for each file the PR changes, which it may
- * read. A fixed budget cannot cover a diff of a thousand files.
+ * How many files the PR changes, used to scale a review's turn budget when the caller did not pass
+ * an explicit `max_turns`. A fixed budget cannot cover a diff of a thousand files.
  */
 export const reviewReads = async (dir: string, spec: JobSpec) => {
   const base = await Git.mergeBase(dir, spec.trunk_sha, spec.head_sha);
@@ -110,14 +113,14 @@ export const reviewReads = async (dir: string, spec: JobSpec) => {
 };
 
 /**
- * A review's turns: the task's, or the agent's and one for each file the PR changes. Read before
+ * A review's turns: the task's, or the agent's and three for each file the PR changes. Read before
  * anything else the review does, as the Rust reads them. The Rust's sum saturates at a `u32`; this
  * one cannot overflow, and no run's turns come near either.
  */
 export const reviewTurns = async (dir: string, spec: JobSpec, task: ReviewTask) =>
   Option.isSome(task.max_turns)
     ? task.max_turns.value
-    : spec.resolver.max_turns + (await reviewReads(dir, spec));
+    : spec.resolver.max_turns + (await reviewReads(dir, spec)) * REVIEW_TURNS_PER_FILE;
 
 const failure = (e: Reply.ReviewError): Error => {
   switch (e._tag) {

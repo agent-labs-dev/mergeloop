@@ -27,7 +27,8 @@ pub struct CodexResolver {
     pub model: String,
     pub effort: String,
     pub timeout: Duration,
-    /// Codex has no turn limit, so we count the agent's messages, commands and edits.
+    /// Codex has no turn limit, so we count tool actions (commands, edits, tool calls) against
+    /// `max_turns` and exclude `agent_message` so commentary and final answers do not burn it.
     pub max_turns: u32,
     /// On a ChatGPT plan, which bills no tokens: its runs have no cost.
     pub on_plan: bool,
@@ -106,6 +107,10 @@ impl CodexResolver {
 #[derive(Default)]
 pub(crate) struct Run {
     turns: u32,
+    /// Tool actions taken (commands, edits, tool calls), checked against `max_turns`.
+    /// Commentary and final `agent_message` items are excluded so progress notes do not burn
+    /// the budget and a completed run is never killed on its final answer.
+    actions: u32,
     /// The agent's last message: its answer, once the run is over.
     last_message: String,
     completed: bool,
@@ -144,12 +149,15 @@ impl Run {
                     Some("reasoning" | "error" | "todo_list") | None => return Ok(()),
                     Some("agent_message") => {
                         self.last_message = item["text"].as_str().unwrap_or_default().to_owned();
+                        self.turns += 1;
                     }
-                    Some(_) => {}
-                }
-                self.turns += 1;
-                if self.turns > max_turns {
-                    bail!(crate::went_over("Codex", max_turns));
+                    Some(_) => {
+                        self.turns += 1;
+                        self.actions += 1;
+                        if self.actions > max_turns {
+                            bail!(crate::went_over("Codex", max_turns));
+                        }
+                    }
                 }
             }
             Some("turn.completed") => {
@@ -423,6 +431,26 @@ mod tests {
             r.outcome,
             Outcome::OverTurns("Codex went over 3 turns".into())
         );
+    }
+
+    #[test]
+    fn commentary_and_final_messages_do_not_exhaust_codex_turns() {
+        let mut run = Run::default();
+        for e in [
+            item("agent_message", "Inspecting diff."),
+            item("command_execution", ""),
+            item("agent_message", "Checking callers."),
+            item("command_execution", ""),
+            item("file_change", ""),
+            item("agent_message", r#"{"summary":"ok","findings":[]}"#),
+            json!({ "type": "turn.completed" }),
+        ] {
+            run.on(&e, 3).unwrap();
+        }
+        let r = run.end(ok(""), Some("gpt-6.1-sol"));
+        assert_eq!(r.outcome, Outcome::Resolved);
+        assert_eq!(r.text, r#"{"summary":"ok","findings":[]}"#);
+        assert_eq!(r.turns, 6);
     }
 
     #[test]

@@ -35,8 +35,9 @@ export const REVIEW_TAG = "review";
  */
 export const REVIEW_TIME_SECS = Spec.RESOLVER_TIMEOUT_SECS;
 
-/** The turns a review gets besides one per file it reads: the Rust's `RESOLVER_MAX_TURNS`. */
-export const REVIEW_BASE_TURNS = Spec.RESOLVER_MAX_TURNS;
+/** Base turns for a review, plus turns per changed file: the Rust's `REVIEW_BASE_TURNS` and `REVIEW_TURNS_PER_FILE`. */
+export const REVIEW_BASE_TURNS = 250;
+export const REVIEW_TURNS_PER_FILE = 3;
 
 /** What a request names: a review's attempt, or an answer's to one of its questions. */
 export type Named =
@@ -301,7 +302,7 @@ export const reviewRequest = (a: ReviewAsk): Built => {
         since: a.since,
         reviewed: a.reviewed,
         depth: a.depth,
-        max_turns: REVIEW_BASE_TURNS + a.files,
+        max_turns: REVIEW_BASE_TURNS + a.files * REVIEW_TURNS_PER_FILE,
       },
     }) as Front.Asked;
   const what = "what the review is told of earlier heads";

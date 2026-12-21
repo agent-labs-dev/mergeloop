@@ -40,6 +40,10 @@ describe("a push while the lane's job runs", () => {
         expect(starts.get(second ?? "")).toBe(stops[0]);
         expect(run.rebase.publishedFrom.get("pr-2-r2")).toBe("pr-2-v1");
         expect(run.merged()).toEqual([1, 2]);
+        // The stopped run's job is finished as the head moved, not left open.
+        expect(
+          Option.flatMap(yield* (yield* QueueStore).job(first ?? ""), (j) => j.result),
+        ).toEqual(Option.some({ kind: "event", event: { kind: "HeadMoved" } }));
       }),
       run.layer,
     );
@@ -433,6 +437,59 @@ describe("what arrives while the lane's job is being stopped", () => {
             Option.flatMap(yield* (yield* QueueStore).job(FIRST_JOB), (j) => j.result),
           ).toEqual(Option.some(rebased("pr-1-r9")));
           expect(ofPr1(run)).toEqual([FIRST_JOB]);
+          expect(run.merged()).toContain(1);
+        }),
+        run.layer,
+      );
+    },
+  );
+
+  it.effect(
+    "at its deadline while stopping, more time given as it read stands: it is not ended then",
+    () => {
+      const run = slow();
+      run.rebase.lost = true;
+      run.rebase.stopEnds = false;
+      run.at(5 * MIN, (s) => {
+        s.push(1, "pr-1-v1");
+        return run.webhook();
+      });
+      const stop = run.rebase.stop.bind(run.rebase);
+      // Once asked to stop, the next job runs as any.
+      run.rebase.stop = (id) =>
+        Effect.tap(stop(id), () =>
+          Effect.sync(() => {
+            run.rebase.lost = false;
+          }),
+        );
+      const starts = startsOf(run);
+      let deadline: number | undefined;
+      let queue: Queue["Service"] | undefined;
+      // The step reads the job at its deadline; the sandbox gives it more time before it commits.
+      run.queueStore = (store) => ({
+        job: (id) =>
+          Effect.tap(store.job(id), (found) =>
+            Effect.gen(function* () {
+              const now = yield* Clock.currentTimeMillis;
+              const record = Option.getOrUndefined(found);
+              if (deadline !== undefined || queue === undefined || id !== FIRST_JOB) return;
+              if (record === undefined || Option.isSome(record.result)) return;
+              if (now < record.deadline) return;
+              deadline = record.deadline;
+              yield* Effect.orDie(queue.jobExtended(id, record.deadline + 20 * MIN));
+            }),
+          ),
+      });
+      return Effect.provide(
+        Effect.gen(function* () {
+          queue = yield* Queue;
+          yield* until(run, 150);
+          if (deadline === undefined) return yield* Effect.die("the deadline was never read");
+          const [first, second] = ofPr1(run);
+          expect(first).toBe(FIRST_JOB);
+          // Ended at the deadline it was given, not the one the step read.
+          expect(starts.get(second ?? "") ?? 0).toBeGreaterThanOrEqual(deadline + 20 * MIN);
+          expect(yield* run.kinds(1)).not.toContain("ejected");
           expect(run.merged()).toContain(1);
         }),
         run.layer,

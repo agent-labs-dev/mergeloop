@@ -237,9 +237,16 @@ const check = (
 };
 
 /** Every case, whole and cut at each commit from its ending on. */
+/**
+ * The most a case may take for each cut it replays: about twice the slowest a cut has taken on CI's
+ * shared runners (0.12 to 0.23 s a cut, the merge's status cases' 266 cuts taking 31 to 60 s there
+ * and 9 s on a laptop), so a slow runner does not fail a case that takes its usual time.
+ */
+const MS_PER_CUT = 500;
+
 export const sweepEndedEnqueues = async (
   describe: (name: string, body: () => void) => void,
-  it: (name: string, body: () => Effect.Effect<void, unknown>) => void,
+  it: (name: string, body: () => Effect.Effect<void, unknown>, timeout: number) => void,
 ) => {
   const cases = ENDINGS.flatMap((e) => WHENS.flatMap((w) => AGAIN.map((a) => [e, w, a] as const)));
   const sized = await Promise.all(
@@ -250,12 +257,17 @@ export const sweepEndedEnqueues = async (
   );
   describe("a run whose enqueue another step ends", () => {
     for (const [e, w, a, { commits, endedAt }] of sized) {
-      it(`${e}, ${w}, ${a ? "queued again" : "not again"}: whole, and cut at commits ${endedAt} to ${commits}`, () =>
-        Effect.forEach(
-          Array.from({ length: commits - endedAt + 1 }, (_, i) => endedAt + i),
-          (cut) => Effect.asVoid(playCase(e, w, a, cut)),
-          { discard: true },
-        ));
+      const cuts = commits - endedAt + 1;
+      it(
+        `${e}, ${w}, ${a ? "queued again" : "not again"}: whole, and cut at commits ${endedAt} to ${commits}`,
+        () =>
+          Effect.forEach(
+            Array.from({ length: cuts }, (_, i) => endedAt + i),
+            (cut) => Effect.asVoid(playCase(e, w, a, cut)),
+            { discard: true },
+          ),
+        Math.max(60_000, cuts * MS_PER_CUT),
+      );
     }
   });
 };

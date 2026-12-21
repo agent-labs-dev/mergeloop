@@ -6,6 +6,7 @@ import { type PrNumber, Review, type ReviewStatus } from "@mergeloop/core";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import { clipUtf8 } from "../src/internal.ts";
 import { QUESTION_CAPS, ReviewStore } from "../src/ReviewStore.ts";
 import { exec, Stores, T0 } from "./support.ts";
 
@@ -271,7 +272,26 @@ describe("an answer's reply owed", () => {
       expect(yield* store.questionRunsSince(T0)).toBe(0);
       yield* asked(id, "f1", T0 + 10);
       expect(yield* store.questionRunsSince(T0)).toBe(1);
+      expect(yield* store.questionRunsSince(T0 + 12)).toBe(1);
+      expect(yield* store.questionRunsSince(T0 + 13)).toBe(0);
+      // A review's own attempt is no answer run.
+      yield* exec(
+        "INSERT INTO review_attempts (review, kind, question, attempt, awaited_at) VALUES (?, 'review', '', 98, ?)",
+        id,
+        T0 + 14,
+      );
       expect(yield* store.questionRunsSince(T0 + 13)).toBe(0);
     }).pipe(Effect.provide(Stores)),
   );
+});
+
+describe("a text kept bounded", () => {
+  it("is cut on a whole code point, with a mark where it was cut, or kept whole", () => {
+    expect(clipUtf8("abc", 3)).toBe("abc");
+    expect(clipUtf8("abcdef", 5)).toBe("ab…");
+    expect(clipUtf8("éé", 4)).toBe("éé");
+    expect(clipUtf8("ééé", 5)).toBe("é…");
+    expect(clipUtf8("ééé", 6)).toBe("ééé");
+    expect(clipUtf8("🙂🙂🙂", 9)).toBe("🙂…");
+  });
 });

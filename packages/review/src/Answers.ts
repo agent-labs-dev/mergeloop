@@ -117,6 +117,24 @@ const threadAbout = (title: string, threads: ReadonlyArray<CommentedThread>) =>
     );
   });
 
+/**
+ * The posts step: what is owed read once (`owedDue`), the reviews' posts sent first, then the
+ * answers' replies, unless a limit stopped the posts.
+ */
+export const postsThenAnswers =
+  <P extends { readonly kind: string }, R, Q, A>(
+    owedDue: Effect.Effect<{ readonly posts: R; readonly replies: Q }, unknown>,
+    posts: (now: number, owed: R) => Effect.Effect<ReadonlyArray<P>, unknown>,
+    answers: (now: number, owed: Q) => Effect.Effect<ReadonlyArray<A>, unknown>,
+  ) =>
+  (now: number): Effect.Effect<ReadonlyArray<P | A>, unknown> =>
+    Effect.gen(function* () {
+      const owed = yield* owedDue;
+      const sent = yield* posts(now, owed.posts);
+      if (sent.some((s) => s.kind === "limited")) return sent;
+      return [...sent, ...(yield* answers(now, owed.replies))];
+    });
+
 /** The replies answers owe, `owed` as the posts step read them, each sent, settled or left. */
 export const sendAnswers =
   (d: AnswerSends) =>

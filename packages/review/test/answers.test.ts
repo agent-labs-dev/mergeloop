@@ -10,10 +10,12 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import * as SqlClient from "effect/sql/SqlClient";
 import { TestClock } from "effect/testing";
-import { type AnswerSends, answerMark, sendAnswers } from "../src/Answers.ts";
+import { type AnswerSends, answerMark, postsThenAnswers, sendAnswers } from "../src/Answers.ts";
 import { reviewDeliveriesOf } from "../src/Deliveries.ts";
 import { reviewHold } from "../src/Gate.ts";
+import { answerKey } from "../src/Keys.ts";
 import { nextTry, POST_OWED_MS } from "../src/Sending.ts";
 import { answerSettle } from "../src/Wiring.ts";
 
@@ -24,6 +26,8 @@ const REPO = Option.getOrThrow(RepoName.parse("o/r"));
 const get = <A>(o: Option.Option<A>): A => Option.getOrThrow(o);
 const stores = Store.layer.pipe(Layer.provideMerge(SqliteClient.layer({ filename: ":memory:" })));
 const bytes = (s: string) => new TextEncoder().encode(s).length;
+const exec_ = (statement: string, ...params: ReadonlyArray<string | number>) =>
+  Effect.flatMap(SqlClient.SqlClient, (sql) => sql.unsafe(statement, params));
 
 const judged = (id: string) =>
   Schema.decodeUnknownSync(Review.Judged)({
@@ -300,9 +304,34 @@ describe("an answer's reply", () => {
             : "review-answered: answered about f1 in its thread",
         );
         expect(yield* sendAt(gh, T0 + 40)).toEqual([]);
+        expect(Option.isSome(yield* (yield* Store.RepoStore).recordedAt(answerKey(id, "q1")))).toBe(
+          true,
+        );
       }).pipe(Effect.provide(stores)),
     );
 
+  it.effect("resolves no thread already resolved", () =>
+    Effect.gen(function* () {
+      const id = yield* owing("It is capped upstream.\nVERDICT: withdrawn");
+      const resolved = github({ resolved: true });
+      expect(yield* sendAt(resolved, T0 + 30)).toMatchObject([{ kind: "answer sent", review: id }]);
+      expect(resolved.calls).not.toContain("resolve T1");
+    }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect("is dropped where its finding's thread is not one MergeLoop started", () =>
+    Effect.gen(function* () {
+      const id = yield* owing("It holds.");
+      const gh = github();
+      const first = gh.state.thread.comments[0];
+      if (first !== undefined)
+        gh.state.thread = { ...gh.state.thread, comments: [{ ...first, ours: false }] };
+      expect(yield* sendAt(gh, T0 + 30)).toEqual([
+        { kind: "answer dropped", review: id, question: "q1", withdrew: false },
+      ]);
+      expect(gh.calls.some((c) => c.startsWith("reply"))).toBe(false);
+    }).pipe(Effect.provide(stores)),
+  );
   it.effect("is never sent twice: a reply sent whose settle failed is found by its mark", () =>
     Effect.gen(function* () {
       const store = yield* Store.ReviewStore;
@@ -373,16 +402,55 @@ describe("an answer's reply", () => {
         const id = yield* owing("It holds.");
         const owedAt = (yield* store.owedDue).replies[0]?.owedAt ?? 0;
         const failed = github({ reply: () => Effect.fail(new GitHubFailed({ reason: "502" })) });
-        expect(yield* sendAt(failed, T0 + 30)).toMatchObject([
-          { kind: "left owed", review: id, question: "q1", next: nextTry(owedAt, T0 + 30) },
+        const tried = owedAt + 600_000;
+        expect(yield* sendAt(failed, tried)).toMatchObject([
+          { kind: "left owed", review: id, question: "q1", next: nextTry(owedAt, tried) },
         ]);
-        expect((yield* store.owedDue).replies[0]?.triedAt).toBe(T0 + 30);
-        expect(yield* sendAt(github(), T0 + 31)).toMatchObject([{ kind: "waiting", review: id }]);
+        expect((yield* store.owedDue).replies[0]?.triedAt).toBe(tried);
+        expect(yield* sendAt(github(), tried + 1)).toMatchObject([{ kind: "waiting", review: id }]);
+        // A second reply owed: a limit on the first stops the step before it.
+        yield* store.addQuestion(id, "f2", "and this?", "ann", tried);
+        yield* exec_(
+          "UPDATE review_questions SET answer = 'x', reply_due = 1, reply_owed_at = ? WHERE id = 'q2'",
+          tried,
+        );
         const until = DateTime.makeUnsafe(T0 + 3_600_000);
         const limited = github({ reply: () => Effect.fail(new GitHubRateLimited({ until })) });
-        expect(yield* sendAt(limited, nextTry(owedAt, T0 + 30))).toMatchObject([
+        expect(yield* sendAt(limited, nextTry(owedAt, tried))).toMatchObject([
           { kind: "limited", review: id, until: Option.some(T0 + 3_600_000) },
         ]);
       }).pipe(Effect.provide(stores)),
+  );
+});
+
+describe("the posts step", () => {
+  it.effect(
+    "reads what is owed once; the answers' replies after the posts, none past a limit",
+    () =>
+      Effect.gen(function* () {
+        let reads = 0;
+        const owed = Effect.sync(() => {
+          reads++;
+          return { posts: ["p"], replies: ["r"] };
+        });
+        const said: Array<string> = [];
+        const step = (kind: string) =>
+          postsThenAnswers(
+            owed,
+            (_, posts) =>
+              Effect.sync(() => {
+                said.push(`posts ${posts.join()}`);
+                return [{ kind }];
+              }),
+            (_, replies) =>
+              Effect.sync(() => {
+                said.push(`replies ${replies.join()}`);
+                return [{ kind: "sent" }];
+              }),
+          );
+        expect(yield* step("posted")(T0)).toEqual([{ kind: "posted" }, { kind: "sent" }]);
+        expect(yield* step("limited")(T0)).toEqual([{ kind: "limited" }]);
+        expect([reads, said]).toEqual([2, ["posts p", "replies r", "posts p"]]);
+      }),
   );
 });

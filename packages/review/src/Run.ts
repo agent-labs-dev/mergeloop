@@ -10,15 +10,15 @@
 
 import { Review } from "@mergeloop/core";
 import type { GitHub, Reviewing } from "@mergeloop/github";
-import type { RepoStore, ReviewStore } from "@mergeloop/store";
+import type { PostDue, RepoStore, ReviewStore } from "@mergeloop/store";
 import * as Effect from "effect/Effect";
-import { type AnswerOutcome, sendAnswers } from "./Answers.ts";
+import { postsThenAnswers, sendAnswers } from "./Answers.ts";
 import { conclusion, pass } from "./Conclusion.ts";
 import { endKey } from "./Keys.ts";
 import { REVIEW_MARKS } from "./Pass.ts";
 import { type ReadsOf, reads } from "./Reads.ts";
 import { type RepliesDeps, replies } from "./Replies.ts";
-import { type PostOutcome, type PostSends, sendDue, sending } from "./Sending.ts";
+import { type PostSends, sendDue, sending } from "./Sending.ts";
 import type { PassAnswer } from "./Wake.ts";
 import { answerSettle, concluded, failed, postPass, settle } from "./Wiring.ts";
 import { type WorkerDeps, worker } from "./Worker.ts";
@@ -121,18 +121,12 @@ export const reviewRun = (i: RunOf) => {
         resolve: (thread, resolved) => i.reviewing.resolveThread(thread, resolved),
         settle: answerSettle(i.store, i.repoStore),
       });
-      // One read of what is owed; the reviews' posts first, the answers' replies after them,
-      // unless a limit stopped the posts.
-      const posts = (at: number) =>
-        Effect.gen(function* () {
-          const owed = yield* i.store.owedDue;
-          const sent: ReadonlyArray<PostOutcome | AnswerOutcome> = yield* sendDue(
-            { ...postPass(i.store, i.repoStore), postsDue: Effect.succeed(owed.posts) },
-            send,
-          )(at);
-          if (sent.some((s) => s.kind === "limited")) return sent;
-          return [...sent, ...(yield* answers(at, owed.replies))];
-        });
+      const posts = postsThenAnswers(
+        i.store.owedDue,
+        (at, owed: ReadonlyArray<PostDue>) =>
+          sendDue({ ...postPass(i.store, i.repoStore), postsDue: Effect.succeed(owed) }, send)(at),
+        answers,
+      );
       return yield* pass(w, c, posts, heard)(now);
     });
 };

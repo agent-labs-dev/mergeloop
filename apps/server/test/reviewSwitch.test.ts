@@ -986,13 +986,26 @@ describe("arming the alarm for review work that appears outside it", () => {
               yield* store.attemptAwaited({ ...named, kind: "answer" }, NOW - 5);
               const deliveries = fixture.deliveries as ReturnType<typeof reviewDeliveriesOf>;
               fixture.alarm = NOW + 3_600_000;
-              const ended = { kind: "answered", text: "It holds." } as const;
+              const ended = {
+                kind: "answered",
+                text: "It is capped upstream.\nVERDICT: withdrawn",
+              } as const;
               expect(
                 yield* deliveries.answered({ ...named, attempt: named.attempt + 9 }, ended, "{}"),
               ).toBe("not awaited");
               expect(fixture.alarm).toBe(NOW + 3_600_000);
               expect(yield* deliveries.answered(named, ended, "{}")).toBe("concluded");
-              expect((yield* store.owedDue).replies).toMatchObject([{ review: r.id }]);
+              expect((yield* store.owedDue).replies).toMatchObject([
+                { review: r.id, withdrew: true },
+              ]);
+              // Its line on the PR's activity, in the delivery's own transaction.
+              const said = yield* Context.get(stores, Store.RepoStore).events(
+                Option.some(7 as PrNumber),
+                10,
+              );
+              expect(said.map((e) => `${e.kind}: ${e.message}`)).toContain(
+                "review-withdrew: withdrew f1 on the author's reply",
+              );
               expect(fixture.alarm, JSON.stringify(env)).toBe(armed);
             }),
           );

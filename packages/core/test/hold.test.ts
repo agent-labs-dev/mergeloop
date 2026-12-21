@@ -155,3 +155,16 @@ describe("hold", () => {
     expect(Hold.ofReviews(false, [])).toEqual(Option.none());
   });
 });
+
+describe("a review whose post was given up", () => {
+  it("is a review's hold of one kind, said as the post could not be made, kept as the queue keeps one", () => {
+    const hold: Hold.Hold = { kind: "review_unposted" };
+    expect(Hold.ofReview(hold)).toBe(true);
+    expect(Hold.ofPrep(hold)).toBe(false);
+    expect(Hold.display(hold)).toBe(
+      "MergeLoop's review of this PR's head could not be posted in full: its author can post it again with `retry_agent_review`, or push, and it is reviewed again",
+    );
+    expect(Schema.decodeUnknownSync(Hold.Hold)(Schema.encodeSync(Hold.Hold)(hold))).toEqual(hold);
+    expect(Schema.encodeSync(Hold.Hold)(hold)).toEqual({ kind: "review_unposted" });
+  });
+});

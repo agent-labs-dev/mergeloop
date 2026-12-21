@@ -343,6 +343,31 @@ const TYPESCRIPT_ONLY: Readonly<Record<string, ReadonlyArray<string>>> = {
   HoldReasonView: ["other_queue", "review_unposted"],
 };
 
+/**
+ * The fields of a bound view the TypeScript has and the Rust has not, on purpose, each with why.
+ * Each is an optional key, absent wherever the Rust's view would be, so a body the Rust writes
+ * reads back byte for byte; each must be in the schema and not in the binding.
+ */
+const TYPESCRIPT_ONLY_FIELDS: Readonly<Record<string, ReadonlyArray<string>>> = {
+  // People's replies to a review held by MergeLoop's pace: the Rust read each reply as it came.
+  AgentReviewView: ["replies_held"],
+};
+
+describe("the TypeScript's own fields", () => {
+  it("replies held: a time and one of two reasons, nothing else", () => {
+    const ok = (v: unknown) =>
+      Schema.decodeUnknownExit(ReviewViews.RepliesHeldView)(v)._tag === "Success";
+    for (const reason of ["held", "backed_off"])
+      expect(ok({ until: "1970-01-01T00:00:30.000Z", reason }), reason).toBe(true);
+    for (const bad of [
+      { until: "1970-01-01T00:00:30.000Z", reason: "waiting" },
+      { until: 30_000, reason: "held" },
+      { reason: "held" },
+    ])
+      expect(ok(bad), JSON.stringify(bad)).toBe(false);
+  });
+});
+
 describe("bindings", () => {
   it("theBoundSchemasAreMostOfTheDashboards", () => {
     // ts-rs binds what the dashboard reads; the rest are the session's, which auth owns.
@@ -383,7 +408,17 @@ describe("bindings", () => {
         return;
       }
       expect(SchemaAST.isObjects(ast), name).toBe(true);
-      const props = (ast as SchemaAST.Objects).propertySignatures;
+      const ownFields = TYPESCRIPT_ONLY_FIELDS[name] ?? [];
+      const all = (ast as SchemaAST.Objects).propertySignatures;
+      for (const f of ownFields) {
+        const p = all.find((x) => String(x.name) === f);
+        expect(p?.type.context?.isOptional, `${name}.${f} optional`).toBe(true);
+        expect(
+          b.fields.map((x) => x.name),
+          `${name}.${f}`,
+        ).not.toContain(f);
+      }
+      const props = all.filter((p) => !ownFields.includes(String(p.name)));
       expect(props.map((p) => String(p.name)).sort(), name).toEqual(
         b.fields.map((f) => f.name).sort(),
       );

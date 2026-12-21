@@ -467,10 +467,9 @@ describe("a stack's merge is asked while every layer is at its tested head", () 
       return Effect.provide(
         Effect.gen(function* () {
           yield* settle(run);
-          const intent = run.gh.state.mergedHeads;
           expect(yield* run.kinds(1)).not.toContain("merge-withheld");
           expect(run.rebase.rebases).toBe(1);
-          expect(intent).toEqual([[2, "pr-2-r1"]]);
+          expect(run.gh.state.mergedHeads).toEqual([[2, "pr-2-r1"]]);
           expect(run.merged()).toEqual([1, 2]);
         }),
         run.layer,

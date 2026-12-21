@@ -340,7 +340,8 @@ const TYPESCRIPT_ONLY: Readonly<Record<string, ReadonlyArray<string>>> = {
   // A stack another lane holds a PR of waits in its own lane, held, keeping its place. The Rust's
   // lanes ran one job at a time and read the repo again after each, so none waited on another.
   // The Rust only logs a review's post that fails, so no hold says one was given up.
-  HoldReasonView: ["other_queue", "review_unposted"],
+  // The Rust keeps no branch on a review, so none holds as made for another branch.
+  HoldReasonView: ["other_queue", "review_unposted", "review_retargeted"],
 };
 
 /**

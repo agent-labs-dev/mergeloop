@@ -55,7 +55,7 @@ const layer1 = {
 
 const seedChanges = Effect.gen(function* () {
   const store = yield* Store.ReviewStore;
-  yield* store.startReview(pr(1), "h1", Option.some("d1"), Option.none(), NOW - 10_000);
+  yield* store.startReview(pr(1), "h1", "main", Option.some("d1"), Option.none(), NOW - 10_000);
   const c = Option.getOrThrow(yield* store.claimReview(600_000, NOW - 9_000));
   yield* store.finishReview(
     c.id,

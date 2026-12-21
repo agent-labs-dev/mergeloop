@@ -386,7 +386,14 @@ describe("the wiring's adapters", () => {
       Effect.gen(function* () {
         const store = yield* Store.ReviewStore;
         const repo = yield* Store.RepoStore;
-        const r = yield* store.startReview(PR, "a".repeat(40), Option.none(), Option.none(), T0);
+        const r = yield* store.startReview(
+          PR,
+          "a".repeat(40),
+          "main",
+          Option.none(),
+          Option.none(),
+          T0,
+        );
         const c = Option.getOrThrow(yield* store.claimReview(LEASE_MS, T0));
         const said = { pr: PR, kind: "review-approved", message: "cleared", key: endKey(r.id, 1) };
         expect(
@@ -428,6 +435,7 @@ describe("the wiring's adapters", () => {
         const s = yield* store.startReview(
           8 as PrNumber,
           "b".repeat(40),
+          "main",
           Option.none(),
           Option.none(),
           T0,

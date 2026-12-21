@@ -24,7 +24,7 @@ const github = Layer.succeed(GitHub, {
 const seed = (head: string, givenUp: boolean, now: number) =>
   Effect.gen(function* () {
     const store = yield* Store.ReviewStore;
-    yield* store.startReview(PR, head, Option.none(), Option.none(), now);
+    yield* store.startReview(PR, head, "main", Option.none(), Option.none(), now);
     const claimed = Option.getOrThrow(yield* store.claimReview(600_000, now + 1));
     yield* store.finishReview(
       claimed.id,

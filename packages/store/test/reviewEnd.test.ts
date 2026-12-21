@@ -27,7 +27,7 @@ const failed: ReviewDone = {
 /** A review of PR 7, claimed: its record and the claim's number. */
 const claimed = Effect.gen(function* () {
   const store = yield* ReviewStore;
-  yield* store.startReview(PR, "h".repeat(40), Option.none(), Option.none(), T0);
+  yield* store.startReview(PR, "h".repeat(40), "main", Option.none(), Option.none(), T0);
   return Option.getOrThrow(yield* store.claimReview(LEASE, T0));
 });
 

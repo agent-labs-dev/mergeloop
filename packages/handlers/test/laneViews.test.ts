@@ -128,3 +128,35 @@ describe("a review whose post was given up, in the lane's view", () => {
       }),
   );
 });
+
+describe("a review made for another branch, in the lane's view", () => {
+  const brief: Brief = { status: "approved", findings: [], asked: [], answeredBy: Option.none() };
+
+  it.effect("shows the hold the tick saved, not the status of the review made for the other", () =>
+    Effect.gen(function* () {
+      const v = yield* laneView(
+        "o/r",
+        "release",
+        decodeLane({
+          entries: [
+            {
+              number: 7,
+              priority: false,
+              state: {
+                Held: { kind: "review_retargeted", reviewed_for: "main", trunk: "release" },
+              },
+            },
+          ],
+          merging: null,
+        }),
+        { kinds: () => Effect.succeed([]), review: () => Option.some(brief) },
+      );
+      expect(v.entries[0]?.hold).toEqual({
+        reason: "review_retargeted",
+        layer: null,
+        message:
+          "its review was for `main`, not `release`: push a new commit to have it reviewed for `release`",
+      });
+    }),
+  );
+});

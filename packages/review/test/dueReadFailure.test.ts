@@ -24,6 +24,7 @@ const world = (during: "pull" | "head", attempts: number) =>
     const review = yield* store.startReview(
       7 as PrNumber,
       "head",
+      "main",
       Option.none(),
       Option.none(),
       T0,

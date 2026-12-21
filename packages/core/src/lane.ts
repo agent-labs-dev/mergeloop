@@ -260,6 +260,7 @@ export const stage = (state: EntryState): Option.Option<Stage> => {
         case "review_asks":
         case "review_failed":
         case "review_unposted":
+        case "review_retargeted":
         case "review_changes":
         case "unresolved_threads":
         case "other_queue":
@@ -325,8 +326,10 @@ export const withReview = (
   status: (number: PrNumber) => Option.Option<ReviewStatus.ReviewStatus>,
 ): Entry => {
   if (entry.state.kind !== "held" || !Hold.ofReview(entry.state.hold)) return entry;
-  // A post given up is the gate's to hold, of the head it reviewed, and to let go: never a view's.
-  if (Hold.innermost(entry.state.hold).kind === "review_unposted") return entry;
+  // A post given up, or a review made for another branch, is the gate's to hold and to let go:
+  // never a view's, whose status is of that review.
+  const own = Hold.innermost(entry.state.hold).kind;
+  if (own === "review_unposted" || own === "review_retargeted") return entry;
   // Lazy, as the Rust iterator: `status` runs only up to the first layer that holds.
   // A layer without a review gets one at the next tick.
   function* layers(): Generator<readonly [PrNumber, ReviewStatus.Standing]> {

@@ -281,7 +281,7 @@ const objectWith = <A>(
 /** A review of PR 7 ended failed: its author may retry it. */
 const failedReview = (store: Store.ReviewStore["Service"]) =>
   Effect.gen(function* () {
-    yield* store.startReview(7 as PrNumber, HEAD, Option.none(), Option.none(), 0);
+    yield* store.startReview(7 as PrNumber, HEAD, "main", Option.none(), Option.none(), 0);
     const c = Option.getOrThrow(yield* store.claimReview(LEASE_MS, 1));
     yield* store.finishReview(
       c.id,
@@ -304,7 +304,14 @@ const failedReview = (store: Store.ReviewStore["Service"]) =>
 const awaiting = (obj: Obj, store: Store.ReviewStore["Service"]) =>
   Effect.gen(function* () {
     yield* Effect.ignore(obj.notice("{}"));
-    const r = yield* store.startReview(8 as PrNumber, HEAD, Option.none(), Option.none(), 0);
+    const r = yield* store.startReview(
+      8 as PrNumber,
+      HEAD,
+      "main",
+      Option.none(),
+      Option.none(),
+      0,
+    );
     const c = Option.getOrThrow(yield* store.claimReview(LEASE_MS, NOW - 10));
     yield* store.attemptAwaited({ review: r.id, kind: "review", attempt: c.claim }, NOW - 5);
     const deliveries = fixture.deliveries as ReturnType<typeof reviewDeliveriesOf>;

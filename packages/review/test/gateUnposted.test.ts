@@ -91,7 +91,7 @@ const expected = (c: Cell): Option.Option<Hold.Hold> => {
 const reviewOf = (n: number, head: string, c: Cell) =>
   Effect.gen(function* () {
     const store = yield* Store.ReviewStore;
-    yield* store.startReview(pr(n), head, Option.none(), Option.none(), NOW - 10_000);
+    yield* store.startReview(pr(n), head, "main", Option.none(), Option.none(), NOW - 10_000);
     const claimed = Option.getOrThrow(yield* store.claimReview(600_000, NOW - 9_000));
     expect(
       yield* store.finishReview(

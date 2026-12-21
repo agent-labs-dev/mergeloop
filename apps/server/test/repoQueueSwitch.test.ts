@@ -411,7 +411,14 @@ describe("the switch, as a repository's alarm reads it", () => {
         Effect.gen(function* () {
           const { context } = fixture.store as { context: Context.Context<Store.ReviewStore> };
           const reviews = Context.get(context, Store.ReviewStore);
-          const r = yield* reviews.startReview(1 as never, head, Option.none(), Option.none(), 0);
+          const r = yield* reviews.startReview(
+            1 as never,
+            head,
+            "main",
+            Option.none(),
+            Option.none(),
+            0,
+          );
           const c = Option.getOrThrow(yield* reviews.claimReview(600_000, 0));
           yield* reviews.attemptAwaited({ review: r.id, kind: "review", attempt: c.claim }, 0);
           // Its run told the PR's head moved: the review dropped, its attempt concluded.
@@ -667,6 +674,7 @@ describe("the alarm's own next alarm", () => {
           const r = yield* reviews.startReview(
             1 as never,
             "h".repeat(40),
+            "main",
             Option.none(),
             Option.none(),
             0,

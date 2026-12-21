@@ -89,7 +89,7 @@ describe("a repository's lanes", () => {
         ...Lane.emptyLane,
         entries: [entry(8, [], { kind: "waiting" })],
       });
-      yield* reviews.startReview(pr(7), "h", Option.none(), Option.none(), T0);
+      yield* reviews.startReview(pr(7), "h", "main", Option.none(), Option.none(), T0);
       const views = yield* repoLanes(REPO);
       expect(views.map((v) => [v.repo, v.trunk, v.entries.map((e) => e.number)])).toEqual([
         ["o/r", "main", [8]],

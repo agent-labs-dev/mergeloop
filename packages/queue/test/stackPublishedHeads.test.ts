@@ -114,37 +114,86 @@ describe("a stack's tested heads are the ones the queue published", () => {
     },
   );
 
-  it.effect(
-    "a lower layer pushed after a fix's publish starts the stack over, no fix spent",
-    () => {
-      const run = Run.onTheLane(
-        new Fake((s) => {
-          s.addStack(10 as never, [1, 2] as never, [2] as never);
-          s.required = ["ci"];
-          s.linearStacks = true;
-          s.checks.set("ci", "Passed");
-          s.checksOn.set("pr-2-r1", new Map([["ci", "Failed"]]));
+  it.effect("a lower layer pushed after a fix's publish starts the stack over", () => {
+    const run = Run.onTheLane(
+      new Fake((s) => {
+        s.addStack(10 as never, [1, 2] as never, [2] as never);
+        s.required = ["ci"];
+        s.linearStacks = true;
+        s.checks.set("ci", "Passed");
+        s.checksOn.set("pr-2-r1", new Map([["ci", "Failed"]]));
+      }),
+    );
+    run.rebase.custom = (job: SandboxJob) => {
+      if (job.task === "fix") return { result: run.rebase.fix(job, job.layer, job.head) };
+      if (job.task === "recheck") return { result: run.rebase.recheck(job, job.layer, job.head) };
+      return { result: run.rebase.rebase(job, job.conflicts) };
+    };
+    // Once the fix is published on layer 2, layer 1 is pushed as the queue reads it.
+    const pushed = pushAsRead(run, 1, "pr-1-r1", "pr-1-x");
+    const onCall = run.onCall;
+    run.onCall = (n, name, args) =>
+      run.rebase.fixes.length === 0 ? Effect.void : (onCall?.(n, name, args) ?? Effect.void);
+    return Effect.provide(
+      Effect.gen(function* () {
+        yield* settle(run);
+        expect(pushed()).toBe(true);
+        expect(run.rebase.fixes).toHaveLength(1);
+        // The fix's publish is recorded, then the push found after it.
+        const kinds = yield* run.kinds(1);
+        const moved = kinds.indexOf("head-moved");
+        expect(kinds.slice(moved - 1, moved + 1)).toEqual(["published", "head-moved"]);
+        expect(yield* run.kinds(2)).not.toContain("ejected");
+        expect(run.rebase.publishedFrom.get("pr-1-r2")).toBe("pr-1-x");
+        expect(run.merged()).toEqual([1, 2]);
+      }),
+      run.layer,
+    );
+  });
+
+  it.effect("pushed after each of two publishes in a row, it starts over each time", () => {
+    const run = stackOf([1, 2]);
+    const first = pushAsRead(run, 1, "pr-1-r1", "pr-1-x");
+    let second = false;
+    const onFirst = run.onCall;
+    run.onCall = (n, name, args) =>
+      Effect.andThen(
+        onFirst?.(n, name, args) ?? Effect.void,
+        Effect.sync(() => {
+          if (second || name !== "branchSha" || args[1] !== "pr-1") return;
+          if (run.gh.state.head(1 as never) !== "pr-1-r2") return;
+          second = true;
+          run.gh.state.push(1 as never, "pr-1-y");
         }),
       );
+    return Effect.provide(
+      Effect.gen(function* () {
+        yield* settle(run);
+        expect([first(), second]).toEqual([true, true]);
+        expect((yield* run.kinds(1)).filter((k) => k === "head-moved")).toHaveLength(2);
+        expect(run.rebase.publishedFrom.get("pr-1-r3")).toBe("pr-1-y");
+        expect(run.merged()).toEqual([1, 2]);
+      }),
+      run.layer,
+    );
+  });
+
+  it.effect(
+    "a single PR's publish is taken as its branch shows it, whatever heads it names",
+    () => {
+      const run = Run.new(new Fake((s) => s.addPr(1 as never)));
+      // Only a stack's publish names its layers' heads: one PR's that did is not held to them.
       run.rebase.custom = (job: SandboxJob) => {
-        if (job.task === "fix") return { result: run.rebase.fix(job, job.layer, job.head) };
-        if (job.task === "recheck") return { result: run.rebase.recheck(job, job.layer, job.head) };
-        return { result: run.rebase.rebase(job, job.conflicts) };
+        const result: JobResult = run.rebase.rebase(job, "resolve");
+        if (result.kind !== "event" || result.event.kind !== "Rebased") return { result };
+        return { result: { kind: "event", event: { ...result.event, heads: ["elsewhere"] } } };
       };
-      // Once the fix is published on layer 2, layer 1 is pushed as the queue reads it.
-      const pushed = pushAsRead(run, 1, "pr-1-r1", "pr-1-x");
-      const onCall = run.onCall;
-      run.onCall = (n, name, args) =>
-        run.rebase.fixes.length === 0 ? Effect.void : (onCall?.(n, name, args) ?? Effect.void);
       return Effect.provide(
         Effect.gen(function* () {
           yield* settle(run);
-          expect(pushed()).toBe(true);
-          expect(run.rebase.fixes).toHaveLength(1);
-          expect(yield* run.kinds(1)).toContain("head-moved");
-          expect(yield* run.kinds(2)).not.toContain("ejected");
-          expect(run.rebase.publishedFrom.get("pr-1-r2")).toBe("pr-1-x");
-          expect(run.merged()).toEqual([1, 2]);
+          expect(yield* run.kinds(1)).not.toContain("head-moved");
+          expect(run.rebase.rebases).toBe(1);
+          expect(run.merged()).toEqual([1]);
         }),
         run.layer,
       );

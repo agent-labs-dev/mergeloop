@@ -773,6 +773,21 @@ describe("when the repo's reviews fall due", () => {
       }).pipe(Effect.provide(Stores)),
   );
 
+  it.effect("a reply held, and other review work due sooner: the sooner", () =>
+    Effect.gen(function* () {
+      const store = yield* ReviewStore;
+      const heard = yield* Heard;
+      yield* store.startReview(8 as PrNumber, "b".repeat(40), Option.none(), Option.none(), T0);
+      yield* exec("UPDATE reviews SET status = 'asks' WHERE number = 8");
+      yield* heard.keep("d", [{ kind: "thread", pr: 8 as PrNumber, by: "ann" }], T0);
+      yield* heard.setPace({ start: T0, spent: 171, hold: T0 + 30_000, backoff: [] });
+      expect(yield* store.workDueAt(LEASE, 60_000, T0)).toEqual(Option.some(T0 + 30_000));
+      // A review pending, never tried: due now, before the hold.
+      yield* store.startReview(10 as PrNumber, "c".repeat(40), Option.none(), Option.none(), T0);
+      expect(yield* store.workDueAt(LEASE, 60_000, T0)).toEqual(Option.some(0));
+    }).pipe(Effect.provide(Stores)),
+  );
+
   it.effect(
     "the pace row read one way by the step and by the due time, whatever it holds: never a throw",
     () =>

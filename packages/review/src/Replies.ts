@@ -574,9 +574,16 @@ export const replies = (d: RepliesDeps) => {
               ),
             ),
           ),
-        ).pipe(Effect.provideService(RequestCount, share));
-        pace = { ...pace, spent: pace.spent + share.count - wake.count };
-        wake.count = share.count;
+        ).pipe(
+          Effect.provideService(RequestCount, share),
+          // What it sent counted, however it ends: cut short or dying too.
+          Effect.ensuring(
+            Effect.sync(() => {
+              pace = { ...pace, spent: pace.spent + share.count - wake.count };
+              wake.count = share.count;
+            }),
+          ),
+        );
         if (r._tag === "Success") {
           out.push(r.success);
           pace = released(pace, (p) => p === pr);
@@ -590,10 +597,15 @@ export const replies = (d: RepliesDeps) => {
             out.push({ kind: "spent", pr, until: yield* cool });
             break;
           }
-          // Past the threshold, a PR with no reply kept stops backing off before one is added.
+          // Past the threshold, a PR with no reply kept stops backing off before one is added,
+          // and this one is added only if a reply of it is still kept.
           if (pace.backoff.length >= BACKOFF_PRUNE_AT && !pace.backoff.some((b) => b.pr === pr)) {
-            const still = new Set(yield* d.stillReplied(pace.backoff.map((b) => b.pr)));
+            const still = new Set(yield* d.stillReplied([...pace.backoff.map((b) => b.pr), pr]));
             pace = released(pace, (p) => !still.has(p));
+            if (!still.has(pr)) {
+              out.push({ kind: "spent", pr, until: yield* cool });
+              break;
+            }
           }
           const off = backedOff(pace, pr, now);
           pace = off.pace;

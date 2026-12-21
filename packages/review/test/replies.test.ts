@@ -14,6 +14,8 @@ import {
 } from "@mergeloop/github";
 import {
   type KeptReply,
+  paceOf,
+  REPLIES_BACKOFF_MOST,
   REPLIES_HOLD_MOST_MS,
   type RepliesPace,
   type ReviewAnswers,
@@ -2103,6 +2105,91 @@ describe("the replies' pace, kept with the repo", () => {
       expect(w.kept.value?.backoff).toEqual([{ pr: PR, n: 1, until: NOW + 60_000 }]);
       expect(w.kept.writes).toBe(1);
     }),
+  );
+
+  for (const [how, cut] of [
+    ["dies", Effect.die("cut short")],
+    ["is interrupted", Effect.interrupt],
+  ] as const)
+    for (const second of [false, true])
+      it.effect(
+        `a pass that ${how} in the middle of its ${second ? "second" : "first"} PR, requests sent: all of them kept, the window's next wake spending only what is left`,
+        () =>
+          Effect.gen(function* () {
+            // The first PR sends 50 and is taken; the one cut short sends 100 before it ends.
+            let rest = false;
+            const w = world({
+              review: ONE_ASK,
+              prs: second ? [PR, 8 as PrNumber] : [8 as PrNumber],
+              repliesOf: (pr) => [kept(pr === PR ? "ann" : "bo", "thread", pr)],
+              counted: true,
+              costs: (pr) => ({ pull: 0, told: 0, threads: rest ? 300 : pr === PR ? 49 : 99 }),
+            });
+            const d = {
+              ...w.d,
+              threads: (pr: PrNumber) =>
+                pr === 8 && !rest ? Effect.andThen(w.d.threads(pr), cut) : w.d.threads(pr),
+            };
+            const first = { count: 0, limit: 400 };
+            const exit = yield* Effect.exit(
+              Effect.provideService(replies(d)(NOW), RequestCount, first),
+            );
+            const sent = second ? 150 : 100;
+            expect([exit._tag, first.count]).toEqual(["Failure", sent]);
+            expect(w.kept.value?.spent).toBe(sent);
+            // The next wake, in the same window: what is left of the share, and no more.
+            rest = true;
+            const next = { count: 0, limit: 400 };
+            yield* Effect.provideService(replies(d)(NOW + 5_000), RequestCount, next);
+            expect(next.count).toBe(REPLY_REQUESTS_PER_WAKE - sent);
+          }),
+      );
+
+  it.effect(
+    "a hold, or a back-off, stored at exactly the most ahead: not clamped, nothing written",
+    () =>
+      Effect.gen(function* () {
+        const most = NOW + REPLIES_HOLD_MOST_MS;
+        for (const pace of [
+          { start: NOW, spent: 171, hold: most, backoff: [] },
+          { start: NOW, spent: 0, hold: 0, backoff: [{ pr: PR, n: 6, until: most }] },
+        ]) {
+          const w = world({ review: ONE_ASK, prs: [PR], writers: ["ann"] });
+          w.kept.value = pace;
+          expect((yield* replies(w.d)(NOW)).map((o) => o.kind)).toEqual([
+            pace.hold === most ? "spent" : "held",
+          ]);
+          expect(w.kept.writes).toBe(0);
+        }
+      }),
+  );
+
+  it.effect(
+    "the list at its most, one more past its bound whose replies went meanwhile: not added, the row still read, no back-off lost",
+    () =>
+      Effect.gen(function* () {
+        const others = Array.from({ length: REPLIES_BACKOFF_MOST }, (_, i) => ({
+          pr: (101 + i) as PrNumber,
+          n: 2,
+          until: NOW - 1,
+        }));
+        const w = world({
+          review: ONE_ASK,
+          prs: [PR],
+          writers: ["ann"],
+          counted: true,
+          costs: () => ({ pull: 1, told: 1, threads: 300 }),
+          stillReplied: others.map((b) => b.pr),
+        });
+        w.kept.value = { start: NOW - REPLY_WINDOW_MS, spent: 0, hold: 0, backoff: others };
+        const out = yield* Effect.provideService(replies(w.d)(NOW), RequestCount, {
+          count: 0,
+          limit: 400,
+        });
+        expect(out).toEqual([{ kind: "spent", pr: PR, until: NOW + REPLY_WINDOW_MS }]);
+        expect(w.kept.value?.backoff).toEqual(others);
+        expect(paceOf(JSON.stringify(w.kept.value))).toEqual(w.kept.value);
+      }),
   );
 
   it.effect(

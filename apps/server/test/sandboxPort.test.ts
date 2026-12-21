@@ -1892,7 +1892,11 @@ describe("a stack's run over the object's port, its layers to their end", () => 
         // Layer 2 ends clean: both branches in one update, the ref gone, the queue told once.
         const two = yield* w.ends(2, { _tag: "Clean", created: C2 });
         expect(yield* noticeOver(port)(two)).toBe("acked");
-        const rebased = { kind: "event", event: { kind: "Rebased", head: C2, base: TRUNK_SHA } };
+        // Told of every layer's head it moved, bottom to top.
+        const rebased = {
+          kind: "event",
+          event: { kind: "Rebased", head: C2, base: TRUNK_SHA, heads: [C1, C2] },
+        };
         expect(w.log).toEqual([
           `createRef ${restackRef(ID, 1)} ${C1}`,
           `createRef ${restackRef(ID, 2)} ${C2}`,

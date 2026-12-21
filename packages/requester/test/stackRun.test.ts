@@ -67,7 +67,13 @@ describe("crates/mergepatrol/src/queue.rs rebase_layers: a stack's layers, one j
           ],
         ]);
         expect(w.finished).toEqual([
-          [ID, { kind: "event", event: { kind: "Rebased", head: C3, base: TRUNK_SHA } }],
+          [
+            ID,
+            {
+              kind: "event",
+              event: { kind: "Rebased", head: C3, base: TRUNK_SHA, heads: [C1, C2, C3] },
+            },
+          ],
         ]);
       }),
   );
@@ -217,6 +223,22 @@ describe("a stack's run and the fair-use count of its runs", () => {
       yield* off.run.begin(stack());
       yield* off.run.cancel(ID);
       expect(yield* off.run.stoppable(ID)).toBe(false);
+    }),
+  );
+
+  it.effect("ended failed and not yet told, is stopped: no branch of it moved", () =>
+    Effect.gen(function* () {
+      const w = world();
+      yield* w.run.begin(stack());
+      yield* w.deliver(1, out(C1));
+      // A layer fails, and the queue's telling of it fails: still to tell, nothing published.
+      w.failTells(1);
+      yield* Effect.exit(w.deliver(2, failure("Unfinished", "the agent ran out of turns")));
+      const ending = w.records.get(ID);
+      expect([ending?.phase, ending?.outcome?.kind]).toEqual(["ending", "failed"]);
+      expect(yield* w.run.stop(ID)).toBe(true);
+      expect(w.records.get(ID)?.phase).toBe("cancelled");
+      expect(w.updates).toEqual([]);
     }),
   );
 

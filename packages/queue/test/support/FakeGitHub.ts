@@ -120,6 +120,16 @@ export class State {
   /** The unresolved threads GitHub has on a PR now, where the PR's read lags behind them. */
   liveThreads = new Map<PrNumber, number>();
   merges = 0;
+  /**
+   * GitHub merges a stack only when its history is linear, every layer's head in the history of
+   * the layer above. Off by default: a test of a lower layer moved under the same top asks GitHub
+   * for no more than the top's head.
+   */
+  linearStacks = false;
+  /** The head of the layer below each head sits on, as its push left it. */
+  readonly sitsOn = new Map<string, string>();
+  /** A commit's parent, where a test needs one: a layer set back to a commit the one above holds. */
+  readonly parents = new Map<string, string>();
   /** Merged PRs stay, closed, as on GitHub. */
   merged: Array<PrNumber> = [];
   /** Trees by commit, as the PRs merged into them in order: `t-1-2`. Unknown commits are `t`. */
@@ -214,6 +224,17 @@ export class State {
   diffIds = new Map<string, string>();
   /** The commits of a head since it left a base, oldest first, by `${base}\n${head}`. */
   commits = new Map<string, Array<string>>();
+  /**
+   * Whether a head's diff id and commits, where a test set none, are what GitHub would say of the
+   * fake's own pushes: a head's changes its own, a clean rebase's those of the head it replays
+   * (`sameChanges`), and a commit pushed on a head listing the commits under it (`history`). Off,
+   * only what a test sets: as the Rust's fake, whose queue carried approvals across its own rebase.
+   */
+  derivesChanges = false;
+  /** A head whose changes are another's: a clean rebase, by the head it replays. */
+  readonly sameChanges = new Map<string, string>();
+  /** A head's commits since the trunk, oldest first, as its pushes made them. */
+  readonly history = new Map<string, Array<string>>();
   /** Heads whose workflow runs wait for a maintainer's approval. */
   awaitingApproval: Array<string> = [];
   /** PRs that change workflow files. */
@@ -482,6 +503,29 @@ export class State {
   }
 
   /** The layers of `number`'s stack up to it, or `number` alone. */
+  /** The layer below PR `number` in its stack, if its stack lists one. */
+  below(number: PrNumber): PrNumber | undefined {
+    const stack = this.pr(number).stack;
+    if (Option.isNone(stack)) return undefined;
+    const layers = this.stacks.get(stack.value.number) ?? [];
+    const at = layers.indexOf(number);
+    return at > 0 ? layers[at - 1] : undefined;
+  }
+
+  /**
+   * Whether `upper` holds `lower` in its history: it sits on it, or on a commit whose parents lead
+   * to it. A head whose push the fake never saw sits on whatever is below it.
+   */
+  holds(upper: string, lower: string): boolean {
+    let at = this.sitsOn.get(upper);
+    if (at === undefined) return true;
+    for (let hops = 0; at !== undefined && hops < 100; hops++) {
+      if (at === lower) return true;
+      at = this.parents.get(at);
+    }
+    return false;
+  }
+
   upTo(number: PrNumber): Array<PrNumber> {
     const stack = this.pr(number).stack;
     if (Option.isNone(stack)) return [number];
@@ -640,6 +684,11 @@ export class State {
   /** Moves a PR's branch, as a push does. The PR API sees it `lagReads` reads later. */
   push(number: PrNumber, sha: string): void {
     const pr = this.pr(number);
+    // A layer pushed sits on the branch below as it is: the push builds on it.
+    const below = this.below(number);
+    if (below !== undefined) this.sitsOn.set(sha, this.head(below));
+    // A commit on the PR's head: on top of the commits under it.
+    this.history.set(sha, [...(this.history.get(pr.headRefOid) ?? [pr.headRefOid]), sha]);
     this.branches.set(pr.headRefName, sha);
     if (this.lagReads > 0) this.stale.set(number, [pr.headRefOid, this.lagReads]);
     if (this.pullRefLagReads > 0) {
@@ -857,8 +906,14 @@ export class Fake {
     if (allowed.some((m) => !m.includes(method))) {
       return { kind: "rejected", reason: `${method} merges are not allowed on this repository` };
     }
-    s.mergedHeads.push([number, sha]);
     const layers = s.upTo(number).filter((n) => !s.merged.includes(n));
+    for (const [i, n] of s.linearStacks ? layers.entries() : []) {
+      const above = layers[i + 1];
+      if (above !== undefined && !s.holds(s.head(above), s.head(n))) {
+        return { kind: "rejected", reason: "the stack's history is not linear" };
+      }
+    }
+    s.mergedHeads.push([number, sha]);
     if (Option.isSome(s.landsPrefix)) {
       const landed = layers.slice(0, s.landsPrefix.value);
       s.landsPrefix = Option.none();
@@ -1115,8 +1170,18 @@ export class Fake {
           return stale[0];
         }),
       behind: (_, _base, head) => ok(() => s.behind.includes(head)),
-      diffId: (_, base, head) => ok(() => Option.fromNullishOr(s.diffIds.get(`${base}\n${head}`))),
-      commits: (_, base, head) => ok(() => Option.fromNullishOr(s.commits.get(`${base}\n${head}`))),
+      diffId: (_, base, head) =>
+        ok(() => {
+          const set = s.diffIds.get(`${base}\n${head}`);
+          if (set !== undefined || !s.derivesChanges) return Option.fromNullishOr(set);
+          return Option.some(s.sameChanges.get(head) ?? head);
+        }),
+      commits: (_, base, head) =>
+        ok(() => {
+          const set = s.commits.get(`${base}\n${head}`);
+          if (set !== undefined || !s.derivesChanges) return Option.fromNullishOr(set);
+          return Option.some(s.history.get(head) ?? [head]);
+        }),
       awaitingApproval: (_, sha) => ok(() => s.awaitingApproval.includes(sha)),
       changesUnder: (_, number, dir) =>
         ok(() => {

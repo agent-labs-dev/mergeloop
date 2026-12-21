@@ -382,7 +382,13 @@ export const display = (reason: EjectReason): string => {
 
 /** What happened to a job. Not serialized. */
 export type Event =
-  | { readonly kind: "Rebased"; readonly head: string; readonly base: string }
+  /** Published at `head`, on `base`; a stack's, at `heads`, every layer's, bottom to top. */
+  | {
+      readonly kind: "Rebased";
+      readonly head: string;
+      readonly base: string;
+      readonly heads?: ReadonlyArray<string>;
+    }
   /** The rebase failed for `reason`, on the layers' branch `heads` the sandbox fetched. */
   | {
       readonly kind: "RebaseFailed";
@@ -410,8 +416,11 @@ export type Event =
   | { readonly kind: "ChecksTimedOut"; readonly names: ReadonlyArray<string> }
   /** These required checks never reported on the head, `CHECKS_MISSING_FOR` after the others finished. */
   | { readonly kind: "ChecksMissing"; readonly names: ReadonlyArray<string> }
-  /** The fix is published: `head` is the new PR head, on the same base. */
-  | { readonly kind: "Fixed"; readonly head: string }
+  /**
+   * The fix is published: `head` is the new PR head, on the same base; a stack's, at `heads`,
+   * every layer's, bottom to top.
+   */
+  | { readonly kind: "Fixed"; readonly head: string; readonly heads?: ReadonlyArray<string> }
   /** `heads`: the layers' branch heads the fix read, bottom to top, where the sandbox says them. */
   | {
       readonly kind: "FixFailed";

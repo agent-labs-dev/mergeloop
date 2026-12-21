@@ -8,6 +8,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import * as Statement from "effect/sql/Statement";
 import { REPO_ID } from "../src/Delivery.ts";
 import { FAILING_AFTER, FAILURES } from "../src/Hosted.ts";
 import {
@@ -107,11 +108,11 @@ describe("a repository object's events, as a status reads them", () => {
 });
 
 describe("a repository object's review of a PR, as the review's routes read it", () => {
-  /** PR 7's review of `head`, failed by the agent. */
-  const failed = (head: string, now: number) =>
+  /** PR `pr`'s review of `head`, failed by the agent. */
+  const failed = (head: string, now: number, pr = 7 as PrNumber) =>
     Effect.gen(function* () {
       const reviews = yield* Store.ReviewStore;
-      const r = yield* reviews.startReview(7 as PrNumber, head, Option.none(), Option.none(), now);
+      const r = yield* reviews.startReview(pr, head, Option.none(), Option.none(), now);
       const claimed = yield* reviews.claimReview(60_000, now);
       const claim = Option.getOrThrow(claimed).claim;
       yield* reviews.finishReview(
@@ -147,6 +148,74 @@ describe("a repository object's review of a PR, as the review's routes read it",
       const again = yield* store.transaction(objectReview(42, "o/r", 7, "a"));
       expect(again?.view.status).toBe("pending");
     }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect(
+    "says people's replies to it are held, and until when, only while they are kept and not yet read",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* Store.RepoStore;
+        const heard = yield* Store.Heard;
+        yield* store.setMeta(REPO_ID, "42");
+        yield* failed("a", 1);
+        yield* failed("a", 2, 8 as PrNumber);
+        const read = (pr: number) =>
+          Effect.gen(function* () {
+            let statements = 0;
+            const r = yield* store.transaction(objectReview(42, "o/r", pr, null)).pipe(
+              Effect.provideService(Statement.CurrentTransformer, (st) =>
+                Effect.sync(() => {
+                  statements += 1;
+                  return st;
+                }),
+              ),
+            );
+            return { view: r?.view, statements };
+          });
+        // None kept: none said, the view as before; the review, whether one is kept.
+        const none = yield* read(7);
+        expect(none.view).not.toHaveProperty("replies_held");
+        expect(none.statements).toBe(3);
+        // Kept, and read at the next wake: none said; the pace read too.
+        for (const pr of [7, 8] as const)
+          yield* heard.keep(`d${pr}`, [{ kind: "said", pr: pr as PrNumber, by: "ann" }], 3);
+        const due = yield* read(7);
+        expect(due.view).toEqual(none.view);
+        expect(due.statements).toBe(4);
+        // The step held: until its end, for each PR kept.
+        yield* heard.setPace({ start: 0, spent: 171, hold: 30_000, backoff: [] });
+        for (const pr of [7, 8])
+          expect((yield* read(pr)).view?.replies_held, String(pr)).toEqual({
+            until: new Date(30_000).toISOString(),
+            reason: "held",
+          });
+        // PR 7 backing off past the hold: its own; PR 8, not backing off, none at all.
+        yield* heard.setPace({
+          start: 0,
+          spent: 0,
+          hold: 0,
+          backoff: [{ pr: 7 as PrNumber, n: 2, until: 240_000 }],
+        });
+        expect((yield* read(7)).view?.replies_held).toEqual({
+          until: new Date(240_000).toISOString(),
+          reason: "backed_off",
+        });
+        expect((yield* read(8)).view).not.toHaveProperty("replies_held");
+        // Both, the step's hold the later: held, until it.
+        yield* heard.setPace({
+          start: 0,
+          spent: 171,
+          hold: 300_000,
+          backoff: [{ pr: 7 as PrNumber, n: 1, until: 60_000 }],
+        });
+        expect((yield* read(7)).view?.replies_held).toEqual({
+          until: new Date(300_000).toISOString(),
+          reason: "held",
+        });
+        // A pace that is not one: none said, never a throw.
+        yield* store.setMeta(Store.REPLIES_PACE_KEY, "{");
+        expect((yield* read(7)).view).toEqual(none.view);
+      }).pipe(Effect.provide(stores)),
   );
 
   it.effect("refuses a repository id that is not the object's own", () =>

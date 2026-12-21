@@ -33,7 +33,12 @@ import type { ReviewViews } from "@mergeloop/api/routes";
 import { CurrentCaller } from "@mergeloop/auth";
 import { type PrNumber, RepoName, Review } from "@mergeloop/core";
 import { PullRequest } from "@mergeloop/github";
-import type { ReviewRecord } from "@mergeloop/store";
+import {
+  REPLIES_HOLD_MOST_MS,
+  type RepliesPace,
+  type ReviewRecord,
+  repliesDueAt,
+} from "@mergeloop/store";
 import { isOn, Workspaces } from "@mergeloop/workspace";
 import type * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -154,6 +159,26 @@ export interface ReviewRead {
   /** Its post: owed, dropped as its PR left the queue, given up, or none of these. */
   readonly postState: "owed" | "dropped" | "given_up" | null;
 }
+
+/**
+ * People's replies to PR `pr`'s review, kept and not read until a time past `now`, by the pace
+ * kept (`repliesDueAt`): `backed_off` where the PR's own back-off is what holds them, else `held`.
+ * None where none is kept, or they are read at the next wake.
+ */
+export const repliesHeld = (
+  kept: boolean,
+  pace: RepliesPace | undefined,
+  pr: PrNumber,
+  now: number,
+): ReviewViews.RepliesHeldView | undefined => {
+  const due = kept ? repliesDueAt(pace, [pr], now) : undefined;
+  if (due === undefined || due <= now) return undefined;
+  const own = pace?.backoff.find((b) => b.pr === pr)?.until ?? 0;
+  return {
+    until: new Date(due).toISOString(),
+    reason: Math.min(own, now + REPLIES_HOLD_MOST_MS) >= due ? "backed_off" : "held",
+  };
+};
 
 export const reviewRead = (r: ReviewRecord, repo: RepoName): ReviewRead => ({
   view: reviewView(r, repo),

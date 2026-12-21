@@ -10,6 +10,7 @@ import {
   queueEvents,
   queueOf,
   queueRead,
+  repliesHeld,
   repoLanes,
   reviewRead,
 } from "@mergeloop/handlers";
@@ -253,7 +254,18 @@ export const objectReview = (repoId: number, repo: string, pr: number, head: str
       head === null
         ? yield* reviews.latestReview(pr as PrNumber)
         : yield* reviews.reviewAtHead(pr as PrNumber, head);
-    return Option.getOrNull(Option.map(found, (r) => reviewRead(r, name.value)));
+    if (Option.isNone(found)) return null;
+    const read = reviewRead(found.value, name.value);
+    // People's replies to it kept and not yet read: the pace read only where one is kept.
+    const heard = yield* Store.Heard;
+    const kept = (yield* heard.stillReplied([pr as PrNumber])).length > 0;
+    const held = repliesHeld(
+      kept,
+      kept ? yield* heard.pace : undefined,
+      pr as PrNumber,
+      yield* Clock.currentTimeMillis,
+    );
+    return held === undefined ? read : { ...read, view: { ...read.view, replies_held: held } };
   });
 
 /**

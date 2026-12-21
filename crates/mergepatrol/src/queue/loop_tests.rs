@@ -954,6 +954,10 @@ struct Scripted {
     conflicts_on: Vec<PrNumber>,
     /// A PR rebased once sits on the trunk: a later rebase leaves it as it is.
     rebases_once: bool,
+    /// The rebase takes this long, and PR `.1` is labeled half way through it. What PR `.1`
+    /// has been told by its end is kept in `told_during`.
+    slow_rebase: Option<(Duration, PrNumber)>,
+    told_during: Mutex<Vec<String>>,
 }
 
 impl Scripted {
@@ -973,6 +977,8 @@ impl Scripted {
             recheck_skipped: false,
             conflicts_on: Vec::new(),
             rebases_once: false,
+            slow_rebase: None,
+            told_during: Mutex::new(Vec::new()),
         }
     }
 
@@ -1007,6 +1013,16 @@ impl Sandbox for Scripted {
         };
         if let Some(reason) = &self.fail {
             return Ok(Event::RebaseFailed(reason.clone(), self.gh.fetched(unit)));
+        }
+        if let Some((takes, labeled)) = self.slow_rebase {
+            tokio::time::sleep(takes / 2).await;
+            self.gh.with_mut(|s| s.add_pr(labeled));
+            tokio::time::sleep(takes / 2).await;
+            let told = self.gh.with(|s| {
+                let told = s.comments.iter().filter(|(n, _)| *n == labeled);
+                told.map(|(_, c)| c.clone()).collect()
+            });
+            *self.told_during.lock().unwrap() = told;
         }
         if let Some(why) = &self.unavailable {
             return Err(AgentUnavailable(why.clone()).into());
@@ -1946,6 +1962,16 @@ impl Run {
     fn labels(&self, number: PrNumber) -> Vec<String> {
         self.gh.with(|s| s.prs[&number].labels.clone())
     }
+}
+
+/// A rebase by the agent takes minutes, with no wait for checks in it: a PR labeled meanwhile is
+/// still told its place in the queue, not only once the rebase is over (#653).
+#[tokio::test(start_paused = true)]
+async fn a_pr_labeled_during_a_rebase_is_told_its_place_before_the_rebase_ends() {
+    let mut run = Run::on_the_lane(Fake::new(|s| s.add_pr(1)));
+    run.rebase.slow_rebase = Some((Duration::from_secs(10 * 60), 2));
+    run.tick().await;
+    assert_eq!(*run.rebase.told_during.lock().unwrap(), [ENQUEUED]);
 }
 
 #[tokio::test(start_paused = true)]

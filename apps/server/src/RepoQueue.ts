@@ -686,11 +686,14 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
           const port = yield* portNow(asked.value);
           if (Option.isNone(port)) return "dropped" as const;
           return yield* noticeOver(port.value)(text).pipe(
-            // GitHub's rate limit its delivery met, unacked: kept as the review's and the sweep's.
+            // GitHub's rate limit its delivery met, unacked: kept as the review's and the sweep's,
+            // in one transaction as theirs are, so of two notices at once the later limit stands.
             Effect.tapCause((cause) => {
               const until = limitIn(cause);
               if (until === undefined) return Effect.void;
-              return Effect.flatMap(Clock.currentTimeMillis, (now) => keepLimit(until, now));
+              return Effect.flatMap(Clock.currentTimeMillis, (now) =>
+                store.transaction(keepLimit(until, now)),
+              );
             }),
           );
         }).pipe(Effect.scoped, Effect.provide(world));

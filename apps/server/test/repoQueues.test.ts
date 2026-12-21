@@ -71,9 +71,9 @@ describe("RepoQueues", () => {
       Effect.service(RepoQueues).pipe(Effect.provide(RepoQueues.durable(ns))),
     );
     expect(
-      await Effect.runPromise(queues.retryPostForAuthor(42, 7, "a".repeat(40), "main", 3)),
+      await Effect.runPromise(queues.retryPostForAuthor(42, 7, "a".repeat(40), "release", 3)),
     ).toBe("done");
-    expect(asked).toEqual([[42, 7, "a".repeat(40), "main", 3]]);
+    expect(asked).toEqual([[42, 7, "a".repeat(40), "release", 3]]);
   });
 
   it("takes only a repository id: a number, never a string", () => {

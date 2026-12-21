@@ -8,9 +8,10 @@ import * as Store from "@mergeloop/store";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as SqlClient from "effect/sql/SqlClient";
 import * as TestClock from "effect/testing/TestClock";
 import { postKey, postRetryKey } from "../src/Keys.ts";
-import { retryPostForAuthor } from "../src/Retry.ts";
+import { retryForAuthor, retryPostForAuthor } from "../src/Retry.ts";
 
 const T0 = 1_000_000;
 const PR = 7 as PrNumber;
@@ -46,6 +47,9 @@ const givenUp = Effect.gen(function* () {
   expect(yield* store.postDone(r.id, 1, T0 + 1, "given_up")).toBe(true);
   return r.id;
 });
+
+const exec = (statement: string, ...params: ReadonlyArray<string | number>) =>
+  Effect.flatMap(SqlClient.SqlClient, (sql) => sql.unsafe(statement, params));
 
 describe("a given-up post owed again by its author", () => {
   it.effect(
@@ -86,6 +90,21 @@ describe("a given-up post owed again by its author", () => {
         );
         expect(postRetryKey(id, 1, 1)).toBe(`review-post-retry:${id}:end:1:round:1`);
       }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect("a review made for another branch: changed, nothing written", () =>
+    Effect.gen(function* () {
+      const store = yield* Store.ReviewStore;
+      const repo = yield* Store.RepoStore;
+      const id = yield* givenUp;
+      expect(yield* retryPostForAuthor(PR, HEAD, "release", 3)).toEqual({ kind: "changed" });
+      expect(Option.getOrThrow(yield* store.review(id)).postEnded).toBe("given_up");
+      expect(yield* repo.events(Option.some(PR), 10)).toEqual([]);
+      // Its failed review is not run again for that branch either.
+      yield* exec("UPDATE reviews SET status = 'failed', error = 'lost' WHERE id = ?", id);
+      expect(yield* retryForAuthor(PR, HEAD, "release", 3)).toBe(false);
+      expect(yield* retryForAuthor(PR, HEAD, "main", 3)).toBe(true);
+    }).pipe(Effect.provide(stores)),
   );
 
   it.effect("no review of the head: changed, nothing written", () =>

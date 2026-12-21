@@ -698,6 +698,9 @@ describe("arming the alarm for review work that appears outside it", () => {
             message: "the object holds repository 42, not 43",
           });
           expect(Option.getOrThrow(yield* store.review(c.id)).postDue).toBeUndefined();
+          // For another branch than its review was made for: changed, nothing owed.
+          expect(yield* obj.retryPostForAuthor(42, 7, HEAD, "release", 5)).toBe("changed");
+          expect(fixture.alarm).toBeNull();
           expect(yield* obj.retryPostForAuthor(42, 7, HEAD, "main", 5)).toBe("done");
           expect(fixture.alarm).toBe(NOW + ALARM_FLOOR_MS);
           expect(Option.getOrThrow(yield* store.review(c.id)).postDue).toBe(true);

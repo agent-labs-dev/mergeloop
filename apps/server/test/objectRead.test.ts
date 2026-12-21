@@ -145,6 +145,7 @@ describe("a repository object's review of a PR, as the review's routes read it",
       expect(head(yield* store.transaction(objectReview(42, "o/r", 7, "a")))).toBe("a");
       expect(yield* store.transaction(objectReview(42, "o/r", 7, "c"))).toBeNull();
       expect(yield* store.transaction(objectRetryForAuthor(42, 7, "c", "main", 3))).toBe(false);
+      expect(yield* store.transaction(objectRetryForAuthor(42, 7, "a", "release", 3))).toBe(false);
       expect(yield* store.transaction(objectRetryForAuthor(42, 7, "a", "main", 3))).toBe(true);
       const again = yield* store.transaction(objectReview(42, "o/r", 7, "a"));
       expect(again?.view.status).toBe("pending");

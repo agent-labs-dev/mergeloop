@@ -66,10 +66,10 @@ const review = (id: number, head: string, o: Partial<ReviewRecord> = {}): Review
 });
 
 /** GitHub as the world's, with #7 Ada's and its head as `HEAD`; `ghs_bot` an App's token. */
-const world = (reviews: Array<ReviewRecord>, o: AppOptions = {}) =>
+const world = (reviews: Array<ReviewRecord>, o: AppOptions = {}, base = "main") =>
   app({
     repo: new FakeGitHub({
-      pulls: [{ number: 7, head: "b", base: "main", title: "t", body: "", user: ADA }],
+      pulls: [{ number: 7, head: "b", base, title: "t", body: "", user: ADA }],
     }),
     reviews,
     github: (call) => {
@@ -630,6 +630,12 @@ describe("a retry of a review's given-up post", () => {
         const out = yield* retryAs(world([review(1, HEAD, { trunk })]));
         expect([out.status, out.retried]).toEqual([200, [RAN]]);
       }
+      // Asked of the branch it merges into: a review made for it runs again, its post too.
+      const onRelease = { trunk: Option.some("release") };
+      const ran = yield* retryAs(world([review(1, HEAD, onRelease)], {}, "release"));
+      expect([ran.status, ran.retried]).toEqual([200, [RAN]]);
+      const posted = yield* retryAs(world([sentBack({ ...givenUp, ...onRelease })], {}, "release"));
+      expect([posted.status, posted.retried]).toEqual([200, [`post ${RAN}`]]);
     }),
   );
 

@@ -12,6 +12,12 @@
 //   ones oldest-due first, all within `SWEEP_WALL_MS`, on a request counter of its own
 //   (`SWEEP_GITHUB_REQUESTS`). Its runs are runner and GitHub calls, each a subrequest: with the
 //   queue's 900 and the review's, far under the platform's 10,000.
+// - Its next time kept (`SWEEP_NEXT`), with the runs owing it was for: an alarm before it, for the
+//   same runs, reads that row and the limit kept and asks nothing, whatever woke the object, so a
+//   run it cannot settle is tried at its own back-off's times. A run new to owing, or one settled,
+//   sweeps again at the next alarm.
+// - GitHub's rate limit a sweep meets ends the pass and is kept as the review keeps one
+//   (`rate_limit_until`): nothing is asked of GitHub by any step before it lifts.
 // - Never fails: a run whose sweep failed, or that a pass past its time, interrupted, or whose
 //   port could not be built did not reach, is due again after the pass ends, as the queue retries
 //   its own: a minute on, doubled with each sweep in a row that failed, up to `RETRY_MAX_MS`, its

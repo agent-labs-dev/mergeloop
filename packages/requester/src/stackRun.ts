@@ -304,6 +304,8 @@ export const make = (deps: StackDeps) => {
         for (const ref of o.gone.filter((g) => !refused.has(g))) {
           const deleted = yield* Effect.result(refs.deleteRef(repo, ref));
           if (deleted._tag === "Success") r = yield* write(id, r, gone(r, ref));
+          // GitHub's rate limit: still owed, and nothing more asked until it lifts, as a ref made.
+          else if (deleted.failure._tag === "GitHubRateLimited") return yield* deleted.failure;
           else {
             // Still owed: whatever next settles the run, or the sweep, deletes it.
             refused.add(ref);

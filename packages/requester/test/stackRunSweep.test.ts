@@ -82,6 +82,28 @@ describe("a stack's run, swept by the alarm", () => {
       }),
   );
 
+  it.effect(
+    "says when GitHub's rate limit it met settling a run lifts, for the alarm to keep",
+    () =>
+      Effect.gen(function* () {
+        const w = world();
+        yield* w.run.begin(stack());
+        yield* w.deliver(1, out(C1));
+        close(w);
+        w.refusing.set(restackRef(ID, 1), 100);
+        w.runner.delivery(rid(2), failure("Cancelled"));
+        yield* w.run.cancel(ID);
+        w.refusing.delete(restackRef(ID, 1));
+        yield* w.run.sweepDue(ID, 0);
+        w.limit.until = 600_000;
+        const limited = yield* w.run.sweepDue(ID, SWEEP_FIRST_MS);
+        expect([limited.ran, limited.limited]).toEqual([true, 600_000]);
+        // Swept with no limit met: none said.
+        w.limit.until = 0;
+        expect((yield* w.run.sweepDue(ID, limited.next ?? 0)).limited).toBeUndefined();
+      }),
+  );
+
   it.effect("deletes a restack ref GitHub refused to delete, once it will", () =>
     Effect.gen(function* () {
       const w = world();

@@ -9,7 +9,7 @@ import * as Cloudflare from "@alchemy.run/cloudflare";
 import * as SqliteClient from "@effect/sql-sqlite-node/SqliteClient";
 import { describe, expect, it } from "@effect/vitest";
 import { RepoName } from "@mergeloop/core";
-import type { GitData, GitHub } from "@mergeloop/github";
+import { type GitData, type GitHub, GitHubRateLimited } from "@mergeloop/github";
 import {
   FIRST,
   requesterIdOf,
@@ -29,6 +29,7 @@ import { RuntimeContext } from "alchemy/RuntimeContext";
 import * as Clock from "effect/Clock";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Context from "effect/Context";
+import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -45,7 +46,7 @@ import { HEAD, rebaseJob, TRUNK_SHA } from "../../../packages/requester/test/sup
 import { RETRY_FIRST_MS } from "../src/Hosted.ts";
 import type { AppNow } from "../src/QueueEnv.ts";
 import { ReviewWake } from "../src/ReviewAlarm.ts";
-import { SWEEP_FAILING, SWEEP_RUNS, SWEEP_WALL_MS } from "../src/StackSweep.ts";
+import { retryWait, SWEEP_FAILING, SWEEP_RUNS, SWEEP_WALL_MS } from "../src/StackSweep.ts";
 
 const fixture = vi.hoisted(() => ({
   construct: undefined as unknown,
@@ -1036,4 +1037,174 @@ describe("the alarm's sweep of a stack's run", () => {
       );
     }),
   );
+});
+
+/** `n` stacks' jobs, closed, each run's record owing a stop it has yet to be seen for. */
+const seedRuns =
+  (n: number) =>
+  (s: { readonly store: Store.QueueStore["Service"]; readonly repo: Store.RepoStore["Service"] }) =>
+    Effect.gen(function* () {
+      for (let i = 0; i < n; i++) {
+        const id = `${ID}-${i}`;
+        yield* s.store.addJob({
+          id,
+          trunk: "main",
+          pr: 1,
+          spec: { ...JOB, id },
+          startedAt: 0,
+          deadline: 9e12,
+        });
+        yield* s.store.finishJob(
+          id,
+          { kind: "error", reason: "cancelled", agentUnavailable: null },
+          1,
+        );
+        const record = { ...begun([1], [HEAD], TRUNK_SHA, false), ...STOP, version: 1 };
+        yield* s.repo.transaction(
+          s.store.writeStackRecord(id, 0, { version: 1, settled: false, record }),
+        );
+      }
+    });
+
+/** The SQLite statements `run` makes, by their text. */
+const statementsOf = <A, E, R>(run: Effect.Effect<A, E, R>) =>
+  Effect.gen(function* () {
+    const seen: Array<string> = [];
+    const spies = (["all", "run", "get", "iterate"] as const).map((m) => {
+      const original = StatementSync.prototype[m] as (...a: Array<unknown>) => unknown;
+      return vi.spyOn(StatementSync.prototype, m).mockImplementation(function (
+        this: StatementSync,
+        ...args: Array<unknown>
+      ) {
+        seen.push(this.sourceSQL);
+        return original.apply(this, args);
+      } as never);
+    });
+    yield* run.pipe(
+      Effect.ensuring(
+        Effect.sync(() => {
+          for (const s of spies) s.mockRestore();
+        }),
+      ),
+    );
+    return seen;
+  });
+
+describe("the sweep's next time, kept", () => {
+  for (const n of [1, 5])
+    it.effect(
+      `an alarm before it reads one row more than idle, whatever the runs owing: ${n} owing`,
+      () =>
+        Effect.gen(function* () {
+          reset();
+          yield* objectWith({}, seedRuns(n), (obj) =>
+            Effect.gen(function* () {
+              // First seen: each run read and marked, due a minute on.
+              yield* obj.alarm();
+              expect(fixture.alarm).toBe(1_000 + SWEEP_FIRST_MS);
+              const before = yield* statementsOf(alarmAt(obj, 16_000));
+              // The queue's own 19, the runs owing, the time kept, and the limit kept: no record.
+              expect(before.filter((s) => s.includes("stack_records"))).toEqual([
+                "SELECT id FROM stack_records WHERE settled = 0 ORDER BY id",
+              ]);
+              expect(before.length).toBe(22);
+              expect(fixture.calls.filter((c) => !c.startsWith("branch"))).toEqual([]);
+              expect(fixture.alarm).toBe(1_000 + SWEEP_FIRST_MS);
+            }),
+          );
+        }),
+    );
+
+  it.effect("a run new to owing, or one settled, makes the next alarm sweep again", () =>
+    Effect.gen(function* () {
+      reset();
+      yield* objectWith({}, seedRuns(1), (obj) =>
+        Effect.gen(function* () {
+          yield* obj.alarm();
+          // Another stack's run comes to owe: seen at once, though the time kept is a minute on.
+          yield* seedRuns(2)({
+            store: (fixture.store as { context: Context.Context<Store.QueueStore> }).context.pipe(
+              Context.get(Store.QueueStore),
+            ),
+            repo: (fixture.store as { store: Store.RepoStore["Service"] }).store,
+          }).pipe(Effect.ignore);
+          const read = yield* statementsOf(alarmAt(obj, 16_000));
+          expect(
+            read.some((s) => s.startsWith("SELECT") && s.includes("stack_records WHERE id")),
+          ).toBe(true);
+        }),
+      );
+    }),
+  );
+
+  it.effect(
+    "a run the sweep cannot settle is tried at its back-off's times, though the object wakes every 15 s",
+    () =>
+      Effect.gen(function* () {
+        reset();
+        const tried: Array<number> = [];
+        yield* objectWith(
+          {},
+          seed(false, { ...STOP, swept: { count: 0, at: -SWEEP_FIRST_MS } }),
+          (obj) =>
+            Effect.gen(function* () {
+              fixture.sweepDue = () =>
+                Effect.flatMap(Clock.currentTimeMillis, (now) => {
+                  tried.push(now);
+                  return Effect.fail(new Error("the record cannot be settled"));
+                });
+              for (let at = 1_000; at <= 1_000 + 3_600_000; at += 15_000) yield* alarmAt(obj, at);
+            }),
+        );
+        // Each try waits its back-off from the one before, never a wake's 15 s: a minute, doubling.
+        const gaps = tried.slice(1).map((t, i) => t - (tried[i] ?? 0));
+        expect(gaps.length).toBeGreaterThan(0);
+        expect(gaps.length).toBeLessThanOrEqual(6);
+        gaps.forEach((g, i) => expect(g, `try ${i + 2}`).toBeGreaterThanOrEqual(retryWait(i + 1)));
+      }),
+  );
+});
+
+describe("GitHub's rate limit the sweep meets", () => {
+  const DUE_NOW = { ...STOP, swept: { count: 0, at: -SWEEP_FIRST_MS } };
+  for (const [how, sweepDue] of [
+    [
+      "settling a run",
+      () => Effect.succeed({ next: 999_999, ran: true, limited: 600_000 } satisfies Swept),
+    ],
+    [
+      "as its sweep fails",
+      () => Effect.fail(new GitHubRateLimited({ until: DateTime.makeUnsafe(600_000) })),
+    ],
+  ] as const)
+    it.effect(`is kept as the review keeps one, and nothing is asked before it lifts: ${how}`, () =>
+      Effect.gen(function* () {
+        reset();
+        yield* objectWith({}, seed(false, DUE_NOW), (obj) =>
+          Effect.gen(function* () {
+            let asked = 0;
+            fixture.sweepDue = () => {
+              asked++;
+              return sweepDue() as Effect.Effect<Swept, unknown>;
+            };
+            yield* obj.alarm();
+            expect(asked).toBe(1);
+            expect((yield* meta).rate_limit_until).toBe("600000");
+            expect(fixture.alarm).toBe(600_000);
+            // Neither a failure of its own, nor counted.
+            expect(fixture.failingWrites).toEqual([]);
+            // A wake before it lifts asks nothing.
+            yield* alarmAt(obj, 300_000);
+            expect(asked).toBe(1);
+            // Lifted: swept again.
+            fixture.sweepDue = () => {
+              asked++;
+              return Effect.succeed({ next: undefined, ran: true } satisfies Swept);
+            };
+            yield* alarmAt(obj, 600_000);
+            expect(asked).toBe(2);
+          }),
+        );
+      }),
+    );
 });

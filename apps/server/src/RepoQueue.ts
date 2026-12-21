@@ -823,13 +823,11 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
             const now = yield* Clock.currentTimeMillis;
             const due = notDueBefore(kept, owing.value, now);
             if (due !== undefined) {
-              yield* store.transaction(
-                Effect.gen(function* () {
-                  const pending = yield* alarms.pending(now);
-                  const at = keepEarlier(Math.max(due, yield* limitKept), pending.live);
-                  if (at !== null && at !== pending.at) yield* alarms.set(at);
-                }),
-              );
+              // No row written: the alarm alone, with no transaction around it.
+              const until = yield* limitKept;
+              const pending = yield* alarms.pending(now);
+              const at = keepEarlier(Math.max(due, until), pending.live);
+              if (at !== null && at !== pending.at) yield* alarms.set(at);
               return;
             }
           }

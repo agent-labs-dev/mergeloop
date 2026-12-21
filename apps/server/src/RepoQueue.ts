@@ -1000,9 +1000,10 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
             Effect.gen(function* () {
               const was = Option.flatMap(yield* store.meta(FAILING), decodeFailing);
               const next = alarmAfter(now, ran, was);
-              if (Option.isSome(next.failing)) {
-                yield* store.setMeta(FAILING, JSON.stringify(next.failing.value));
-              } else if (Option.isSome(was)) yield* store.setMeta(FAILING, "");
+              // Written only as it changes: an alarm that leaves it writes nothing.
+              const row = Option.match(next.failing, { onNone: () => "", onSome: JSON.stringify });
+              const before = Option.match(was, { onNone: () => "", onSome: JSON.stringify });
+              if (row !== before) yield* store.setMeta(FAILING, row);
               // A pending alarm set while this one ran stands, however soon; any other is its own.
               const pending = yield* alarms.pending(now);
               const at = keepEarlier(next.at, pending.live);
@@ -1011,7 +1012,13 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
               return next.failing;
             }),
           );
-          if (ran.kind === "failed" && Option.isSome(failing)) {
+          const failed =
+            ran.kind === "failed"
+              ? ran.detail
+              : ran.kind === "ran"
+                ? ran.failing?.detail
+                : undefined;
+          if (failed !== undefined && Option.isSome(failing)) {
             const log = failing.value.count >= FAILING_AFTER ? Effect.logError : Effect.logWarning;
             yield* log(
               failing.value.count >= FAILING_AFTER
@@ -1020,7 +1027,7 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
             ).pipe(
               Effect.annotateLogs({
                 ...failing.value,
-                detail: ran.detail,
+                detail: failed,
               }),
             );
           }

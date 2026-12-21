@@ -353,6 +353,21 @@ const TYPESCRIPT_ONLY_FIELDS: Readonly<Record<string, ReadonlyArray<string>>> = 
   AgentReviewView: ["replies_held"],
 };
 
+describe("the TypeScript's own fields", () => {
+  it("replies held: a time and one of two reasons, nothing else", () => {
+    const ok = (v: unknown) =>
+      Schema.decodeUnknownExit(ReviewViews.RepliesHeldView)(v)._tag === "Success";
+    for (const reason of ["held", "backed_off"])
+      expect(ok({ until: "1970-01-01T00:00:30.000Z", reason }), reason).toBe(true);
+    for (const bad of [
+      { until: "1970-01-01T00:00:30.000Z", reason: "waiting" },
+      { until: 30_000, reason: "held" },
+      { reason: "held" },
+    ])
+      expect(ok(bad), JSON.stringify(bad)).toBe(false);
+  });
+});
+
 describe("bindings", () => {
   it("theBoundSchemasAreMostOfTheDashboards", () => {
     // ts-rs binds what the dashboard reads; the rest are the session's, which auth owns.

@@ -46,7 +46,13 @@ import { HEAD, rebaseJob, TRUNK_SHA } from "../../../packages/requester/test/sup
 import { RETRY_FIRST_MS } from "../src/Hosted.ts";
 import type { AppNow } from "../src/QueueEnv.ts";
 import { ReviewWake } from "../src/ReviewAlarm.ts";
-import { retryWait, SWEEP_FAILING, SWEEP_RUNS, SWEEP_WALL_MS } from "../src/StackSweep.ts";
+import {
+  retryWait,
+  SWEEP_FAILING,
+  SWEEP_NEXT,
+  SWEEP_RUNS,
+  SWEEP_WALL_MS,
+} from "../src/StackSweep.ts";
 
 const fixture = vi.hoisted(() => ({
   construct: undefined as unknown,
@@ -1185,6 +1191,37 @@ describe("the sweep's next time, kept", () => {
 });
 
 describe("GitHub's rate limit the sweep meets", () => {
+  it.effect(
+    "ends the pass: no other run is asked, a count of failures stands, a later limit kept stays",
+    () =>
+      Effect.gen(function* () {
+        reset();
+        yield* objectWith({}, seedRuns(2), (obj) =>
+          Effect.gen(function* () {
+            yield* obj.alarm();
+            const store = (fixture.store as { store: Store.RepoStore["Service"] }).store;
+            yield* store.setMeta(SWEEP_FAILING, JSON.stringify({ since: 1, count: 2 }));
+            fixture.failingWrites = [];
+            yield* store.setMeta("rate_limit_until", "0");
+            let asked = 0;
+            fixture.sweepDue = () => {
+              asked++;
+              return Effect.succeed({ next: 999_999, ran: true, limited: 600_000 } satisfies Swept);
+            };
+            yield* alarmAt(obj, 1_000 + SWEEP_FIRST_MS + 4 * SWEEP_FIRST_MS);
+            expect(asked).toBe(1);
+            expect(fixture.failingWrites).toEqual([]);
+            expect((yield* meta).rate_limit_until).toBe("600000");
+            // A limit kept later than the one met stays as it is.
+            yield* store.setMeta("rate_limit_until", "900000");
+            yield* store.setMeta(SWEEP_NEXT, "");
+            yield* alarmAt(obj, 900_000);
+            expect((yield* meta).rate_limit_until).toBe("900000");
+          }),
+        );
+      }),
+  );
+
   const DUE_NOW = { ...STOP, swept: { count: 0, at: -SWEEP_FIRST_MS } };
   for (const [how, sweepDue] of [
     [

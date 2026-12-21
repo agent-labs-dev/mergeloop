@@ -173,7 +173,7 @@ export const runStackSweep = <R>(
       Effect.timeoutOrElse({ duration: SWEEP_WALL_MS, orElse: () => Effect.die(SLOW) }),
     );
     const exit = yield* Effect.exit(pass);
-    if (Exit.isFailure(exit) && !limited(failures, exit.cause)) {
+    if (Exit.isFailure(exit)) {
       failures.count++;
       failures.detail = detail(exit.cause);
     }

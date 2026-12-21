@@ -220,8 +220,18 @@ describe("loop_tests: the agent's review as the queue's first gate", () => {
           Option.none(),
         );
         expect(yield* ask(run, [[2, "resolved", 0]])).toEqual(reviewing);
+        // The carry written: PR 1's approval stands on its clean head.
+        expect(yield* newestReview(1)).toEqual({
+          head: "clean",
+          since: Option.none(),
+          status: "approved",
+        });
         // The Rust's reads only the resolution, from the head before the rebase (`pr-2-v0`).
-        expect((yield* newestReview(2)).since).toEqual(Option.none());
+        expect(yield* newestReview(2)).toEqual({
+          head: "resolved",
+          since: Option.none(),
+          status: "pending",
+        });
       }),
   );
 

@@ -102,6 +102,8 @@ const github = (
     told?: boolean;
     resolved?: boolean;
     reply?: () => Effect.Effect<void, unknown>;
+    /** What reading the PR fails with, if it fails. */
+    pullFails?: unknown;
   } = {},
 ) => {
   const calls: Array<string> = [];
@@ -119,9 +121,12 @@ const github = (
   const state = { thread };
   const reads: AnswerSends["reads"] = {
     pull: () =>
-      Effect.sync(() => {
+      Effect.suspend(() => {
         calls.push("pull");
-        return {
+        if (o.pullFails !== undefined) return Effect.fail(o.pullFails);
+        return Effect.succeed(undefined);
+      }).pipe(
+        Effect.map(() => ({
           head: o.head ?? "h1",
           fork: false,
           base: "main",
@@ -129,8 +134,8 @@ const github = (
           private: false,
           changedFiles: 1,
           author: Option.none(),
-        };
-      }),
+        })),
+      ),
     pullHead: () => Effect.succeed(o.head ?? "h1"),
     told: () =>
       Effect.sync(() => {
@@ -202,6 +207,19 @@ describe("an answer's delivery", () => {
       // Delivered again: nothing more.
       expect(yield* d.answered(named, { kind: "answered", text }, "{}")).toBe("concluded");
       expect(armed.n).toBe(1);
+    }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect("keeps why an answer failed, its reply owed", () =>
+    Effect.gen(function* () {
+      const store = Store.ReviewStore;
+      const id = yield* concluded("h1");
+      const named = yield* asked(id);
+      const d = yield* consumer({ n: 0 });
+      const why = "the agent failed: out of turns";
+      expect(yield* d.answered(named, { kind: "failed", why }, "{}")).toBe("concluded");
+      const q = get(yield* Effect.flatMap(store, (s) => s.review(id))).questions[0];
+      expect([q?.error, q?.answer]).toEqual([Option.some(why), Option.none()]);
     }).pipe(Effect.provide(stores)),
   );
 
@@ -309,6 +327,40 @@ describe("an answer's reply", () => {
         );
       }).pipe(Effect.provide(stores)),
     );
+
+  it.effect("takes no comment of a person's for the reply sent, whatever it ends in", () =>
+    Effect.gen(function* () {
+      const id = yield* owing("It holds.");
+      const gh = github();
+      gh.state.thread = {
+        ...gh.state.thread,
+        comments: [
+          ...gh.state.thread.comments,
+          { body: `see\n${answerMark(id, "q1")}`, ours: false },
+        ],
+      };
+      expect(yield* sendAt(gh, T0 + 30)).toMatchObject([{ kind: "answer sent", review: id }]);
+      expect(gh.calls).toContain("reply 11");
+    }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect("stops at a limit met reading the PR, the replies after it left for later", () =>
+    Effect.gen(function* () {
+      const store = yield* Store.ReviewStore;
+      const id = yield* owing("It holds.");
+      yield* store.addQuestion(id, "f2", "and this?", "ann", T0 + 21);
+      yield* exec_(
+        "UPDATE review_questions SET answer = 'x', reply_due = 1, reply_owed_at = ? WHERE id = 'q2'",
+        T0 + 21,
+      );
+      const until = DateTime.makeUnsafe(T0 + 3_600_000);
+      const gh = github({ pullFails: new GitHubRateLimited({ until }) });
+      expect(yield* sendAt(gh, T0 + 30)).toMatchObject([
+        { kind: "limited", review: id, question: "q1" },
+      ]);
+      expect(gh.calls).toEqual(["pull"]);
+    }).pipe(Effect.provide(stores)),
+  );
 
   it.effect("resolves no thread already resolved", () =>
     Effect.gen(function* () {

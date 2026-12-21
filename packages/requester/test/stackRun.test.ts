@@ -220,6 +220,22 @@ describe("a stack's run and the fair-use count of its runs", () => {
     }),
   );
 
+  it.effect("ended failed and not yet told, is stopped: no branch of it moved", () =>
+    Effect.gen(function* () {
+      const w = world();
+      yield* w.run.begin(stack());
+      yield* w.deliver(1, out(C1));
+      // A layer fails, and the queue's telling of it fails: still to tell, nothing published.
+      w.failTells(1);
+      yield* Effect.exit(w.deliver(2, failure("Unfinished", "the agent ran out of turns")));
+      const ending = w.records.get(ID);
+      expect([ending?.phase, ending?.outcome?.kind]).toEqual(["ending", "failed"]);
+      expect(yield* w.run.stop(ID)).toBe(true);
+      expect(w.records.get(ID)?.phase).toBe("cancelled");
+      expect(w.updates).toEqual([]);
+    }),
+  );
+
   it.effect("is judged by its record alone: the runner not asked, nor its failure taken", () =>
     Effect.gen(function* () {
       const w = world();

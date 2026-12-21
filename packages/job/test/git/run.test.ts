@@ -431,7 +431,8 @@ process.on("exit", () => console.log(JSON.stringify({ tag: ended._tag, after: pe
     expect(group).toBeDefined();
     Group.stopAll();
     expect((await running).reason).toBe("signal");
-    expect(Group.exists(group as Group.Group)).toBe(false);
+    // None of it can run: a process killed may stay a zombie, still signalled, until PID 1 reaps it.
+    expect(Group.alive(group as Group.Group)).toBe(false);
     expect(Group.running().size).toBe(0);
   });
 

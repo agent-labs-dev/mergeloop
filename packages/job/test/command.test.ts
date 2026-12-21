@@ -153,7 +153,8 @@ describe("a command", () => {
     expect(group).toBeDefined();
     Group.stopAll();
     expect((await running).passed).toBe(false);
-    expect(Group.exists(group as Group.Group)).toBe(false);
+    // None of it can run: a process killed may stay a zombie, still signalled, until PID 1 reaps it.
+    expect(Group.alive(group as Group.Group)).toBe(false);
     expect(Group.running().size).toBe(0);
   });
 

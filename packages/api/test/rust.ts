@@ -224,8 +224,8 @@ export const INTENDED: Readonly<Record<string, { readonly rust: string; readonly
             ours: "and `approved` once the author resolved every thread, or nothing held the PR. `replies_held`, present only while people's replies to the review are kept and not yet read, says until when (`until`) and why: `held` while MergeLoop paces the reading of replies (its share of this minute spent, or the installation's GitHub allowance low), `backed_off` while this PR's replies cost more than one PR's share and wait their turn.",
           },
         ],
-        // A review's given-up post is owed again by its author's retry: the TypeScript's alone. So
-        // is the branch a review was made for, which the Rust does not keep.
+        // The TypeScript's own in this description: a review's given-up post owed again by its
+        // author's retry, and a retry kept to the branch the PR merges into.
         [
           "retry_agent_review",
           {

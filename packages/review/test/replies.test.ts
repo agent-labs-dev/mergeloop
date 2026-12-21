@@ -25,7 +25,7 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
-import { BACKOFF_FIRST_MS, BACKOFF_PRUNE_AT, paceAt, REPLY_WINDOW_MS } from "../src/Pace.ts";
+import { BACKOFF_FIRST_MS, paceAt, REPLY_WINDOW_MS } from "../src/Pace.ts";
 import {
   mentions,
   plain,
@@ -2238,7 +2238,7 @@ describe("the replies' pace, kept with the repo", () => {
 
   for (const already of [false, true])
     it.effect(
-      `${BACKOFF_PRUNE_AT} PRs backing off, one more ${already ? "already among them" : "not"} past its bound: ${already ? "none dropped, nothing asked" : "those with no reply kept dropped first"}`,
+      `100 PRs backing off, one more ${already ? "already among them" : "not"} past its bound: ${already ? "none dropped, nothing asked" : "those with no reply kept dropped first"}`,
       () =>
         Effect.gen(function* () {
           const w = world({
@@ -2249,7 +2249,7 @@ describe("the replies' pace, kept with the repo", () => {
             costs: () => ({ pull: 1, told: 1, threads: 300 }),
             stillReplied: [PR, 102 as PrNumber],
           });
-          const others = Array.from({ length: BACKOFF_PRUNE_AT - (already ? 1 : 0) }, (_, i) => ({
+          const others = Array.from({ length: 100 - (already ? 1 : 0) }, (_, i) => ({
             pr: (101 + i) as PrNumber,
             n: 1,
             until: NOW - 1,
@@ -2272,7 +2272,7 @@ describe("the replies' pace, kept with the repo", () => {
           yield* Effect.provideService(replies(d)(NOW), RequestCount, { count: 0, limit: 400 });
           const left = w.kept.value?.backoff.map((b) => b.pr) ?? [];
           if (already) {
-            expect([asked, left.length]).toEqual([0, BACKOFF_PRUNE_AT]);
+            expect([asked, left.length]).toEqual([0, 100]);
           } else {
             expect(asked).toBe(1);
             expect(left).toEqual([102, PR]);

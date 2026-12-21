@@ -4270,6 +4270,26 @@ const rerunFailed = (
   });
 
 /**
+ * Whether a stack's layer is not at the head its publish names, read as `branches`: pushed to since
+ * the queue published it. A stack's tested heads are the heads it published, so a layer elsewhere
+ * is a push. A publish that names no heads (one PR's, or one told before a stack's named them) is
+ * taken as the branches show it.
+ */
+const pushedSincePublish = (
+  unit: UnitRef,
+  event: { readonly heads?: ReadonlyArray<string> },
+  branches: ReadonlyArray<string>,
+): boolean =>
+  unit.stacked && event.heads !== undefined && event.heads.join("\n") !== branches.join("\n");
+
+/** A stack pushed to since its publish: started over on the branches, as a push anywhere. */
+const pushedAfterPublish = (c: Ctx): Effect.Effect<StepResult, LoopError, LoopEnv> => {
+  const prs = c.run.unit.layers.map((l) => l.number);
+  recordAll(c.p, prs, "head-moved", "the PR branch was pushed to");
+  return step(c, Option.none(), { kind: "HeadMoved" });
+};
+
+/**
  * What the Rust's `run_job` does with a fix's or a re-check's event: the heads the restack judged,
  * or the branches as they are once published, said on every PR; a re-check's head kept, for its
  * checks to count only if what failed ran again.
@@ -4296,6 +4316,10 @@ const afterFix = (
     if (said !== undefined && (event.kind === "Fixed" || event.kind === "Rebased")) {
       const heads = yield* branchHeads(c.repo, layers);
       c.run = { ...c.run, heads };
+      if (pushedSincePublish(c.run.unit, event, heads)) {
+        recordAll(c.p, prs, "published", event.head);
+        return yield* pushedAfterPublish(c);
+      }
       if (phase.kind === "Rechecking") {
         const rechecked = heads[c.run.failing] ?? event.head;
         c.lane = Lane.setRecheck(c.lane, c.run.unit.number, rechecked, phase.failed);
@@ -4438,6 +4462,7 @@ const afterSandbox = (
       c.run = { ...c.run, heads };
       const prs = layers.map((l) => l.number);
       recordAll(c.p, prs, "published", event.head);
+      if (pushedSincePublish(c.run.unit, event, heads)) return yield* pushedAfterPublish(c);
       for (const n of prs) comment(c.p, n, `Rebased to ${event.head}. Waiting for checks.`);
     }
     return yield* step(c, Option.none(), event);

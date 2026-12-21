@@ -26,9 +26,9 @@ import {
 
 const ref3 = restackRef(ID, 3);
 const branch = (w: ReturnType<typeof world>, n: number) => w.refs.get(`refs/heads/pr-${n}`);
-const rebased = (head: string) => ({
+const rebased = (head: string, heads: ReadonlyArray<string> = [C1, C2, C3]) => ({
   kind: "event",
-  event: { kind: "Rebased", head, base: TRUNK_SHA },
+  event: { kind: "Rebased", head, base: TRUNK_SHA, heads },
 });
 
 describe("crates/mergepatrol/src/queue.rs rebase_and_publish: a stack's branches, moved together", () => {
@@ -36,7 +36,7 @@ describe("crates/mergepatrol/src/queue.rs rebase_and_publish: a stack's branches
     Effect.gen(function* () {
       const w = world({ upToDate: [`${TRUNK_SHA}..${H1}`, `${H1}..${H2}`, `${H2}..${H3}`] });
       yield* w.run.begin(stack());
-      expect([w.updates, w.finished]).toEqual([[], [[ID, rebased(H3)]]]);
+      expect([w.updates, w.finished]).toEqual([[], [[ID, rebased(H3, [H1, H2, H3])]]]);
       expect(w.log.filter((l) => l.startsWith("create") || l.startsWith("delete"))).toEqual([]);
     }),
   );
@@ -98,7 +98,7 @@ describe("crates/mergepatrol/src/queue.rs rebase_and_publish: a stack's branches
         ],
       ]);
       expect([branch(w, 1), branch(w, 2), branch(w, 3)]).toEqual([H1, C2, C3]);
-      expect(w.finished).toEqual([[ID, rebased(C3)]]);
+      expect(w.finished).toEqual([[ID, rebased(C3, [H1, C2, C3])]]);
     }),
   );
 
@@ -271,7 +271,10 @@ describe("crates/mergepatrol/src/queue.rs rebase_and_publish: a stack's ending, 
   // the fix never reached its branch.
   it("after a fix: Fixed at the top's head, the fixed layer moved unforced", () => {
     const o = { ...created([0, 1], [0]), fixed: { index: 0, sha: C1 } };
-    expect(rebasedOf(o)).toEqual({ kind: "event", event: { kind: "Fixed", head: C3 } });
+    expect(rebasedOf(o)).toEqual({
+      kind: "event",
+      event: { kind: "Fixed", head: C3, heads: [C1, C2, C3] },
+    });
     expect(movesOf(job, o).map((m) => [m.before, m.after, m.force])).toEqual([
       [H1, C1, false],
       [H2, C2, true],

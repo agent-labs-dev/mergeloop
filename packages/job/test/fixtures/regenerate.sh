@@ -14,5 +14,5 @@ node replies.ts > replies.inputs.jsonl
 node handed.ts > handed.inputs.jsonl
 node git/repos.ts
 (cd ../../../.. && CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/tmp/job-prompts/target}" \
-  MERGELOOP_WRITE_FIXTURES=1 cargo test -q --offline --locked -p mergepatrol-resolver -p mergepatrol -p mergepatrol-git fixtures && \
+  MERGELOOP_WRITE_FIXTURES=1 cargo test -q --offline --locked -p mergepatrol-resolver -p mergepatrol -p mergepatrol-git fixtures -- --include-ignored && \
   MERGELOOP_WRITE_FIXTURES=1 cargo test -q --offline --locked -p mergepatrol-executor --test handed_fixtures)

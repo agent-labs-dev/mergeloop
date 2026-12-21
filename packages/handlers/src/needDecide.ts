@@ -40,6 +40,8 @@ export interface Need {
   readonly layer: number | null;
   /** The hold, or how it left. */
   readonly detail: string;
+  /** A review whose post was given up: its retry posts it, and runs nothing. */
+  readonly unposted?: true;
 }
 
 /**
@@ -101,7 +103,12 @@ export const needOf = (status: V1.PullStateView, exit: Option.Option<NeedExit>):
     return of("wait", `it is number ${queue.position} in line`);
   }
   const hold = queue.hold;
-  return { kind: kindOfHold(hold.reason), layer: hold.layer, detail: hold.message };
+  return {
+    kind: kindOfHold(hold.reason),
+    layer: hold.layer,
+    detail: hold.message,
+    ...(hold.reason === "review_unposted" ? { unposted: true as const } : {}),
+  };
 };
 
 const kindOfHold = (reason: V1.HoldReasonView): NeedKind => {
@@ -114,6 +121,7 @@ const kindOfHold = (reason: V1.HoldReasonView): NeedKind => {
     case "draft":
       return "draft";
     case "review_failed":
+    case "review_unposted":
       return "review_failed";
     case "review_asks":
     case "review_required":
@@ -137,6 +145,9 @@ const kindOfHold = (reason: V1.HoldReasonView): NeedKind => {
 /** How the agent's review ends, as the review logs it. */
 const REVIEW_ENDS = ["review-sent-back", "review-asks", "review-failed"];
 
+/** How a review's post ends where it does not go out, as the review logs it. */
+const POST_ENDS = ["review-post-given-up", "review-post-dropped"];
+
 /**
  * The newest of `events`, newest first, that began `hold`. A hold the agent's review ended in
  * shows as the review ends, before the queue logs it held: its review's end began it, whichever
@@ -150,9 +161,11 @@ export const began = (
     hold.reason === "review_changes" ||
     hold.reason === "review_asks" ||
     hold.reason === "review_failed";
+  // A post given up began as its post was given up, or dropped before: each new one is a new need.
+  const ends = hold.reason === "review_unposted" ? POST_ENDS : ofReview ? REVIEW_ENDS : undefined;
   return Option.fromNullishOr(
     events.find((e) =>
-      ofReview ? REVIEW_ENDS.includes(e.kind) : e.kind === "held" && e.message === hold.message,
+      ends !== undefined ? ends.includes(e.kind) : e.kind === "held" && e.message === hold.message,
     ),
   );
 };

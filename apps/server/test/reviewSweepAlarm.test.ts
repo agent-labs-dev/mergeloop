@@ -342,6 +342,38 @@ const fired = (obj: Obj) =>
     yield* obj.alarm();
   });
 
+describe("a review wake that gave a post up", () => {
+  it.effect("asks the queue's tick at once: its wakeup now, the alarm the floor on", () =>
+    objectWith((obj, stores) =>
+      Effect.gen(function* () {
+        fixture.wake = Effect.succeed({ ...NOTHING, tick: true });
+        sweepWants((now) => now + 120_000);
+        yield* fired(obj);
+        expect(fixture.alarm).toBe(NOW + ALARM_FLOOR_MS);
+        const wakeups = yield* Context.get(stores, Store.QueueStore).wakeups;
+        expect(wakeups).toContainEqual({ key: "wake", at: NOW });
+      }),
+    ),
+  );
+
+  it.effect("never before GitHub's limit it met, kept for the queue", () =>
+    objectWith((obj, stores) =>
+      Effect.gen(function* () {
+        fixture.wake = Effect.succeed({
+          next: Option.none(),
+          limitedUntil: Option.some(NOW + 600_000),
+          tick: true,
+        });
+        sweepWants((now) => now + 1_200_000);
+        yield* fired(obj);
+        const kept = yield* Context.get(stores, Store.RepoStore).meta("rate_limit_until");
+        expect(Number(Option.getOrThrow(kept))).toBeGreaterThan(NOW + ALARM_FLOOR_MS);
+        expect(fixture.alarm).toBe(Number(Option.getOrThrow(kept)));
+      }),
+    ),
+  );
+});
+
 describe("a time armed while the alarm runs, and the stack sweep's commit after it", () => {
   it.effect("an author's retry as the review wakes: kept where the sweep wants later", () =>
     objectWith((obj, stores) =>

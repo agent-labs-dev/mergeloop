@@ -449,3 +449,42 @@ describe("a need's id with characters Rust's `Debug` escapes and this service do
     expect(debugString("\\u{1}")).not.toBe(debugString("\u0001"));
   });
 });
+
+describe("a review whose post was given up", () => {
+  const unposted = (layer: number | null = null) => status(held("review_unposted", layer));
+
+  it("needs its author's retry, a need of its own: the retry's kind, saying its post was given up", () => {
+    const need = needOf(unposted(), Option.none());
+    expect(need).toEqual({
+      kind: "review_failed",
+      layer: null,
+      detail: "the hold",
+      unposted: true,
+    });
+    expect(exitCode(need.kind)).toBe(0);
+    expect(needOf(status(held("review_failed")), Option.none()).unposted).toBeUndefined();
+  });
+
+  it.effect(
+    "is new as each post is given up or dropped, not as the queue logs its hold or the post is retried",
+    () =>
+      Effect.gen(function* () {
+        const gaveUp = logged("00:00", "review-post-given-up", "its post was given up");
+        const first = yield* full(unposted(), null, [gaveUp], null, null, null);
+        // The tick logs the hold, and its author retries the post: the same need.
+        const later = [
+          logged("00:30", "review-post-retried", "its author asked for the post again"),
+          logged("00:10", "held", "the hold"),
+          gaveUp,
+        ];
+        expect((yield* full(unposted(), null, later, null, null, first.id)).id).toBe(first.id);
+        // Given up again after the retry: a new need.
+        const again = [logged("01:00", "review-post-given-up", "its post was given up"), ...later];
+        const anew = yield* full(unposted(), null, again, null, null, first.id);
+        expect(anew.id).not.toBe(first.id);
+        // Dropped as the PR left the queue, then given up on its return: new again.
+        const dropped = [logged("02:00", "review-post-dropped", "its post was dropped"), ...again];
+        expect((yield* full(unposted(), null, dropped, null, null, anew.id)).id).not.toBe(anew.id);
+      }),
+  );
+});

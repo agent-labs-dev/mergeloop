@@ -1,4 +1,5 @@
 import { describe, expect, it } from "@effect/vitest";
+import { Lane } from "@mergeloop/core";
 import { GettingReady, type StepFailed } from "@mergeloop/queue";
 import { QueueStore, RepoStore } from "@mergeloop/store";
 import * as Duration from "effect/Duration";
@@ -7,7 +8,7 @@ import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import { TestClock } from "effect/testing";
 import { Fake, type State } from "./support/FakeGitHub.ts";
-import { Run } from "./support/Run.ts";
+import { Run, seed } from "./support/Run.ts";
 
 /** The reason a tick failed with, if it failed. */
 const reasonOf = (failed: Result.Result<unknown, unknown>) => {
@@ -422,4 +423,78 @@ describe("the fake", () => {
       expect(String(exit)).toContain("stack #20 has a PR's number");
     }),
   );
+});
+
+describe("a read refused for a stack numbered as a PR", () => {
+  it.effect("writes nothing on GitHub: no label put back, none created", () => {
+    const run = Run.new(
+      new Fake((s) => {
+        s.required = ["ci"];
+        s.addPr(10);
+        s.checksOn.set(s.head(10), new Map([["ci", "Failed"]]));
+        s.pr(10).labels = ["mergeloop:failed"];
+      }),
+    );
+    return Effect.provide(
+      Effect.gen(function* () {
+        // Its retry mark at the head that failed; its new head passed: one to queue again.
+        const store = yield* RepoStore;
+        yield* seed(
+          store.setLabelHead(10 as never, "retry-checks:mergeloop:failed", run.gh.state.head(10)),
+        );
+        const s = run.gh.state;
+        s.push(10, "pr-10-fixed");
+        s.checksOn.set("pr-10-fixed", new Map([["ci", "Passed"]]));
+        s.stackNumbersOfPrs = true;
+        s.addPr(20);
+        s.addStack(20, [15], [15]);
+        const failed = yield* run.tryTick();
+        expect(reasonOf(failed)).toContain("stack #20 ");
+        const written = run.gh.log.map(([name]) => name);
+        expect(written.filter((n) => /Label$/.test(n))).toEqual([]);
+        expect(run.labels(10)).toEqual(["mergeloop:failed"]);
+        // GitHub numbered the stack apart: queued again, and the labels made, once read.
+        s.stacks.set(30, s.stacks.get(20) ?? []);
+        s.stacks.delete(20);
+        s.pr(15).stack = Option.some({ number: 30, baseRefName: "main" });
+        yield* TestClock.adjust(Duration.minutes(1));
+        yield* run.tick();
+        expect(yield* run.kinds(10)).toContain("requeued");
+        expect(s.repoLabels.length).toBeGreaterThan(0);
+      }),
+      run.layer,
+    );
+  });
+
+  for (const [what, merging, more] of [
+    [
+      "a stack's pending merge, as a lone PR of its number is labelled",
+      { number: 20, prs: [15, 16], top: 16, head: "pr-16-v0" },
+      (s: State) => s.addPr(20),
+    ],
+    [
+      "a lone PR's pending merge, as a stack of its number is labelled",
+      { number: 20, prs: [20], top: 20, head: "pr-20-v0" },
+      (s: State) => s.addStack(20, [15], [15]),
+    ],
+  ] as const)
+    it.effect(`is refused for ${what}, the intent its only witness`, () => {
+      const run = Run.new(new Fake(() => {}));
+      return Effect.provide(
+        Effect.gen(function* () {
+          const store = yield* RepoStore;
+          yield* seed(
+            store.saveLane("main", {
+              ...Lane.emptyLane,
+              merging: Option.some(merging as unknown as Lane.PendingMerge),
+            }),
+          );
+          run.gh.state.stackNumbersOfPrs = true;
+          more(run.gh.state);
+          const failed = yield* run.tryTick();
+          expect(reasonOf(failed)).toContain("stack #20 ");
+        }),
+        run.layer,
+      );
+    });
 });

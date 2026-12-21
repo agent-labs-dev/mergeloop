@@ -258,10 +258,10 @@ describe("a stack's tested heads are the ones the queue published", () => {
 const CLEAN_PUBLISH_CALLS: ReadonlyArray<string> = [
   "configFile",
   "snapshot",
-  "createLabel",
-  "createLabel",
-  "createLabel",
   "stackLayers",
+  "createLabel",
+  "createLabel",
+  "createLabel",
   "branchRules main",
   "checks pr-1-v0",
   "checks pr-2-v0",

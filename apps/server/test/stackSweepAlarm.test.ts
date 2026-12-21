@@ -42,8 +42,9 @@ import { TestClock } from "effect/testing";
 import { vi } from "vitest";
 import { begun } from "../../../packages/requester/src/stackMachine.ts";
 import { HEAD, rebaseJob, TRUNK_SHA } from "../../../packages/requester/test/support.ts";
-import { RETRY_FIRST_MS } from "../src/Hosted.ts";
+import { FAILING_AFTER, FAILURES, RETRY_FIRST_MS } from "../src/Hosted.ts";
 import type { AppNow } from "../src/QueueEnv.ts";
+import { FAILING } from "../src/RepoQueue.ts";
 import { ReviewWake } from "../src/ReviewAlarm.ts";
 import { SWEEP_FAILING, SWEEP_RUNS, SWEEP_WALL_MS } from "../src/StackSweep.ts";
 
@@ -81,6 +82,8 @@ const fixture = vi.hoisted(() => ({
   failingUnreadable: false,
   /** Each write of the sweep's count of failures, in order. */
   failingWrites: [] as Array<string>,
+  /** Whether the queue's reads of the repo meet the queue's own defect, which comes each tick. */
+  holds: false,
 }));
 
 vi.mock("@alchemy.run/cloudflare", async (original) => {
@@ -153,6 +156,9 @@ vi.mock("../src/Services.ts", () => ({
 vi.mock("../src/QueueEnv.ts", async (original) => {
   const actual = await original<typeof import("../src/QueueEnv.ts")>();
   const Effect = await import("effect/Effect");
+  const Layer = await import("effect/Layer");
+  const { GitHub: GitHubTag } = await import("@mergeloop/github");
+  const { Loop } = await import("@mergeloop/queue");
   const call = (what: string) => Effect.sync(() => void fixture.calls.push(what));
   return {
     ...actual,
@@ -185,8 +191,25 @@ vi.mock("../src/QueueEnv.ts", async (original) => {
         nodeIdOf: () => Effect.succeed("R"),
       })),
     onPlanOf: () => () => Effect.succeed(false),
-    // No step of the queue's runs: what the alarm commits is its own, the sweep's after it.
-    queueEnv: () => actual.doorEnv,
+    // No step of the queue's runs: what the alarm commits is its own, the sweep's after it. Where a
+    // test says, the tick's first read meets the queue's own defect.
+    queueEnv: () =>
+      Layer.provideMerge(
+        Layer.effect(
+          GitHubTag,
+          Effect.gen(function* () {
+            const gh = yield* GitHubTag;
+            return {
+              ...gh,
+              configFile: (repo: never) =>
+                fixture.holds
+                  ? Effect.fail(new Loop.QueueFailed({ reason: "what it holds is of two kinds" }))
+                  : gh.configFile(repo),
+            } as never;
+          }),
+        ),
+        actual.doorEnv,
+      ) as unknown as typeof actual.doorEnv,
     runCountsOf: () => ({
       counted: (run: string) => Effect.sync(() => void fixture.calls.push(`counted ${run}`)),
       takenBack: (run: string, _private: boolean, why: string) =>
@@ -204,6 +227,11 @@ import "../src/RepoQueue.ts";
 type Obj = {
   readonly alarm: () => Effect.Effect<void>;
   readonly deliver: (m: unknown) => Effect.Effect<unknown, unknown>;
+  readonly read: (
+    repoId: number,
+    repo: string,
+    prs: ReadonlyArray<number>,
+  ) => Effect.Effect<{ readonly lanes: ReadonlyArray<{ readonly unavailable?: string | null }> }>;
 };
 
 const JOB = { ...rebaseJob(), stacked: true, private: false };
@@ -408,6 +436,7 @@ const reset = () => {
     liveGone: false,
     failingUnreadable: false,
     failingWrites: [],
+    holds: false,
   });
 };
 
@@ -1035,5 +1064,60 @@ describe("the alarm's sweep of a stack's run", () => {
           }),
       );
     }),
+  );
+});
+
+describe("a repo whose queue holds what it cannot act on", () => {
+  it.effect(
+    "its lanes say so after three alarms in a row, on the queue's own timing, its runs swept as before; an alarm without it clears it",
+    () =>
+      Effect.gen(function* () {
+        reset();
+        fixture.holds = true;
+        const logs: Array<string> = [];
+        const logged = Logger.layer([
+          Logger.make((l) => void logs.push(Logger.formatLogFmt.log(l))),
+        ]);
+        yield* objectWith(
+          {},
+          (s) => Effect.andThen(seed(true, {})(s), s.store.arm("tick", 1_000)),
+          (obj) =>
+            Effect.gen(function* () {
+              const times: Array<number> = [];
+              let at = 1_000;
+              for (let i = 1; i <= FAILING_AFTER; i++) {
+                yield* alarmAt(obj, at);
+                expect(JSON.parse((yield* meta)[FAILING] ?? "")).toEqual({
+                  since: 1_000,
+                  count: i,
+                  failure: "holds",
+                });
+                at = fixture.alarm ?? 0;
+                times.push(at);
+              }
+              // The queue's own next wakeup each time, its tick a poll on: never backed off.
+              expect(times).toEqual([61_000, 121_000, 181_000]);
+              // The stack's run swept at its due time, as on any alarm.
+              expect(fixture.calls).toEqual(expect.arrayContaining(["start"]));
+              // The log says it each alarm, an error from the third.
+              const said = logs.filter((l) => l.includes("a repo's queue"));
+              expect(said.map((l) => /level=(\w+)/.exec(l)?.[1])).toEqual([
+                "WARN",
+                "WARN",
+                "ERROR",
+              ]);
+              expect(said[2]).toContain("what it holds is of two kinds");
+              const read = yield* obj.read(42, "o/r", []);
+              expect(read.lanes.map((l) => l.unavailable)).toEqual([
+                `its queue keeps failing, ${FAILING_AFTER} times since 1970-01-01T00:00:01.000Z: ${FAILURES.holds}`,
+              ]);
+              // An alarm whose tick fails otherwise, as the door's GitHub fails it: counted no more.
+              fixture.holds = false;
+              yield* alarmAt(obj, at);
+              expect((yield* meta)[FAILING] ?? "").toBe("");
+              expect((yield* obj.read(42, "o/r", [])).lanes).toEqual([]);
+            }).pipe(Effect.provide(logged)),
+        );
+      }),
   );
 });

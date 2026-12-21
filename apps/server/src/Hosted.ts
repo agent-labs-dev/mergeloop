@@ -25,7 +25,7 @@
 // under which `ALARM_WALL_MS` stops the steps; an alarm is delivered at least once, one at a time
 // per object, and retried six times after a throw, which this never does.
 import type { Views } from "@mergeloop/api/routes";
-import type { Queue } from "@mergeloop/queue";
+import type { Queue, StepFailed } from "@mergeloop/queue";
 import type { DoorMessage } from "@mergeloop/webhooks";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
@@ -86,6 +86,7 @@ export const FAILURES = {
   unrecorded: "a step failed in a way the queue did not record",
   slow: "its steps ran past their time",
   unreadable: "its next wakeup could not be read",
+  holds: "it holds something it cannot act on, which the log names",
 } as const;
 export type Failure = keyof typeof FAILURES;
 
@@ -98,11 +99,16 @@ export interface Failing {
 
 /** What one alarm came to. */
 export type Ran =
-  /** The steps ran (their wakeups' keys), or none was due; the queue's next wakeup. */
+  /**
+   * The steps ran (their wakeups' keys), or none was due; the queue's next wakeup. With `failing`,
+   * a failure the queue recorded that comes again each alarm until what it holds changes: counted
+   * as the repo's failing, on the queue's own timing, its other work going on.
+   */
   | {
       readonly kind: "ran";
       readonly steps: ReadonlyArray<string>;
       readonly next: Option.Option<number>;
+      readonly failing?: { readonly failure: Failure; readonly detail: string };
     }
   /** What the queue did not handle: what, as the lanes say it, and its detail for the log. */
   | { readonly kind: "failed"; readonly failure: Failure; readonly detail: string }
@@ -118,6 +124,8 @@ export const alarmAfter = (
   ran: Ran,
   failing: Option.Option<Failing>,
 ): { readonly at: number | null; readonly failing: Option.Option<Failing> } => {
+  const count = Option.match(failing, { onNone: () => 1, onSome: (f) => f.count + 1 });
+  const since = Option.match(failing, { onNone: () => now, onSome: (f) => f.since });
   switch (ran.kind) {
     case "ran":
       return {
@@ -125,11 +133,12 @@ export const alarmAfter = (
           onNone: () => null,
           onSome: (at) => Math.max(at, now + ALARM_FLOOR_MS),
         }),
-        failing: Option.none(),
+        failing:
+          ran.failing === undefined
+            ? Option.none()
+            : Option.some({ since, count, failure: ran.failing.failure }),
       };
     case "failed": {
-      const count = Option.match(failing, { onNone: () => 1, onSome: (f) => f.count + 1 });
-      const since = Option.match(failing, { onNone: () => now, onSome: (f) => f.since });
       const wait = Math.min(RETRY_FIRST_MS * 2 ** Math.min(count - 1, 30), RETRY_MAX_MS);
       return { at: now + wait, failing: Option.some({ since, count, failure: ran.failure }) };
     }
@@ -280,6 +289,12 @@ export const ranAlarm = (queue: Queue["Service"]): Effect.Effect<Ran> =>
     if (!recorded) {
       const what = detail(steps.cause);
       return { kind: "failed", failure: what === SLOW ? "slow" : "unrecorded", detail: what };
+    }
+    const failed = Option.getOrUndefined(Cause.findErrorOption(steps.cause)) as StepFailed;
+    // The queue's own defect: counted as failing, so the lanes say it.
+    if ((failed.failure as { readonly _tag?: unknown })._tag === "QueueFailed") {
+      const failing = { failure: "holds", detail: detail(steps.cause) } as const;
+      return { kind: "ran", steps: [], next: next.value, failing } as const;
     }
     yield* Effect.logWarning(`a queue step failed: ${detail(steps.cause)}`);
     return { kind: "ran", steps: [], next: next.value } as const;

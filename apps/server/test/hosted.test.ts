@@ -8,6 +8,7 @@ import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 import { TestClock } from "effect/testing";
 import { devRoutesAtRuntime } from "../src/DevRoutes.ts";
 import {
@@ -284,6 +285,48 @@ describe("a repo whose queue keeps failing", () => {
 
   it("saysSoOnAnEntryOfItsOwnWithNoLanes", () => {
     expect(lanesSaying("o/r", [], failing(3))).toEqual([{ ...lane(""), unavailable: said }]);
+  });
+
+  // A build from before reads the failure as none, and its next alarm writes its own row.
+  it("aRowOfWhatItHoldsReadsAsNoFailingToABuildFromBefore", () => {
+    const readBefore = Schema.decodeUnknownOption(
+      Schema.fromJsonString(
+        Schema.Struct({
+          since: Schema.Number,
+          count: Schema.Number,
+          failure: Schema.Literals(Object.keys(FAILURES).filter((k) => k !== "holds")),
+        }),
+      ),
+    );
+    const now = { since: 1_000, count: 3, failure: "holds" as const };
+    expect(readBefore(JSON.stringify(now))).toEqual(Option.none());
+    expect(readBefore(JSON.stringify({ ...now, failure: "slow" }))).toEqual(
+      Option.some({ ...now, failure: "slow" }),
+    );
+  });
+
+  it("countsTheQueuesOwnDefectOnItsOwnTimeAndClearsOnAnAlarmWithout", () => {
+    const failing = { failure: "holds" as const, detail: "d" };
+    const ran = { kind: "ran" as const, steps: [], next: Option.some(70_000), failing };
+    const first = alarmAfter(10_000, ran, Option.none());
+    expect(first).toEqual({
+      at: 70_000,
+      failing: Option.some({ since: 10_000, count: 1, failure: "holds" }),
+    });
+    const third = alarmAfter(
+      130_000,
+      { ...ran, next: Option.some(190_000) },
+      Option.some({ since: 10_000, count: 2, failure: "holds" }),
+    );
+    expect(third).toEqual({
+      at: 190_000,
+      failing: Option.some({ since: 10_000, count: 3, failure: "holds" }),
+    });
+    const { failing: _, ...clean } = ran;
+    expect(alarmAfter(190_000, { ...clean, next: Option.some(250_000) }, third.failing)).toEqual({
+      at: 250_000,
+      failing: Option.none(),
+    });
   });
 
   it("saysNothingBeforeItsFailuresInARowReachTheBound", () => {

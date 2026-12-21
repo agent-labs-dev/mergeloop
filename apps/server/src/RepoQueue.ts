@@ -932,7 +932,13 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
               return next.failing;
             }),
           );
-          if (ran.kind === "failed" && Option.isSome(failing)) {
+          const failed =
+            ran.kind === "failed"
+              ? ran.detail
+              : ran.kind === "ran"
+                ? ran.failing?.detail
+                : undefined;
+          if (failed !== undefined && Option.isSome(failing)) {
             const log = failing.value.count >= FAILING_AFTER ? Effect.logError : Effect.logWarning;
             yield* log(
               failing.value.count >= FAILING_AFTER
@@ -941,7 +947,7 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
             ).pipe(
               Effect.annotateLogs({
                 ...failing.value,
-                detail: ran.detail,
+                detail: failed,
               }),
             );
           }

@@ -17,7 +17,7 @@ import {
   Sandbox,
   Workspace,
 } from "@mergeloop/queue";
-import { Migrations, QueueStore, RepoStore, StoreError } from "@mergeloop/store";
+import { Migrations, QueueStore, RepoStore, ReviewStore, StoreError } from "@mergeloop/store";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -130,6 +130,11 @@ export class Run {
   prep: Prep["Service"] | undefined;
   /** The review gate, what a test sets of it: off otherwise. */
   review: Partial<ReviewGate["Service"]> | undefined;
+  /**
+   * A whole review gate in its place, over the run's own reviews (`ReviewStore`, on the run's
+   * database): the real one, where a test of the review package wires it.
+   */
+  reviewGate: Layer.Layer<ReviewGate, never, ReviewStore> | undefined;
   /** The queue store's calls as a test makes them, over the real ones. */
   queueStore: ((q: QueueStore["Service"]) => Partial<QueueStore["Service"]>) | undefined;
   /** How the queue runs, over the defaults. */
@@ -403,7 +408,10 @@ export class Run {
             QueueStore,
             Effect.map(QueueStore, (q) => QueueStore.of({ ...q, ...patch(q) })),
           ).pipe(Layer.provide(QueueStore.layer));
-    const stores = Layer.mergeAll(hooked, queueStore).pipe(Layer.provideMerge(db));
+    // The reviews' store too, for a review gate a test wires: its layer reads nothing until asked.
+    const stores = Layer.mergeAll(hooked, queueStore, ReviewStore.layer).pipe(
+      Layer.provideMerge(db),
+    );
     // The sandbox reports its runs to the test's billing, as the server binds the requester's: read
     // as each is told, for a test that sets its billing after the run is made.
     this.rebase.runs = {
@@ -499,9 +507,10 @@ export class Run {
       QueueConfig.layer(this.config),
       this.billing === undefined ? Billing.off : Layer.succeed(Billing, this.billing),
       Analytics.off,
-      this.review === undefined
-        ? ReviewGate.off
-        : Layer.succeed(ReviewGate, { hold: () => Effect.succeedNone, ...this.review }),
+      this.reviewGate ??
+        (this.review === undefined
+          ? ReviewGate.off
+          : Layer.succeed(ReviewGate, { hold: () => Effect.succeedNone, ...this.review })),
       this.prep === undefined ? Prep.off : Layer.succeed(Prep, this.prep),
       this.builders === undefined ? Builders.off : Layer.succeed(Builders, this.builders),
     );

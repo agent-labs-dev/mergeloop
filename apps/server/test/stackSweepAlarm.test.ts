@@ -76,6 +76,8 @@ const fixture = vi.hoisted(() => ({
   refusing: 0,
   /** The `meta` rows whose read dies, by key. */
   dies: [] as Array<string>,
+  /** The runs whose record the sweep finds gone, settled meanwhile. */
+  gone: [] as Array<string>,
   /** The plan's counts: whether a take-back fails, and each made. */
   backDown: false,
   back: [] as Array<string>,
@@ -125,7 +127,9 @@ vi.mock("../src/SandboxPort.ts", async (original) => {
         fixture.sweepDue === undefined
           ? port.adapter.sweepDue(id, now)
           : (fixture.sweepDue(id, now) as Effect.Effect<Swept, unknown>);
-      return { ...port, adapter: { ...port.adapter, sweepDue } };
+      const dueAt = (id: string, now: number) =>
+        fixture.gone.includes(id) ? Effect.succeed(undefined) : port.adapter.dueAt(id, now);
+      return { ...port, adapter: { ...port.adapter, sweepDue, dueAt } };
     },
   };
 });
@@ -419,6 +423,7 @@ const reset = () => {
     failingUnreadable: false,
     failingWrites: [],
     dies: [],
+    gone: [],
   });
 };
 
@@ -1273,6 +1278,21 @@ describe("the sweep's next time, as it is kept", () => {
       }),
   );
 
+  it.effect("a run found gone is no run kept owing", () =>
+    Effect.gen(function* () {
+      reset();
+      yield* objectWith({}, seedRuns(2), (obj) =>
+        Effect.gen(function* () {
+          yield* obj.alarm();
+          fixture.gone = [`${ID}-0`];
+          fixture.sweepDue = () => Effect.fail(new Error("the record cannot be settled"));
+          yield* alarmAt(obj, 1_000 + SWEEP_FIRST_MS);
+          expect(JSON.parse((yield* meta)[SWEEP_NEXT] ?? "{}").runs).toEqual([`${ID}-1`]);
+        }),
+      );
+    }),
+  );
+
   it.effect("compares the runs by id, not by their number", () => {
     const kept = Option.some({ at: 100_000, runs: ["a", "b"] });
     expect(notDueBefore(kept, ["a", "b"], 1_000)).toBe(100_000);
@@ -1295,7 +1315,8 @@ describe("the sweep's next time, as it is kept", () => {
           fixture.alarm = null;
           fixture.dies = ["rate_limit_until"];
           yield* alarmAt(obj, due - 500);
-          expect(fixture.alarm).not.toBeNull();
+          // Swept in full, which retries a minute on as on any failure.
+          expect(fixture.alarm).toBe(due - 500 + RETRY_FIRST_MS);
         }),
       );
     }),
@@ -1318,6 +1339,25 @@ describe("the sweep's next time, as it is kept", () => {
 });
 
 describe("GitHub's rate limit the sweep meets, bounded", () => {
+  it.effect("met as a run's sweep fails, ends the pass: the next run is not asked", () =>
+    Effect.gen(function* () {
+      reset();
+      yield* objectWith({}, seedRuns(2), (obj) =>
+        Effect.gen(function* () {
+          yield* obj.alarm();
+          const tried: Array<string> = [];
+          fixture.sweepDue = (id: string) =>
+            Effect.suspend(() => {
+              tried.push(id);
+              return Effect.fail(new GitHubRateLimited({ until: DateTime.makeUnsafe(600_000) }));
+            });
+          yield* alarmAt(obj, 1_000 + SWEEP_FIRST_MS);
+          expect(tried).toEqual([`${ID}-0`]);
+        }),
+      );
+    }),
+  );
+
   const DUE_NOW = { ...STOP, swept: { count: 0, at: -SWEEP_FIRST_MS } };
   it.effect("is capped as a kept limit is, for the limit, the alarm and the next time alike", () =>
     Effect.gen(function* () {

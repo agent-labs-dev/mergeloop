@@ -8,7 +8,7 @@ import * as Logger from "effect/Logger";
 import { FIRST, requesterIdOf, runKeyOf } from "../src/request.ts";
 import { restackRef } from "../src/stack.ts";
 import { SWEEP_FIRST_MS, SWEEP_WAIT_MAX_MS, SWEEPS_MAX, sweepDueAt } from "../src/stackRun.ts";
-import { C1, ID, out, rid, stack, world } from "./stackWorld.ts";
+import { C1, C2, ID, out, rid, stack, world } from "./stackWorld.ts";
 import { failure } from "./support.ts";
 
 type World = ReturnType<typeof world>;
@@ -121,6 +121,8 @@ describe("a stack's run, swept by the alarm", () => {
       const s = yield* w.run.sweepDue(ID, SWEEP_WAIT_MAX_MS);
       expect([s.ran, s.limited, s.next !== undefined]).toEqual([true, 600_000, true]);
       expect([w.records.get(ID)?.givenUp, yield* w.owing]).toEqual([undefined, [ID]]);
+      // One delete asked into the limit, and no give-up's after it.
+      expect(w.limit.asked).toBe(1);
     }),
   );
 
@@ -148,13 +150,15 @@ describe("a stack's run, swept by the alarm", () => {
         const w = world();
         yield* w.run.begin(stack());
         yield* w.deliver(1, out(C1));
+        yield* w.deliver(2, out(C2));
         const cancels = () => w.runner.calls.filter((c) => c.startsWith("cancel")).length;
         const before = cancels();
         w.limit.until = 600_000;
         yield* w.run.cancel(ID);
         expect(cancels()).toBeGreaterThan(before);
-        // Its ref still owed, for once the limit lifts.
-        expect(w.records.get(ID)?.refs.gone.length).toBeGreaterThan(0);
+        // Its refs still owed, for once the limit lifts: one delete asked into it, no more.
+        expect(w.records.get(ID)?.refs.gone.length).toBeGreaterThan(1);
+        expect(w.limit.asked).toBe(1);
       }),
   );
 

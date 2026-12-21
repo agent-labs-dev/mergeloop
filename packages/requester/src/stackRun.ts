@@ -299,7 +299,6 @@ export const make = (deps: StackDeps) => {
           r = yield* write(id, r, stopped(r, o.action.inFlight.layer, SWITCHED_OFF));
           continue;
         }
-        if (limit !== undefined && o.make.length > 0) return yield* limit;
         for (const m of o.make) {
           yield* refs.createRef(repo, m.ref, m.sha);
           r = yield* write(id, r, made(r, m.ref));

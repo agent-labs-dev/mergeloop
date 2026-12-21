@@ -694,6 +694,8 @@ describe("the review, end to end, things going wrong: each a stated outcome, an 
           expect(yield* w.obj.retryPostForAuthor(42, 7, HEAD, 3)).toBe("done");
           const after = yield* until(w, () => false, 3);
           expect(after.flatMap((f) => f.reviewHttp)).toContain("POST /repos/o/r/pulls/7/reviews");
+          // Posted again, not run again.
+          expect(w.runners.asked).toHaveLength(1);
           expect(w.scripted.threads.map((t) => [t.id, t.isResolved])).toEqual([
             ["T_NEW_500", false],
           ]);

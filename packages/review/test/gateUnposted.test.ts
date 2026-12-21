@@ -188,3 +188,29 @@ describe("a review whose post was given up, as the gate and every view hold it",
         }).pipe(Effect.provide(github)),
     );
 });
+
+describe("a head the PR came back to, whose review's post was given up", () => {
+  it.effect("holds it as that, from the head's own review, though a later head's is newer", () =>
+    Effect.gen(function* () {
+      const given: Cell = {
+        status: "changes",
+        refused: false,
+        ranOut: false,
+        post: "given_up",
+        answered: false,
+      };
+      yield* reviewOf(2, "h2", given);
+      yield* reviewOf(2, "h3", APPROVED);
+      const gate = yield* reviewHold({
+        repo: REPO,
+        trunk: "main",
+        review: { ...ReviewSettings.DEFAULT_SETTINGS, enabled: true },
+        stacked: false,
+        heads: [[pr(2), "h2", 0]],
+        now: NOW,
+        step: { decide: () => true, record: () => {}, writeRows: () => {} },
+      });
+      expect(gate.hold).toEqual(Option.some({ kind: "review_unposted" }));
+    }).pipe(Effect.provide(Layer.mergeAll(stores, github))),
+  );
+});

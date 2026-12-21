@@ -481,7 +481,8 @@ const released = (head: string) => [
   "stickyComment 7 Rebasing onto `main`.",
   `stickyComment 7 Rebased to ${head}. Waiting for checks.`,
 ];
-const EJECTED = "stickyComment 7 Ejected: MergeLoop cannot yet review a PR with its agent here";
+const EJECTED =
+  "stickyComment 7 Ejected: MergeLoop cannot yet review this PR with its agent: this deployment runs no agent review now. Queue it again once it does, or have a maintainer turn the review off for this repo";
 
 describe("the review, end to end through the repository's object, the switch on", () => {
   it.effect(

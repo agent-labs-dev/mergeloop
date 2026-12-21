@@ -57,6 +57,13 @@ const secretKey = Effect.gen(function* () {
 });
 
 /**
+ * How long one invocation may compute, a repo object's alarm among them (the objects take their
+ * Worker's limit): the platform's most, as the code bounds an alarm only by its wall time
+ * (`ALARM_WALL_MS` and `REVIEW_WALL_MS`, 7 minutes together), which is past it.
+ */
+export const CPU_MS = 300_000;
+
+/**
  * The Worker: the API, MCP, GitHub's webhook, and the crons of `Runs.ts`. Its constructor runs at
  * plan time and once per isolate: it binds resources (the crons too) and builds the services and
  * the HTTP app, so a request only runs the app's handler, and a cron only its run.
@@ -75,10 +82,11 @@ export default class Api extends Cloudflare.Worker<Api>()(
     const env = plan ? yield* bindingsForStack(yield* stackIsDev) : yield* bindingsAtRuntime;
     // The dashboard, built by the deploy and uploaded as the Worker's assets (`Dashboard.ts`).
     // Not under `alchemy dev`, where `vite dev` serves it, and not as the Worker runs.
-    if (!plan || (yield* stackIsDev)) return { main: import.meta.url, env };
+    const limits = { cpuMs: CPU_MS };
+    if (!plan || (yield* stackIsDev)) return { main: import.meta.url, env, limits };
     // Loaded at plan alone: the Worker's bundle carries it as a chunk it never loads.
     const { dashboardAssets } = yield* Effect.promise(() => import("./Dashboard.ts"));
-    return { main: import.meta.url, env, assets: yield* dashboardAssets() };
+    return { main: import.meta.url, env, limits, assets: yield* dashboardAssets() };
   }),
   Effect.gen(function* () {
     const plan = (yield* Alchemy.ALCHEMY_PHASE) === "plan";

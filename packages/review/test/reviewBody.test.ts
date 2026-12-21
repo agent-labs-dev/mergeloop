@@ -5,7 +5,7 @@ import { PrNumber, RepoName, Review } from "@mergeloop/core";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import { describe, expect, it } from "vitest";
-import { type Done, reviewBody } from "../src/ReviewBody.ts";
+import { AGENT_ANSWERS, type Done, reviewBody } from "../src/ReviewBody.ts";
 import { TEXT_CHARS } from "../src/ThreadText.ts";
 
 const dir = new URL("./fixtures/", import.meta.url);
@@ -41,8 +41,38 @@ describe("the review's summary, as the Rust writes it", () => {
       const number = Schema.decodeSync(PrNumber)(e.number as number);
       expect(
         reviewBody(e.mention as string, repo, number, doneOf(e.done as Record<string, unknown>)),
-      ).toBe(rust.get(e.id as string));
+      ).toBe(withoutAsking(rust.get(e.id as string) as string));
     });
+});
+
+/** The Rust's offer of a question to the agent in a thread, as it writes it after a sentence. */
+const ASKING =
+  / To have the agent look again (?:first|before you push), reply in the thread with @[\w-]+ and (?:your question|why)\./g;
+/** The Rust's text, less its offer of a question to the agent. */
+const withoutAsking = (text: string): string => text.replace(ASKING, "");
+
+describe("the review's summary, unlike the Rust's", () => {
+  it("differs from the Rust on purpose: offers no question to the agent, which nothing answers yet", () => {
+    expect(AGENT_ANSWERS).toBe(false);
+    // The Rust offers it wherever it sends a finding back or asks a human.
+    const offers = new RegExp(ASKING.source);
+    const offered = bodies.filter((e) => offers.test(rust.get(e.id as string) as string));
+    expect(offered.map((e) => e.id)).toEqual(
+      expect.arrayContaining(["body/sent-back", "body/asks-anyone"]),
+    );
+    for (const e of offered) {
+      const repo = Option.getOrThrow(RepoName.parse(e.repo as string));
+      const number = Schema.decodeSync(PrNumber)(e.number as number);
+      const body = reviewBody(
+        e.mention as string,
+        repo,
+        number,
+        doneOf(e.done as Record<string, unknown>),
+      );
+      expect(body, e.id as string).not.toContain(e.mention as string);
+      expect(body, e.id as string).not.toContain("look again");
+    }
+  });
 });
 
 describe("the review's summary, past what the Rust's fixtures reach", () => {

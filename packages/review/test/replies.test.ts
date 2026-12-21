@@ -843,7 +843,7 @@ describe("a reply that does not answer the review: the PR told how, once for the
       expect(yield* w.run).toEqual([{ kind: "nudged", pr: PR }]);
       expect(w.answers).toEqual([]);
       expect(w.comments).toEqual([
-        `@bo, MergeLoop's review still holds this PR: it asks a human about 1 thing. Your review is of \`ccccccc\`, but the agent reviewed \`bbbbbbb\`, so it doesn't answer it. Answer each ask in its thread: resolve it if it's fine as it is, or reply with the change it needs. Reply there with @mergeloop to ask the agent about it first. Approving the PR answers them all as fine, and requesting changes sends them all to the author. The PR keeps its place in the queue meanwhile.`,
+        `@bo, MergeLoop's review still holds this PR: it asks a human about 1 thing. Your review is of \`ccccccc\`, but the agent reviewed \`bbbbbbb\`, so it doesn't answer it. Answer each ask in its thread: resolve it if it's fine as it is, or reply with the change it needs. Approving the PR answers them all as fine, and requesting changes sends them all to the author. The PR keeps its place in the queue meanwhile.`,
       ]);
       // A commit that is not one is never shown.
       const odd = world({ review: ONE_ASK, replies: [approval("bo", "`<b>x</b>")] });

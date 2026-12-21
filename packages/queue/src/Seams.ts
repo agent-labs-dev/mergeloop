@@ -75,8 +75,8 @@ export class QueueConfig extends Context.Service<
     /** How long a sandbox job may run before it counts as failed. */
     readonly jobTimeout: Duration.Duration;
     /**
-     * What one alarm does at most: steps, and GitHub calls, a Worker invocation's subrequests
-     * being about 1,000. What is left stays due, for the next alarm at once.
+     * What one alarm does at most: steps, and GitHub calls, well under an invocation's 10,000
+     * subrequests on Workers Paid. What is left stays due, for the next alarm at once.
      */
     readonly stepBudget: number;
     readonly callBudget: number;

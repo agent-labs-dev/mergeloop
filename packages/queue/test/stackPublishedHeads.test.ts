@@ -407,7 +407,79 @@ describe("a stack's merge is asked while every layer is at its tested head", () 
       );
     },
   );
+
+  it.effect("of three, the middle layer pushed as the merge is asked withholds it", () => {
+    const run = stackOf([1, 2, 3]);
+    let pushed = false;
+    run.onCall = (_, name) =>
+      Effect.sync(() => {
+        if (pushed || name !== "snapshot" || run.gh.state.head(2 as never) !== "pr-2-r1") return;
+        pushed = true;
+        run.gh.state.lagReads = 2;
+        run.gh.state.push(2 as never, "pr-2-x");
+        run.gh.state.lagReads = 0;
+      });
+    return Effect.provide(
+      Effect.gen(function* () {
+        yield* settle(run);
+        expect(pushed).toBe(true);
+        expect(yield* run.messages(2, "merge-withheld")).toEqual(["a layer's head moved"]);
+        expect(run.rebase.publishedFrom.get("pr-2-r2")).toBe("pr-2-x");
+        expect(run.gh.state.mergedHeads).toEqual([[3, "pr-3-r2"]]);
+        expect(run.merged()).toEqual([1, 2, 3]);
+      }),
+      run.layer,
+    );
+  });
+
+  it.effect("of three, a resumed merge whose middle layer moved is not asked", () => {
+    const run = Run.new(
+      new Fake((s) => {
+        s.addStack(10 as never, [1, 2, 3] as never, [3] as never);
+        s.linearStacks = true;
+      }),
+    );
+    return Effect.provide(
+      Effect.gen(function* () {
+        run.gh.state.mergeHangs = Option.some("pending");
+        expect(yield* run.tick()).toBe("cut");
+        yield* seed(Effect.flatMap(QueueStore, (q) => q.deleteRun("main")));
+        run.gh.state.push(2 as never, "pr-2-x");
+        yield* TestClock.adjust(60_000);
+        yield* settle(run);
+        // The hung ask, and the one of the stack's second publish: none of the moved layer.
+        expect(run.gh.writes("merge")).toHaveLength(2);
+        expect(run.rebase.publishedFrom.get("pr-2-r2")).toBe("pr-2-x");
+        expect(run.gh.state.mergedHeads).toEqual([[3, "pr-3-r2"]]);
+        expect(run.merged()).toEqual([1, 2, 3]);
+      }),
+      run.layer,
+    );
+  });
+
+  it.effect(
+    "the intent keeps the heads the job tested, while the PRs' reads lag behind them: a clean merge goes on",
+    () => {
+      // GitHub's PR read shows the queue's publish only some reads later; its branches at once.
+      const run = stackOf([1, 2], (s) => {
+        s.lagReads = LAG_READS;
+      });
+      return Effect.provide(
+        Effect.gen(function* () {
+          yield* settle(run);
+          expect(yield* run.kinds(1)).not.toContain("merge-withheld");
+          expect(run.rebase.rebases).toBe(1);
+          expect(run.gh.state.mergedHeads).toEqual([[2, "pr-2-r1"]]);
+          expect(run.merged()).toEqual([1, 2]);
+        }),
+        run.layer,
+      );
+    },
+  );
 });
+
+/** How many reads of a PR show it as it was before a push. */
+const LAG_READS = 6;
 
 /**
  * A stack of two queued and merged with nothing pushed: every call, as the queue makes them. The

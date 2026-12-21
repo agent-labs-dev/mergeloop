@@ -8,6 +8,7 @@ import type * as Stream from "effect/Stream";
 import { type Token, Tokens } from "../auth/Tokens.ts";
 import { type GitHubError, GitHubFailed, GitHubNotFound } from "../errors.ts";
 import * as J from "../wire/json.ts";
+import * as Allowance from "./Allowance.ts";
 import { MAX_REST_PAGES } from "./paging.ts";
 import {
   githubRequest,
@@ -108,22 +109,29 @@ export class Api extends Context.Service<
        * the Rust keeps sending the dead token until it expires.
        */
       const withToken = <B>(
+        pool: Allowance.Pool,
         send: (
           build: Effect.Effect<HttpClientRequest.HttpClientRequest, GitHubError>,
         ) => Effect.Effect<Sent<B>, GitHubError>,
         make: (t: Token) => HttpClientRequest.HttpClientRequest,
       ) =>
         Effect.gen(function* () {
+          yield* Allowance.floor(tokens.installationId, pool);
           let used: Token | undefined;
           const build = Effect.map(tokens.token, (t) => {
             used = t;
             return make(t);
           });
           const refused = (sent: Sent<B>) => sent.status === 401 && sent.carriedToken;
-          const sent = yield* send(build);
+          // What GitHub says of the installation's allowance: only from an answer to its token.
+          const heard = (sent: Sent<B>) => {
+            if (sent.carriedToken) Allowance.record(tokens.installationId, sent.headers);
+            return sent;
+          };
+          const sent = heard(yield* send(build));
           if (!refused(sent) || used === undefined) return sent;
           yield* tokens.invalidate(used);
-          const again = yield* send(build);
+          const again = heard(yield* send(build));
           if (refused(again) && used !== undefined) yield* tokens.invalidate(used);
           return again;
         });
@@ -132,6 +140,7 @@ export class Api extends Context.Service<
         const what = `${method} ${path}`;
         const retries = options?.retries ?? method !== "POST";
         return withToken(
+          "core",
           (build) => sendText(client, what, build, { retries }),
           (t) => githubRequest(method, path, t, body),
         ).pipe(
@@ -151,6 +160,7 @@ export class Api extends Context.Service<
         (missingOk: boolean) => (name: string, query: string, variables: J.Json) =>
           Effect.flatMap(
             withToken(
+              "graphql",
               (build) => sendText(client, "POST /graphql", build, { retries: true }),
               (t) => githubRequest("POST", "/graphql", t, graphqlBody(query, variables)),
             ),
@@ -185,6 +195,7 @@ export class Api extends Context.Service<
         rest,
         stream: (path, consume) =>
           withToken(
+            "core",
             (build) => sendStream(client, `GET ${path}`, build, consume),
             (t) => githubRequest("GET", path, t),
           ),

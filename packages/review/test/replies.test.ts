@@ -3,8 +3,10 @@
 import { describe, expect, it } from "@effect/vitest";
 import { type PrNumber, Review } from "@mergeloop/core";
 import {
+  AllowanceFloor,
   GitHubBudgetExceeded,
   GitHubFailed,
+  GitHubFloored,
   GitHubNotFound,
   GitHubRateLimited,
   isLogin,
@@ -1853,6 +1855,96 @@ describe("the replies' pace, kept with the repo", () => {
         yield* r.wake(NOW + REPLY_WINDOW_MS);
         expect(r.kept).toEqual([]);
         expect(r.box.value?.backoff).toEqual([]);
+      }),
+  );
+
+  /** A world whose threads read is refused, where the step asks for the floor, while `low`. */
+  const floored = (low: { on: boolean }, reset: number) => {
+    const w = world({
+      review: ONE_ASK,
+      prs: [PR, 8 as PrNumber],
+      writers: ["ann"],
+      counted: true,
+      costs: () => ({ pull: 1, told: 1, threads: 1 }),
+    });
+    const d: RepliesDeps = {
+      ...w.d,
+      threads: (pr) =>
+        Effect.flatMap(AllowanceFloor, (asked) =>
+          asked && low.on
+            ? Effect.fail(new GitHubFloored({ pool: "graphql", remaining: 9, limit: 5_000, reset }))
+            : w.d.threads(pr),
+        ),
+    };
+    return { w, d };
+  };
+
+  it.effect(
+    "the installation's allowance low: replies kept, no back-off, the take's turn kept, nothing sent until the pool's reset",
+    () =>
+      Effect.gen(function* () {
+        const low = { on: true };
+        const reset = NOW + 20 * 60_000;
+        const { w, d } = floored(low, reset);
+        const wake = (at: number) =>
+          Effect.provideService(replies(d)(at), RequestCount, { count: 0, limit: 400 });
+        const out = yield* wake(NOW);
+        expect(out).toEqual([{ kind: "spent", pr: PR, until: reset }]);
+        expect(w.cleared).toEqual([]);
+        expect(w.kept.value).toMatchObject({ hold: reset, backoff: [] });
+        // Not a limit of the pass: the take goes on; due again at the reset.
+        const pass: PassAnswer = {
+          due: [],
+          posts: [],
+          replies: out,
+          limited: undefined,
+          ran: { kind: "none" },
+          own: undefined,
+        };
+        expect(nextPass(pass, Option.none(), NOW)).toEqual({ kind: "at", at: reset });
+        // Each wake before it, the step rebuilt from the store alone: nothing sent.
+        const seen = w.seen.length;
+        const held = yield* wake(NOW + 5 * 60_000);
+        expect(held).toEqual([{ kind: "spent", pr: PR, until: reset }]);
+        expect(w.seen.slice(seen)).toEqual(["replied 10"]);
+        // At the reset, the allowance again: read.
+        low.on = false;
+        expect((yield* wake(reset)).map((o) => o.kind)).toEqual(["unanswered", "unanswered"]);
+      }),
+  );
+
+  it.effect("a pool's reset past the most: held no further than the most, kept as held", () =>
+    Effect.gen(function* () {
+      const { w, d } = floored({ on: true }, NOW + 9 * REPLIES_HOLD_MOST_MS);
+      yield* Effect.provideService(replies(d)(NOW), RequestCount, { count: 0, limit: 400 });
+      expect(w.kept.value?.hold).toBe(NOW + REPLIES_HOLD_MOST_MS);
+    }),
+  );
+
+  it.effect(
+    "the floor's hold is said once, as it begins, with the pool and what is left of it",
+    () =>
+      Effect.gen(function* () {
+        const logs: Array<string> = [];
+        const logged = Logger.layer([
+          Logger.make((l) => void logs.push(Logger.formatLogFmt.log(l))),
+        ]);
+        const reset = NOW + 20 * 60_000;
+        const { d } = floored({ on: true }, reset);
+        for (const at of [NOW, NOW + 60_000])
+          yield* Effect.provideService(replies(d)(at), RequestCount, { count: 0, limit: 400 }).pipe(
+            Effect.provide(logged),
+          );
+        const held = logs.filter((l) => l.includes("are held"));
+        expect(held.length).toBe(1);
+        for (const part of [
+          "repo=o/r",
+          "pool=graphql",
+          "remaining=9",
+          "limit=5000",
+          `until=${reset}`,
+        ])
+          expect(held[0]).toContain(part);
       }),
   );
 

@@ -28,9 +28,11 @@
 // failure keeps that PR's for a later pass.
 import { type PrNumber, Review, Str } from "@mergeloop/core";
 import {
+  AllowanceFloor,
   type Counter,
   GitHubNotFound,
   isBudgetExceeded,
+  isFloored,
   isLogin,
   RequestCount,
   type ReviewThread,
@@ -41,6 +43,7 @@ import {
   FINDINGS_MAX,
   type KeptReply,
   MAX_REPLIES_PER_PR,
+  REPLIES_HOLD_MOST_MS,
   type Replied,
   type RepliedOrder,
   type RepliesPace,
@@ -481,9 +484,15 @@ export const replies = (d: RepliesDeps) => {
   let expired = false;
 
   /** Said once, as a hold begins: why, until when, and the PR where it is one's. */
-  const holding = (why: string, until: number, pr?: PrNumber) =>
+  const holding = (why: string, until: number, pr?: PrNumber, more: object = {}) =>
     Effect.logWarning("people's replies to the agent's review are held").pipe(
-      Effect.annotateLogs({ repo: d.repo, why, until, ...(pr === undefined ? {} : { pr }) }),
+      Effect.annotateLogs({
+        repo: d.repo,
+        why,
+        until,
+        ...(pr === undefined ? {} : { pr }),
+        ...more,
+      }),
     );
 
   /**
@@ -576,6 +585,8 @@ export const replies = (d: RepliesDeps) => {
           ),
         ).pipe(
           Effect.provideService(RequestCount, share),
+          // Its requests floored: none sent while the installation's allowance is low.
+          Effect.provideService(AllowanceFloor, true),
           // What it sent counted, however it ends: cut short or dying too.
           Effect.ensuring(
             Effect.sync(() => {
@@ -588,6 +599,19 @@ export const replies = (d: RepliesDeps) => {
           out.push(r.success);
           pace = released(pace, (p) => p === pr);
           continue;
+        }
+        // The installation's allowance low: its replies kept, the step held to the pool's reset (no
+        // further than the most), said as the hold begins; no back-off, and the take goes on.
+        if (isFloored(r.failure)) {
+          const until = Math.min(r.failure.reset, now + REPLIES_HOLD_MOST_MS);
+          pace = { ...pace, hold: Math.max(pace.hold, until) };
+          yield* holding("the installation's allowance is low", pace.hold, pr, {
+            pool: r.failure.pool,
+            remaining: r.failure.remaining,
+            limit: r.failure.limit,
+          });
+          out.push({ kind: "spent", pr, until: pace.hold });
+          break;
         }
         // Its share run out mid-PR: kept, the step held to the window's end, which is whole
         // then. With the whole share to itself, more than one PR's bound: that PR backed off,

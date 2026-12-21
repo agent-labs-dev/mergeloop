@@ -31,6 +31,14 @@ export {
   MAX_DELIVERY_PAGES,
 } from "./hooks/Hooks.ts";
 /** REST and GraphQL as one installation: what a caller of its own builds its reads on. */
+export {
+  ALLOWANCE_FLOOR,
+  AllowanceFloor,
+  forget as forgetAllowance,
+  type Pool,
+  type Reading,
+  reading as allowanceReading,
+} from "./http/Allowance.ts";
 export { Api } from "./http/Api.ts";
 export { isLogin } from "./http/paths.ts";
 export { type Counter, countRequests, RequestCount } from "./http/RequestCount.ts";

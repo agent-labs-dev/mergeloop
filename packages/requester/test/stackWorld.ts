@@ -113,6 +113,8 @@ export const world = (o: Options = {}) => {
   const stackLayers = () => Effect.succeed((queue.layers ?? [1, 2, 3]) as never);
   /** Deletes GitHub refuses, by ref: how many times more. */
   const refusing = new Map<string, number>();
+  /** Until when GitHub's rate limit holds the refs' deletes: none at 0; and the deletes asked in it. */
+  const limit = { until: 0, asked: 0, only: undefined as string | undefined };
   const records = new Map<string, StackRecord>();
   const locks = new Map<string, Semaphore.Semaphore>();
   const jobs = new Map<
@@ -335,7 +337,11 @@ export const world = (o: Options = {}) => {
           }),
         ),
       deleteRef: (_, ref) =>
-        Effect.suspend(() => {
+        Effect.suspend((): Effect.Effect<void, GitHubFailed | GitHubRateLimited> => {
+          if (limit.until > 0 && (limit.only === undefined || limit.only === ref)) {
+            limit.asked++;
+            return Effect.fail(new GitHubRateLimited({ until: DateTime.makeUnsafe(limit.until) }));
+          }
           const left = refusing.get(ref) ?? 0;
           if (left > 0) {
             refusing.set(ref, left - 1);
@@ -455,6 +461,7 @@ export const world = (o: Options = {}) => {
     refs,
     log,
     refusing,
+    limit,
     records,
     jobs,
     ended,

@@ -195,26 +195,13 @@ export const sending = (deps: PostSends) => {
       : `the post of the review of \`${short(r)}\` was not finished (${why})`;
 
   /**
-   * Given up for `why`, `onGitHub` where its review is known on GitHub: settled, saying so. Kept
-   * as given up (`unposted`) only where no try of it ever began, so nothing of it can be on GitHub;
-   * a try that began may have written some of it, whatever its last try could tell.
+   * Given up for `why`, `onGitHub` where its review is known on GitHub: settled, saying so, and
+   * kept as given up, whatever its tries reached, for its author's retry to owe it again: a post
+   * owed again finishes from what GitHub shows, and writes nothing twice.
    */
-  const giveUp = (
-    r: ReviewRecord,
-    owed: Owed,
-    now: number,
-    why: string,
-    onGitHub: boolean,
-    unposted = false,
-  ) =>
+  const giveUp = (r: ReviewRecord, owed: Owed, now: number, why: string, onGitHub: boolean) =>
     Effect.map(
-      settle(
-        r,
-        owed,
-        now,
-        ["review-post-given-up", unfinished(r, onGitHub, why)],
-        unposted ? "given_up" : undefined,
-      ),
+      settle(r, owed, now, ["review-post-given-up", unfinished(r, onGitHub, why)], "given_up"),
       // As the store took it: one it no longer owed is not given up.
       (took): GivenUp =>
         took ? { kind: "given up", review: r.id, why } : { kind: "not owed", review: r.id },
@@ -465,12 +452,11 @@ export const sending = (deps: PostSends) => {
     now: number,
     onGitHub: boolean,
     why = `${POST_OWED_MS / 3_600_000} hours passed`,
-    unposted = false,
   ) =>
     Effect.flatMap(deps.store.review(due.review), (r) => {
       return Option.isNone(r) || r.value.ends !== due.end
         ? Effect.succeed<GivenUp>({ kind: "not owed", review: due.review })
-        : giveUp(r.value, due, now, why, onGitHub, unposted);
+        : giveUp(r.value, due, now, why, onGitHub);
     });
 
   return { sendPost, abandon };
@@ -582,7 +568,7 @@ export const sendDue =
         // the bound, its one try is made.
         const begun = due.begun === true || due.triedAt !== undefined;
         if (!begun && now - owedFrom > POST_OWED_MS) {
-          const gave = yield* Effect.result(s.abandon(due, now, false, OWED_PAST_BOUND, true));
+          const gave = yield* Effect.result(s.abandon(due, now, false, OWED_PAST_BOUND));
           if (gave._tag === "Success") out.push(gave.success);
           else {
             yield* Effect.logWarning("a review's post could not be given up: it stays owed").pipe(

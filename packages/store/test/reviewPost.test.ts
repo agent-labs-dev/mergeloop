@@ -18,7 +18,12 @@ import {
   type ReviewDone,
   ReviewStore,
 } from "../src/ReviewStore.ts";
-import { concludeSaying, finishReviewSaying, postDoneSaying } from "../src/reviewEnd.ts";
+import {
+  concludeSaying,
+  finishReviewSaying,
+  postDoneSaying,
+  reowePostSaying,
+} from "../src/reviewEnd.ts";
 import { StoreError } from "../src/StoreError.ts";
 import { exec, Stores, T0 } from "./support.ts";
 
@@ -1389,6 +1394,181 @@ describe("a post owed again", () => {
           ),
           column,
         ).toBe(true);
+    }).pipe(Effect.provide(Stores)),
+  );
+});
+
+describe("a given-up post owed again by its author", () => {
+  /** What the row keeps of the review, its post and its author's retries. */
+  const rowOf = (id: number) =>
+    exec(
+      `SELECT status, error, summary, answered_by, post_due, post_ended, post_begun, post_tried_at,
+        post_owed_at, post_round, author_attempts, updated_at FROM reviews WHERE id = ?`,
+      id,
+    );
+  /** The line an owing says, keyed by the test as the review package keys it. */
+  const said = (end: number, round: number) => ({
+    pr: PR,
+    kind: "review-post-retried",
+    message: "its author asked for it again",
+    key: `retry:${end}:${round}`,
+  });
+
+  it.effect(
+    "owed again: the post's columns and the retries' count alone, its round on, owed from now, said in the same commit",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* ReviewStore;
+        const repo = yield* RepoStore;
+        const id = yield* owed(PR, HEAD, ending("changes"));
+        expect(yield* store.postTried(id, 1, T0 + 2)).toBe(true);
+        expect(yield* store.postBegun(id, 1)).toBe(true);
+        expect(yield* store.postDone(id, 1, T0 + 3, "given_up")).toBe(true);
+        const before = Option.getOrThrow(yield* store.review(id));
+        expect(yield* reowePostSaying(store, repo)(id, HEAD, 3, T0 + 4, said)).toEqual({
+          kind: "done",
+          end: 1,
+          round: 1,
+        });
+        expect(yield* rowOf(id)).toEqual([
+          {
+            status: "changes",
+            error: null,
+            summary: "",
+            answered_by: null,
+            post_due: 1,
+            post_ended: null,
+            post_begun: null,
+            post_tried_at: null,
+            post_owed_at: T0 + 4,
+            post_round: 1,
+            author_attempts: 1,
+            updated_at: T0 + 4,
+          },
+        ]);
+        // The review as it concluded: its findings, status and claim untouched, nothing to run.
+        const after = Option.getOrThrow(yield* store.review(id));
+        expect([before.postEnded, before.postDue, after.postEnded, after.postDue]).toEqual([
+          "given_up",
+          undefined,
+          undefined,
+          true,
+        ]);
+        expect([after.findings, after.status, after.claim, after.ends]).toEqual([
+          before.findings,
+          before.status,
+          before.claim,
+          before.ends,
+        ]);
+        expect(yield* store.claimReview(LEASE, T0 + 5)).toEqual(Option.none());
+        expect(yield* store.postsDue).toEqual([{ review: id, end: 1, round: 1, owedAt: T0 + 4 }]);
+        expect(yield* repo.recordedAt("retry:1:1")).toEqual(Option.some(T0 + 4));
+      }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect(
+    "refused at its author's retries' limit, which a run's retries share: nothing written",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* ReviewStore;
+        const repo = yield* RepoStore;
+        const id = yield* owed(PR, HEAD, ending("changes"));
+        expect(yield* store.postDone(id, 1, T0 + 2, "given_up")).toBe(true);
+        yield* exec("UPDATE reviews SET author_attempts = 3 WHERE id = ?", id);
+        const before = yield* rowOf(id);
+        expect(yield* reowePostSaying(store, repo)(id, HEAD, 3, T0 + 4, said)).toEqual({
+          kind: "limit",
+        });
+        expect(yield* rowOf(id)).toEqual(before);
+        expect(yield* repo.recordedAt("retry:1:1")).toEqual(Option.none());
+      }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect(
+    "refused, as changed, where its post was not given up, or a person answered it, or the head or the review moved on",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* ReviewStore;
+        const repo = yield* RepoStore;
+        const owing = yield* owed(PR, HEAD, ending("changes"));
+        const dropped = yield* owed(8 as PrNumber, HEAD, ending("changes"));
+        expect(yield* store.postDone(dropped, 1, T0 + 2, "dropped")).toBe(true);
+        const posted = yield* owed(9 as PrNumber, HEAD, ending("changes"));
+        expect(yield* store.postDone(posted, 1, T0 + 2)).toBe(true);
+        const answered = yield* owed(10 as PrNumber, HEAD, ending("asks"));
+        expect(yield* store.postDone(answered, 1, T0 + 2, "given_up")).toBe(true);
+        yield* exec("UPDATE reviews SET answered_by = 'mona' WHERE id = ?", answered);
+        const otherHead = yield* owed(12 as PrNumber, HEAD, ending("changes"));
+        expect(yield* store.postDone(otherHead, 1, T0 + 2, "given_up")).toBe(true);
+        const pending = yield* store.startReview(
+          11 as PrNumber,
+          HEAD,
+          Option.none(),
+          Option.none(),
+          T0,
+        );
+        yield* exec("UPDATE reviews SET post_ended = 'given_up' WHERE id = ?", pending.id);
+        for (const [id, head] of [
+          [owing, HEAD],
+          [dropped, HEAD],
+          [posted, HEAD],
+          [answered, HEAD],
+          [pending.id, HEAD],
+          [otherHead, "b".repeat(40)],
+        ] as const) {
+          const before = yield* rowOf(id);
+          expect(yield* reowePostSaying(store, repo)(id, head, 3, T0 + 4, said), `${id}`).toEqual({
+            kind: "changed",
+          });
+          expect(yield* rowOf(id), `${id}`).toEqual(before);
+        }
+      }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("owed again past the rounds' cap: its author's retries bound it, not the cap", () =>
+    Effect.gen(function* () {
+      const store = yield* ReviewStore;
+      const repo = yield* RepoStore;
+      const id = yield* owed(PR, HEAD, ending("changes"));
+      expect(yield* store.postDone(id, 1, T0 + 2, "given_up")).toBe(true);
+      yield* exec("UPDATE reviews SET post_round = ? WHERE id = ?", MAX_POST_ROUNDS, id);
+      expect(yield* reowePostSaying(store, repo)(id, HEAD, 3, T0 + 4, said)).toEqual({
+        kind: "done",
+        end: 1,
+        round: MAX_POST_ROUNDS + 1,
+      });
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("its line not kept, nothing owed again: one commit", () =>
+    Effect.gen(function* () {
+      const store = yield* ReviewStore;
+      const repo = yield* RepoStore;
+      const id = yield* owed(PR, HEAD, ending("changes"));
+      expect(yield* store.postDone(id, 1, T0 + 2, "given_up")).toBe(true);
+      const before = yield* rowOf(id);
+      const failing = {
+        ...repo,
+        record: () => Effect.fail(new StoreError({ message: "the activity is full" })),
+      };
+      expect(
+        Exit.isFailure(
+          yield* Effect.exit(reowePostSaying(store, failing)(id, HEAD, 3, T0 + 4, said)),
+        ),
+      ).toBe(true);
+      expect(yield* rowOf(id)).toEqual(before);
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("refuses a review id, an attempts' limit or a time that is none", () =>
+    Effect.gen(function* () {
+      const store = yield* ReviewStore;
+      for (const call of [
+        store.reowePostForAuthor(-1, HEAD, 3, T0),
+        store.reowePostForAuthor(1, HEAD, -1, T0),
+        store.reowePostForAuthor(1, HEAD, 3, -1),
+      ])
+        expect(yield* Effect.flip(call)).toBeInstanceOf(StoreError);
     }).pipe(Effect.provide(Stores)),
   );
 });

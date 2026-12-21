@@ -230,6 +230,12 @@ type Obj = {
     head: string,
     max: number,
   ) => Effect.Effect<boolean, unknown>;
+  readonly retryPostForAuthor: (
+    repoId: number,
+    pr: number,
+    head: string,
+    max: number,
+  ) => Effect.Effect<string, unknown>;
 };
 
 /** The object, its stores fresh, under the deployment's settings `env`. */
@@ -605,6 +611,54 @@ describe("arming the alarm for review work that appears outside it", () => {
       return c;
     });
 
+  /** A review of PR 7 at `HEAD`, refused, so not one to run again; its post given up. */
+  const givenUpReview = (store: Store.ReviewStore["Service"]) =>
+    Effect.gen(function* () {
+      yield* store.startReview(7 as PrNumber, HEAD, Option.none(), Option.none(), 0);
+      const c = Option.getOrThrow(yield* store.claimReview(LEASE_MS, 1));
+      expect(
+        yield* store.concludeReview(
+          c.id,
+          { kind: "claim", claim: c.claim },
+          {
+            kind: "done",
+            done: {
+              status: "failed",
+              error: Option.some("the model refused"),
+              refused: true,
+              ranOut: Option.none(),
+              summary: "",
+              findings: [],
+              asked: [],
+            },
+            settles: [],
+          },
+          2,
+        ),
+      ).toBe(true);
+      const [due] = yield* store.postsDue;
+      expect(yield* store.postDone(c.id, due?.end ?? -1, 3, "given_up")).toBe(true);
+      return c;
+    });
+  /** PR 7 waiting in the main lane. */
+  const queued = (repoStore: Store.RepoStore["Service"]) =>
+    repoStore.saveLane("main", {
+      ...Lane.emptyLane,
+      entries: [
+        {
+          number: 7 as PrNumber,
+          priority: false,
+          state: { kind: "waiting" },
+          summary: Lane.emptyPrSummary,
+          layers: [],
+          heads: [],
+          recheck: Option.none(),
+          gaveUp: Option.none(),
+          labeled: [],
+        },
+      ],
+    });
+
   it.effect("an author's retry arms it, at once, only where reviews run", () =>
     Effect.gen(function* () {
       for (const [env, armed] of [
@@ -621,6 +675,34 @@ describe("arming the alarm for review work that appears outside it", () => {
           }),
         );
     }),
+  );
+
+  it.effect(
+    "an author's post retry owes a given-up post only for a PR in a lane, arming the alarm where it does",
+    () =>
+      objectWith(ON, (obj, stores) =>
+        Effect.gen(function* () {
+          yield* TestClock.setTime(NOW);
+          const store = Context.get(stores, Store.ReviewStore);
+          const c = yield* givenUpReview(store);
+          fixture.alarm = null;
+          expect(yield* obj.retryPostForAuthor(42, 7, HEAD, 5)).toBe("not queued");
+          expect(fixture.alarm).toBeNull();
+          expect(Option.getOrThrow(yield* store.review(c.id)).postEnded).toBe("given_up");
+          yield* queued(Context.get(stores, Store.RepoStore));
+          // Another repository's id: refused, nothing owed.
+          expect(yield* Effect.flip(obj.retryPostForAuthor(43, 7, HEAD, 5))).toMatchObject({
+            message: "the object holds repository 42, not 43",
+          });
+          expect(Option.getOrThrow(yield* store.review(c.id)).postDue).toBeUndefined();
+          expect(yield* obj.retryPostForAuthor(42, 7, HEAD, 5)).toBe("done");
+          expect(fixture.alarm).toBe(NOW + ALARM_FLOOR_MS);
+          expect(Option.getOrThrow(yield* store.review(c.id)).postDue).toBe(true);
+          fixture.alarm = null;
+          expect(yield* obj.retryPostForAuthor(42, 7, HEAD, 5)).toBe("changed");
+          expect(fixture.alarm).toBeNull();
+        }),
+      ),
   );
 
   /** `QUIET`, bringing a person's word on PR 7: a thread replied in. */
@@ -1174,6 +1256,32 @@ describe("arming the alarm for review work that appears outside it", () => {
           fixture.setFails = false;
           expect(retried._tag).toBe("Failure");
           expect(Option.getOrThrow(yield* store.review(c.id)).status).toBe("failed");
+        }),
+      ),
+  );
+
+  it.effect(
+    "an author's post retry whose alarm cannot be set is not kept: it fails, the post still given up",
+    () =>
+      objectWith(ON, (obj, stores) =>
+        Effect.gen(function* () {
+          const store = Context.get(stores, Store.ReviewStore);
+          const repoStore = Context.get(stores, Store.RepoStore);
+          yield* TestClock.setTime(NOW);
+          const c = yield* givenUpReview(store);
+          yield* queued(repoStore);
+          fixture.alarm = null;
+          fixture.setFails = true;
+          const retried = yield* Effect.exit(obj.retryPostForAuthor(42, 7, HEAD, 5));
+          fixture.setFails = false;
+          expect(retried._tag).toBe("Failure");
+          const r = Option.getOrThrow(yield* store.review(c.id));
+          expect([r.postEnded, r.postDue, r.attempts]).toEqual(["given_up", undefined, 0]);
+          expect(yield* store.postsDue).toEqual([]);
+          const kinds = (yield* repoStore.events(Option.some(7 as PrNumber), 50)).map(
+            (e) => e.kind,
+          );
+          expect(kinds).not.toContain("review-post-retried");
         }),
       ),
   );

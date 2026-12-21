@@ -473,6 +473,11 @@ describe("a read refused for a stack numbered as a PR", () => {
       (s: State) => s.addPr(20),
     ],
     [
+      "a one-layer stack's pending merge, as a lone PR of its number is labelled",
+      { number: 20, prs: [15], top: 15, head: "pr-15-v0" },
+      (s: State) => s.addPr(20),
+    ],
+    [
       "a lone PR's pending merge, as a stack of its number is labelled",
       { number: 20, prs: [20], top: 20, head: "pr-20-v0" },
       (s: State) => s.addStack(20, [15], [15]),

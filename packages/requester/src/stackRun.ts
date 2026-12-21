@@ -100,6 +100,7 @@ import {
   sweptAt,
   taken,
   told,
+  unswept,
 } from "./stackMachine.ts";
 
 /**
@@ -280,7 +281,7 @@ export const make = (deps: StackDeps) => {
       let limit: GitHubRateLimited | undefined;
       for (let step = 0; step < STEPS; step++) {
         let r = yield* records.read(id);
-        if (r === undefined) return;
+        if (r === undefined) return limit === undefined ? undefined : yield* limit;
         const o = owed(r);
         // Switched off, a run with a layer still to do ends before anything is made for it: a
         // re-check's commit, a ref the next layer would go onto, an ask the runner would refuse.
@@ -341,8 +342,13 @@ export const make = (deps: StackDeps) => {
           case "wait":
             return;
           case "halt": {
-            // Unconfirmed, or the runner not reached: the stop stays owed, for the next step.
-            if (!(yield* stopOf(id, a.stop))) return;
+            // Unconfirmed, or the runner not reached: the stop stays owed, for the next step. A
+            // limit met ends the step as it is, whatever the runner answered.
+            const confirmed =
+              limit === undefined
+                ? yield* stopOf(id, a.stop)
+                : yield* Effect.orElseSucceed(stopOf(id, a.stop), () => false);
+            if (!confirmed) return limit === undefined ? undefined : yield* limit;
             yield* write(id, r, halted(r));
             continue;
           }
@@ -801,6 +807,19 @@ export const make = (deps: StackDeps) => {
       return { next: undefined, ran: true };
     });
 
+  /** A sweep of `id`'s run `after` that met GitHub's rate limit, `limited`: no sweep, as `before`. */
+  const notASweep = (
+    id: string,
+    after: StackRecord,
+    before: NonNullable<StackRecord["swept"]>,
+    limited: number,
+  ) =>
+    Effect.map(write(id, after, unswept(after, before)), () => ({
+      next: Math.max(sweepDueAt(before), limited),
+      ran: true,
+      limited,
+    }));
+
   /**
    * The alarm's sweep of queue job `id`'s run at `now`, where it is due (`sweepDueAt`): settled
    * again, as `sweep` does, counted first, so one that hangs or dies backs off too. One still owing
@@ -828,14 +847,19 @@ export const make = (deps: StackDeps) => {
           yield* Effect.logWarning("a stack run's sweep left it owing", tried.cause);
         const after = yield* records.read(id);
         if (after === undefined || settled(after)) return { next: undefined, ran: true };
-        // GitHub's rate limit never gives a run up: it stays owed until it lifts.
+        // GitHub's rate limit never gives a run up, nor counts as a sweep: it is tried again as
+        // the limit lifts.
         const limited = Exit.isFailure(tried) ? limitIn(tried.cause) : undefined;
-        if (limited === undefined && closed && (after.swept?.count ?? 0) >= SWEEPS_MAX)
-          return yield* givingUp(id, after);
+        if (limited !== undefined) return yield* notASweep(id, after, r.swept, limited);
+        if (closed && (after.swept?.count ?? 0) >= SWEEPS_MAX) {
+          const gave = yield* givingUp(id, after);
+          return gave.limited === undefined
+            ? gave
+            : yield* notASweep(id, after, r.swept, gave.limited);
+        }
         return {
           next: sweepDueAt(after.swept ?? marked.swept ?? { count: 0, at: now }),
           ran: true,
-          ...(limited === undefined ? {} : { limited }),
         };
       }),
     );

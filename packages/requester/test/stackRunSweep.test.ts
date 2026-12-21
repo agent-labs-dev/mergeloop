@@ -382,3 +382,125 @@ describe("a stack's run, swept by the alarm", () => {
     }),
   );
 });
+
+describe("a stack's run at GitHub's rate limit, its live layer's stop owed", () => {
+  type World = ReturnType<typeof world>;
+  /** Layer 2 live, its stop owed and the ref of layer 1 owed gone: the job closed, swept `count`. */
+  const stopOwed = (w: World, count: number) =>
+    Effect.gen(function* () {
+      yield* w.run.begin(stack());
+      yield* w.deliver(1, out(C1));
+      close(w);
+      const r = w.records.get(ID);
+      if (r === undefined) throw new Error("no record");
+      w.records.set(ID, {
+        ...r,
+        phase: "ending",
+        inFlight: null,
+        stop: { layer: 2, variant: FIRST },
+        refs: { owed: [], gone: [restackRef(ID, 1)] },
+        outcome: {
+          kind: "failed",
+          index: 1,
+          heads: r.heads,
+          delivery: null,
+          reason: "switched off",
+          fixed: null,
+        },
+        swept: { count, at: 0, closed: true },
+      });
+    });
+
+  for (const [at, count] of [
+    ["its first sweep", 0],
+    ["its last allowed sweep", SWEEPS_MAX - 1],
+  ] as const)
+    for (const runner of ["live", "unreachable"] as const)
+      it.effect(
+        `a sweep says the limit, asks one delete, and asks the runner to stop: ${at}, the runner ${runner}`,
+        () =>
+          Effect.gen(function* () {
+            const w = world();
+            yield* stopOwed(w, count);
+            const cancels = () => w.runner.calls.filter((c) => c.startsWith("cancel")).length;
+            const before = cancels();
+            w.limit.until = 600_000;
+            if (runner === "unreachable") w.runner.down = true;
+            const s = yield* w.run.sweepDue(ID, SWEEP_WAIT_MAX_MS);
+            expect([s.ran, s.limited]).toEqual([true, 600_000]);
+            expect(w.limit.asked).toBe(1);
+            if (runner === "live") expect(cancels()).toBeGreaterThan(before);
+            // No sweep: neither given up, nor counted, nor its next time moved out.
+            expect(w.records.get(ID)?.givenUp).toBeUndefined();
+            expect(w.records.get(ID)?.swept).toEqual({ count, at: 0, closed: true });
+          }),
+      );
+
+  it.effect("a delivery in that state fails unacknowledged with the limit", () =>
+    Effect.gen(function* () {
+      const w = world();
+      yield* stopOwed(w, 0);
+      w.limit.until = 600_000;
+      const told = yield* Effect.exit(w.deliver(1, out(C1)));
+      expect(told._tag).toBe("Failure");
+      expect(w.limit.asked).toBe(1);
+    }),
+  );
+});
+
+describe("a stack's run whose last allowed sweep met GitHub's rate limit, once it lifts", () => {
+  type World = ReturnType<typeof world>;
+  /** Its job closed, a ref and an unheld ask owed, at its last allowed sweep: met the limit. */
+  const limitedAtTheBound = (w: World) =>
+    Effect.gen(function* () {
+      yield* w.run.begin(stack());
+      yield* w.deliver(1, out(C1));
+      close(w);
+      w.refusing.set(restackRef(ID, 1), 100);
+      w.runner.delivery(rid(2), failure("Cancelled"));
+      yield* w.run.cancel(ID);
+      w.refusing.delete(restackRef(ID, 1));
+      const r = w.records.get(ID);
+      if (r === undefined) throw new Error("no record");
+      w.records.set(ID, {
+        ...r,
+        asks: [requesterIdOf(ID, FIRST, 3)],
+        swept: { count: SWEEPS_MAX - 1, at: 0, closed: true },
+      });
+      w.limit.until = SWEEP_WAIT_MAX_MS + 60_000;
+      const s = yield* w.run.sweepDue(ID, SWEEP_WAIT_MAX_MS);
+      expect([s.limited, s.next]).toEqual([SWEEP_WAIT_MAX_MS + 60_000, SWEEP_WAIT_MAX_MS + 60_000]);
+      w.limit.until = 0;
+      return s.next ?? 0;
+    });
+
+  it.effect("a run now healthy is swept at once, and settles: what it owed taken back", () =>
+    Effect.gen(function* () {
+      const logs: Array<string> = [];
+      const w = world();
+      const lifted = yield* limitedAtTheBound(w);
+      // Due as it was before that sweep: at once, not a sweep's wait on.
+      expect(yield* w.run.dueAt(ID, lifted)).toBe(sweepDueAt({ count: SWEEPS_MAX - 1, at: 0 }));
+      yield* w.run
+        .sweepDue(ID, lifted)
+        .pipe(
+          Effect.provide(
+            Logger.layer([Logger.make((l) => void logs.push(Logger.formatLogFmt.log(l)))]),
+          ),
+        );
+      expect([w.records.get(ID)?.givenUp, yield* w.owing]).toEqual([undefined, []]);
+      expect(w.takenBack.map(([run]) => run)).toContain(runKeyOf(ID, requesterIdOf(ID, FIRST, 3)));
+      expect(logs.filter((l) => l.includes("level=ERROR"))).toEqual([]);
+    }),
+  );
+
+  it.effect("a run that still fails, with no limit, is given up on that try", () =>
+    Effect.gen(function* () {
+      const w = world();
+      const lifted = yield* limitedAtTheBound(w);
+      w.refusing.set(restackRef(ID, 1), 100);
+      yield* w.run.sweepDue(ID, lifted);
+      expect(w.records.get(ID)?.givenUp).toBe(true);
+    }),
+  );
+});

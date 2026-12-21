@@ -182,65 +182,78 @@ export const rustPathArgs = (route: RustRoute) =>
 
 /** `Tool::listing`, as JSON values; serde_json sorts the keys when it writes them. */
 /**
- * Where a description differs from the Rust's on purpose, each a whole sentence replaced: what the
- * Rust says, and what this table says in its place. The owner rule (`@mergeloop/handlers`'
+ * Where a description differs from the Rust's on purpose, each a whole sentence replaced, a tool's
+ * one or more: what the Rust says, and what this table says in its place. The owner rule (`@mergeloop/handlers`'
  * `owners.ts`) is the TypeScript's alone, so its routes say who may call them now.
  */
 const RUST_WHO = "Needs a MergeLoop sign-in.";
 const OWNER_WHO =
   "Needs a MergeLoop sign-in: on a personal account, the account's own; on an organization, an owner's once it has approved MergeLoop reading its members, and until then anyone's who can read one of its repos MergeLoop is on.";
-export const INTENDED: Readonly<Record<string, { readonly rust: string; readonly ours: string }>> =
-  Object.fromEntries(
-    [
-      "set_repo_defaults",
-      "set_api_key",
-      "delete_api_key",
-      "start_chatgpt_login",
-      "delete_chatgpt_login",
-      "poll_chatgpt_login",
-      "set_review_settings",
-      "start_checkout",
-      "open_billing_portal",
-      "free_seat",
-    ]
-      .map((name): readonly [string, { readonly rust: string; readonly ours: string }] => [
-        name,
-        { rust: RUST_WHO, ours: OWNER_WHO },
-      ])
-      .concat([
-        // A review's post given up holds its PR, a need of its own: the TypeScript's alone.
+/** A sentence of the Rust's description, and what this table says in its place. */
+export interface Replaced {
+  readonly rust: string;
+  readonly ours: string;
+}
+
+export const INTENDED: Readonly<Record<string, ReadonlyArray<Replaced>>> = Object.fromEntries(
+  [
+    "set_repo_defaults",
+    "set_api_key",
+    "delete_api_key",
+    "start_chatgpt_login",
+    "delete_chatgpt_login",
+    "poll_chatgpt_login",
+    "set_review_settings",
+    "start_checkout",
+    "open_billing_portal",
+    "free_seat",
+  ]
+    .map((name): readonly [string, ReadonlyArray<Replaced>] => [
+      name,
+      [{ rust: RUST_WHO, ours: OWNER_WHO }],
+    ])
+    .concat([
+      // A review's post given up holds its PR, a need of its own: the TypeScript's alone.
+      [
+        "next_need",
         [
-          "next_need",
           {
             rust: "What a PR needs next from the agent that queued it, one need at a time: `needs` is `queue`, `wait`, `threads` (work its unresolved review threads), `changes` (a required reviewer asked for changes), `draft`, `review_failed` (the agent's review failed: retry it as the PR's author with `retry_agent_review` unless it went over its turns, or a human reviews the PR), `human` (it waits on one), `ejected`, `removed`, `merged` or `off` (its repo's queue does not run).",
-            ours: "What a PR needs next from the agent that queued it, one need at a time: `needs` is `queue`, `wait`, `threads` (work its unresolved review threads), `changes` (a required reviewer asked for changes), `draft`, `review_failed` (the agent's review failed: retry it as the PR's author with `retry_agent_review` unless it went over its turns, or a human reviews the PR; or MergeLoop gave up posting its review: its author posts it again with `retry_agent_review`, or pushes), `human` (it waits on one), `ejected`, `removed`, `merged` or `off` (its repo's queue does not run).",
+            ours: "What a PR needs next from the agent that queued it, one need at a time: `needs` is `queue`, `wait`, `threads` (work its unresolved review threads), `changes` (a required reviewer asked for changes), `draft`, `review_failed` (the agent's review failed: retry it as the PR's author with `retry_agent_review` unless it refused the PR or ran out of its time or turns, or a human reviews the PR; or MergeLoop gave up posting its review: its author posts it again with `retry_agent_review`, or pushes), `human` (it waits on one), `ejected`, `removed`, `merged` or `off` (its repo's queue does not run).",
           },
         ],
-        // People's replies to a review held by MergeLoop's pace: the TypeScript's alone.
+      ],
+      // People's replies to a review held by MergeLoop's pace: the TypeScript's alone.
+      [
+        "get_agent_review",
         [
-          "get_agent_review",
           {
-            rust: "and `approved` once the author resolved every thread, or nothing held the PR.",
-            ours: "and `approved` once the author resolved every thread, or nothing held the PR. `replies_held`, present only while people's replies to the review are kept and not yet read, says until when (`until`) and why: `held` while MergeLoop paces the reading of replies (its share of this minute spent, or the installation's GitHub allowance low), `backed_off` while this PR's replies cost more than one PR's share and wait their turn.",
+            rust: "`status` is `changes` while it waits for the author, `asks` while it waits for a human's answers, `failed` when the agent could not review or its review could not be kept (`error` says why: its author may retry it with `retry_agent_review`, or a human reviews the PR on GitHub; a review with `ran_out` reached its time (`time`) or turns (`turns`), which a retry on the same budget reaches again, so it is not retried, and a later head on the same budget fails the same way without running; `refused` says the agent does not review this PR at all, as one from a fork or too large, so no retry is offered: it is split, or a human reviews it), and `approved` once the author resolved every thread, or nothing held the PR.",
+            ours: "`status` is `changes` while it waits for the author, `asks` while it waits for a human's answers, `failed` when the agent could not review or its review could not be kept (`error` says why: its author may retry it with `retry_agent_review`, or a human reviews the PR on GitHub; a review with `ran_out` reached its time (`time`) or turns (`turns`), which a run on the same budget reaches again, so it is not run again, and a later head on the same budget fails the same way without running; `refused` says the agent does not review this PR at all, as one from a fork or too large, so it is not run again: it is split, or a human reviews it), and `approved` once the author resolved every thread, or nothing held the PR. A review the agent cannot run again whose post MergeLoop gave up holds the PR until its author posts it again with `retry_agent_review`, which runs nothing, or pushes to have it reviewed again. `replies_held`, present only while people's replies to the review are kept and not yet read, says until when (`until`) and why: `held` while MergeLoop paces the reading of replies (its share of this minute spent, or the installation's GitHub allowance low), `backed_off` while this PR's replies cost more than one PR's share and wait their turn.",
           },
         ],
-        // The TypeScript's own in this description: a review's given-up post owed again by its
-        // author's retry, and a retry kept to the branch the PR merges into.
+      ],
+      // The TypeScript's own in this description: a review's given-up post owed again by its
+      // author's retry, and a retry kept to the branch the PR merges into.
+      [
+        "retry_agent_review",
         [
-          "retry_agent_review",
           {
             rust: "Retry a failed automatic review of the current pull request head.",
             ours: "Retry a failed automatic review of the current pull request head, or, for a review it cannot run again whose post MergeLoop gave up, post that review again without running it, while the pull request is open and queued. Neither is done for a review made for another branch than the pull request merges into now: a review is of a pull request on the branch it merges into, and a push has it reviewed for this one.",
           },
+          {
+            rust: "A review the agent refused (a fork, or too large) or one that ran out of its time or turns is not retried, as a retry gives the same answer: the answer says why.",
+            ours: "A review the agent refused (a fork, or too large) or one that ran out of its time or turns is not run again, as a run gives the same answer, which says why: only its post, where MergeLoop gave it up, is posted again.",
+          },
         ],
-      ]),
-  );
+      ],
+    ]),
+);
 
 /** The Rust's description of `name`, with its intended difference made. */
-export const intended = (name: string, rust: string): string => {
-  const d = INTENDED[name];
-  return d === undefined ? rust : rust.replace(d.rust, d.ours);
-};
+export const intended = (name: string, rust: string): string =>
+  (INTENDED[name] ?? []).reduce((text, d) => text.replace(d.rust, d.ours), rust);
 
 /** A tool's listing as the Rust's MCP server lists it, its intended differences made. */
 export const rustListing = (route: RustRoute): unknown => {

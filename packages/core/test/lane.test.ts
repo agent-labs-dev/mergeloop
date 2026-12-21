@@ -654,3 +654,36 @@ describe("a saved hold for a review's post given up", () => {
     }
   });
 });
+
+describe("a pending merge's tested heads", () => {
+  const encode = Schema.encodeSync(L.PendingMerge);
+  const decode = Schema.decodeUnknownSync(L.PendingMerge);
+  const merge = {
+    number: 15 as PrNumber,
+    prs: [14 as PrNumber, 15 as PrNumber],
+    top: 15 as PrNumber,
+    head: "h15",
+  };
+
+  it("a stack's, with every layer's head, encodes and decodes as itself", () => {
+    const withHeads = { ...merge, heads: ["h14", "h15"] };
+    const json = JSON.stringify(encode(withHeads));
+    expect(json).toBe(`{"number":15,"prs":[14,15],"top":15,"head":"h15","heads":["h14","h15"]}`);
+    expect(decode(JSON.parse(json))).toEqual(withHeads);
+    const lane = { ...L.emptyLane, merging: Option.some(withHeads) };
+    expect(fromJson(toJson(lane))).toEqual(lane);
+  });
+
+  it("one stored without heads reads as it was, with none", () => {
+    const read = decode(JSON.parse(`{"number":15,"prs":[14,15],"top":15,"head":"h15"}`));
+    expect(read).toEqual(merge);
+    expect("heads" in read).toBe(false);
+  });
+
+  it("read by a schema that does not know the heads, loses only them", () => {
+    const { heads: _, ...fields } = L.PendingMerge.fields;
+    const before = Schema.decodeUnknownSync(Schema.Struct(fields));
+    const json = `{"number":15,"prs":[14,15],"top":15,"head":"h15","heads":["h14","h15"],"waited":"14@h14 15@h15"}`;
+    expect(before(JSON.parse(json))).toEqual({ ...merge, waited: "14@h14 15@h15" });
+  });
+});

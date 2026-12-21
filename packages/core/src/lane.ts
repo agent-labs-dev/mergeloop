@@ -357,6 +357,12 @@ export const PendingMerge = Schema.Struct({
   top: PrNumber,
   head: Schema.String,
   /**
+   * A stack's: every layer's head as tested, bottom to top, each of which its branch must still
+   * show as the merge is asked. None for one PR, whose `head` is its only one, or for an intent
+   * stored before a stack's kept them.
+   */
+  heads: Schema.optionalKey(Schema.Array(Schema.String)),
+  /**
    * The heads the merge waits at for the review's rows to commit: kept by the intent, so a merge
    * that leaves it forgets them. None outside such a wait.
    */

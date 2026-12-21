@@ -3189,6 +3189,11 @@ const mayMerge = (
       !p.rowsPending(merge.prs),
     );
     if (Option.isSome(last)) return refuse(last.value);
+    // The last call before the ask: a stack's every layer at the head it was tested at.
+    if (merge.heads !== undefined) {
+      const branches = yield* branchHeads(repo, layers);
+      if (branches.join("\n") !== merge.heads.join("\n")) return refuse("a layer's head moved");
+    }
     return { kind: "passed", heads: reviewed.map(([n, h]) => `${n}@${h}`).join(" ") } as const;
   });
 
@@ -4797,7 +4802,13 @@ const merging = (c: Ctx, now: Unit, head: string): Effect.Effect<StepResult, Loo
     // Rust's `start_merge`: the intent is saved before GitHub is asked.
     c.lane = {
       ...c.lane,
-      merging: Option.some({ number: now.number, prs: unitPrs(now), top: top(now).number, head }),
+      merging: Option.some({
+        number: now.number,
+        prs: unitPrs(now),
+        top: top(now).number,
+        head,
+        ...(now.stacked ? { heads: c.run.heads } : {}),
+      }),
     };
     c.p.saveLane(c.trunk, c.lane);
     return save(c, { waiting: { kind: "mergeAsk" } }, c.p.now);

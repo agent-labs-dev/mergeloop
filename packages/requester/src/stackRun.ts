@@ -786,12 +786,10 @@ export const make = (deps: StackDeps) => {
       for (const ref of restackRefsOf(id, r.layers)) {
         const deleted = yield* Effect.result(refs.deleteRef(repo, ref));
         // GitHub's rate limit: not given up, nothing more asked; tried again once it lifts.
-        if (deleted._tag === "Failure" && deleted.failure._tag === "GitHubRateLimited")
-          return {
-            next: sweepDueAt(r.swept ?? { count: 0, at: 0 }),
-            ran: true,
-            limited: DateTime.toEpochMillis(deleted.failure.until),
-          };
+        if (deleted._tag === "Failure" && deleted.failure._tag === "GitHubRateLimited") {
+          const limited = DateTime.toEpochMillis(deleted.failure.until);
+          return { next: limited, ran: true, limited };
+        }
         if (deleted._tag === "Failure") refused.push(ref);
       }
       yield* write(id, r, givenUp(r));

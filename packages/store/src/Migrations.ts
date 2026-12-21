@@ -521,6 +521,21 @@ const REVIEW_TRUNK_DDL = [
   "ALTER TABLE reviews ADD COLUMN trunk TEXT CHECK (trunk IS NULL OR trunk <> '')",
 ];
 
+/**
+ * A question's time asked (`asked_at`), and the reply its answer owes in its finding's thread:
+ * owed (`reply_due`) since `reply_owed_at`, last tried at `reply_tried_at`, and whether this very
+ * question's answer withdrew the finding (`reply_withdrew`), which the reply resolves the thread
+ * for. A question from before reads as asked at no known time, its reply not owed.
+ */
+const REVIEW_QUESTION_REPLIES_DDL = [
+  "ALTER TABLE review_questions ADD COLUMN asked_at INTEGER CHECK (asked_at IS NULL OR asked_at >= 0)",
+  "ALTER TABLE review_questions ADD COLUMN reply_due INTEGER NOT NULL DEFAULT 0 CHECK (reply_due IN (0, 1))",
+  "ALTER TABLE review_questions ADD COLUMN reply_owed_at INTEGER CHECK (reply_owed_at IS NULL OR reply_owed_at >= 0)",
+  "ALTER TABLE review_questions ADD COLUMN reply_tried_at INTEGER CHECK (reply_tried_at IS NULL OR reply_tried_at >= 0)",
+  "ALTER TABLE review_questions ADD COLUMN reply_withdrew INTEGER NOT NULL DEFAULT 0 CHECK (reply_withdrew IN (0, 1))",
+  "CREATE INDEX review_questions_reply_due ON review_questions (seq) WHERE reply_due = 1",
+];
+
 /** By `<id>_<name>`, as `Migrator.fromRecord` reads them: no files, so a Durable Object can run them. */
 export const migrations = {
   "1_repo_store": statements(...REPO_STORE_DDL),
@@ -542,6 +557,7 @@ export const migrations = {
   "17_review_post_begun": statements(...REVIEW_POST_BEGUN_DDL),
   "18_review_post_reowe": statements(...REVIEW_POST_REOWE_DDL),
   "19_review_trunk": statements(...REVIEW_TRUNK_DDL),
+  "20_review_question_replies": statements(...REVIEW_QUESTION_REPLIES_DDL),
 };
 
 /**

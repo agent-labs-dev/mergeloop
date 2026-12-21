@@ -106,6 +106,11 @@ export const TABLE_COLUMNS = {
     "asked_by",
     "answer",
     "error",
+    "asked_at",
+    "reply_due",
+    "reply_owed_at",
+    "reply_tried_at",
+    "reply_withdrew",
   ],
   wakeups: ["key", "at"],
   lane_runs: ["trunk", "run", "version"],
@@ -258,6 +263,24 @@ export const noNul = (what: string, s: string): Effect.Effect<void, StoreError> 
   s.includes("\u0000")
     ? Effect.fail(new StoreError({ message: `a ${what} may not hold a NUL character` }))
     : Effect.void;
+
+/**
+ * `s` cut to at most `max` UTF-8 bytes, on a whole code point, with `…` where it was cut: for a
+ * text from outside, which the store keeps bounded rather than refuses.
+ */
+export const clipUtf8 = (s: string, max: number): string => {
+  if (utf8Bytes(s) <= max) return s;
+  const room = max - utf8Bytes("…");
+  let out = "";
+  let used = 0;
+  for (const c of s) {
+    const n = utf8Bytes(c);
+    if (used + n > room) break;
+    out += c;
+    used += n;
+  }
+  return `${out}…`;
+};
 
 /** UTF-8 bytes of `s`, as SQLite stores it: a lone surrogate as U+FFFD, 3 bytes. */
 export const utf8Bytes = (s: string): number => {

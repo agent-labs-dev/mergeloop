@@ -6,11 +6,13 @@ import {
   concludeSaying,
   finishReviewSaying,
   postDoneSaying,
+  questionReplyDoneSaying,
   type RepoStore,
   type ReviewStore,
 } from "@mergeloop/store";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
+import type { AnswerSends } from "./Answers.ts";
 import type { ConclusionDeps } from "./Conclusion.ts";
 import { endKey } from "./Keys.ts";
 import type { PostPull } from "./Posting.ts";
@@ -42,6 +44,12 @@ export const postPass = (store: Reviews, repo: Repo): PostPass => ({
 /** A post settled, its line, if any, recorded in the same commit. */
 export const settle = (store: Reviews, repo: Repo): PostSends["settle"] =>
   postDoneSaying(store, repo);
+
+/** An answer's reply settled, its line, if any, recorded in the same commit. */
+export const answerSettle =
+  (store: Reviews, repo: Repo): AnswerSends["settle"] =>
+  (due, said, now) =>
+    questionReplyDoneSaying(store, repo)(due.review, due.question, now, said);
 
 /** A review concluded, its end's line as the conclusion keyed it, unchanged. */
 export const concluded =

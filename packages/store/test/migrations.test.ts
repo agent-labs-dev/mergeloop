@@ -75,6 +75,7 @@ describe("Migrations", () => {
         [17, "review_post_begun"],
         [18, "review_post_reowe"],
         [19, "review_trunk"],
+        [20, "review_question_replies"],
       ]);
       expect(yield* migrate).toEqual([]);
       const tables = (yield* exec(
@@ -163,6 +164,7 @@ describe("Migrations", () => {
         [17, "review_post_begun"],
         [18, "review_post_reowe"],
         [19, "review_trunk"],
+        [20, "review_question_replies"],
       ]);
       yield* useLabelHeads;
       const old = yield* Effect.gen(function* () {
@@ -188,6 +190,7 @@ describe("Migrations", () => {
         "17_review_post_begun": p17,
         "18_review_post_reowe": p18,
         "19_review_trunk": _19,
+        "20_review_question_replies": _20,
         ...before
       } = migrations;
       yield* migrateWith(before);
@@ -207,6 +210,7 @@ describe("Migrations", () => {
         [17, "review_post_begun"],
         [18, "review_post_reowe"],
         [19, "review_trunk"],
+        [20, "review_question_replies"],
       ]);
       expect(yield* migrate).toEqual([]);
       // The rows it found stand; the new table starts empty.
@@ -229,6 +233,7 @@ describe("Migrations", () => {
         "17_review_post_begun": p17,
         "18_review_post_reowe": p18,
         "19_review_trunk": _19,
+        "20_review_question_replies": _20,
         ...before
       } = migrations;
       yield* migrateWith(before);
@@ -247,6 +252,7 @@ describe("Migrations", () => {
         [17, "review_post_begun"],
         [18, "review_post_reowe"],
         [19, "review_trunk"],
+        [20, "review_question_replies"],
       ]);
       expect(yield* migrate).toEqual([]);
       expect(yield* exec("SELECT number, head_sha FROM reviews")).toEqual([
@@ -317,6 +323,7 @@ describe("Migrations", () => {
         "17_review_post_begun": p17,
         "18_review_post_reowe": p18,
         "19_review_trunk": _19,
+        "20_review_question_replies": _20,
         ...before
       } = migrations;
       yield* migrateWith(before);
@@ -337,6 +344,7 @@ describe("Migrations", () => {
         [17, "review_post_begun"],
         [18, "review_post_reowe"],
         [19, "review_trunk"],
+        [20, "review_question_replies"],
       ]);
       expect(yield* migrate).toEqual([]);
       expect(yield* exec("SELECT attempt, delivery, conclusion_due FROM review_attempts")).toEqual([
@@ -388,6 +396,7 @@ describe("Migrations", () => {
         "17_review_post_begun": p17,
         "18_review_post_reowe": p18,
         "19_review_trunk": _19,
+        "20_review_question_replies": _20,
         ...before
       } = migrations;
       yield* migrateWith(before);
@@ -404,6 +413,7 @@ describe("Migrations", () => {
         [17, "review_post_begun"],
         [18, "review_post_reowe"],
         [19, "review_trunk"],
+        [20, "review_question_replies"],
       ]);
       expect(yield* migrate).toEqual([]);
       expect(yield* exec("SELECT id, status, post_due FROM reviews")).toEqual([
@@ -439,6 +449,7 @@ describe("Migrations", () => {
         "17_review_post_begun": p17,
         "18_review_post_reowe": p18,
         "19_review_trunk": _19,
+        "20_review_question_replies": _20,
         ...before
       } = migrations;
       yield* migrateWith(before);
@@ -454,6 +465,7 @@ describe("Migrations", () => {
         [17, "review_post_begun"],
         [18, "review_post_reowe"],
         [19, "review_trunk"],
+        [20, "review_question_replies"],
       ]);
       expect(yield* migrate).toEqual([]);
       expect(yield* exec("SELECT id, ends FROM reviews")).toEqual([{ id: 1, ends: 0 }]);
@@ -470,6 +482,7 @@ describe("Migrations", () => {
         "17_review_post_begun": p17,
         "18_review_post_reowe": p18,
         "19_review_trunk": _19,
+        "20_review_question_replies": _20,
         ...before
       } = migrations;
       yield* migrateWith(before);
@@ -486,6 +499,7 @@ describe("Migrations", () => {
         [17, "review_post_begun"],
         [18, "review_post_reowe"],
         [19, "review_trunk"],
+        [20, "review_question_replies"],
       ]);
       expect(yield* migrate).toEqual([]);
       expect(yield* exec("SELECT waiting_since FROM reviews")).toEqual([{ waiting_since: null }]);
@@ -518,6 +532,7 @@ describe("Migrations", () => {
         "17_review_post_begun": p17,
         "18_review_post_reowe": p18,
         "19_review_trunk": _19,
+        "20_review_question_replies": _20,
         ...before
       } = migrations;
       yield* migrateWith(before);
@@ -532,6 +547,7 @@ describe("Migrations", () => {
         [17, "review_post_begun"],
         [18, "review_post_reowe"],
         [19, "review_trunk"],
+        [20, "review_question_replies"],
       ]);
       expect(yield* migrate).toEqual([]);
       expect(yield* exec("SELECT id, post_due, post_tried_at FROM reviews")).toEqual([
@@ -554,6 +570,7 @@ describe("Migrations", () => {
         "17_review_post_begun": p17,
         "18_review_post_reowe": p18,
         "19_review_trunk": _19,
+        "20_review_question_replies": _20,
         ...before
       } = migrations;
       yield* migrateWith(before);
@@ -569,6 +586,7 @@ describe("Migrations", () => {
         [17, "review_post_begun"],
         [18, "review_post_reowe"],
         [19, "review_trunk"],
+        [20, "review_question_replies"],
       ]);
       expect(yield* migrate).toEqual([]);
       // The rows it found stand, and the runs not settled are read by the new index.
@@ -599,6 +617,7 @@ describe("Migrations", () => {
         "17_review_post_begun": _17,
         "18_review_post_reowe": _18,
         "19_review_trunk": _19,
+        "20_review_question_replies": _20,
         ...before
       } = migrations;
       yield* migrateWith(before);
@@ -615,6 +634,7 @@ describe("Migrations", () => {
         [17, "review_post_begun"],
         [18, "review_post_reowe"],
         [19, "review_trunk"],
+        [20, "review_question_replies"],
       ]);
       expect(yield* migrate).toEqual([]);
       expect(
@@ -658,6 +678,7 @@ describe("Migrations", () => {
         "17_review_post_begun": _,
         "18_review_post_reowe": _18,
         "19_review_trunk": _19,
+        "20_review_question_replies": _20,
         ...before
       } = migrations;
       yield* migrateWith(before);
@@ -668,6 +689,7 @@ describe("Migrations", () => {
         [17, "review_post_begun"],
         [18, "review_post_reowe"],
         [19, "review_trunk"],
+        [20, "review_question_replies"],
       ]);
       expect(yield* migrate).toEqual([]);
       // A try the limits held left no record before: the post owed counts as begun, at its end.
@@ -683,7 +705,12 @@ describe("Migrations", () => {
 
   it.effect("readEveryPostFoundOwedSettledOrGivenUpAsNeverDroppedNorOwedAgain", () =>
     Effect.gen(function* () {
-      const { "18_review_post_reowe": _, "19_review_trunk": _19, ...before } = migrations;
+      const {
+        "18_review_post_reowe": _,
+        "19_review_trunk": _19,
+        "20_review_question_replies": _20,
+        ...before
+      } = migrations;
       yield* migrateWith(before);
       // Owed and begun; settled; given up (which left only its line); owed and never begun.
       yield* exec(
@@ -692,6 +719,7 @@ describe("Migrations", () => {
       expect(yield* migrate).toEqual([
         [18, "review_post_reowe"],
         [19, "review_trunk"],
+        [20, "review_question_replies"],
       ]);
       expect(yield* migrate).toEqual([]);
       // None marked, none at any round, none owed again at any time.
@@ -726,19 +754,59 @@ describe("Migrations", () => {
 
   it.effect("keepNoBranchOnTheReviewsItFindsAndRefuseAnEmptyOne", () =>
     Effect.gen(function* () {
-      const { "19_review_trunk": _, ...before } = migrations;
+      const { "19_review_trunk": _, "20_review_question_replies": _20, ...before } = migrations;
       yield* migrateWith(before);
       yield* exec(
         "INSERT INTO reviews (id, number, head_sha, status, created_at, updated_at) VALUES (1, 7, 'h', 'approved', 0, 0)",
       );
       yield* exec("INSERT INTO review_findings (review, position, finding) VALUES (1, 0, '{}')");
-      expect(yield* migrate).toEqual([[19, "review_trunk"]]);
+      expect(yield* migrate).toEqual([
+        [19, "review_trunk"],
+        [20, "review_question_replies"],
+      ]);
       expect(yield* migrate).toEqual([]);
       expect(yield* exec("SELECT id, trunk FROM reviews")).toEqual([{ id: 1, trunk: null }]);
       expect(yield* exec("SELECT review FROM review_findings")).toEqual([{ review: 1 }]);
       const refused = yield* Effect.exit(exec("UPDATE reviews SET trunk = '' WHERE id = 1"));
       expect(Exit.isFailure(refused)).toBe(true);
       yield* exec("UPDATE reviews SET trunk = 'main' WHERE id = 1");
+    }).pipe(Effect.provide(Sqlite)),
+  );
+
+  it.effect("oweNoReplyOnTheQuestionsItFindsAndRefuseOneThatIsNeither", () =>
+    Effect.gen(function* () {
+      const { "20_review_question_replies": _, ...before } = migrations;
+      yield* migrateWith(before);
+      yield* exec(
+        "INSERT INTO reviews (id, number, head_sha, status, created_at, updated_at) VALUES (1, 7, 'h', 'changes', 0, 0)",
+      );
+      yield* exec(
+        "INSERT INTO review_questions (review, position, id, finding, question, asked_by, answer) VALUES (1, 1, 'q1', 'f1', 'why?', 'ann', 'because')",
+      );
+      expect(yield* migrate).toEqual([[20, "review_question_replies"]]);
+      expect(yield* migrate).toEqual([]);
+      expect(
+        yield* exec(
+          "SELECT answer, asked_at, reply_due, reply_owed_at, reply_tried_at, reply_withdrew FROM review_questions",
+        ),
+      ).toEqual([
+        {
+          answer: "because",
+          asked_at: null,
+          reply_due: 0,
+          reply_owed_at: null,
+          reply_tried_at: null,
+          reply_withdrew: 0,
+        },
+      ]);
+      for (const set of ["reply_due = 2", "reply_withdrew = 2", "asked_at = -1"])
+        expect(
+          Exit.isFailure(yield* Effect.exit(exec(`UPDATE review_questions SET ${set}`))),
+          set,
+        ).toBe(true);
+      yield* Effect.gen(function* () {
+        expect((yield* (yield* ReviewStore).owedDue).replies).toEqual([]);
+      }).pipe(Effect.provide(ReviewStore.layer));
     }).pipe(Effect.provide(Sqlite)),
   );
 

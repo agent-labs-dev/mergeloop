@@ -36,7 +36,10 @@ export interface ReviewWakeAnswer {
   readonly next: Option.Option<number>;
   /** When a rate limit it met lifts, where GitHub said. */
   readonly limitedUntil: Option.Option<number>;
-  /** A post was given up: the queue's tick is asked at once, to hold the PR as that. */
+  /**
+   * A post was given up, or an answer that withdrew a finding has its reply settled: the queue's
+   * tick is asked at once, to hold the PR as that, or let it go once the thread says why.
+   */
   readonly tick?: true;
 }
 
@@ -48,7 +51,16 @@ export interface ReviewWakeAnswer {
 export const wakeAnswerOf = (woke: Woke): ReviewWakeAnswer => ({
   next: woke.next,
   limitedUntil: woke.passes.at(-1)?.limited ?? Option.none(),
-  ...(woke.passes.some((p) => p.posts.some((s) => s.kind === "given up"))
+  ...(woke.passes.some((p) =>
+    p.posts.some(
+      (s) =>
+        s.kind === "given up" ||
+        ((s.kind === "answer sent" ||
+          s.kind === "answer dropped" ||
+          s.kind === "answer given up") &&
+          s.withdrew),
+    ),
+  )
     ? { tick: true as const }
     : {}),
 });

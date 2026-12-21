@@ -27,6 +27,7 @@ import {
 } from "@mergeloop/store";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
+import type { AnswerOutcome } from "./Answers.ts";
 import { ended, heldLine, judge, type Output } from "./Decide.ts";
 import { type DeliveredEnd, keptEnd } from "./Deliveries.ts";
 import { endSaid } from "./Keys.ts";
@@ -450,7 +451,7 @@ export const pass =
   (
     w: ReturnType<typeof worker>,
     c: ReturnType<typeof conclusion>,
-    posts: (now: number) => Effect.Effect<ReadonlyArray<PostOutcome>, unknown>,
+    posts: (now: number) => Effect.Effect<ReadonlyArray<PostOutcome | AnswerOutcome>, unknown>,
     replies: (now: number) => Effect.Effect<ReadonlyArray<ReplyOutcome>, unknown> = () =>
       Effect.succeed([]),
   ) =>

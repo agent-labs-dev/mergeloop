@@ -224,6 +224,17 @@ export class State {
   diffIds = new Map<string, string>();
   /** The commits of a head since it left a base, oldest first, by `${base}\n${head}`. */
   commits = new Map<string, Array<string>>();
+  /**
+   * Whether a head's diff id and commits, where a test set none, are what GitHub would say of the
+   * fake's own pushes: a head's changes its own, a clean rebase's those of the head it replays
+   * (`sameChanges`), and a commit pushed on a head listing the commits under it (`history`). Off,
+   * only what a test sets: as the Rust's fake, whose queue carried approvals across its own rebase.
+   */
+  derivesChanges = false;
+  /** A head whose changes are another's: a clean rebase, by the head it replays. */
+  readonly sameChanges = new Map<string, string>();
+  /** A head's commits since the trunk, oldest first, as its pushes made them. */
+  readonly history = new Map<string, Array<string>>();
   /** Heads whose workflow runs wait for a maintainer's approval. */
   awaitingApproval: Array<string> = [];
   /** PRs that change workflow files. */
@@ -676,6 +687,8 @@ export class State {
     // A layer pushed sits on the branch below as it is: the push builds on it.
     const below = this.below(number);
     if (below !== undefined) this.sitsOn.set(sha, this.head(below));
+    // A commit on the PR's head: on top of the commits under it.
+    this.history.set(sha, [...(this.history.get(pr.headRefOid) ?? [pr.headRefOid]), sha]);
     this.branches.set(pr.headRefName, sha);
     if (this.lagReads > 0) this.stale.set(number, [pr.headRefOid, this.lagReads]);
     if (this.pullRefLagReads > 0) {
@@ -1157,8 +1170,18 @@ export class Fake {
           return stale[0];
         }),
       behind: (_, _base, head) => ok(() => s.behind.includes(head)),
-      diffId: (_, base, head) => ok(() => Option.fromNullishOr(s.diffIds.get(`${base}\n${head}`))),
-      commits: (_, base, head) => ok(() => Option.fromNullishOr(s.commits.get(`${base}\n${head}`))),
+      diffId: (_, base, head) =>
+        ok(() => {
+          const set = s.diffIds.get(`${base}\n${head}`);
+          if (set !== undefined || !s.derivesChanges) return Option.fromNullishOr(set);
+          return Option.some(s.sameChanges.get(head) ?? head);
+        }),
+      commits: (_, base, head) =>
+        ok(() => {
+          const set = s.commits.get(`${base}\n${head}`);
+          if (set !== undefined || !s.derivesChanges) return Option.fromNullishOr(set);
+          return Option.some(s.history.get(head) ?? [head]);
+        }),
       awaitingApproval: (_, sha) => ok(() => s.awaitingApproval.includes(sha)),
       changesUnder: (_, number, dir) =>
         ok(() => {

@@ -83,6 +83,10 @@ const DIFFER = new Map([
     THE_SCRIPTS_PUBLISH_AT_END,
   ],
   [
+    "at its deadline while stopping, more time given as it read stands: it is not ended then",
+    THE_SCRIPTS_PUBLISH_AT_END,
+  ],
+  [
     "a failure on the old head while its stop is asked starts the unit over, not ejected",
     THE_SCRIPTS_PUBLISH_AT_END,
   ],

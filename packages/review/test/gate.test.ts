@@ -594,6 +594,8 @@ describe("the review gate", () => {
         expect(d.events.filter((e) => e.pr === 1).map((e) => e.kind)).toEqual(["review-carried"]);
         const r2 = Option.getOrThrow(yield* (yield* Store.ReviewStore).latestReview(pr(2)));
         expect([r2.headSha, r2.status]).toEqual(["r2", "pending"]);
+        // Reviewed whole: no head it is read since.
+        expect(r2.sinceHead).toEqual(Option.none());
       }),
     ),
   );

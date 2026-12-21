@@ -815,7 +815,8 @@ export const make = (deps: StackDeps) => {
     limited: number,
   ) =>
     Effect.map(write(id, after, unswept(after, before)), () => ({
-      next: Math.max(sweepDueAt(before), limited),
+      // Due as it was before, which it was: as the limit lifts.
+      next: limited,
       ran: true,
       limited,
     }));

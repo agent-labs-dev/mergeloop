@@ -1151,6 +1151,9 @@ describe("the sweep's next time, kept", () => {
               expect(fixture.alarm).toBe(1_000 + SWEEP_FIRST_MS);
               // The alarm already its time: not set again.
               expect(fixture.sets).toEqual([1_000 + SWEEP_FIRST_MS]);
+              // At its time, swept in full: the limit read once, by the pass alone.
+              const swept = yield* statementsOf(alarmAt(obj, 1_000 + SWEEP_FIRST_MS));
+              expect(swept.filter((s) => s.includes("meta WHERE key"))).toHaveLength(13);
             }),
           );
         }),

@@ -494,6 +494,27 @@ describe("a stack's run whose last allowed sweep met GitHub's rate limit, once i
     }),
   );
 
+  it.effect("a give-up past its last sweep that meets the limit is no sweep either", () =>
+    Effect.gen(function* () {
+      const w = world();
+      yield* w.run.begin(stack());
+      yield* w.deliver(1, out(C1));
+      close(w);
+      w.refusing.set(restackRef(ID, 1), 100);
+      w.runner.delivery(rid(2), failure("Cancelled"));
+      yield* w.run.cancel(ID);
+      const r = w.records.get(ID);
+      if (r === undefined) throw new Error("no record");
+      w.records.set(ID, { ...r, swept: { count: SWEEPS_MAX - 1, at: 0, closed: true } });
+      // Its settle fails with no limit; the give-up's delete of another layer's ref meets one.
+      w.limit.until = 600_000;
+      w.limit.only = restackRef(ID, 2);
+      const s = yield* w.run.sweepDue(ID, SWEEP_WAIT_MAX_MS);
+      expect([s.limited, w.records.get(ID)?.givenUp]).toEqual([600_000, undefined]);
+      expect(w.records.get(ID)?.swept).toEqual({ count: SWEEPS_MAX - 1, at: 0, closed: true });
+    }),
+  );
+
   it.effect("a run that still fails, with no limit, is given up on that try", () =>
     Effect.gen(function* () {
       const w = world();

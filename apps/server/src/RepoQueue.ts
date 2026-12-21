@@ -830,14 +830,16 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
             );
             const now = yield* Clock.currentTimeMillis;
             const due = notDueBefore(kept, owing.value, now);
-            // The limit unreadable: swept in full, which arms as on any failure.
-            const until = due === undefined ? undefined : yield* Effect.exit(limitKept);
-            if (due !== undefined && until !== undefined && Exit.isSuccess(until)) {
-              // No row written: the alarm alone, with no transaction around it.
-              const pending = yield* alarms.pending(now);
-              const at = keepEarlier(heldUntil(Math.max(due, until.value), now), pending.live);
-              if (at !== null && at !== pending.at) yield* alarms.set(at);
-              return;
+            if (due !== undefined) {
+              // The limit unreadable: swept in full, which arms as on any failure.
+              const until = yield* Effect.exit(limitKept);
+              if (Exit.isSuccess(until)) {
+                // No row written: the alarm alone, with no transaction around it.
+                const pending = yield* alarms.pending(now);
+                const at = keepEarlier(heldUntil(Math.max(due, until.value), now), pending.live);
+                if (at !== null && at !== pending.at) yield* alarms.set(at);
+                return;
+              }
             }
           }
           const repoId = yield* repoIdLogged;
@@ -901,7 +903,7 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
                 const runs = owing.value.filter((id) => !failures.settled.has(id));
                 yield* store.setMeta(
                   SWEEP_NEXT,
-                  next === null || runs.length === 0 ? "" : JSON.stringify({ at: next, runs }),
+                  next === null ? "" : JSON.stringify({ at: next, runs }),
                 );
               }
               // Written only where it changed: none before and none now writes nothing.

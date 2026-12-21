@@ -431,13 +431,10 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
         withQueue(UNNAMED, doorEnv, use);
 
       /**
-       * The queue's tick asked at once, where reviews and the queue run: a review's post given up
-       * or owed again changes what holds its PR, which the tick shows.
+       * The queue's tick asked at once: a review's post given up or owed again changes what holds
+       * its PR, which the tick shows. Its wakeup alone: the alarm is the caller's to bring.
        */
-      const tickForReviews = Effect.gen(function* () {
-        if (Option.isNone(reviewRunners) || !(yield* switchOn)) return;
-        yield* withDoorQueue((queue) => queue.wake);
-      });
+      const tickForReviews = withDoorQueue((queue) => queue.wake);
       /**
        * A job's fact handed to the queue through its door, and the alarm it calls for set, in one
        * transaction (`factWithAlarm`).

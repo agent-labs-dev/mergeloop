@@ -931,7 +931,7 @@ const oneKindEach = (
       ...all.flatMap((u) => u.layers.map((l) => l.number)),
       ...entries.flatMap(Lane.prs),
       ...rows.flatMap((r) => (r.asked.stacked ? r.asked.layers : [r.pr])),
-      ...merges.flatMap((m) => [...m.prs, m.top]),
+      ...merges.flatMap((m) => m.prs),
     ]);
     const clash = stacks.find((n) => prs.has(n));
     if (clash !== undefined)

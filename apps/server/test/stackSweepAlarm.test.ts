@@ -97,6 +97,8 @@ const fixture = vi.hoisted(() => ({
   failingUnreadable: false,
   /** Each write of the sweep's count of failures, in order. */
   failingWrites: [] as Array<string>,
+  /** Each write of the queue's own count of failures, in order. */
+  queueFailingWrites: [] as Array<string>,
   /** Whether the queue's reads of the repo meet the queue's own defect, which comes each tick. */
   holds: false,
 }));
@@ -348,6 +350,7 @@ const objectWith = <A>(
               Effect.andThen(
                 Effect.sync(() => {
                   if (key === SWEEP_FAILING) fixture.failingWrites.push(value);
+                  if (key === FAILING) fixture.queueFailingWrites.push(value);
                 }),
                 store.setMeta(key, value),
               ),
@@ -456,6 +459,7 @@ const reset = () => {
     failingUnreadable: false,
     failingWrites: [],
     holds: false,
+    queueFailingWrites: [],
     dies: [],
     gone: [],
     limitedRefs: [],
@@ -1164,10 +1168,12 @@ describe("a repo whose queue holds what it cannot act on", () => {
           Effect.gen(function* () {
             const next = yield* ticks(obj, FAILING_AFTER);
             expect(yield* shown(obj)).toEqual([said]);
-            const writes = (yield* meta)[FAILING];
+            const row = (yield* meta)[FAILING];
+            const writes = fixture.queueFailingWrites.length;
             yield* alarmAt(obj, next - 50_000);
-            // As it was: count, since and kind, not written again.
-            expect((yield* meta)[FAILING]).toBe(writes);
+            // As it was: count, since and kind, and not written again.
+            expect((yield* meta)[FAILING]).toBe(row);
+            expect(fixture.queueFailingWrites).toHaveLength(writes);
             expect(yield* shown(obj)).toEqual([said]);
             yield* cleared(obj, next);
           }),

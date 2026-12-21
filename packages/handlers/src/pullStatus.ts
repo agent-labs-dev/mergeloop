@@ -60,7 +60,10 @@ export interface QueueRead {
   readonly lanes: ReadonlyArray<Views.LaneView>;
   /** Each PR's last exit, of those that left. */
   readonly exits: ReadonlyArray<LastExit>;
-  /** The PRs in its lanes whose newest review's post is owed: not yet on GitHub. */
+  /**
+   * The PRs in its lanes whose newest review's post is owed, not yet on GitHub: of a review that
+   * holds them, not of an approval.
+   */
   readonly posting?: ReadonlyArray<number>;
 }
 

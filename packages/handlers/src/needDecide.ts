@@ -146,10 +146,18 @@ const kindOfHold = (reason: V1.HoldReasonView): NeedKind => {
 const REVIEW_ENDS = ["review-sent-back", "review-asks", "review-failed"];
 
 /** The holds of a review that are its post's to show: each waits while the post is owed. */
-const POSTED: ReadonlyArray<V1.HoldReasonView> = ["review_changes", "review_asks", "review_failed"];
+const POSTED: ReadonlyArray<V1.HoldReasonView> = [
+  "review_changes",
+  "review_asks",
+  "review_failed",
+  "review_unposted",
+];
 
 /** How a review's post ends where it does not go out, as the review logs it. */
 const POST_ENDS = ["review-post-given-up", "review-post-dropped"];
+
+/** What owes a review's post, or ends it unposted, as the review logs it. */
+const OWES = [...REVIEW_ENDS, "review-post-retried", ...POST_ENDS];
 
 /**
  * The newest of `events`, newest first, that began `hold`. A hold the agent's review ended in
@@ -261,16 +269,22 @@ export const decide = (
     const kept = Option.filter(exit, () => status.queue === null && !joining && !stale);
     const hold = status.queue?.hold ?? null;
     // Held by a review whose post is still on its way: what it asks is not on GitHub yet.
-    const unposted =
+    const owed =
       hold !== null &&
       POSTED.includes(hold.reason) &&
       posting.includes(hold.layer ?? status.number);
     let need: Need = joining
       ? { kind: "wait", layer: null, detail: "it is joining the queue" }
-      : unposted
+      : owed
         ? { kind: "wait", layer: hold.layer, detail: "MergeLoop is posting its review on GitHub" }
         : needOf(status, kept);
-    let id = yield* needId(need, kept, hold === null ? Option.none() : began(hold, events));
+    // The wait for a post began as the post was owed, whichever hold shows it meanwhile.
+    const begun = owed
+      ? Option.fromNullishOr(events.find((e) => OWES.includes(e.kind)))
+      : hold === null
+        ? Option.none()
+        : began(hold, events);
+    let id = yield* needId(need, kept, begun);
     // The agent saw it ejected, and runs `then`: it queues it again, and waits on that until the
     // queue takes it. Not one someone took out: only they, or the user, queue it again.
     const requeue = `${id}-q`;

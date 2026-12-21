@@ -509,7 +509,12 @@ describe("a PR held by a review whose post is owed", () => {
     "waits where the review's hold is its post's to show, and only on that review's PR",
     () =>
       Effect.gen(function* () {
-        for (const reason of ["review_changes", "review_asks", "review_failed"] as const) {
+        for (const reason of [
+          "review_changes",
+          "review_asks",
+          "review_failed",
+          "review_unposted",
+        ] as const) {
           expect((yield* ask(reason, [6])).need, reason).toEqual({
             kind: "wait",
             layer: null,
@@ -525,8 +530,50 @@ describe("a PR held by a review whose post is owed", () => {
           expect((yield* ask(reason, [])).need.kind, reason).not.toBe("wait");
         }
         // A hold that is no review's post to show: as before.
-        for (const reason of ["unresolved_threads", "draft", "review_unposted"] as const)
+        for (const reason of ["unresolved_threads", "draft"] as const)
           expect((yield* ask(reason, [6])).need.kind, reason).not.toBe("wait");
+        // Reviewing waits as it did, saying its own hold.
+        expect((yield* ask("reviewing", [6])).need).toEqual({
+          kind: "wait",
+          layer: null,
+          detail: "the hold",
+        });
+      }),
+  );
+
+  it.effect(
+    "its wait is new as the review's end or a retry owes the post, the same across holds",
+    () =>
+      Effect.gen(function* () {
+        const waitOf = (reason: V1.HoldReasonView, events: ReadonlyArray<NeedEvent>) =>
+          Effect.map(
+            decide(
+              status(held(reason)),
+              Option.none(),
+              events,
+              Option.none(),
+              Option.none(),
+              Option.none(),
+              [6],
+            ),
+            (d) => d.id,
+          );
+        const sentBack = [logged("00:00", "review-sent-back", "sent 1 of 1 things back")];
+        const asks = [logged("01:00", "review-asks", "asks a human about 1"), ...sentBack];
+        expect(yield* waitOf("review_changes", sentBack)).not.toBe(
+          yield* waitOf("review_changes", asks),
+        );
+        // Owed again by its author's retry: one wait, whichever hold the tick has saved.
+        const retried = [
+          logged("03:00", "review-post-retried", "its author asked for the post again"),
+          logged("02:00", "review-post-given-up", "its post was given up"),
+          ...sentBack,
+        ];
+        const before = yield* waitOf("review_unposted", retried);
+        expect(yield* waitOf("review_changes", [logged("03:30", "held", "x"), ...retried])).toBe(
+          before,
+        );
+        expect(before).not.toBe(yield* waitOf("review_changes", sentBack));
       }),
   );
 });

@@ -204,7 +204,10 @@ export const repoLanes = (
 ): Effect.Effect<Array<ApiViews.LaneView>, StoreError, RepoStore | ReviewStore> =>
   Effect.map(lanesRead(repo), (r) => r.lanes);
 
-/** `repoLanes`, with the PRs in them whose newest review's post is owed, from the same read. */
+/**
+ * `repoLanes`, with the PRs in them whose newest review's post is owed, from the same read: one
+ * that approves holds nothing, so its post makes nothing wait.
+ */
 export const lanesRead = (
   repo: RepoName,
 ): Effect.Effect<
@@ -228,5 +231,10 @@ export const lanesRead = (
     const lanes = yield* Effect.forEach(saved, (s) =>
       laneView(repo.toString(), s.trunk, s.lane, reads),
     );
-    return { lanes, posting: newest.filter((r) => r.postDue === true).map((r) => r.number) };
+    return {
+      lanes,
+      posting: newest
+        .filter((r) => r.postDue === true && r.status !== "approved")
+        .map((r) => r.number),
+    };
   });

@@ -200,10 +200,14 @@ describe("a stack's tested heads are the ones the queue published", () => {
       };
       return Effect.provide(
         Effect.gen(function* () {
+          const calls: Array<string> = [];
+          run.onCall = (_, name) => Effect.sync(() => void calls.push(name));
           yield* settle(run);
           expect(yield* run.kinds(1)).not.toContain("head-moved");
           expect(run.rebase.rebases).toBe(1);
           expect(run.merged()).toEqual([1]);
+          // Its merge is asked on the PR's last read, as before: no branch read before it.
+          expect(calls[calls.indexOf("merge") - 1]).toBe("pullRequest");
         }),
         run.layer,
       );

@@ -1435,8 +1435,9 @@ async fn lane_snapshot(
     })
 }
 
-/// While a job waits for checks, how often the repo's lanes take in the PRs labeled, unlabeled,
-/// held or released meanwhile: as often as a tick would.
+/// How often a running job syncs the repo's lanes, to take in the PRs labeled, unlabeled, held or
+/// released meanwhile: once a poll, as a tick would, both while it waits for checks and while the
+/// agent rebases or fixes.
 struct SyncWhileRunning(Instant);
 
 impl SyncWhileRunning {
@@ -1447,7 +1448,9 @@ impl SyncWhileRunning {
     /// Runs `work`, a step of the job that takes minutes with no wait for checks in it (a rebase
     /// or a fix by the agent), and syncs the lanes every poll meanwhile. Without it, a PR labeled
     /// during the step gets neither a place in the queue nor a comment until the step is over.
-    /// `work` is not dropped to sync: it pauses while a sync runs, so it never stops half way.
+    /// `work` runs on beside each sync, never paused or dropped: it may hold the repo's cache lock
+    /// (`Caches`), which the sync waits for when it takes a PR out of the queue (`forget_refs`), so
+    /// a paused `work` would hold up the sync, and the sync the job, for good.
     async fn during<T>(
         &mut self,
         ctx: &Ctx,
@@ -1460,7 +1463,20 @@ impl SyncWhileRunning {
         loop {
             tokio::select! {
                 out = &mut work => return out,
-                () = tokio::time::sleep(ctx.config.poll) => self.poll(ctx, gh, key, lane).await,
+                () = tokio::time::sleep(ctx.config.poll) => {}
+            }
+            // A sync is not dropped half way either: `work` may end first, and returns after it.
+            let mut done = None;
+            let sync = self.poll(ctx, gh, key, lane);
+            tokio::pin!(sync);
+            loop {
+                tokio::select! {
+                    out = &mut work, if done.is_none() => done = Some(out),
+                    () = &mut sync => break,
+                }
+            }
+            if let Some(out) = done {
+                return out;
             }
         }
     }

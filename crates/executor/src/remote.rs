@@ -243,7 +243,10 @@ impl Executor for RemoteExecutor {
             closed.token
         );
         let job = self.launch.launch(job_id, &link).await?;
+        // Done first: a job that reported its result before the deadline passed, even when this
+        // task is polled only after it.
         let ended = tokio::select! {
+            biased;
             _ = &mut done => None,
             ended = job.ended() => Some(ended),
             _ = tokio::time::sleep(self.timeout) => return Err(crate::TimedOut(self.timeout).into()),

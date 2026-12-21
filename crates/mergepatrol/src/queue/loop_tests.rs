@@ -932,6 +932,9 @@ impl GitHub for Fake {
     }
 }
 
+/// What changes on GitHub half way through a slow rebase.
+type Meanwhile = fn(&mut State);
+
 /// Publishes `<branch>-r<n>` onto the trunk, as a job would, or fails as told. A fix publishes
 /// `<head>-f<n>`, whose checks pass if `fix_works`.
 struct Scripted {
@@ -954,10 +957,12 @@ struct Scripted {
     conflicts_on: Vec<PrNumber>,
     /// A PR rebased once sits on the trunk: a later rebase leaves it as it is.
     rebases_once: bool,
-    /// The rebase takes this long, and PR `.1` is labeled half way through it. What PR `.1`
-    /// has been told by its end is kept in `told_during`.
-    slow_rebase: Option<(Duration, PrNumber)>,
-    told_during: Mutex<Vec<String>>,
+    /// The rebase takes this long, and `.1` changes GitHub half way through it. The comments
+    /// GitHub has by its end are kept in `told_during`.
+    slow_rebase: Option<(Duration, Meanwhile)>,
+    told_during: Mutex<Vec<(PrNumber, String)>>,
+    /// The repo's cache lock, which the slow rebase holds until it ends, as the real one does.
+    holds_cache: Mutex<Option<tokio::sync::OwnedMutexGuard<()>>>,
 }
 
 impl Scripted {
@@ -979,6 +984,7 @@ impl Scripted {
             rebases_once: false,
             slow_rebase: None,
             told_during: Mutex::new(Vec::new()),
+            holds_cache: Mutex::new(None),
         }
     }
 
@@ -1014,15 +1020,12 @@ impl Sandbox for Scripted {
         if let Some(reason) = &self.fail {
             return Ok(Event::RebaseFailed(reason.clone(), self.gh.fetched(unit)));
         }
-        if let Some((takes, labeled)) = self.slow_rebase {
+        if let Some((takes, meanwhile)) = self.slow_rebase {
             tokio::time::sleep(takes / 2).await;
-            self.gh.with_mut(|s| s.add_pr(labeled));
+            self.gh.with_mut(meanwhile);
             tokio::time::sleep(takes / 2).await;
-            let told = self.gh.with(|s| {
-                let told = s.comments.iter().filter(|(n, _)| *n == labeled);
-                told.map(|(_, c)| c.clone()).collect()
-            });
-            *self.told_during.lock().unwrap() = told;
+            *self.told_during.lock().unwrap() = self.gh.with(|s| s.comments.clone());
+            drop(self.holds_cache.lock().unwrap().take());
         }
         if let Some(why) = &self.unavailable {
             return Err(AgentUnavailable(why.clone()).into());
@@ -1969,9 +1972,54 @@ impl Run {
 #[tokio::test(start_paused = true)]
 async fn a_pr_labeled_during_a_rebase_is_told_its_place_before_the_rebase_ends() {
     let mut run = Run::on_the_lane(Fake::new(|s| s.add_pr(1)));
-    run.rebase.slow_rebase = Some((Duration::from_secs(10 * 60), 2));
+    run.rebase.slow_rebase = Some((Duration::from_secs(10 * 60), |s| s.add_pr(2)));
     run.tick().await;
-    assert_eq!(*run.rebase.told_during.lock().unwrap(), [ENQUEUED]);
+    let told = run.rebase.told_during.lock().unwrap().clone();
+    let told: Vec<_> = told.into_iter().filter(|(n, _)| *n == 2).collect();
+    assert_eq!(told, [(2, ENQUEUED.to_owned())]);
+}
+
+/// The rebase holds the repo's cache lock, and the sync that takes PR 2 out of the queue meanwhile
+/// waits for it to delete PR 2's refs: the rebase runs on, lets the lock go, and both end.
+#[tokio::test(start_paused = true)]
+async fn a_pr_unlabeled_during_a_rebase_that_holds_the_cache_leaves_without_a_deadlock() {
+    let mut run = Run::on_the_lane(Fake::new(|s| {
+        s.add_pr(1);
+        s.add_pr(2);
+    }));
+    let tmp = tempfile::tempdir().unwrap();
+    run.ctx.config.data_dir = tmp.path().to_owned();
+    let cache = cache_path(tmp.path(), "o", "r");
+    std::fs::create_dir_all(&cache).unwrap();
+    let init = std::process::Command::new("git")
+        .args(["init", "-q", "--bare"])
+        .current_dir(&cache)
+        .status()
+        .unwrap();
+    assert!(init.success());
+    run.rebase.slow_rebase = Some((Duration::from_secs(10 * 60), |s| {
+        s.prs.get_mut(&2).unwrap().labels.clear();
+    }));
+    *run.rebase.holds_cache.lock().unwrap() = Some(run.ctx.caches.lock(&repo()).await);
+    // A second at a time, not one long timeout: the paused clock jumps to the next timer while a
+    // git process runs, so a far deadline would pass during `forget_refs`' own git.
+    let tick = run.tick();
+    tokio::pin!(tick);
+    let mut ended = false;
+    for _ in 0..2 * 60 * 60 {
+        tokio::select! {
+            _ = &mut tick => {
+                ended = true;
+                break;
+            }
+            () = tokio::time::sleep(Duration::from_secs(1)) => {}
+        }
+    }
+    assert!(
+        ended,
+        "the tick waits for the cache lock the paused rebase holds"
+    );
+    assert_eq!(run.kinds(2).last().unwrap(), "dequeued");
 }
 
 #[tokio::test(start_paused = true)]

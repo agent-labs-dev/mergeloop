@@ -431,6 +431,14 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
         withQueue(UNNAMED, doorEnv, use);
 
       /**
+       * The queue's tick asked at once, where reviews and the queue run: a review's post given up
+       * or owed again changes what holds its PR, which the tick shows.
+       */
+      const tickForReviews = Effect.gen(function* () {
+        if (Option.isNone(reviewRunners) || !(yield* switchOn)) return;
+        yield* withDoorQueue((queue) => queue.wake);
+      });
+      /**
        * A job's fact handed to the queue through its door, and the alarm it calls for set, in one
        * transaction (`factWithAlarm`).
        */
@@ -738,8 +746,14 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
                     yield* store.setMeta(META.rateLimitUntil, String(until));
                 }
                 // Only ever earlier: an alarm the queue's commit left, or one set since, stands.
+                // A post given up: the queue's tick at once, after GitHub's limit kept for it.
+                const tick = woke.kind === "woke" && woke.tick === true;
+                if (tick) yield* tickForReviews;
+                const soon = tick ? Math.max(now + ALARM_FLOOR_MS, yield* limitKept) : null;
+                const wanted =
+                  soon === null || (review.at !== null && review.at < soon) ? review.at : soon;
                 const pending = yield* alarms.pending(now);
-                const at = keepEarlier(review.at, pending.live);
+                const at = keepEarlier(wanted, pending.live);
                 if (at !== null && at !== pending.at) yield* alarms.set(at);
                 return review.failing;
               }),
@@ -1126,7 +1140,7 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
           provideStore(
             store.transaction(
               Effect.tap(objectRetryPostForAuthor(repoId, pr, head, max), (retried) =>
-                retried === "done" ? armForReviews : Effect.void,
+                retried === "done" ? Effect.andThen(tickForReviews, armForReviews) : Effect.void,
               ),
             ),
           ),

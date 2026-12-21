@@ -4,7 +4,7 @@ import * as Schema from "effect/Schema";
 import type * as Hold from "../src/hold.ts";
 import * as L from "../src/lane.ts";
 import type { PrNumber } from "../src/pr.ts";
-import * as ReviewStatus from "../src/reviewStatus.ts";
+import type { ReviewStatus } from "../src/reviewStatus.ts";
 
 const toJson = (lane: L.Lane): string => JSON.stringify(Schema.encodeSync(L.Lane)(lane));
 const fromJson = (json: string): L.Lane => Schema.decodeUnknownSync(L.Lane)(JSON.parse(json));
@@ -191,11 +191,7 @@ describe("lane", () => {
     // Each case: the saved state, the newest review's status of each PR (#9 alone, or the stack
     // #7 then #8), and the state shown.
     const cases: ReadonlyArray<
-      readonly [
-        L.EntryState,
-        ReadonlyArray<readonly [PrNumber, ReviewStatus.ReviewStatus]>,
-        L.EntryState,
-      ]
+      readonly [L.EntryState, ReadonlyArray<readonly [PrNumber, ReviewStatus]>, L.EntryState]
     > = [
       // A review that has cleared leaves the saved hold until the next tick.
       [held(reviewAsks), [[9, "approved"]], held(reviewAsks)],
@@ -240,9 +236,7 @@ describe("lane", () => {
       const stacked = state.kind === "held" && state.hold.kind === "layer";
       const e = entry(stacked ? 8 : 9, state, stacked ? [7, 8] : []);
       const status = (n: PrNumber) =>
-        Option.fromNullishOr(statuses.find(([m]) => m === n)).pipe(
-          Option.map(([, s]) => ReviewStatus.standing(s)),
-        );
+        Option.fromNullishOr(statuses.find(([m]) => m === n)).pipe(Option.map(([, s]) => s));
       expect(L.withReview(e, status).state, `${JSON.stringify(state)} with ${statuses}`).toEqual(
         shown,
       );
@@ -606,12 +600,12 @@ describe("lane", () => {
     expect(asked).toEqual([]);
     L.withReview(entry(8, held({ kind: "reviewing" }), [7, 8]), (n) => {
       asked.push(n);
-      return Option.some(ReviewStatus.standing("approved"));
+      return Option.some("approved");
     });
     expect(asked).toEqual([7, 8]);
     L.withReview(entry(8, held({ kind: "reviewing" }), [7, 8]), (n) => {
       asked.push(n);
-      return Option.some(ReviewStatus.standing("asks"));
+      return Option.some("asks");
     });
     expect(asked).toEqual([7, 8, 7]);
     const pr: L.PrSummary = {

@@ -16,10 +16,12 @@ import { RepoStore, ReviewStore, type StoreError } from "@mergeloop/store";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 
-/** What a lane shows of a review: the newest of a PR, of whatever head, and what its hold reads. */
-export interface Brief extends ReviewStatus.Standing {
+/** What a lane shows of a review: the newest of a PR, of whatever head. */
+export interface Brief {
+  readonly status: ReviewStatus.ReviewStatus;
   readonly findings: ReadonlyArray<{ readonly asked: boolean; readonly sent_back: boolean }>;
   readonly asked: ReadonlyArray<string>;
+  readonly answeredBy: Option.Option<string>;
 }
 
 /** What a lane's view reads besides the lane: a PR's events' kinds, newest first, and its review. */
@@ -173,9 +175,10 @@ export const laneView = <E>(
   lane: Lane.Lane,
   reads: LaneReads<E>,
 ): Effect.Effect<ApiViews.LaneView, E> => {
+  const status = (n: PrNumber) => Option.map(reads.review(n), (r) => r.status);
   const merging = Option.map(lane.merging, (m) => m.number);
   return Effect.map(
-    Effect.forEach(inMergeOrder(lane.entries.map((e) => Lane.withReview(e, reads.review))), (e) => {
+    Effect.forEach(inMergeOrder(lane.entries.map((e) => Lane.withReview(e, status))), (e) => {
       const review = Option.getOrNull(Option.map(reads.review(reviewLayer(e)), reviewBrief));
       if (e.state.kind !== "active") return Effect.succeed(entryView(e, null, review));
       if (Option.contains(merging, e.number))

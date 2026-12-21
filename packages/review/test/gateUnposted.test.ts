@@ -1,9 +1,18 @@
-// The hold of a review whose post was given up (`review_unposted`): the gate's (`Gate.ts`) and
-// the one every view recomputes on read (`Lane.withReview`), over every review a PR can stand on,
-// one table asserted both ways, for a PR and for a stack's layer.
+// The hold of a review whose post was given up (`review_unposted`), over every review a PR can
+// stand on, for a PR and for a stack's layer: the gate's (`Gate.ts`) names it; the one every view
+// recomputes on read (`Lane.withReview`) shows the hold the tick saved, and recomputes by the
+// status alone, as before, never deciding the post's kind itself.
 import * as SqliteClient from "@effect/sql-sqlite-node/SqliteClient";
 import { describe, expect, it } from "@effect/vitest";
-import { type Hold, Lane, type PrNumber, RepoName, Review, ReviewSettings } from "@mergeloop/core";
+import {
+  type Hold,
+  Lane,
+  type PrNumber,
+  RepoName,
+  Review,
+  ReviewSettings,
+  ReviewStatus,
+} from "@mergeloop/core";
 import { GitHub } from "@mergeloop/github";
 import * as Store from "@mergeloop/store";
 import * as Effect from "effect/Effect";
@@ -172,13 +181,21 @@ describe("a review whose post was given up, as the gate and every view hold it",
                 step: { decide: () => true, record: () => {}, writeRows: () => {} },
               });
               expect(gate.hold, cell).toEqual(want);
+              const status = (n: number) =>
+                Option.fromNullishOr(latest.get(n)).pipe(Option.map((r) => r.status));
+              const layered = (h: Hold.Hold): Hold.Hold =>
+                stacked ? { kind: "layer", number: pr(2), hold: h } : h;
+              // The hold the tick saved: the view shows it, post-specific kind and all.
+              for (const hold of Option.toArray(want)) {
+                const saved = { ...savedEntry(stacked), state: { kind: "held", hold } as const };
+                expect(Lane.withReview(saved, status).state, cell).toEqual(saved.state);
+              }
+              // From a saved hold of the review's that names no post: by the status alone, as the
+              // view did before, never as a post given up.
               const saved = savedEntry(stacked);
-              const shown = Lane.withReview(saved, (n) =>
-                Option.fromNullishOr(latest.get(n)),
-              ).state;
-              // One that holds nothing leaves the saved hold for the tick to clear.
-              expect(shown, cell).toEqual(
-                Option.match(want, {
+              const byStatus = Option.map(ReviewStatus.hold(c.status), layered);
+              expect(Lane.withReview(saved, status).state, cell).toEqual(
+                Option.match(byStatus, {
                   onNone: () => saved.state,
                   onSome: (hold) => ({ kind: "held", hold }),
                 }),

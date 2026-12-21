@@ -47,9 +47,6 @@ const views = (c: Case) =>
         findings: r.findings,
         asked: r.asked,
         answeredBy: Option.fromNullishOr(r.answered_by),
-        // The Rust keeps no post's end, so none was given up.
-        refused: false,
-        ranOut: Option.none(),
       });
     }
     return laneView(repo, trunk, decodeLane(lane), {
@@ -93,41 +90,4 @@ describe("the lane views", () => {
     );
     expect(asked.sort()).toEqual(expected.sort());
   });
-});
-
-describe("a review whose post was given up, in the lane's view", () => {
-  it.effect("shows the hold the gate holds it for, its line the comment's", () =>
-    Effect.gen(function* () {
-      const lane = decodeLane({
-        entries: [{ number: 7, priority: false, state: { Held: { kind: "reviewing" } } }],
-        merging: null,
-      });
-      const review: Brief = {
-        status: "changes",
-        postEnded: "given_up",
-        answeredBy: Option.none(),
-        refused: false,
-        ranOut: Option.none(),
-        findings: [],
-        asked: [],
-      };
-      const view = yield* laneView("o/r", "main", lane, {
-        kinds: () => Effect.succeed([]),
-        review: () => Option.some(review),
-      });
-      expect(view.entries[0]?.hold).toEqual({
-        reason: "review_unposted",
-        layer: null,
-        message:
-          "MergeLoop's review of this PR's head could not be posted in full: its author can post it again with `retry_agent_review`, or push, and it is reviewed again",
-      });
-      expect(view.entries[0]?.detail).toBe(view.entries[0]?.hold?.message);
-      // A person answered it: the review's own hold.
-      const answered = yield* laneView("o/r", "main", lane, {
-        kinds: () => Effect.succeed([]),
-        review: () => Option.some({ ...review, answeredBy: Option.some("mona") }),
-      });
-      expect(answered.entries[0]?.hold?.reason).toBe("review_changes");
-    }),
-  );
 });

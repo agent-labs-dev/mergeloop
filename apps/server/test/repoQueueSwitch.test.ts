@@ -466,6 +466,27 @@ describe("the switch, as a repository's alarm reads it", () => {
       }),
   );
 
+  it.effect("keeps a delivery's limit under its ceiling from the clock as it is", () =>
+    Effect.gen(function* () {
+      const day = 86_400_000;
+      fixture.told = "delivered";
+      fixture.deliverFails = () =>
+        new GitHubRateLimited({ until: DateTime.makeUnsafe(10 * day + 600_000) });
+      yield* objectWith({ sandbox: "false", runners: true }, (obj) =>
+        Effect.gen(function* () {
+          yield* TestClock.setTime(10 * day);
+          const store = (fixture.store as { store: Store.RepoStore["Service"] }).store;
+          yield* Effect.exit(obj.notice(NOTICE));
+          expect(Option.getOrUndefined(yield* store.meta("rate_limit_until"))).toBe(
+            String(10 * day + 600_000),
+          );
+        }),
+      );
+      fixture.deliverFails = undefined;
+      fixture.told = "gone";
+    }),
+  );
+
   it.effect("keeps no limit for a delivery that failed otherwise", () =>
     Effect.gen(function* () {
       fixture.told = "delivered";

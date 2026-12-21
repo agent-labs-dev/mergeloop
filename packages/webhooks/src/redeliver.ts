@@ -29,7 +29,7 @@
 // counted. `SWEEP_PAGES` 50 listing requests, `REDELIVER_LIMIT` 40 redeliveries, and 10 to spare
 // for a retry or a redirect; past the budget the run stops where it is. D1: the secret, the last
 // seen, a record per 1,000 deliveries listed (5 at most), one settle, one call a redelivery: 48. In
-// memory, at most 5,000 listed deliveries, about 1 MB. About 150 subrequests of a Worker's 1,000.
+// memory, at most 5,000 listed deliveries, about 1 MB. About 150 subrequests of Workers Paid's 10,000.
 import {
   delivered,
   type GitHubError,

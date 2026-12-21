@@ -31,6 +31,16 @@ export const clearedNote = (f: Review.Finding): string => {
   return ", a note: nothing showed the change was needed";
 };
 
+/**
+ * Whether the agent answers a person who mentions the App in a thread: not yet, as nothing in
+ * this deployment starts such an answer. Unlike the Rust, on purpose, which did: no text offers
+ * it until it does, when this is all that changes.
+ */
+export const AGENT_ANSWERS = false;
+
+/** `sentence`, the offer of a question to the agent, where the agent answers one; else nothing. */
+export const askTheAgent = (sentence: string): string => (AGENT_ANSWERS ? ` ${sentence}` : "");
+
 /** Where its findings are: each in a thread, or some in the review itself (`below`). */
 const placed = (below: boolean) =>
   below
@@ -46,7 +56,7 @@ export const asksSection = (
 ): string => {
   const who =
     asked.length === 0 ? "Anyone who may approve this PR" : asked.map((l) => `@${l}`).join(", ");
-  return `\n\nIt asks a human about ${asks}, ${placed(below)}. ${who}: answer each in its thread. Resolve it if it's fine as it is, or reply with the change it needs, which goes to the author. Approving the PR answers them all as fine, and requesting changes sends them all to the author. To have the agent look again first, reply in the thread with ${mention} and your question. The PR keeps its place in the queue meanwhile.`;
+  return `\n\nIt asks a human about ${asks}, ${placed(below)}. ${who}: answer each in its thread. Resolve it if it's fine as it is, or reply with the change it needs, which goes to the author. Approving the PR answers them all as fine, and requesting changes sends them all to the author.${askTheAgent(`To have the agent look again first, reply in the thread with ${mention} and your question.`)} The PR keeps its place in the queue meanwhile.`;
 };
 
 /** What it cleared, folded away, each with why when it leaned to a change. Nothing when none. */
@@ -106,7 +116,7 @@ export const reviewBody = (
     else cleared.push(f);
   }
   if (sent > 0)
-    body += `\n\nIt sent ${sent} back to the author, ${placed(below)}. For each, fix it and push, or reply with why it doesn't apply, then resolve the thread. To have the agent look again before you push, reply in the thread with ${mention} and why.${below ? " One below holds the PR until a push fixes it, or a person answers the review." : ""} Once every thread is resolved, the PR goes on to the merge queue with no human approval.`;
+    body += `\n\nIt sent ${sent} back to the author, ${placed(below)}. For each, fix it and push, or reply with why it doesn't apply, then resolve the thread.${askTheAgent(`To have the agent look again before you push, reply in the thread with ${mention} and why.`)}${below ? " One below holds the PR until a push fixes it, or a person answers the review." : ""} Once every thread is resolved, the PR goes on to the merge queue with no human approval.`;
   if (asks > 0) body += asksSection(asks, done.asked, mention, below);
   return body + clearedSection(cleared) + notedSection(noted);
 };

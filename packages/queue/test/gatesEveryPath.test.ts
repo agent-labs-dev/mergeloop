@@ -27,7 +27,8 @@ const ticks = (run: Run, n: number) =>
 const refuses = (feature: string) =>
   Effect.fail(new NotPorted({ feature, where: "this deployment" }));
 const BILLING = "Ejected: MergeLoop cannot yet check this workspace's plan here.";
-const REVIEW = "Ejected: MergeLoop cannot yet review a PR with its agent here.";
+const REVIEW =
+  "Ejected: MergeLoop cannot yet review this PR with its agent: this deployment runs no agent review now. Queue it again once it does, or have a maintainer turn the review off for this repo.";
 
 /** The gate `which` refusing from when `refusing()` says, passing before. */
 const gate = (run: Run, which: "billing" | "review", refusing: () => boolean) => {

@@ -11,7 +11,7 @@
 // interval, and every write it makes carries it: two sweeps at once would each count a try of
 // the same delivery.
 //
-// Subrequests, worst case, each invocation against a Worker's 1,000:
+// Subrequests, worst case, each invocation against Workers Paid's 10,000 (`Hosted.ts`):
 // - drain: `RUN_BUDGET` 400 to GitHub, `D1_BUDGET` 100 to D1, the App's credentials 1: 501.
 // - scan: `SCAN_BUDGET` 100 to GitHub; D1, `SCAN_PAGES + 3` and a first run's two for its App;
 //   the App's credentials 1: 156.

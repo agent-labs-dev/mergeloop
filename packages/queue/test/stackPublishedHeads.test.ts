@@ -6,6 +6,7 @@ import { describe, expect, it } from "@effect/vitest";
 import type { JobResult, SandboxJob } from "@mergeloop/queue";
 import * as Effect from "effect/Effect";
 import { Fake, type State } from "./support/FakeGitHub.ts";
+import { startsOf } from "./support/pushed.ts";
 import { Run } from "./support/Run.ts";
 
 /** A stack of `layers`, every one queued, on a repo whose stacks merge only when linear. */
@@ -49,10 +50,14 @@ describe("a stack's tested heads are the ones the queue published", () => {
       // ejected the stack.
       const run = stackOf([1, 2]);
       const pushed = pushAsRead(run, 1, "pr-1-r1", "pr-1-x");
+      const starts = startsOf(run);
       return Effect.provide(
         Effect.gen(function* () {
           yield* settle(run);
           expect(pushed()).toBe(true);
+          // Started over at once, as on a push anywhere: no wait for a poll.
+          const [first, second] = [...starts.values()];
+          expect(second).toBe(first);
           expect(yield* run.kinds(1)).toEqual([
             "enqueued",
             "rebasing",

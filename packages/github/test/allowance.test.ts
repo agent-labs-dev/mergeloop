@@ -4,7 +4,7 @@ import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import { Tokens } from "../src/auth/Tokens.ts";
-import { type GitHubError, GitHubFloored, isFloored } from "../src/errors.ts";
+import { catchFailure, type GitHubError, GitHubFloored, isFloored } from "../src/errors.ts";
 import { AllowanceFloor, forget, reading } from "../src/http/Allowance.ts";
 import { Api } from "../src/http/Api.ts";
 import { appLayer } from "./support/app.ts";
@@ -71,6 +71,27 @@ describe("what GitHub says is left of an installation's allowance", () => {
         "/repos/o/r",
       ]);
       expect(reading(1, "core", 0)).toBeUndefined();
+    }),
+  );
+
+  it.effect("is taken from the answer to a request sent again with a fresh token", () =>
+    Effect.gen(function* () {
+      forget(1);
+      const fake = answeredBy((call) => {
+        if (call.path === "/app/installations/1/access_tokens")
+          return [201, "", `{"token":"ghs_${call.token === "" ? 0 : 1}x"}`];
+        return call.token.startsWith("ghs_") &&
+          fake.calls.filter((c) => c.path === "/repos/o/r").length === 1
+          ? [401, "", '{"message":"Bad credentials"}']
+          : [200, said("core", 2_000), "{}"];
+      });
+      const layer = Api.layer.pipe(
+        Layer.provide(Tokens.layerMemory(1).pipe(Layer.provide(appLayer(fake.http)))),
+        Layer.provide(fake.http),
+      );
+      yield* rest.pipe(Effect.provide(layer));
+      expect(fake.calls.filter((c) => c.path === "/repos/o/r")).toHaveLength(2);
+      expect(reading(1, "core", 0)?.remaining).toBe(2_000);
     }),
   );
 
@@ -226,6 +247,16 @@ describe("the floor a caller asks for", () => {
         yield* rest.pipe(Effect.provideService(AllowanceFloor, true), Effect.provide(layer));
         expect(second.calls.length).toBe(1);
       }),
+  );
+
+  it.effect("is passed on by a handler of a call's own failure, never folded into an answer", () =>
+    Effect.gen(function* () {
+      const e = new GitHubFloored({ pool: "core", remaining: 1, limit: 5_000, reset: 1 });
+      const handled = yield* Effect.flip(
+        Effect.fail(e).pipe(catchFailure(() => Effect.succeed("folded"))),
+      );
+      expect(handled).toBe(e);
+    }),
   );
 
   it("is neither the call's budget nor GitHub's limit", () => {

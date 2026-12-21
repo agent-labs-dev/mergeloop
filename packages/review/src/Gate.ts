@@ -290,9 +290,9 @@ const noneOpenNow = (repo: RepoName, number: PrNumber) =>
   );
 
 /**
- * What of PR `number`'s new `head` the agent has yet to review for `trunk`, from its newest
- * finished review of `reviews` for `trunk` or for any branch, newest first, once that approved.
- * The Rust's `unreviewed`, which keeps no branch: one made for another does not answer here.
+ * What of PR `number`'s new `head` the agent has yet to review, from its newest finished review
+ * of `reviews`, newest first, once that approved: the Rust's `unreviewed`, kept to the lane's
+ * branch (`trunk`).
  */
 const unreviewed = (
   repo: RepoName,

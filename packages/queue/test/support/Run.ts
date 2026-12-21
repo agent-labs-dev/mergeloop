@@ -47,6 +47,18 @@ export const Hooked = Context.Reference<boolean>("test/Hooked", { defaultValue: 
 export const seed = <A, E, R>(setup: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> =>
   Effect.provideService(setup, Hooked, true);
 
+/** Every lane read with its merge intent as one stored before a stack's kept its layers' heads. */
+export const intentsStoredBefore = (store: RepoStore["Service"]): Partial<RepoStore["Service"]> => {
+  const before = (lane: Lane.Lane): Lane.Lane => ({
+    ...lane,
+    merging: Option.map(lane.merging, ({ heads: _, ...merge }) => merge),
+  });
+  return {
+    loadLane: (trunk) => Effect.map(store.loadLane(trunk), before),
+    lanes: Effect.map(store.lanes, (all) => all.map((l) => ({ ...l, lane: before(l.lane) }))),
+  };
+};
+
 /** A write to the store outside a hooked transaction. */
 export class WriteOutsideTransaction extends Error {}
 
@@ -132,6 +144,8 @@ export class Run {
   review: Partial<ReviewGate["Service"]> | undefined;
   /** The queue store's calls as a test makes them, over the real ones. */
   queueStore: ((q: QueueStore["Service"]) => Partial<QueueStore["Service"]>) | undefined;
+  /** The repo's store, as a test changes it. */
+  repoStore: ((r: RepoStore["Service"]) => Partial<RepoStore["Service"]>) | undefined;
   /** How the queue runs, over the defaults. */
   config: Partial<QueueConfig["Service"]> = {};
   /** Each alarm goes off twice at once, as a duplicate delivery does. */
@@ -384,6 +398,7 @@ export class Run {
       Effect.map(RepoStore, (store) =>
         RepoStore.of({
           ...store,
+          ...self.repoStore?.(store),
           transaction: (body) =>
             Effect.gen(function* () {
               if (yield* Hooked) return yield* store.transaction(body);

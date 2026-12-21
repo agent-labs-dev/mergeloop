@@ -4,10 +4,13 @@
 // when its history is linear (`linearStacks`).
 import { describe, expect, it } from "@effect/vitest";
 import type { JobResult, SandboxJob } from "@mergeloop/queue";
+import { QueueStore, RepoStore } from "@mergeloop/store";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
+import { TestClock } from "effect/testing";
 import { Fake, type State } from "./support/FakeGitHub.ts";
 import { startsOf } from "./support/pushed.ts";
-import { Run } from "./support/Run.ts";
+import { Run, seed } from "./support/Run.ts";
 
 /** A stack of `layers`, every one queued, on a repo whose stacks merge only when linear. */
 const stackOf = (layers: ReadonlyArray<number>, more: (s: State) => void = () => {}) =>
@@ -68,6 +71,7 @@ describe("a stack's tested heads are the ones the queue published", () => {
             "merged",
           ]);
           expect(yield* run.kinds(2)).toContain("head-moved");
+          expect(yield* run.messages(1, "head-moved")).toEqual(["the PR branch was pushed to"]);
           expect(run.rebase.publishedFrom.get("pr-1-r2")).toBe("pr-1-x");
           expect(run.gh.state.mergedHeads).toEqual([[2, "pr-2-r2"]]);
           expect(run.merged()).toEqual([1, 2]);
@@ -148,6 +152,7 @@ describe("a stack's tested heads are the ones the queue published", () => {
         const kinds = yield* run.kinds(1);
         const moved = kinds.indexOf("head-moved");
         expect(kinds.slice(moved - 1, moved + 1)).toEqual(["published", "head-moved"]);
+        expect(yield* run.messages(1, "published")).toContain("pr-2-r1-f1");
         expect(yield* run.kinds(2)).not.toContain("ejected");
         expect(run.rebase.publishedFrom.get("pr-1-r2")).toBe("pr-1-x");
         expect(run.merged()).toEqual([1, 2]);
@@ -206,7 +211,7 @@ describe("a stack's tested heads are the ones the queue published", () => {
   );
 
   it.effect(
-    "a clean publish makes exactly the calls it made before: one read of each branch",
+    "a clean publish and merge: each branch read once after the publish, and once as the merge is asked",
     () => {
       const run = stackOf([1, 2]);
       const calls: Array<string> = [];
@@ -252,9 +257,159 @@ describe("a stack's tested heads are the ones the queue published", () => {
       );
     },
   );
+  it.effect(
+    "a lower layer pushed after a re-check's publish starts the stack over, the re-check not recorded",
+    () => {
+      const run = Run.onTheLane(
+        new Fake((s) => {
+          s.addStack(10 as never, [1, 2] as never, [2] as never);
+          s.required = ["ci"];
+          s.linearStacks = true;
+          s.checks.set("ci", "Passed");
+          s.checksOn.set("pr-2-r1", new Map([["ci", "Failed"]]));
+        }),
+      );
+      run.rebase.fixGivesUp = "the agent gave up: a flaky test";
+      run.rebase.recheckPasses = true;
+      // Once the re-check's commit is on layer 2, layer 1 is pushed as the queue reads it.
+      const pushed = pushAsRead(run, 1, "pr-1-r1", "pr-1-x");
+      const onCall = run.onCall;
+      run.onCall = (n, name, args) =>
+        run.gh.state.head(2 as never) !== "pr-2-r1-c"
+          ? Effect.void
+          : (onCall?.(n, name, args) ?? Effect.void);
+      // The lane as the step that finds the push saves it.
+      let found: { recheck: boolean; gaveUp: boolean } | undefined;
+      run.repoStore = (store) => ({
+        saveLane: (trunk, lane) => {
+          const entry = lane.entries.find((e) => e.number === 10);
+          if (pushed() && found === undefined && entry !== undefined) {
+            found = { recheck: Option.isSome(entry.recheck), gaveUp: Option.isSome(entry.gaveUp) };
+          }
+          return store.saveLane(trunk, lane);
+        },
+      });
+      return Effect.provide(
+        Effect.gen(function* () {
+          yield* settle(run);
+          expect(pushed()).toBe(true);
+          expect(yield* run.kinds(1)).toContain("rechecking");
+          expect(yield* run.kinds(1)).toContain("head-moved");
+          // The re-check overtaken: its head not kept to judge checks by, its give-up not spent.
+          expect(found).toEqual({ recheck: false, gaveUp: true });
+          expect(run.rebase.publishedFrom.get("pr-1-r2")).toBe("pr-1-x");
+          expect(run.merged()).toEqual([1, 2]);
+        }),
+        run.layer,
+      );
+    },
+  );
+
+  it.effect(
+    "a lower layer pushed after a fix's rebase onto the trunk starts the stack over",
+    () => {
+      const run = Run.onTheLane(
+        new Fake((s) => {
+          s.addStack(10 as never, [1, 2] as never, [2] as never);
+          s.required = ["ci"];
+          s.linearStacks = true;
+          s.checks.set("ci", "Passed");
+          // Its rebase's checks fail on layer 1, and by its fix the trunk has moved on again.
+          s.checksOn.set("pr-1-r1", new Map([["ci", "Failed"]]));
+          s.behind.push("pr-1-v0", "pr-1-r1");
+        }),
+      );
+      // Once the fix's rebase is published, layer 1 is pushed as the queue reads it.
+      const pushed = pushAsRead(run, 1, "pr-1-r2", "pr-1-x");
+      return Effect.provide(
+        Effect.gen(function* () {
+          yield* settle(run);
+          expect(pushed()).toBe(true);
+          expect(run.rebase.fixes).toEqual([]);
+          const kinds = yield* run.kinds(1);
+          const moved = kinds.indexOf("head-moved");
+          expect(kinds.slice(moved - 1, moved + 1)).toEqual(["published", "head-moved"]);
+          expect(run.commentsOn(1).some((c) => c.includes("as the fix needs what"))).toBe(false);
+          expect(run.rebase.publishedFrom.get("pr-1-r3")).toBe("pr-1-x");
+          expect(run.merged()).toEqual([1, 2]);
+        }),
+        run.layer,
+      );
+    },
+  );
 });
 
-/** A stack of two queued and merged with nothing pushed: every call, as the queue makes them. */
+describe("a stack's merge is asked while every layer is at its tested head", () => {
+  it.effect(
+    "a lower layer pushed as the merge is asked withholds it, and the stack starts over",
+    () => {
+      const run = stackOf([1, 2]);
+      // Pushed as the screening reads the repo, just before its last read of the PRs, which lags
+      // the push, as GitHub's PR read does for a few seconds: only the branch shows it.
+      let pushed = false;
+      run.onCall = (_, name) =>
+        Effect.sync(() => {
+          if (pushed || name !== "snapshot" || run.gh.state.head(1 as never) !== "pr-1-r1") return;
+          pushed = true;
+          run.gh.state.lagReads = 2;
+          run.gh.state.push(1 as never, "pr-1-x");
+          run.gh.state.lagReads = 0;
+        });
+      return Effect.provide(
+        Effect.gen(function* () {
+          yield* settle(run);
+          expect(pushed).toBe(true);
+          expect(yield* run.messages(1, "merge-withheld")).toEqual(["a layer's head moved"]);
+          expect(yield* run.kinds(1)).toContain("head-moved");
+          expect(run.rebase.publishedFrom.get("pr-1-r2")).toBe("pr-1-x");
+          // Asked once, of the heads the second publish tested.
+          expect(run.gh.state.mergedHeads).toEqual([[2, "pr-2-r2"]]);
+          expect(run.merged()).toEqual([1, 2]);
+        }),
+        run.layer,
+      );
+    },
+  );
+
+  it.effect(
+    "a resumed merge whose lower layer moved is not asked: the stack is taken up again, as when its top moved",
+    () => {
+      const run = Run.new(
+        new Fake((s) => {
+          s.addStack(10 as never, [1, 2] as never, [2] as never);
+          s.linearStacks = true;
+        }),
+      );
+      return Effect.provide(
+        Effect.gen(function* () {
+          run.gh.state.mergeHangs = Option.some("pending");
+          expect(yield* run.tick()).toBe("cut");
+          const intent = yield* Effect.flatMap(RepoStore, (r) => r.loadLane("main"));
+          expect(Option.map(intent.merging, (m) => m.heads)).toEqual(
+            Option.some(["pr-1-r1", "pr-2-r1"]),
+          );
+          yield* seed(Effect.flatMap(QueueStore, (q) => q.deleteRun("main")));
+          run.gh.state.push(1 as never, "pr-1-x");
+          yield* TestClock.adjust(60_000);
+          yield* settle(run);
+          // The resumed ask withheld; the stack rebased again on the push, and merged.
+          expect(run.gh.writes("merge")).toHaveLength(2);
+          expect(run.rebase.rebases).toBe(2);
+          expect(run.rebase.publishedFrom.get("pr-1-r2")).toBe("pr-1-x");
+          expect(run.gh.state.mergedHeads).toEqual([[2, "pr-2-r2"]]);
+          expect(run.merged()).toEqual([1, 2]);
+        }),
+        run.layer,
+      );
+    },
+  );
+});
+
+/**
+ * A stack of two queued and merged with nothing pushed: every call, as the queue makes them. The
+ * publish's calls are those it made before its result named every layer's head; the merge reads
+ * each layer's branch once more, last before it is asked.
+ */
 const CLEAN_PUBLISH_CALLS: ReadonlyArray<string> = [
   "configFile",
   "snapshot",
@@ -322,6 +477,8 @@ const CLEAN_PUBLISH_CALLS: ReadonlyArray<string> = [
   "snapshot",
   "pullRequest",
   "pullRequest",
+  "branchSha pr-1",
+  "branchSha pr-2",
   "merge",
   "mergeState",
   "removeLabel",

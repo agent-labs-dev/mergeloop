@@ -619,7 +619,6 @@ export const replies = (d: RepliesDeps) => {
       if (held !== undefined && !out.some((o) => o.pr === held.pr))
         out.push({ kind: "held", pr: held.pr, until: held.until });
       yield* kept;
-      passing = undefined;
       return out;
     }).pipe(Effect.onExit((exit) => (exit._tag === "Success" ? Effect.void : Effect.ignore(kept))));
 };

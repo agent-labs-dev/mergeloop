@@ -1160,7 +1160,8 @@ describe("the sweep's next time, kept", () => {
         const gaps = tried.slice(1).map((t, i) => t - (tried[i] ?? 0));
         expect(gaps.length).toBeGreaterThan(0);
         expect(gaps.length).toBeLessThanOrEqual(6);
-        gaps.forEach((g, i) => expect(g, `try ${i + 2}`).toBeGreaterThanOrEqual(retryWait(i + 1)));
+        for (const [i, g] of gaps.entries())
+          expect(g, `try ${i + 2}`).toBeGreaterThanOrEqual(retryWait(i + 1));
       }),
   );
 });

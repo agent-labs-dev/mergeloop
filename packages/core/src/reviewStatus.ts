@@ -86,9 +86,16 @@ export const onBranch = (
   r: { readonly status: ReviewStatus; readonly trunk: Option.Option<string> },
   trunk: string,
 ): Standing =>
-  r.status !== "stale" && Option.isSome(r.trunk) && !answersFor(r, trunk)
-    ? { ...standing(r.status), retargeted: { reviewed_for: r.trunk.value, trunk } }
-    : standing(r.status);
+  Option.match(
+    Option.filter(r.trunk, (madeFor) => madeFor !== trunk && r.status !== "stale"),
+    {
+      onNone: () => standing(r.status),
+      onSome: (madeFor) => ({
+        ...standing(r.status),
+        retargeted: { reviewed_for: madeFor, trunk },
+      }),
+    },
+  );
 
 /** A review of `status` alone: one nothing more is known of, as one the gate starts. */
 export const standing = (status: ReviewStatus): Standing => ({

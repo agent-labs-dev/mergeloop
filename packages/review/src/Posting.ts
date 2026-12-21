@@ -15,7 +15,7 @@
 // Once: the threads are read before the reviews. This end's review is posted where a review of
 // MergeLoop's bot ends in its mark, or a thread MergeLoop started does: the threads a review opens
 // go out with it, so a lag of the reviews' read behind the threads' never posts it twice.
-import type { PrNumber, RepoName, ReviewStatus } from "@mergeloop/core";
+import { type PrNumber, type RepoName, ReviewStatus } from "@mergeloop/core";
 import {
   COMMENTS_IN_BODY,
   type CommentedThread,
@@ -23,7 +23,7 @@ import {
   type OtherReview,
   type ReviewsRead,
 } from "@mergeloop/github";
-import { answersFor, type PostDue, type ReviewRecord, type ReviewStore } from "@mergeloop/store";
+import type { PostDue, ReviewRecord, ReviewStore } from "@mergeloop/store";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import { REVIEW_MARKS } from "./Pass.ts";
@@ -190,7 +190,8 @@ export const readPost =
       const pull = yield* deps.pull(r.number);
       // Nothing is posted to a PR merging into another branch than its review was made for: owed
       // again once it is back on that branch, at this head.
-      if (!answersFor(r, pull.trunk)) return { kind: "left", review: r, retargeted: true } as const;
+      if (!ReviewStatus.answersFor(r, pull.trunk))
+        return { kind: "left", review: r, retargeted: true } as const;
       // Nothing is posted to a PR no longer asking to be merged, as nothing is concluded for one.
       if (!(yield* deps.told(r.number, pull)).requested)
         return { kind: "left", review: r } as const;

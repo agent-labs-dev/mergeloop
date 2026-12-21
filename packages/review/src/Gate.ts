@@ -20,8 +20,7 @@
 //   One of the head made for another branch holds the unit as that (`review_retargeted`), nothing
 //   of it started, approved, owed again or changed: a push has the PR reviewed for this one, and
 //   back on that branch at the same head, it answers again. A review approved for another branch
-//   is never gone on from. One from before the branch was kept answers for any. The Rust keeps no
-//   branch on a review: this differs on purpose.
+//   is never gone on from. One from before the branch was kept answers for any.
 //
 // It writes nothing itself: its rows and its events, word for word, go to the step that asked
 // (`step`), which commits them together or not at all. What each write will do is decided from
@@ -40,13 +39,7 @@ import {
   ReviewStatus,
 } from "@mergeloop/core";
 import { GitHub, type GitHubError, type GitHubRateLimited } from "@mergeloop/github";
-import {
-  answersFor,
-  MAX_POST_ROUNDS,
-  type ReviewRecord,
-  ReviewStore,
-  type StoreError,
-} from "@mergeloop/store";
+import { MAX_POST_ROUNDS, type ReviewRecord, ReviewStore, type StoreError } from "@mergeloop/store";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 
@@ -203,7 +196,8 @@ const decide = (
     const latest = yield* reads.read("latest", store.latestReview(number));
     if (Option.isSome(latest) && latest.value.headSha === head && latest.value.status !== "stale") {
       const r = latest.value;
-      if (!answersFor(r, trunk)) return retargeted(r, trunk);
+      const own = ReviewStatus.onBranch(r, trunk);
+      if (own.retargeted !== undefined) return retargeted(own);
       // `approveResolved` approves a review of changes no human answered, as `resolved` asks.
       if (
         resolved(r, unresolved) &&
@@ -223,7 +217,8 @@ const decide = (
     // A head with a review of its own keeps it, as `startReview` would: a stale one runs
     // again, any other stands, and nothing is read, written or told for it.
     if (atHead !== undefined && atHead.status !== "stale") {
-      if (!answersFor(atHead, trunk)) return retargeted(atHead, trunk);
+      const own = ReviewStatus.onBranch(atHead, trunk);
+      if (own.retargeted !== undefined) return retargeted(own);
       return {
         review: atHead,
         started: false,
@@ -266,12 +261,9 @@ const decide = (
     };
   });
 
-/** Review `r` of the head, made for another branch than `trunk`: it holds, and nothing is written. */
-const retargeted = (r: ReviewRecord, trunk: string): Decided => ({
-  review: {
-    ...ReviewStatus.standing(r.status),
-    retargeted: { reviewed_for: Option.getOrElse(r.trunk, () => trunk), trunk },
-  },
+/** A review of the head made for another branch: it holds as that, and nothing is written. */
+const retargeted = (review: ReviewStatus.Standing): Decided => ({
+  review,
   started: false,
   rows: [],
   events: [],
@@ -315,9 +307,9 @@ const noneOpenNow = (repo: RepoName, number: PrNumber) =>
   );
 
 /**
- * What of PR `number`'s new `head` the agent has yet to review for `trunk`, from its newest
- * finished review of `reviews` for `trunk` or for any branch, newest first, once that approved.
- * The Rust's `unreviewed`, which keeps no branch: one made for another does not answer here.
+ * What of PR `number`'s new `head` the agent has yet to review, from its newest finished review
+ * of `reviews`, newest first, once that approved: the Rust's `unreviewed`, kept to the lane's
+ * branch (`trunk`).
  */
 const unreviewed = (
   repo: RepoName,
@@ -336,7 +328,7 @@ const unreviewed = (
         r.status !== "pending" &&
         r.status !== "running" &&
         r.status !== "stale" &&
-        answersFor(r, trunk),
+        ReviewStatus.answersFor(r, trunk),
     );
     if (finished === undefined || finished.status !== "approved") return { kind: "all" };
     const id = finished.diffId;

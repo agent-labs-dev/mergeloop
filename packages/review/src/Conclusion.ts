@@ -13,10 +13,9 @@
 // that fails leaves the others to go on; GitHub's rate limit, or the calls' budget spent, stops
 // the pass, which says when the limit lifts. Nothing is posted here: the post owed is the post's
 // own step.
-import { Review, type ReviewStatus } from "@mergeloop/core";
+import { Review, ReviewStatus } from "@mergeloop/core";
 import { GitHubNotFound } from "@mergeloop/github";
 import {
-  answersFor,
   type ConcludeBy,
   type ConcludeEnd,
   type EndDue,
@@ -211,7 +210,7 @@ export const conclusion = (deps: ConclusionDeps) => {
           const moved =
             (!pull.fork && pull.head !== r.headSha) ||
             (trunk !== undefined && pull.trunk !== trunk) ||
-            !answersFor(r, pull.trunk);
+            !ReviewStatus.answersFor(r, pull.trunk);
           const told = moved ? undefined : yield* deps.told(r.number, pull);
           if (told === undefined || !told.requested) return undefined;
           const all = yield* deps.store.reviewsOf(r.number, Number.MAX_SAFE_INTEGER);

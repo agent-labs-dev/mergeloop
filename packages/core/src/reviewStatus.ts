@@ -70,6 +70,26 @@ export interface Standing {
   readonly retargeted?: { readonly reviewed_for: string; readonly trunk: string };
 }
 
+/**
+ * Whether a review made for the branch `r.trunk` answers for a PR merging into `trunk`: made for
+ * it, or before the branch was kept (`None`), which answers for any. A review is of a PR on the
+ * branch it merges into: one made for another does not answer for it.
+ */
+export const answersFor = (r: { readonly trunk: Option.Option<string> }, trunk: string): boolean =>
+  Option.getOrElse(r.trunk, () => trunk) === trunk;
+
+/**
+ * Review `r`, at its PR's head, as it stands for the PR merging into `trunk`: made for another
+ * branch and not stale, it holds as that (`retargeted`), whatever its status says.
+ */
+export const onBranch = (
+  r: { readonly status: ReviewStatus; readonly trunk: Option.Option<string> },
+  trunk: string,
+): Standing =>
+  r.status !== "stale" && Option.isSome(r.trunk) && !answersFor(r, trunk)
+    ? { ...standing(r.status), retargeted: { reviewed_for: r.trunk.value, trunk } }
+    : standing(r.status);
+
 /** A review of `status` alone: one nothing more is known of, as one the gate starts. */
 export const standing = (status: ReviewStatus): Standing => ({
   status,

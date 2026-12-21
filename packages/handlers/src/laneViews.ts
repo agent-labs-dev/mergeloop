@@ -4,14 +4,7 @@
 // by `laneViews.test.ts`.
 import type { V1 } from "@mergeloop/api";
 import type { Views as ApiViews } from "@mergeloop/api/routes";
-import {
-  Hold,
-  Lane,
-  type PrNumber,
-  type RepoName,
-  type ReviewStatus,
-  Steps,
-} from "@mergeloop/core";
+import { Hold, Lane, type PrNumber, type RepoName, ReviewStatus, Steps } from "@mergeloop/core";
 import { RepoStore, ReviewStore, type StoreError } from "@mergeloop/store";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -19,6 +12,8 @@ import * as Option from "effect/Option";
 /** What a lane shows of a review: the newest of a PR, of whatever head. */
 export interface Brief {
   readonly status: ReviewStatus.ReviewStatus;
+  /** The branch it was made for: `None` before the branch was kept, which is for any. */
+  readonly trunk: Option.Option<string>;
   readonly findings: ReadonlyArray<{ readonly asked: boolean; readonly sent_back: boolean }>;
   readonly asked: ReadonlyArray<string>;
   readonly answeredBy: Option.Option<string>;
@@ -175,19 +170,21 @@ export const laneView = <E>(
   lane: Lane.Lane,
   reads: LaneReads<E>,
 ): Effect.Effect<ApiViews.LaneView, E> => {
-  const status = (n: PrNumber) => Option.map(reads.review(n), (r) => r.status);
   const merging = Option.map(lane.merging, (m) => m.number);
   return Effect.map(
-    Effect.forEach(inMergeOrder(lane.entries.map((e) => Lane.withReview(e, status))), (e) => {
-      const review = Option.getOrNull(Option.map(reads.review(reviewLayer(e)), reviewBrief));
-      if (e.state.kind !== "active") return Effect.succeed(entryView(e, null, review));
-      if (Option.contains(merging, e.number))
-        return Effect.succeed(entryView(e, "merging", review));
-      // A job records its events on each of a stack's layers, not the stack.
-      return Effect.map(reads.kinds(e.layers.at(-1) ?? e.number), (kinds) =>
-        entryView(e, activeStep(kinds), review),
-      );
-    }),
+    Effect.forEach(
+      inMergeOrder(lane.entries.map((e) => Lane.withReview(e, trunk, reads.review))),
+      (e) => {
+        const review = Option.getOrNull(Option.map(reads.review(reviewLayer(e)), reviewBrief));
+        if (e.state.kind !== "active") return Effect.succeed(entryView(e, null, review));
+        if (Option.contains(merging, e.number))
+          return Effect.succeed(entryView(e, "merging", review));
+        // A job records its events on each of a stack's layers, not the stack.
+        return Effect.map(reads.kinds(e.layers.at(-1) ?? e.number), (kinds) =>
+          entryView(e, activeStep(kinds), review),
+        );
+      },
+    ),
     (entries) => ({ repo, trunk, entries, batch: Option.getOrNull(lane.batchPr) }),
   );
 };
@@ -206,7 +203,8 @@ export const repoLanes = (
 
 /**
  * `repoLanes`, with the PRs in them whose newest review's post is owed, from the same read: one
- * that approves holds nothing, so its post makes nothing wait.
+ * that approves holds nothing, nor does one made for another branch than its lane's, so its post
+ * makes nothing wait.
  */
 export const lanesRead = (
   repo: RepoName,
@@ -218,7 +216,10 @@ export const lanesRead = (
   Effect.gen(function* () {
     const store = yield* RepoStore;
     const saved = yield* store.lanes;
-    const prs = saved.flatMap((s) => s.lane.entries.flatMap(Lane.prs));
+    const trunkOf = new Map(
+      saved.flatMap((s) => s.lane.entries.flatMap(Lane.prs).map((n) => [n, s.trunk] as const)),
+    );
+    const prs = [...trunkOf.keys()];
     const newest = yield* (yield* ReviewStore).latestReviews(prs);
     const reviews = new Map<PrNumber, Brief>(newest.map((r) => [r.number, r]));
     const reads: LaneReads<StoreError> = {
@@ -234,7 +235,12 @@ export const lanesRead = (
     return {
       lanes,
       posting: newest
-        .filter((r) => r.postDue === true && r.status !== "approved")
+        .filter(
+          (r) =>
+            r.postDue === true &&
+            r.status !== "approved" &&
+            ReviewStatus.answersFor(r, trunkOf.get(r.number) ?? ""),
+        )
         .map((r) => r.number),
     };
   });

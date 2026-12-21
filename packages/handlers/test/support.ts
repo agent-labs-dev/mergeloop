@@ -5,9 +5,9 @@
 import { type GroupName, notImplemented, PORTS } from "@mergeloop/api/handlers";
 import { RoutesApi, type V1Budget } from "@mergeloop/api/routes";
 import { type AuthConfig, type Caller, CurrentCaller } from "@mergeloop/auth";
-import { RepoName } from "@mergeloop/core";
+import { RepoName, ReviewStatus } from "@mergeloop/core";
 import { InstallationTokens } from "@mergeloop/github";
-import { answersFor, type ReviewRecord } from "@mergeloop/store";
+import type { ReviewRecord } from "@mergeloop/store";
 import type { Vault } from "@mergeloop/vault";
 import { Billing, Pushes, Settings, StripeLedger, Workspaces } from "@mergeloop/workspace";
 import * as Context from "effect/Context";
@@ -538,7 +538,7 @@ export const app = (options: AppOptions = {}) => {
           const r = all[k];
           if (
             r === undefined ||
-            !answersFor(r, trunk) ||
+            !ReviewStatus.answersFor(r, trunk) ||
             r.status !== "failed" ||
             r.attempts >= max
           )
@@ -557,7 +557,7 @@ export const app = (options: AppOptions = {}) => {
           const r = all[k];
           if (
             r === undefined ||
-            !answersFor(r, trunk) ||
+            !ReviewStatus.answersFor(r, trunk) ||
             r.postEnded !== "given_up" ||
             r.postDue === true ||
             Option.isSome(r.answeredBy)

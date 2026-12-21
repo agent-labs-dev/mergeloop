@@ -25,6 +25,8 @@ const c = (number: PrNumber, overrides: Partial<L.Candidate> = {}): L.Candidate 
 });
 
 const held = (hold: Hold.Hold): L.EntryState => ({ kind: "held", hold });
+/** A review of `status` made for `main`, the lane's branch in these tests. */
+const ofMain = (status: ReviewStatus) => ({ status, trunk: Option.some("main") });
 const draft: Hold.Hold = { kind: "draft" };
 
 /** Rust's `lane.sync(..)` on a `let mut lane`, dropping the changes. */
@@ -236,10 +238,13 @@ describe("lane", () => {
       const stacked = state.kind === "held" && state.hold.kind === "layer";
       const e = entry(stacked ? 8 : 9, state, stacked ? [7, 8] : []);
       const status = (n: PrNumber) =>
-        Option.fromNullishOr(statuses.find(([m]) => m === n)).pipe(Option.map(([, s]) => s));
-      expect(L.withReview(e, status).state, `${JSON.stringify(state)} with ${statuses}`).toEqual(
-        shown,
-      );
+        Option.fromNullishOr(statuses.find(([m]) => m === n)).pipe(
+          Option.map(([, s]) => ofMain(s)),
+        );
+      expect(
+        L.withReview(e, "main", status).state,
+        `${JSON.stringify(state)} with ${statuses}`,
+      ).toEqual(shown);
     }
   });
 
@@ -593,19 +598,19 @@ describe("lane", () => {
     expect(stageOf({ kind: "agent_unavailable", reason: "x" })).toEqual(Option.none());
     // A review-held entry's status runs only up to the first layer that holds.
     const asked: Array<PrNumber> = [];
-    L.withReview(entry(8, held({ kind: "layer", number: 7, hold: draft }), [7, 8]), (n) => {
+    L.withReview(entry(8, held({ kind: "layer", number: 7, hold: draft }), [7, 8]), "main", (n) => {
       asked.push(n);
       return Option.none();
     });
     expect(asked).toEqual([]);
-    L.withReview(entry(8, held({ kind: "reviewing" }), [7, 8]), (n) => {
+    L.withReview(entry(8, held({ kind: "reviewing" }), [7, 8]), "main", (n) => {
       asked.push(n);
-      return Option.some("approved");
+      return Option.some(ofMain("approved"));
     });
     expect(asked).toEqual([7, 8]);
-    L.withReview(entry(8, held({ kind: "reviewing" }), [7, 8]), (n) => {
+    L.withReview(entry(8, held({ kind: "reviewing" }), [7, 8]), "main", (n) => {
       asked.push(n);
-      return Option.some("asks");
+      return Option.some(ofMain("asks"));
     });
     expect(asked).toEqual([7, 8, 7]);
     const pr: L.PrSummary = {
@@ -641,6 +646,50 @@ describe("the agent's give-up on a PR's heads", () => {
   });
 });
 
+// A review is of a PR on the branch it merges into: a review made for another branch than the
+// lane's holds the entry as that, as the gate holds it, whichever hold the tick saved before.
+describe("a review made for another branch than the lane's, in the view", () => {
+  const RETARGETED: Hold.Hold = {
+    kind: "review_retargeted",
+    reviewed_for: "main",
+    trunk: "release",
+  };
+  const reviews =
+    (byPr: Record<number, readonly [ReviewStatus, string | undefined]>) => (n: PrNumber) =>
+      Option.map(Option.fromNullishOr(byPr[n]), ([status, trunk]) => ({
+        status,
+        trunk: Option.fromNullishOr(trunk),
+      }));
+
+  it("holds a stack's layer as that once the layer below approved", () => {
+    const e = entry(
+      10 as PrNumber,
+      held({ kind: "layer", number: 1 as PrNumber, hold: { kind: "reviewing" } }),
+      [1 as PrNumber, 2 as PrNumber],
+    );
+    for (const status of ["changes", "asks", "failed", "approved", "pending"] as const)
+      expect(
+        L.withReview(e, "release", reviews({ 1: ["approved", "release"], 2: [status, "main"] }))
+          .state,
+        status,
+      ).toEqual(held({ kind: "layer", number: 2 as PrNumber, hold: RETARGETED }));
+  });
+
+  it("holds a PR as that; stale, or its own branch's, or from before, by its status", () => {
+    const e = entry(9 as PrNumber, held({ kind: "reviewing" }));
+    expect(L.withReview(e, "release", reviews({ 9: ["changes", "main"] })).state).toEqual(
+      held(RETARGETED),
+    );
+    expect(L.withReview(e, "release", reviews({ 9: ["stale", "main"] })).state).toEqual(
+      held({ kind: "reviewing" }),
+    );
+    for (const trunk of ["release", undefined])
+      expect(L.withReview(e, "release", reviews({ 9: ["changes", trunk] })).state).toEqual(
+        held({ kind: "review_changes" }),
+      );
+  });
+});
+
 describe("a saved hold the gate alone lets go", () => {
   for (const own of [
     { kind: "review_unposted" },
@@ -653,7 +702,9 @@ describe("a saved hold the gate alone lets go", () => {
       ] as const) {
         const e = entry(9 as PrNumber, state as L.EntryState, layers as ReadonlyArray<PrNumber>);
         for (const status of ["changes", "asks", "failed", "approved", "pending"] as const)
-          expect(L.withReview(e, () => Option.some(status)).state, status).toEqual(state);
+          expect(L.withReview(e, "main", () => Option.some(ofMain(status))).state, status).toEqual(
+            state,
+          );
       }
     });
 });

@@ -604,4 +604,21 @@ describe("a review made for another branch", () => {
       expect(owed.need.kind).toBe("human");
     }),
   );
+  // As the lanes' view shows it: a stack's layer, or a PR, nothing posting for it.
+  it.effect("needs a person's push on the layer it holds, and on a PR", () =>
+    Effect.gen(function* () {
+      for (const layer of [2, null]) {
+        const { need } = yield* decide(
+          status(held("review_retargeted", layer)),
+          Option.none(),
+          [],
+          Option.none(),
+          Option.none(),
+          Option.none(),
+          [],
+        );
+        expect(need, `${layer}`).toEqual({ kind: "human", layer, detail: "the hold" });
+      }
+    }),
+  );
 });

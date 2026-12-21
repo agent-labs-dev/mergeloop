@@ -27,7 +27,7 @@
 // A PR's replies are cleared once taken, at the generations read, and a PR GitHub has none of is
 // dropped. A limit stops the step there, its replies kept for the wake after it; any other
 // failure keeps that PR's for a later pass.
-import { type PrNumber, Review, Str } from "@mergeloop/core";
+import { type PrNumber, Review, ReviewStatus, Str } from "@mergeloop/core";
 import {
   AllowanceFloor,
   type Counter,
@@ -41,7 +41,6 @@ import {
   THREAD_PAGES,
 } from "@mergeloop/github";
 import {
-  answersFor,
   FINDINGS_MAX,
   type KeptReply,
   MAX_REPLIES_PER_PR,
@@ -385,7 +384,7 @@ export const replies = (d: RepliesDeps) => {
         const pull = yield* d.pull(pr);
         // The last of the standing reviews, as many as GitHub's read lists: each asks one check.
         const standing = pull.standing.slice(-STANDING_REVIEWS_READ);
-        const stop = !answersFor(review, pull.now.trunk)
+        const stop = !ReviewStatus.answersFor(review, pull.now.trunk)
           ? "for another branch"
           : (yield* d.told(pr, pull.now)).requested
             ? undefined

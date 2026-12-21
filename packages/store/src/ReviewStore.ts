@@ -36,13 +36,6 @@ import { StoreError, wrap } from "./StoreError.ts";
 /** How long a claimed run may go without finishing before another worker takes it again. */
 export const STALE_MS = 45 * 60_000;
 
-/**
- * Whether review `r` answers for a PR merging into `trunk`: made for it, or before the branch was
- * kept. A review is of a PR on the branch it merges into: one made for another does not answer.
- */
-export const answersFor = (r: { readonly trunk: Option.Option<string> }, trunk: string): boolean =>
-  Option.getOrElse(r.trunk, () => trunk) === trunk;
-
 /** A review as stored. */
 export interface ReviewRecord {
   readonly id: number;

@@ -82,7 +82,7 @@ const said = (review: number, kind: string, message: string, now: number) => ({
 const due = (head = HEAD, pr: PrNumber = PR, at = T0 + 1) =>
   Effect.gen(function* () {
     const store = yield* ReviewStore;
-    const r = yield* store.startReview(pr, head, Option.none(), Option.none(), T0);
+    const r = yield* store.startReview(pr, head, "main", Option.none(), Option.none(), T0);
     const c = Option.getOrThrow(yield* store.claimReview(LEASE, T0));
     expect(c.id).toBe(r.id);
     const attempt = { review: r.id, kind: "review", attempt: c.claim } as const;
@@ -97,7 +97,7 @@ const due = (head = HEAD, pr: PrNumber = PR, at = T0 + 1) =>
 const claimed = (head = HEAD, pr: PrNumber = PR) =>
   Effect.gen(function* () {
     const store = yield* ReviewStore;
-    yield* store.startReview(pr, head, Option.none(), Option.none(), T0);
+    yield* store.startReview(pr, head, "main", Option.none(), Option.none(), T0);
     return Option.getOrThrow(yield* store.claimReview(LEASE, T0));
   });
 
@@ -144,7 +144,14 @@ describe("the ends a delivery handed to the conclusion", () => {
       // A row that says an end is due on a review that ended is listed by nothing, holds nothing.
       yield* exec("UPDATE reviews SET status = 'approved' WHERE id = ?", a.id);
       expect(yield* store.endsDue(T0 + 1_000_000)).toEqual([]);
-      yield* store.startReview(51 as PrNumber, "n".repeat(40), Option.none(), Option.none(), T0);
+      yield* store.startReview(
+        51 as PrNumber,
+        "n".repeat(40),
+        "main",
+        Option.none(),
+        Option.none(),
+        T0,
+      );
       expect(Option.isSome(yield* store.claimReview(LEASE, T0 + 11))).toBe(true);
     }).pipe(Effect.provide(Stores)),
   );
@@ -167,6 +174,7 @@ describe("the ends a delivery handed to the conclusion", () => {
         const newer = yield* store.startReview(
           PR,
           "n".repeat(40),
+          "main",
           Option.none(),
           Option.none(),
           T0,
@@ -174,6 +182,7 @@ describe("the ends a delivery handed to the conclusion", () => {
         const other = yield* store.startReview(
           8 as PrNumber,
           "o".repeat(40),
+          "main",
           Option.none(),
           Option.none(),
           T0,
@@ -459,6 +468,7 @@ describe("after a conclusion", () => {
         const restarted = yield* store.startReview(
           PR,
           HEAD,
+          "main",
           Option.none(),
           Option.none(),
           T0 + LEASE + 3,
@@ -741,7 +751,7 @@ describe("a post owed", () => {
       expect(yield* store.staleReview(r.id, c.claim, T0 + 4)).toBe(true);
       expect([(yield* seen(r.id)).row?.post_due, yield* store.postsDue]).toEqual([0, []]);
       // Revived and ended by its worker's failed end: that end owes none of its own.
-      yield* store.startReview(PR, HEAD, Option.none(), Option.none(), T0 + 5);
+      yield* store.startReview(PR, HEAD, "main", Option.none(), Option.none(), T0 + 5);
       const again = Option.getOrThrow(yield* store.claimReview(LEASE, T0 + 5));
       expect(
         yield* finishReviewSaying(store, repo)(r.id, again.claim, failed, T0 + 6, undefined),

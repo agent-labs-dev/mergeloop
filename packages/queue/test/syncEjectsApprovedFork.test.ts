@@ -47,7 +47,14 @@ describe("a fork the sync ejects, its head already approved", () => {
         const head1 = run.gh.state.head(1);
         yield* repoStore.transaction(
           Effect.gen(function* () {
-            yield* revStore.startReview(pr(1), head1, Option.some("d1"), Option.none(), 100);
+            yield* revStore.startReview(
+              pr(1),
+              head1,
+              "main",
+              Option.some("d1"),
+              Option.none(),
+              100,
+            );
             const c = Option.getOrThrow(yield* revStore.claimReview(600_000, 101));
             yield* revStore.finishReview(
               c.id,

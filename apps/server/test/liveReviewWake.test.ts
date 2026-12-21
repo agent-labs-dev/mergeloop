@@ -84,7 +84,7 @@ const setUp = (world: ReturnType<typeof makeWorld>, requests = REVIEW_REQUESTS_P
         },
       ],
     });
-    const r = yield* store.startReview(pr(7), HEAD, Option.none(), Option.none(), T0);
+    const r = yield* store.startReview(pr(7), HEAD, "main", Option.none(), Option.none(), T0);
     const clients = yield* Effect.provide(appClients(app, 7), world.http);
     const started: Array<string> = [];
     /** What the wake handed its parts: the counter each was built under, the start's clients, each ask. */
@@ -280,7 +280,7 @@ describe("each wake, afresh", () => {
       // In its lane again, a new head: its run asked.
       yield* of.repoStore.saveLane("main", lane);
       world.setHead("c".repeat(40));
-      yield* store.startReview(pr(7), "c".repeat(40), Option.none(), Option.none(), T0);
+      yield* store.startReview(pr(7), "c".repeat(40), "main", Option.none(), Option.none(), T0);
       yield* wake(42);
       expect(started).toHaveLength(1);
       // The workspace's trigger label changed: the PR not told to merge, not asked to run.
@@ -292,7 +292,7 @@ describe("each wake, afresh", () => {
         T0,
       );
       world.setHead("d".repeat(40));
-      yield* store.startReview(pr(7), "d".repeat(40), Option.none(), Option.none(), T0);
+      yield* store.startReview(pr(7), "d".repeat(40), "main", Option.none(), Option.none(), T0);
       yield* wake(42);
       expect(started).toHaveLength(1);
     }).pipe(Effect.scoped, Effect.provide(workspace)),

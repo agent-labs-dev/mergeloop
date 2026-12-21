@@ -513,6 +513,14 @@ const REVIEW_POST_REOWE_DDL = [
   "ALTER TABLE reviews ADD COLUMN post_round INTEGER NOT NULL DEFAULT 0 CHECK (post_round >= 0)",
 ];
 
+/**
+ * The branch a review was made for (`trunk`): the one its PR merged into then. A review of another
+ * branch does not answer for the PR. NULL on rows from before it was kept, which answer for any.
+ */
+const REVIEW_TRUNK_DDL = [
+  "ALTER TABLE reviews ADD COLUMN trunk TEXT CHECK (trunk IS NULL OR trunk <> '')",
+];
+
 /** By `<id>_<name>`, as `Migrator.fromRecord` reads them: no files, so a Durable Object can run them. */
 export const migrations = {
   "1_repo_store": statements(...REPO_STORE_DDL),
@@ -533,6 +541,7 @@ export const migrations = {
   "16_heard_replies": statements(...HEARD_REPLIES_DDL),
   "17_review_post_begun": statements(...REVIEW_POST_BEGUN_DDL),
   "18_review_post_reowe": statements(...REVIEW_POST_REOWE_DDL),
+  "19_review_trunk": statements(...REVIEW_TRUNK_DDL),
 };
 
 /**

@@ -81,6 +81,7 @@ export const TABLE_COLUMNS = {
     "post_ended",
     "post_owed_at",
     "post_round",
+    "trunk",
   ],
   review_findings: ["review", "position", "finding"],
   review_attempts: [

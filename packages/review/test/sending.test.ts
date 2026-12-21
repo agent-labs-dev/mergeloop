@@ -385,7 +385,7 @@ const ended = (
     const store = yield* Store.ReviewStore;
     const repo = yield* Store.RepoStore;
     const pr = o.pr ?? PR;
-    const r = yield* store.startReview(pr, o.head ?? A, Option.none(), Option.none(), T0);
+    const r = yield* store.startReview(pr, o.head ?? A, "main", Option.none(), Option.none(), T0);
     const c = Option.getOrThrow(yield* store.claimReview(600_000, T0));
     const done = {
       status: o.status ?? "changes",
@@ -3119,7 +3119,7 @@ describe("a pass with its ends due and its posts", () => {
       const store = yield* Store.ReviewStore;
       const repo = yield* Store.RepoStore;
       // An end a delivery handed on: the run reviewed, sending one finding back.
-      const r = yield* store.startReview(PR, A, Option.none(), Option.none(), T0);
+      const r = yield* store.startReview(PR, A, "main", Option.none(), Option.none(), T0);
       const c = Option.getOrThrow(yield* store.claimReview(600_000, T0));
       const at = { review: r.id, kind: "review", attempt: c.claim } as const;
       yield* store.attemptAwaited(at, T0);

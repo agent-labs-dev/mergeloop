@@ -69,6 +69,8 @@ interface LayerAsk {
   readonly head: string;
   /** Where its changes start: the trunk, or the head of the layer below. */
   readonly base: string;
+  /** The branch the lane merges into, whichever layer it is: what its review is made for. */
+  readonly trunk: string;
   readonly unresolved: number;
 }
 
@@ -150,7 +152,7 @@ export const reviewHold = (
     for (const [i, [number, head, unresolved]] of input.heads.entries()) {
       // A layer's own changes start at the layer below.
       const base = i === 0 ? input.trunk : (input.heads[i - 1]?.[1] ?? input.trunk);
-      const ask: LayerAsk = { number, head, base, unresolved };
+      const ask: LayerAsk = { number, head, base, trunk: input.trunk, unresolved };
       const reads = new Reads(ask);
       const decided = yield* decide(input, ask, reads);
       // The same decision, made of the same inputs, stands: nothing of it is written again. Any
@@ -185,7 +187,7 @@ const decide = (
     const store = yield* ReviewStore;
     const gh = yield* GitHub;
     const { now } = input;
-    const { number, head, base, unresolved } = ask;
+    const { number, head, base, trunk, unresolved } = ask;
     const latest = yield* reads.read("latest", store.latestReview(number));
     if (Option.isSome(latest) && latest.value.headSha === head && latest.value.status !== "stale") {
       const r = latest.value;
@@ -221,13 +223,13 @@ const decide = (
         .diffId(input.repo, base, head)
         .pipe(orElse("could not read the PR's diff", number, Option.none<string>())),
     );
-    const todo = yield* unreviewed(input.repo, number, reviews, base, head, diffId, reads);
+    const todo = yield* unreviewed(input.repo, number, reviews, base, trunk, head, diffId, reads);
     // `carryReview` copies an approved review to a head that has none.
     if (todo.kind === "nothing" && atHead === undefined) {
       return {
         review: ReviewStatus.standing("approved"),
         started: false,
-        rows: [Effect.asVoid(store.carryReview(number, todo.approved, head, now))],
+        rows: [Effect.asVoid(store.carryReview(number, todo.approved, head, trunk, now))],
         events: [["review-carried", "its changes are those of the head it approved"]],
       };
     }
@@ -245,7 +247,7 @@ const decide = (
     return {
       review: ReviewStatus.standing("pending"),
       started: true,
-      rows: [Effect.asVoid(store.startReview(number, head, diffId, since, now))],
+      rows: [Effect.asVoid(store.startReview(number, head, trunk, diffId, since, now))],
       events,
     };
   });
@@ -289,13 +291,15 @@ const noneOpenNow = (repo: RepoName, number: PrNumber) =>
 
 /**
  * What of PR `number`'s new `head` the agent has yet to review, from its newest finished review
- * of `reviews`, newest first, once that approved. The Rust's `unreviewed`.
+ * of `reviews`, newest first, once that approved: the Rust's `unreviewed`, kept to the lane's
+ * branch (`trunk`).
  */
 const unreviewed = (
   repo: RepoName,
   number: PrNumber,
   reviews: ReadonlyArray<ReviewRecord>,
   base: string,
+  trunk: string,
   head: string,
   diffId: Option.Option<string>,
   reads: Reads,
@@ -303,7 +307,11 @@ const unreviewed = (
   Effect.gen(function* () {
     // A review that has yet to finish is of a head the PR left.
     const finished = reviews.find(
-      (r) => r.status !== "pending" && r.status !== "running" && r.status !== "stale",
+      (r) =>
+        r.status !== "pending" &&
+        r.status !== "running" &&
+        r.status !== "stale" &&
+        Option.getOrElse(r.trunk, () => trunk) === trunk,
     );
     if (finished === undefined || finished.status !== "approved") return { kind: "all" };
     const id = finished.diffId;

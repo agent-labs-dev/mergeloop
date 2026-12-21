@@ -641,18 +641,21 @@ describe("the agent's give-up on a PR's heads", () => {
   });
 });
 
-describe("a saved hold for a review's post given up", () => {
-  it("stays as the tick saved it, whatever the newest review says: only the gate lets it go", () => {
-    const unposted: Hold.Hold = { kind: "review_unposted" };
-    for (const [state, layers] of [
-      [{ kind: "held", hold: unposted }, []],
-      [{ kind: "held", hold: { kind: "layer", number: 8, hold: unposted } }, [7, 8]],
-    ] as const) {
-      const e = entry(9 as PrNumber, state as L.EntryState, layers as ReadonlyArray<PrNumber>);
-      for (const status of ["changes", "asks", "failed", "approved", "pending"] as const)
-        expect(L.withReview(e, () => Option.some(status)).state, status).toEqual(state);
-    }
-  });
+describe("a saved hold the gate alone lets go", () => {
+  for (const own of [
+    { kind: "review_unposted" },
+    { kind: "review_retargeted", reviewed_for: "main", trunk: "release" },
+  ] as const)
+    it(`stays as the tick saved it, whatever the newest review says: ${own.kind}`, () => {
+      for (const [state, layers] of [
+        [{ kind: "held", hold: own }, []],
+        [{ kind: "held", hold: { kind: "layer", number: 8, hold: own } }, [7, 8]],
+      ] as const) {
+        const e = entry(9 as PrNumber, state as L.EntryState, layers as ReadonlyArray<PrNumber>);
+        for (const status of ["changes", "asks", "failed", "approved", "pending"] as const)
+          expect(L.withReview(e, () => Option.some(status)).state, status).toEqual(state);
+      }
+    });
 });
 
 describe("a pending merge's tested heads", () => {

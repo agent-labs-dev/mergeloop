@@ -42,7 +42,14 @@ describe("F7-522-1: syncLane shows nothing of a fork PR whose ejection is deferr
         const repoStore = yield* Store.RepoStore;
         yield* repoStore.transaction(
           Effect.gen(function* () {
-            yield* revStore.startReview(pr(1), "pr-1-v0", Option.some("d1"), Option.none(), 100);
+            yield* revStore.startReview(
+              pr(1),
+              "pr-1-v0",
+              "main",
+              Option.some("d1"),
+              Option.none(),
+              100,
+            );
             const c = Option.getOrThrow(yield* revStore.claimReview(600_000, 101));
             yield* revStore.finishReview(
               c.id,

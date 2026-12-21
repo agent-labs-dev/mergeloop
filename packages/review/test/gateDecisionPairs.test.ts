@@ -73,7 +73,7 @@ const finished = (
 ) =>
   Effect.gen(function* () {
     const store = yield* Store.ReviewStore;
-    yield* store.startReview(pr(1), head, diffId, Option.none(), at);
+    yield* store.startReview(pr(1), head, "main", diffId, Option.none(), at);
     const c = Option.getOrThrow(yield* store.claimReview(600_000, at + 1));
     yield* store.finishReview(
       c.id,

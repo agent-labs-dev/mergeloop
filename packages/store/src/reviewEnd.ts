@@ -80,3 +80,31 @@ export const postDoneSaying =
         return true;
       }),
     );
+
+/**
+ * Review `id`'s given-up post owed again as its author asked (`reowePostForAuthor`) and, in the
+ * same commit, `said` of the round it was owed again for, recorded where it was: the PR's activity
+ * saying why the post goes out late. Its key is `said`'s, its own prefix, never a post line's.
+ */
+export const reowePostSaying =
+  (
+    reviews: Pick<ReviewStore["Service"], "reowePostForAuthor">,
+    repo: Pick<RepoStore["Service"], "transaction" | "record">,
+  ) =>
+  (
+    id: number,
+    head: string,
+    maxAttempts: number,
+    now: number,
+    said: (end: number, round: number) => EndSaid,
+  ) =>
+    repo.transaction(
+      Effect.gen(function* () {
+        const retried = yield* reviews.reowePostForAuthor(id, head, maxAttempts, now);
+        if (retried.kind === "done") {
+          const s = said(retried.end, retried.round);
+          yield* repo.record(s.pr, s.kind, s.message, now, s.key);
+        }
+        return retried;
+      }),
+    );

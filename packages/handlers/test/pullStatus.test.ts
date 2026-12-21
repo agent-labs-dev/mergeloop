@@ -502,6 +502,7 @@ const statusWith = (o: {
             }),
           review: () => Effect.succeed(Option.none()),
           retryForAuthor: () => Effect.succeed(false),
+          retryPostForAuthor: () => Effect.succeed("not queued" as const),
         }),
         Layer.effect(
           Vault,
@@ -629,6 +630,7 @@ describe("the read's parts", () => {
               }),
             review: () => Effect.succeed(Option.none()),
             retryForAuthor: () => Effect.succeed(false),
+            retryPostForAuthor: () => Effect.succeed("not queued" as const),
           }),
         ),
       ),

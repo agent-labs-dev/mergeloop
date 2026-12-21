@@ -846,8 +846,10 @@ describe("a post owed again after a drop, settled by what its try met", () => {
             expect(out.kind, how).toBe(how === "superseded" ? "superseded" : "given up");
             const said = (yield* activity).at(-1);
             expect(said?.key, how).toBe(postKey(r.id, 1, 1));
-            // A try of it began in an earlier round: not kept as given up unposted.
-            expect(Option.getOrThrow(yield* store.review(r.id)).postEnded, how).toBeUndefined();
+            // Given up, whatever its tries reached, kept as given up; superseded, not.
+            expect(Option.getOrThrow(yield* store.review(r.id)).postEnded, how).toBe(
+              how === "superseded" ? undefined : "given_up",
+            );
           }).pipe(Effect.provide(stores));
       }),
   );
@@ -1913,7 +1915,7 @@ describe("the posts owed, in a pass", () => {
   );
 
   it.effect(
-    "given up where nothing of it is on GitHub: kept as given up; where its review is, not so marked",
+    "given up, untried or after its review was written: kept as given up either way, for its author to owe it again",
     () =>
       Effect.gen(function* () {
         const store = yield* Store.ReviewStore;
@@ -1921,7 +1923,8 @@ describe("the posts owed, in a pass", () => {
         const late = yield* ended([of(7)], { pr: 7 as PrNumber, said: NOW - POST_OWED_MS - MIN });
         yield* (yield* posts(github({})))(NOW);
         expect(Option.getOrThrow(yield* store.review(late.id)).postEnded).toBe("given_up");
-        // Its review written, then GitHub refusing what follows past its bound: given up as posted.
+        // Its review written, then GitHub refusing what follows past its bound: given up all the
+        // same, a post owed again finishing from what GitHub shows.
         const posted = yield* ended([of(8)], { pr: 8 as PrNumber, said: NOW - 30_000 });
         const down = new GitHubFailed({ reason: "502" });
         const gh = github({
@@ -1930,7 +1933,7 @@ describe("the posts owed, in a pass", () => {
         expect((yield* (yield* posts(gh))(NOW))[0]).toMatchObject({ kind: "left owed" });
         const given = yield* (yield* posts(gh))(NOW - 30_000 + POST_OWED_MS + MIN);
         expect(given[0]?.kind).toBe("given up");
-        expect(Option.getOrThrow(yield* store.review(posted.id)).postEnded).toBeUndefined();
+        expect(Option.getOrThrow(yield* store.review(posted.id)).postEnded).toBe("given_up");
       }).pipe(Effect.provide(stores)),
   );
 
@@ -1974,6 +1977,9 @@ describe("the posts owed, in a pass", () => {
         expect(yield* (yield* posts(gh))(NOW + POST_OWED_MS)).toEqual([
           { kind: "given up", review: r.id, why: BUDGET_HELD_POST, limited: Option.none() },
         ]);
+        expect(Option.getOrThrow(yield* (yield* Store.ReviewStore).review(r.id)).postEnded).toBe(
+          "given_up",
+        );
       }).pipe(Effect.provide(stores)),
   );
 
@@ -2016,6 +2022,10 @@ describe("the posts owed, in a pass", () => {
         ]);
         expect((yield* activity).at(-1)?.message).toBe(
           `the review of \`aaaaaaa\` was posted; what followed it was not finished (${LIMITS_HELD_POST})`,
+        );
+        // On GitHub in part, given up all the same: kept as given up, for its author to owe again.
+        expect(Option.getOrThrow(yield* (yield* Store.ReviewStore).review(r.id)).postEnded).toBe(
+          "given_up",
         );
       }).pipe(Effect.provide(stores)),
   );

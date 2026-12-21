@@ -202,7 +202,21 @@ export const INTENDED: Readonly<Record<string, { readonly rust: string; readonly
       "start_checkout",
       "open_billing_portal",
       "free_seat",
-    ].map((name) => [name, { rust: RUST_WHO, ours: OWNER_WHO }]),
+    ]
+      .map((name): readonly [string, { readonly rust: string; readonly ours: string }] => [
+        name,
+        { rust: RUST_WHO, ours: OWNER_WHO },
+      ])
+      .concat([
+        // A review's given-up post is owed again by its author's retry: the TypeScript's alone.
+        [
+          "retry_agent_review",
+          {
+            rust: "Retry a failed automatic review of the current pull request head.",
+            ours: "Retry a failed automatic review of the current pull request head, or, for a review it cannot run again whose post MergeLoop gave up, post that review again without running it, while the pull request is open and queued.",
+          },
+        ],
+      ]),
   );
 
 /** The Rust's description of `name`, with its intended difference made. */

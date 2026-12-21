@@ -77,14 +77,16 @@ const WAKE_RETRY = 15_000;
 
 /**
  * Several failures of one alarm, as one: the first the queue could not record, if any, else the
- * first of the queue's own defect (`QueueFailed`), which the alarm counts as failing, else the
- * first. The alarm counts as having run only if every failure in it was recorded, so no fold of
+ * first the tick met the queue's own defect with (`QueueFailed`), which the alarm counts as
+ * failing, else the first. The alarm counts as having run only if every failure in it was recorded, so no fold of
  * them may hide an unrecorded one behind another (`runDue` over its wakeups, a tick over its
  * trunks and its delivery).
  */
 export const oneFailure = (failures: ReadonlyArray<StepFailed>): StepFailed | undefined =>
   failures.find((f) => !f.recorded) ??
-  failures.find((f) => f.failure._tag === "QueueFailed") ??
+  failures.find(
+    (f) => f.failure?._tag === "QueueFailed" && (f.key === TICK || f.key.startsWith(`${TICK}:`)),
+  ) ??
   failures[0];
 
 /** What a step ran for, and what it did. */

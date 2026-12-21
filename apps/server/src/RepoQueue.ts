@@ -172,7 +172,6 @@ const decodeFailing = Schema.decodeUnknownOption(
       since: Schema.Number,
       count: Schema.Number,
       failure: Schema.Literals(Object.keys(FAILURES) as Array<Failure>),
-      step: Schema.optionalKey(Schema.String),
     }),
   ),
 );

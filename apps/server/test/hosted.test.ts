@@ -2,7 +2,7 @@
 // GitHub said them, the switch, and the alarm.
 import { describe, expect, it } from "@effect/vitest";
 import { RepoName } from "@mergeloop/core";
-import { type Queue, StepFailed } from "@mergeloop/queue";
+import { Loop, type Queue, StepFailed } from "@mergeloop/queue";
 import type { DoorMessage } from "@mergeloop/webhooks";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Effect from "effect/Effect";
@@ -230,14 +230,49 @@ describe("what an alarm ran", () => {
       yield* at(10_000);
       for (const next of [10_000 + 1_000, 10_000, 70_000]) {
         const keyed = recording(["runDueKeyed"], Option.some(next));
-        // The step that failed, named as its wakeup: a part of a tick is the tick's.
+        // A part of a tick, which failed otherwise: the tick ran.
         expect(yield* ranAlarm(keyed.queue)).toEqual({
           kind: "ran",
           steps: [],
           next: Option.some(next),
-          failedOtherwise: "tick",
+          tickFailedOtherwise: true,
         });
       }
+    }),
+  );
+
+  // The queue's own defect is the repo's when the tick met it, its trunks' parts too; a lane's own
+  // step's is its job's, and says nothing of the tick, as any other failure of a lane's.
+  it.effect("countsTheQueuesOwnDefectOnlyWhenTheTickMetIt", () =>
+    Effect.gen(function* () {
+      yield* at(10_000);
+      const failing = (key: string, error: unknown) =>
+        ({
+          runDue: Effect.fail(new StepFailed({ key, error, recorded: true })),
+          nextAlarm: Effect.succeed(Option.some(70_000)),
+        }) as unknown as Queue["Service"];
+      const defect = new Loop.QueueFailed({ reason: "what it holds is of two kinds" });
+      const next = Option.some(70_000);
+      for (const key of ["tick", "tick:release"])
+        expect(yield* ranAlarm(failing(key, defect))).toMatchObject({
+          kind: "ran",
+          steps: [],
+          next,
+          failing: { failure: "holds" },
+        });
+      for (const error of [defect, "502"])
+        expect(yield* ranAlarm(failing("lane:main", error))).toEqual({
+          kind: "ran",
+          steps: [],
+          next,
+        });
+      // One tick is one read of the repo, then each trunk's part, under the tick's key and the
+      // trunk's: a trunk's part failing otherwise is the tick having run, and clears a count of the
+      // defect another trunk's part met, the next tick to meet it counting again from one.
+      const otherwise = yield* ranAlarm(failing("tick:main", "502"));
+      expect(otherwise).toEqual({ kind: "ran", steps: [], next, tickFailedOtherwise: true });
+      const counted = Option.some({ since: 0, count: 2, failure: "holds" as const });
+      expect(alarmAfter(10_000, otherwise, counted).failing).toEqual(Option.none());
     }),
   );
 
@@ -307,31 +342,28 @@ describe("a repo whose queue keeps failing", () => {
     );
   });
 
-  it("countsTheQueuesOwnDefectOnItsOwnTimeAndClearsOnlyOnceItsStepRanWithout", () => {
-    const failing = { failure: "holds" as const, detail: "d", step: "tick" };
+  it("countsTheTicksDefectOnItsOwnTimeAndClearsOnlyOnceTheTickRanWithout", () => {
+    const failing = { failure: "holds" as const, detail: "d" };
     const ran = { kind: "ran" as const, steps: [], next: Option.some(70_000), failing };
     const first = alarmAfter(10_000, ran, Option.none());
-    const row = (count: number) =>
-      Option.some({ since: 10_000, count, failure: "holds" as const, step: "tick" });
+    const row = (count: number) => Option.some({ since: 10_000, count, failure: "holds" as const });
     expect(first).toEqual({ at: 70_000, failing: row(1) });
     const third = alarmAfter(130_000, { ...ran, next: Option.some(190_000) }, row(2));
     expect(third).toEqual({ at: 190_000, failing: row(3) });
     const { failing: _, ...clean } = ran;
-    // An alarm that ran no step, or only others, or the same step failing otherwise but another's:
-    // the row as it was.
+    // An alarm in which the tick did not run: the row as it was.
     for (const other of [
       { ...clean, steps: [] },
       { ...clean, steps: ["wake", "lane:main"] },
-      { ...clean, steps: [], failedOtherwise: "lane:main" },
     ])
       expect(alarmAfter(150_000, { ...other, next: Option.some(160_000) }, row(3))).toEqual({
         at: 160_000,
         failing: row(3),
       });
-    // Its step ran again, cleanly or failing otherwise: cleared.
+    // The tick ran, cleanly or failing otherwise: cleared.
     for (const again of [
       { ...clean, steps: ["tick"] },
-      { ...clean, steps: [], failedOtherwise: "tick" },
+      { ...clean, steps: [], tickFailedOtherwise: true as const },
     ])
       expect(alarmAfter(190_000, { ...again, next: Option.some(250_000) }, row(3))).toEqual({
         at: 250_000,
@@ -344,7 +376,7 @@ describe("a repo whose queue keeps failing", () => {
     const row = Option.some({ since: 0, count: 2, failure: "unrecorded" as const });
     const ran = { kind: "ran" as const, steps: [], next: Option.some(70_000) };
     expect(alarmAfter(10_000, ran, row).failing).toEqual(Option.none());
-    expect(alarmAfter(10_000, { ...ran, failedOtherwise: "lane:main" }, row).failing).toEqual(
+    expect(alarmAfter(10_000, { ...ran, steps: ["lane:main"] }, row).failing).toEqual(
       Option.none(),
     );
   });

@@ -90,36 +90,31 @@ export const FAILURES = {
 } as const;
 export type Failure = keyof typeof FAILURES;
 
-/**
- * A repo whose alarms keep failing: since when, how many in a row, and the last failure. With
- * `step`, the queue's own defect, of that step (its wakeup's key): only that step ran again clears
- * it.
- */
+/** A repo whose alarms keep failing: since when, how many in a row, and the last failure. */
 export interface Failing {
   readonly since: number;
   readonly count: number;
   readonly failure: Failure;
-  readonly step?: string;
 }
+
+/** Whether a step's key is the tick's, or a part of it: each trunk's, under the tick's key. */
+const isTick = (key: string): boolean => key === Loop.TICK || key.startsWith(`${Loop.TICK}:`);
 
 /** What one alarm came to. */
 export type Ran =
   /**
    * The steps ran (their wakeups' keys), or none was due; the queue's next wakeup. With `failing`,
-   * a failure the queue recorded that comes again each alarm until what it holds changes, of its
-   * step: counted as the repo's failing, on the queue's own timing, its other work going on. With
-   * `failedOtherwise`, the step whose failure the queue recorded, which was not that.
+   * the tick met the queue's own defect, which comes again each tick until what the queue holds
+   * changes: counted as the repo's failing, on the queue's own timing, its other work going on.
+   * With `tickFailedOtherwise`, the tick ran and failed with something else, which the queue
+   * recorded.
    */
   | {
       readonly kind: "ran";
       readonly steps: ReadonlyArray<string>;
       readonly next: Option.Option<number>;
-      readonly failing?: {
-        readonly failure: Failure;
-        readonly detail: string;
-        readonly step: string;
-      };
-      readonly failedOtherwise?: string;
+      readonly failing?: { readonly failure: Failure; readonly detail: string };
+      readonly tickFailedOtherwise?: true;
     }
   /** What the queue did not handle: what, as the lanes say it, and its detail for the log. */
   | { readonly kind: "failed"; readonly failure: Failure; readonly detail: string }
@@ -127,17 +122,12 @@ export type Ran =
   | { readonly kind: "idle"; readonly why: string };
 
 /**
- * Whether an alarm that `ran` clears `failing`: the queue's own defect, only once its step ran
- * again without it, so an alarm that ran no step, or only others, leaves it as it was; any other
- * failure, as the queue ran.
+ * Whether an alarm that `ran` clears `failing`: the tick's defect, only once the tick ran without
+ * it, so an alarm in which the tick did not run leaves it as it was; any other failure, as the
+ * queue ran.
  */
-const clears = (ran: Extract<Ran, { readonly kind: "ran" }>, failing: Failing): boolean => {
-  const ranSteps = [
-    ...ran.steps,
-    ...(ran.failedOtherwise === undefined ? [] : [ran.failedOtherwise]),
-  ];
-  return failing.step === undefined || ranSteps.includes(failing.step);
-};
+const clears = (ran: Extract<Ran, { readonly kind: "ran" }>, failing: Failing): boolean =>
+  failing.failure !== "holds" || ran.steps.includes(Loop.TICK) || ran.tickFailedOtherwise === true;
 
 /**
  * The alarm after one that `ran` at `now`, and what the repo's failures say now. Nothing to run
@@ -160,7 +150,7 @@ export const alarmAfter = (
         failing:
           ran.failing === undefined
             ? Option.filter(failing, (f) => !clears(ran, f))
-            : Option.some({ since, count, failure: ran.failing.failure, step: ran.failing.step }),
+            : Option.some({ since, count, failure: ran.failing.failure }),
       };
     case "failed": {
       const wait = Math.min(RETRY_FIRST_MS * 2 ** Math.min(count - 1, 30), RETRY_MAX_MS);
@@ -315,15 +305,21 @@ export const ranAlarm = (queue: Queue["Service"]): Effect.Effect<Ran> =>
       return { kind: "failed", failure: what === SLOW ? "slow" : "unrecorded", detail: what };
     }
     const failed = Option.getOrUndefined(Cause.findErrorOption(steps.cause)) as StepFailed;
-    // A part of a tick fails under the tick's key and its trunk's: it is the tick's step.
-    const step = failed.key.startsWith(`${Loop.TICK}:`) ? Loop.TICK : failed.key;
-    // The queue's own defect: counted as failing, so the lanes say it.
-    if ((failed.failure as { readonly _tag?: unknown } | undefined)?._tag === "QueueFailed") {
-      const failing = { failure: "holds", detail: detail(steps.cause), step } as const;
+    // The tick's, or a part of it: each trunk's runs under the tick's key and the trunk's.
+    const tick = isTick(failed.key);
+    // The tick meeting the queue's own defect is the repo's: counted as failing, so the lanes say
+    // it. A lane's own step meeting it is its job's, which the lane's failure path ends and tells.
+    if (
+      tick &&
+      (failed.failure as { readonly _tag?: unknown } | undefined)?._tag === "QueueFailed"
+    ) {
+      const failing = { failure: "holds", detail: detail(steps.cause) } as const;
       return { kind: "ran", steps: [], next: next.value, failing } as const;
     }
     yield* Effect.logWarning(`a queue step failed: ${detail(steps.cause)}`);
-    return { kind: "ran", steps: [], next: next.value, failedOtherwise: step } as const;
+    return tick
+      ? ({ kind: "ran", steps: [], next: next.value, tickFailedOtherwise: true } as const)
+      : ({ kind: "ran", steps: [], next: next.value } as const);
   });
 
 /**

@@ -24,6 +24,7 @@ it.effect("stackRequeuedWithNewTopLayerGetsADistinctQueuedKey", () => {
         if (key.pr === 10) told10.push(keyOf(key));
       }),
     jobStarted: () => Effect.void,
+    jobRefused: () => Effect.void,
     jobEnded: () => Effect.void,
   };
   return Effect.provide(
@@ -72,6 +73,7 @@ it.effect("stackGainingATopLayerBeforeItsRetryUsesOneKey", () => {
         return Effect.void;
       }),
     jobStarted: () => Effect.void,
+    jobRefused: () => Effect.void,
     jobEnded: () => Effect.void,
   };
   return Effect.provide(

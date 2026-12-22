@@ -11,6 +11,7 @@ import {
   Vault,
   type VaultShape,
 } from "@mergeloop/vault";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import { HttpClient } from "effect/http";
@@ -23,6 +24,8 @@ import {
   ModelCredentials,
   RENEWAL_COOLDOWN_SECS,
   Renewals,
+  WRITE_RETRIES,
+  WRITE_RETRY_BASE,
 } from "../src/ModelCredentials.ts";
 import { ModelProviders, type StoredLogin } from "../src/Providers.ts";
 import { FakeProviders } from "./fakeProviders.ts";
@@ -227,6 +230,31 @@ describe("the one writer", () => {
       expect(Option.getOrThrow(yield* stored).access_token).toBe(renewed);
       expect(fake.renewed).toBe(1);
     }).pipe(Effect.provide(world(fake, flaky), { local: true }));
+  });
+
+  it.live("tries the write again a bounded number of times, each farther apart", () => {
+    const fake = new FakeProviders();
+    const at: Array<number> = [];
+    const failing = (v: VaultShape): VaultShape => ({
+      ...v,
+      setWithHintReplacing: () =>
+        Effect.suspend(() => {
+          at.push(Date.now());
+          return Effect.fail(new SecretRowsError({ message: "the database was busy" }));
+        }),
+    });
+    return Effect.gen(function* () {
+      // Expired: with no write, nothing valid is left to hand out.
+      yield* store(login(fake, now() - 10));
+      expect((yield* Effect.exit(credential("openai")))._tag).toBe("Failure");
+      // The first try and its retries, no more; each waits longer than the one before.
+      expect(at).toHaveLength(WRITE_RETRIES + 1);
+      const gaps = at.slice(1).map((t, i) => t - (at[i] as number));
+      for (const [i, gap] of gaps.entries()) {
+        expect(gap).toBeGreaterThanOrEqual(Duration.toMillis(WRITE_RETRY_BASE) * 2 ** i - 5);
+        if (i > 0) expect(gap).toBeGreaterThan(gaps[i - 1] as number);
+      }
+    }).pipe(Effect.provide(world(fake, failing), { local: true }));
   });
 
   it.live("a vault that cannot be read is an error, never the API key in the login's place", () => {

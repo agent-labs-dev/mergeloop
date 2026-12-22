@@ -31,3 +31,28 @@ it("a sandbox's not-yet answer crosses the dev wire", () => {
   expect(decoded).toBeInstanceOf(SandboxNotYet);
   expect(decoded).toEqual(error);
 });
+
+it.effect(
+  "a forwarded sandbox forwards each start as it is, and counts nothing on this side",
+  () => {
+    const forwarded: Array<string> = [];
+    const client = HttpClient.make((request) =>
+      Effect.sync(() => {
+        forwarded.push("start");
+        return HttpClientResponse.fromWeb(
+          request,
+          new Response(JSON.stringify({ ok: encode(undefined) }), {
+            headers: { "content-type": "application/json" },
+          }),
+        );
+      }),
+    );
+    // The test's sandbox, where the run is asked, counts it: none is asked of billing here.
+    return Effect.gen(function* () {
+      const sandbox = yield* forwardedSandbox("https://fakes.test");
+      const layer = { number: 1 } as SandboxJob["layers"][number];
+      yield* sandbox.start({ id: "j1", task: "fix", layers: [layer] } as unknown as SandboxJob);
+      expect(forwarded).toEqual(["start"]);
+    }).pipe(Effect.provideService(HttpClient.HttpClient, client));
+  },
+);

@@ -6,7 +6,16 @@
 // its own writes before they commit.
 import { Lane, type PrNumber } from "@mergeloop/core";
 import type { GitHub, GitHubRateLimited } from "@mergeloop/github";
-import { type JobRecord, QueueStore, RepoStore, type StoreError } from "@mergeloop/store";
+import {
+  type Flake,
+  type FlakeKind,
+  type JobRecord,
+  type PrepMark,
+  type PrepMarkKind,
+  QueueStore,
+  RepoStore,
+  type StoreError,
+} from "@mergeloop/store";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -43,13 +52,21 @@ type JobWrite =
       readonly job: Parameters<QueueStore["Service"]["addJob"]>[0];
     }
   | { readonly kind: "started"; readonly id: string }
+  /** Job `id` gives way to `job`, which takes `id`'s deadline as it is when this commits. */
+  | {
+      readonly kind: "replace";
+      readonly id: string;
+      readonly job: Omit<Parameters<QueueStore["Service"]["addJob"]>[0], "deadline">;
+    }
   /** `unwaited`: its run ended without it, which asks the sandbox to stop it once committed. */
   | {
       readonly kind: "finish";
       readonly id: string;
       readonly result: unknown;
       readonly unwaited: boolean;
-    };
+    }
+  /** Its row is forgotten: a job beside the lane whose result was taken, or an ask replaced. */
+  | { readonly kind: "drop"; readonly id: string };
 
 const encodeLane = Schema.encodeSync(Lane.Lane);
 
@@ -58,6 +75,8 @@ export const sameLane = (a: Lane.Lane, b: Lane.Lane): boolean =>
   JSON.stringify(encodeLane(a)) === JSON.stringify(encodeLane(b));
 
 export class Pending {
+  /** Whether its commit stood: false before it, and for one its guard on a job did not let stand. */
+  stood = false;
   private readonly lanes = new Map<string, Lane.Lane | null>();
   private readonly runs = new Map<string, unknown>();
   private log: Array<Logged> = [];
@@ -79,10 +98,23 @@ export class Pending {
   private readonly jobs: Array<JobWrite> = [];
   private readonly failing: Array<readonly [string, PrNumber, boolean]> = [];
   private readonly spends: Array<readonly [PrNumber, Option.Option<number>, number]> = [];
+  /** Getting ready's marks the step sets, or forgets (`None`), in order. */
+  private readonly marks: Array<readonly [PrNumber, PrepMarkKind, Option.Option<PrepMark>]> = [];
+  /** The flakes the step sets, forgets (`drop`), or forgets of a PR (`forget`), in order. */
+  private readonly flakeWrites: Array<
+    | { readonly kind: "set"; readonly flake: Flake }
+    | {
+        readonly kind: "drop";
+        readonly pr: PrNumber;
+        readonly head: string;
+        readonly of: FlakeKind;
+      }
+    | { readonly kind: "forget"; readonly pr: PrNumber }
+  > = [];
   private readonly metas: Array<readonly [string, string]> = [];
   /** The meta key and value the wakeup is taken only at: none came since the step read it. */
   private consumeAt: Option.Option<readonly [string, number]> = Option.none();
-  private readonly due: Array<readonly [string, number]> = [];
+  private readonly due: Array<readonly [string, number | undefined]> = [];
   /** The review gate's rows, each of a PR's decision, made inside the step's transaction. */
   private writes: Array<{
     readonly pr: PrNumber;
@@ -201,6 +233,51 @@ export class Pending {
       ),
     );
 
+  /** Getting ready's marks, by PR and kind, as the store has them: the step's own are not read back. */
+  readonly prepMarks = (): Effect.Effect<
+    ReadonlyMap<PrNumber, ReadonlyMap<PrepMarkKind, PrepMark>>,
+    StoreError,
+    QueueStore
+  > =>
+    Effect.map(
+      Effect.flatMap(QueueStore, (q) => q.prepMarks),
+      (stored) => {
+        const by = new Map<PrNumber, Map<PrepMarkKind, PrepMark>>();
+        for (const m of stored) {
+          const of = by.get(m.pr as PrNumber) ?? new Map<PrepMarkKind, PrepMark>();
+          of.set(m.kind, m);
+          by.set(m.pr as PrNumber, of);
+        }
+        return by;
+      },
+    );
+
+  /** PR `pr`'s flakes, by head and kind: the store's, with the step's own writes over them. */
+  readonly flakesOf = (
+    pr: PrNumber,
+  ): Effect.Effect<ReadonlyArray<Flake>, StoreError, QueueStore> => {
+    const writes = this.flakeWrites;
+    return Effect.map(
+      Effect.flatMap(QueueStore, (q) => q.flakesOf(pr)),
+      (stored) => {
+        let rows = [...stored];
+        for (const w of writes) {
+          if (w.kind === "set" && w.flake.pr === pr) {
+            const f = w.flake;
+            rows = [...rows.filter((r) => !(r.head === f.head && r.kind === f.kind)), f];
+          } else if (w.kind === "drop" && w.pr === pr) {
+            rows = rows.filter((r) => !(r.head === w.head && r.kind === w.of));
+          } else if (w.kind === "forget" && w.pr === pr) {
+            rows = rows.filter((r) => r.kind === "refused");
+          }
+        }
+        return rows.sort((a, b) =>
+          a.head === b.head ? (a.kind < b.kind ? -1 : 1) : a.head < b.head ? -1 : 1,
+        );
+      },
+    );
+  };
+
   /** The job `id` as the store has it: the step's own job writes are not read back. */
   readonly job = (id: string): Effect.Effect<Option.Option<JobRecord>, StoreError, QueueStore> =>
     Effect.flatMap(QueueStore, (q) => q.job(id));
@@ -270,6 +347,13 @@ export class Pending {
    */
   whileDue(id: string, deadline: number): void {
     this.due.push([id, deadline]);
+  }
+  /**
+   * Commits nothing if job `id` has reported by the time this commits: a result that came while
+   * the step was out asking stands, for the step to take as it is.
+   */
+  whileUnfinished(id: string): void {
+    this.due.push([id, undefined]);
   }
 
   /** Takes the step's wakeup only if meta `key` is still `value` as it commits. */
@@ -349,6 +433,16 @@ export class Pending {
   addJob(job: Parameters<QueueStore["Service"]["addJob"]>[0]): void {
     this.jobs.push({ kind: "add", job });
   }
+  /**
+   * Job `id` gives way to `job`, which takes the deadline `id` has as this commits: a later one a
+   * delivery gave it since the step read it is kept. With `id` gone, nothing is added.
+   */
+  replaceJob(
+    id: string,
+    job: Omit<Parameters<QueueStore["Service"]["addJob"]>[0], "deadline">,
+  ): void {
+    this.jobs.push({ kind: "replace", id, job });
+  }
   jobStarted(id: string): void {
     this.jobs.push({ kind: "started", id });
   }
@@ -359,6 +453,9 @@ export class Pending {
    */
   finishJob(id: string, result: unknown, unwaited = true): void {
     this.jobs.push({ kind: "finish", id, result, unwaited });
+  }
+  dropJob(id: string): void {
+    this.jobs.push({ kind: "drop", id });
   }
   /** PR `pr`'s job failed now: its first failure, unless one is recorded. */
   noteFailing(trunk: string, pr: PrNumber): void {
@@ -373,6 +470,26 @@ export class Pending {
   }
   setMeta(key: string, value: string): void {
     this.metas.push([key, value]);
+  }
+  /** Sets getting ready's mark of its PR and kind, in place of the one it had. */
+  setPrepMark(mark: PrepMark): void {
+    this.marks.push([mark.pr as PrNumber, mark.kind, Option.some(mark)]);
+  }
+  /** Forgets PR `pr`'s mark of `kind`. */
+  dropPrepMark(pr: PrNumber, kind: PrepMarkKind): void {
+    this.marks.push([pr, kind, Option.none()]);
+  }
+  /** Sets PR `pr`'s flake of its head and kind, in place of the one it had. */
+  setFlake(flake: Flake): void {
+    this.flakeWrites.push({ kind: "set", flake });
+  }
+  /** Forgets PR `pr`'s flake of `head` and kind `of`. */
+  dropFlake(pr: PrNumber, head: string, of: FlakeKind): void {
+    this.flakeWrites.push({ kind: "drop", pr, head, of });
+  }
+  /** Forgets what ran again on PR `pr`, and its notes; its refusals stay, being of a head. */
+  forgetFlakes(pr: PrNumber): void {
+    this.flakeWrites.push({ kind: "forget", pr });
   }
   /** Deletes finished jobs and failures older than `before`. */
   prune(before: number): void {
@@ -409,6 +526,8 @@ export class Pending {
     this.failing.push(...other.failing);
     this.spends.push(...other.spends);
     this.metas.push(...other.metas);
+    this.marks.push(...other.marks);
+    this.flakeWrites.push(...other.flakeWrites);
     for (const w of other.writes) if (!same.has(w.pr)) this.writes.push(w);
     for (const a of other.after) {
       this.after = [...this.after.filter((b) => !b.prs.some((pr) => a.prs.includes(pr))), a];
@@ -449,11 +568,18 @@ export class Pending {
       const stood = yield* store.transaction(
         Effect.gen(function* () {
           stopped = [];
-          // A time-out stands only while its job is as the step read it: one given more time
-          // since, or that has reported, is read again, and a result is taken before a deadline.
+          // A time-out, or an ending of the step's own, stands only while its job is as the step
+          // read it: one given more time since, or that has reported, is read again, and a result
+          // is taken before a deadline or a step's own.
           for (const [id, deadline] of self.due) {
             const job = yield* q.job(id);
-            if (Option.exists(job, (r) => Option.isSome(r.result) || r.deadline !== deadline))
+            if (
+              Option.exists(
+                job,
+                (r) =>
+                  Option.isSome(r.result) || (deadline !== undefined && r.deadline !== deadline),
+              )
+            )
               return false;
           }
           const unchanged = yield* Option.match(self.consumeAt, {
@@ -478,10 +604,20 @@ export class Pending {
               case "started":
                 yield* q.jobStarted(j.id);
                 break;
+              case "replace": {
+                const was = yield* q.job(j.id);
+                if (Option.isNone(was)) break;
+                yield* q.addJob({ ...j.job, deadline: was.value.deadline });
+                yield* q.deleteJob(j.id);
+                break;
+              }
               case "finish":
                 // Asked to stop only if this commit ended it: one that reported first keeps its result.
                 if ((yield* q.finishJob(j.id, j.result, self.now)) && j.unwaited)
                   stopped.push(j.id);
+                break;
+              case "drop":
+                yield* q.deleteJob(j.id);
                 break;
             }
           }
@@ -541,6 +677,18 @@ export class Pending {
           }
           for (const [pr, labelled, n] of self.spends) yield* q.spendFork(pr, labelled, n);
           for (const [key, value] of self.metas) yield* store.setMeta(key, value);
+          for (const [pr, kind, mark] of self.marks) {
+            if (Option.isSome(mark)) yield* q.setPrepMark(mark.value);
+            else yield* q.deletePrepMark(pr, kind);
+          }
+          for (const w of self.flakeWrites) {
+            if (w.kind === "set") yield* q.setFlake(w.flake);
+            else if (w.kind === "drop") yield* q.deleteFlake(w.pr, w.head, w.of);
+            else yield* q.forgetFlakes(w.pr);
+          }
+          // A PR that leaves the queue, whichever way, takes what ran again on it and its notes
+          // with it: read, as a merge's comment reads them, before now.
+          for (const l of self.log) if (l.kind === "exit") yield* q.forgetFlakes(l.pr);
           if (Option.isSome(self.pruneBefore)) {
             yield* q.pruneJobs(self.pruneBefore.value);
             yield* q.pruneFailing(self.pruneBefore.value);
@@ -550,6 +698,7 @@ export class Pending {
           return true;
         }),
       );
+      self.stood = stood;
       // Nothing of it was written: the lane's wakeup stays due, and its next step reads the job again.
       if (!stood) return Option.none();
       for (const l of self.log) {

@@ -21,7 +21,7 @@ import * as C from "../../src/custody.ts";
 import * as Delivered from "../../src/delivered.ts";
 import * as JR from "../../src/JobRunner.ts";
 import * as JO from "../../src/JobRunnerObject.ts";
-import type * as J from "../../src/job.ts";
+import * as J from "../../src/job.ts";
 import type * as M from "../../src/mailbox.ts";
 import * as MH from "../../src/mailboxHttp.ts";
 import type * as R from "../../src/runner.ts";
@@ -157,10 +157,10 @@ export default class PlatformRunner extends Cloudflare.DurableObject<PlatformRun
                 ),
         );
 
-      /** The record's key: the job each container call is about. */
-      const key = Effect.map(
+      /** The record's key, the object's name: the job each container call is about. */
+      const key = Effect.flatMap(
         Effect.suspend(() => job),
-        (r) => r?.digest ?? "",
+        (r) => (r === undefined ? Effect.succeed("") : J.keyOf(r.request)),
       );
 
       const ports: JO.Ports = {
@@ -169,10 +169,10 @@ export default class PlatformRunner extends Cloudflare.DurableObject<PlatformRun
             Effect.gen(function* () {
               const record = yield* job;
               if (record === undefined) return JR.DidNot();
-              const props = C.propsOf(record, c);
+              const props = C.propsOf(record, c, yield* J.keyOf(record.request));
               yield* note(`start ${c.container} ${c.attempt}/${c.run}`);
               const a = yield* control<{ started: boolean }>("/start", {
-                key: record.digest,
+                key: props.key,
                 attempt: c.attempt,
                 run: c.run,
                 container: c.container,

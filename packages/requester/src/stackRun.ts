@@ -30,17 +30,28 @@ import {
   Spend,
   Trailers,
 } from "@mergeloop/core";
-import type { GitData, GitHub } from "@mergeloop/github";
+import { type GitData, type GitHub, GitHubRateLimited } from "@mergeloop/github";
 import type { JobResult, SandboxJob } from "@mergeloop/queue";
 import { Front } from "@mergeloop/sandbox";
+import * as Cause from "effect/Cause";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-import { ask, mayMergeOf, RequestRefused } from "./ask.ts";
+import { askCounted, mayMergeOf, RequestRefused } from "./ask.ts";
 import { dropped } from "./consumer.ts";
-import { type Delivered, ownedBy, type RunnerPort, type Taken, type Who } from "./contract.ts";
+import {
+  ACCEPTING,
+  type Delivered,
+  ownedBy,
+  type RunnerPort,
+  SWITCHED_OFF,
+  type Taken,
+  type Who,
+} from "./contract.ts";
 import type { JobLock } from "./jobLock.ts";
-import { digestOf, type History, JOB_WAIT_MS, type QueueJob } from "./queueJob.ts";
+import { digestOf, type History, JOB_WAIT_MS, type QueueJob, type RunCounts } from "./queueJob.ts";
 import {
   FIRST,
   fixRequest,
@@ -51,18 +62,22 @@ import {
   partsOf,
   REQUESTER_TAG,
   requesterIdOf,
+  runKeyOf,
   settingsUrlOf,
 } from "./request.ts";
-import { nextOf, noKey } from "./result.ts";
+import { nextOf, noKey, notRun } from "./result.ts";
 import { type LayerAt, layerRebaseRequest, mayMergeAt, nextLayer, restackRef } from "./stack.ts";
 import {
   again,
   asked,
   asking,
+  askRecorded,
+  askSettled,
   begun,
   cancelled,
   concluded,
   finished,
+  givenUp,
   gone,
   halted,
   type InFlight,
@@ -73,26 +88,33 @@ import {
   owed,
   published,
   REBASE,
+  refusedAt,
+  runOver,
   type StackOutcome,
   type StackRecord,
   type StackTask,
   type Stop,
+  seenAt,
   settled,
   stopped,
+  sweptAt,
   taken,
   told,
+  unswept,
 } from "./stackMachine.ts";
 
 /**
  * Where a stack's runs are kept, by their queue job's id, beside its row in the repo's object.
  *
- * - **Forgetting:** a settled record is forgotten with its queue job's row (a day after the job
- *   finished). One that is not settled is kept past the row, and swept, until it settles or
- *   `SWEEPS_MAX` sweeps have failed; then it is logged loudly and forgotten. Whenever a record is
- *   forgotten, each ref its run could ever have made (`restackRefsOf`) is deleted once more by
- *   name: an object that restarts loses its lock, and a request already on its way to GitHub may
- *   land after the replay deleted the ref. A layer's job started late the same way runs no longer
- *   than the runner's own ceiling (`Runner.JOB_CEILING_MS`).
+ * - **Forgetting:** a settled record is forgotten with its queue job's row, a day after the job
+ *   finished, or once that row is gone, as the queue prunes its jobs; a failed run's delivery once the
+ *   queue is told, or the run cancelled, as only the telling reads it. One that is not settled is
+ *   kept past the row, for the sweep, until it settles or `SWEEPS_MAX` sweeps have failed; then it
+ *   is logged loudly and forgotten. A record the sweep forgets has each ref its run could ever have
+ *   made (`restackRefsOf`) deleted once more by name: an object that restarts loses its lock, and a
+ *   request already on its way to GitHub may land after the replay deleted the ref. One pruned
+ *   settled has not: the prune is the store's, which reaches no GitHub. A layer's job started late
+ *   the same way runs no longer than the runner's own ceiling (`Runner.JOB_CEILING_MS`).
  * - **`ended`** runs under the run's lock: it must not call back into the run. It may be called
  *   twice for one outcome, so the step that moves the branches reads branches already at the new
  *   commits as done, not as moved by someone else.
@@ -111,6 +133,29 @@ export interface StackRecords {
 
 /** How many failed sweeps an unsettled record is kept through, past its job's row. */
 export const SWEEPS_MAX = 100;
+/** A run's wait for its first sweep, doubled with each that leaves it owing, up to the bound. */
+export const SWEEP_FIRST_MS = 60_000;
+export const SWEEP_WAIT_MAX_MS = 30 * 60_000;
+
+/** When a run the sweep saw `swept` is next due: its waits as the queue's own retries. */
+export const sweepDueAt = (swept: { readonly count: number; readonly at: number }): number =>
+  swept.at + Math.min(SWEEP_FIRST_MS * 2 ** Math.min(swept.count, 30), SWEEP_WAIT_MAX_MS);
+
+/** What a sweep of a run came to: when it is next due (none: settled, or given up), and whether it ran. */
+export interface Swept {
+  readonly next: number | undefined;
+  readonly ran: boolean;
+  /** GitHub's rate limit met settling it: when it lifts, for the alarm to keep. */
+  readonly limited?: number;
+}
+
+/** When GitHub's rate limit `cause` holds lifts, where it is one. */
+export const limitIn = (cause: Cause.Cause<unknown>): number | undefined => {
+  const e = Cause.findErrorOption(cause);
+  return Option.isSome(e) && e.value instanceof GitHubRateLimited
+    ? DateTime.toEpochMillis(e.value.until)
+    : undefined;
+};
 
 /** Every restack ref the run of queue job `id`, on `layers`, could ever make: ours, by name. */
 export const restackRefsOf = (id: string, layers: ReadonlyArray<number>): ReadonlyArray<string> =>
@@ -150,9 +195,13 @@ export interface StackDeps {
   ) => Effect.Effect<boolean, unknown>;
   readonly job: (named: Named) => Effect.Effect<Option.Option<QueueJob>, unknown>;
   readonly history: History;
+  /** Where each layer's run asked of the runner is counted, and taken back. */
+  readonly runs: RunCounts;
   readonly records: StackRecords;
   /** One step of a queue job's at a time: the adapter's own lock, shared with its steps. */
   readonly lock: JobLock;
+  /** Whether a layer may be asked: not while the deployment's sandbox is switched off. */
+  readonly starts?: boolean;
   /**
    * The run ended: told at least once, from the record, under the run's lock (it must not call
    * back into the run); safe to call twice. A created run's branches move here (`stackEnd.ts`).
@@ -173,7 +222,7 @@ const decodeSettings = Schema.decodeUnknownSync(RepoConfig.RepoSettings);
 /** How many actions one step takes at most: far more than any stack asks. Hit, it fails. */
 const STEPS = 1_000;
 /** The runner's states of an attempt that no longer runs. */
-const STOPPED: ReadonlySet<string> = new Set(["Notifying", "Delivered", "Undeliverable"]);
+export const STOPPED: ReadonlySet<string> = new Set(["Notifying", "Delivered", "Undeliverable"]);
 const RESOLVED = Spend.eventKind("rebase", true);
 
 export class StackDefect extends Error {}
@@ -205,6 +254,13 @@ export const make = (deps: StackDeps) => {
       return t;
     });
 
+  /** The runner's name for the layer's request of `requesterId`, of this repository. */
+  const jobOfAsk = (requesterId: string): Front.JobOf => ({
+    installationId: place.installationId,
+    repoId: place.repoId,
+    requesterId,
+  });
+
   /** Whether the runner says the layer `s` names no longer runs, after asking it to stop. */
   const stopOf = (id: string, s: Stop) =>
     Effect.gen(function* () {
@@ -219,30 +275,80 @@ export const make = (deps: StackDeps) => {
     Effect.gen(function* () {
       /** The refs GitHub would not delete in this step: not asked again until the next. */
       const refused = new Set<string>();
+      /** The asks settled, or tried, in this step: not tried again until the next. */
+      const owing = new Set<string>();
+      /** GitHub's rate limit a delete met: what asks GitHub nothing goes on, then it fails. */
+      let limit: GitHubRateLimited | undefined;
       for (let step = 0; step < STEPS; step++) {
         let r = yield* records.read(id);
-        if (r === undefined) return;
+        if (r === undefined) return limit === undefined ? undefined : yield* limit;
         const o = owed(r);
+        // Switched off, a run with a layer still to do ends before anything is made for it: a
+        // re-check's commit, a ref the next layer would go onto, an ask the runner would refuse.
+        // A re-check's next layer is its own: those below it are kept as they are.
+        const left =
+          job === undefined ? undefined : nextLayer(job, r.heads, r.progress, r.trunkSha)?.index;
+        if (deps.starts === false && o.action.kind === "next" && left !== undefined) {
+          r = yield* write(id, r, refusedAt(r, left, SWITCHED_OFF));
+          continue;
+        }
+        // A layer about to be asked, its ref perhaps not yet made: not asked, its ref not made;
+        // the run ends, the layer's stop asked, as the runner may hold an ask whose answer was lost.
+        if (deps.starts === false && o.action.kind === "ask" && job !== undefined) {
+          if (left !== o.action.inFlight.index)
+            return yield* Effect.die(new StackDefect("the record asks another layer"));
+          r = yield* write(id, r, stopped(r, o.action.inFlight.layer, SWITCHED_OFF));
+          continue;
+        }
         for (const m of o.make) {
           yield* refs.createRef(repo, m.ref, m.sha);
           r = yield* write(id, r, made(r, m.ref));
         }
         for (const ref of o.gone.filter((g) => !refused.has(g))) {
+          if (limit !== undefined) break;
           const deleted = yield* Effect.result(refs.deleteRef(repo, ref));
           if (deleted._tag === "Success") r = yield* write(id, r, gone(r, ref));
+          // GitHub's rate limit: still owed, and nothing more asked of GitHub until it lifts.
+          else if (deleted.failure._tag === "GitHubRateLimited") limit = deleted.failure;
           else {
             // Still owed: whatever next settles the run, or the sweep, deletes it.
             refused.add(ref);
             yield* Effect.logWarning(`a restack ref is still owed gone: ${ref}`);
           }
         }
+        // The run over: each ask the runner never held has its count taken back, as one PR's at
+        // its job's end (`adapter.ts`, `unheldTakenBack`); one it held past its acceptance, that
+        // ran, keeps it. One it is still accepting, or cannot say of, or whose take-back fails,
+        // stays owed, tried once a step.
+        for (const ask of o.asks.filter((a) => !owing.has(a))) {
+          owing.add(ask);
+          const now = yield* Effect.result(runner.status(jobOfAsk(ask)));
+          if (now._tag === "Failure") continue;
+          if (now.success !== undefined && ACCEPTING.has(now.success.state)) continue;
+          if (now.success === undefined) {
+            const run = runKeyOf(id, ask);
+            const back = yield* Effect.result(deps.runs.takenBack(run, false, "not held"));
+            if (back._tag === "Failure") {
+              yield* Effect.logWarning(`a stack layer's count is still owed back: ${run}`);
+              continue;
+            }
+          }
+          r = yield* write(id, r, askSettled(r, ask));
+        }
         const a = o.action;
+        // Held by the limit: a stop, the runner's alone, still asked; anything else waits.
+        if (limit !== undefined && a.kind !== "halt") return yield* limit;
         switch (a.kind) {
           case "wait":
             return;
           case "halt": {
-            // Unconfirmed, or the runner not reached: the stop stays owed, for the next step.
-            if (!(yield* stopOf(id, a.stop))) return;
+            // Unconfirmed, or the runner not reached: the stop stays owed, for the next step. A
+            // limit met ends the step as it is, whatever the runner answered.
+            const confirmed =
+              limit === undefined
+                ? yield* stopOf(id, a.stop)
+                : yield* Effect.orElseSucceed(stopOf(id, a.stop), () => false);
+            if (!confirmed) return limit === undefined ? undefined : yield* limit;
             yield* write(id, r, halted(r));
             continue;
           }
@@ -269,14 +375,40 @@ export const make = (deps: StackDeps) => {
             const request = fixing(r)
               ? fixRequest(place, job as FixJob, f.onPlan)
               : layerRebaseRequest(place, job, at, f.variant, mayMerge, f.onPlan);
-            // Refused for now, or not yet taken: the step fails, and the next asks again.
-            const refused = yield* ask(runner, request).pipe(
+            // Each layer's run counted as it is asked, as the Rust's `counted` around each of its
+            // sandbox calls: one already asked, asked again, counts nothing more. Refused for
+            // now, or not yet taken: the step fails, and the next asks again.
+            // A public repo's recorded once it is counted, as one PR's ask on its job's row: its
+            // count is taken back once the run is over if the runner never held it. A count that
+            // fails leaves any record an earlier start made. A private repo counts nothing, and
+            // records nothing.
+            const rid = request.requesterId;
+            const recorded = (requesterId: string | undefined) =>
+              Effect.gen(function* () {
+                const now = yield* records.read(id);
+                if (now === undefined) return;
+                yield* write(
+                  id,
+                  now,
+                  requesterId === undefined ? askSettled(now, rid) : askRecorded(now, rid),
+                );
+              });
+            const refused = yield* askCounted(
+              runner,
+              deps.runs,
+              id,
+              job.private ?? false,
+              request,
+              job.private === true ? undefined : recorded,
+            ).pipe(
               Effect.as(null),
               Effect.catchIf(
                 (e) => e instanceof RequestRefused,
                 (e) => Effect.succeed(e.reason),
               ),
             );
+            // As the ask left it.
+            r = (yield* records.read(id)) ?? r;
             // Refused for good: asked again, it is refused again. The run ends, saying why.
             if (refused !== null) {
               yield* write(id, r, stopped(r, f.layer, refused));
@@ -404,6 +536,7 @@ export const make = (deps: StackDeps) => {
     Effect.gen(function* () {
       if (job.task === "rebase") return { task: REBASE } as const;
       const index = job.layer;
+      // No heads: the author's push is read afresh at the queue's next tick.
       const moved = { result: { kind: "event", event: { kind: "HeadMoved" } } } as const;
       if (heads[index] !== job.head) return moved;
       if (job.task === "recheck") return { task: { kind: "recheck", index } } as const;
@@ -423,7 +556,7 @@ export const make = (deps: StackDeps) => {
       const [provider] = RepoConfig.agentModel(decodeSettings(job.settings).agent, "fix");
       if (!(yield* deps.hasKey(provider))) {
         const reason = noKey(provider, settingsUrlOf(place, job, false));
-        return { result: { kind: "event", event: { kind: "FixFailed", reason } } } as const;
+        return { result: { kind: "event", event: { kind: "FixFailed", reason, heads } } } as const;
       }
       return { task: { kind: "fix", index } } as const;
     });
@@ -489,10 +622,11 @@ export const make = (deps: StackDeps) => {
           const q = Option.getOrUndefined(yield* deps.job(named));
           const events = d.ran?.events ?? [];
           // What it told and spent is kept whatever becomes of the run: the ack ends it.
+          const run = runKeyOf(q?.id ?? id, d.who.requesterId);
           yield* deps.history.record(layer, events, `${d.who.requesterId}:${d.attempt}`);
           if (d.metered !== null)
             yield* deps.history.spent({
-              jobKey: q?.id ?? id,
+              jobKey: run,
               attempt: layerRowAttempt(layer, named.variant, d.attempt),
               pr: layer,
               task: d.request.task === "fix" ? "fix" : "rebase",
@@ -500,6 +634,13 @@ export const make = (deps: StackDeps) => {
               metered: d.metered,
               events,
             });
+          // A layer's run whose agent the provider would not run has its own count taken back,
+          // no other layer's; one that cannot be is left unacked, to come again.
+          if (notRun(d)) yield* deps.runs.takenBack(run, q?.spec.private ?? false, "not run");
+          // Delivered: the runner held its layer's request, which ran. Its ask is settled now, its
+          // count right (or taken back above), and the run's end asks nothing of it.
+          const ran = yield* records.read(id);
+          if (ran !== undefined) yield* write(id, ran, askSettled(ran, d.who.requesterId));
           const spec = yield* stillQueued(id, q);
           if (spec === undefined) return yield* dropped(d, "its stack's job has ended");
           if (!spec.stacked) return yield* dropped(d, "its queue job is not a stack's");
@@ -539,9 +680,9 @@ export const make = (deps: StackDeps) => {
             };
           }
           // A replay that may merge ran out of time: the same layer is asked again as a merge of
-          // its base, as one PR's rebase is (`nextOf`).
+          // its base, as one PR's rebase is (`nextOf`). Switched off, it is not: the layer failed.
           const retry = created === null ? nextOf(d, named.variant, spec.trunk) : undefined;
-          if (retry?.kind === "again") {
+          if (retry?.kind === "again" && deps.starts !== false) {
             const at = nextLayer(spec, r.heads, r.progress, r.trunkSha) as LayerAt;
             const f = r.inFlight as InFlight;
             const mayMerge = mayMergeAt(r.mayMerge, r.progress);
@@ -582,15 +723,152 @@ export const make = (deps: StackDeps) => {
       (cause) => Effect.logWarning("a stack's cancel left something owed", cause),
     );
 
+  /**
+   * Stops the run of queue job `id`, as `cancel` does: whether it has stopped, the runner saying
+   * every layer it asked no longer runs and its restack refs are gone. A count still owed back
+   * holds no stop: it stays on the record. Not yet: the queue asks again.
+   */
+  const stop = (id: string): Effect.Effect<boolean> =>
+    Effect.match(
+      deps.lock.exclusively(
+        id,
+        Effect.gen(function* () {
+          const r = yield* records.read(id);
+          if (r === undefined) return true;
+          // Past its publish (its branches moved, or to move, as it tells the queue): not stopped,
+          // whoever asks; it tells the queue what it did.
+          if (r.phase === "ending" && r.outcome?.kind === "created") return false;
+          yield* write(id, r, cancelled(r));
+          yield* settle(id, undefined);
+          const now = yield* records.read(id);
+          return now === undefined || runOver(now);
+        }),
+      ),
+      { onFailure: () => false, onSuccess: (stopped) => stopped },
+    );
+
+  /** Settles the run again, as its job `q` is: open, its spec; closed or gone, cancelled. */
+  const settledAgain = (id: string, q: QueueJob | undefined) =>
+    Effect.gen(function* () {
+      const spec = yield* stillQueued(id, q);
+      if (spec !== undefined) yield* settle(id, spec);
+    });
+
   /** Settles queue job `id`'s run again, or cancels it if its job closed: the sweep's call. */
   const sweep = (id: string): Effect.Effect<void, unknown> =>
     deps.lock.exclusively(
       id,
+      Effect.flatMap(queued(id), (q) => settledAgain(id, q)),
+    );
+
+  /**
+   * When queue job `id`'s run is next due a sweep, as its record says: first seen at `now`, noted
+   * then, due a minute on. None: settled, or gone.
+   */
+  const dueAt = (id: string, now: number): Effect.Effect<number | undefined, unknown> =>
+    deps.lock.exclusively(
+      id,
       Effect.gen(function* () {
-        const spec = yield* stillQueued(id, yield* queued(id));
-        if (spec !== undefined) yield* settle(id, spec);
+        const r = yield* records.read(id);
+        if (r === undefined || settled(r)) return undefined;
+        const seen = r.swept === undefined ? yield* write(id, r, seenAt(r, now)) : r;
+        return sweepDueAt(seen.swept ?? { count: 0, at: now });
       }),
     );
 
-  return { begin, delivered, started, cancel, sweep };
+  /**
+   * Gives up the run of `r`, loudly: each restack ref its run could have made deleted once more by
+   * name, its record settled, and what it still owes logged, the refs GitHub still refused.
+   */
+  const givingUp = (id: string, r: StackRecord) =>
+    Effect.gen(function* () {
+      const refused: Array<string> = [];
+      for (const ref of restackRefsOf(id, r.layers)) {
+        const deleted = yield* Effect.result(refs.deleteRef(repo, ref));
+        // GitHub's rate limit: not given up, nothing more asked; tried again once it lifts.
+        if (deleted._tag === "Failure" && deleted.failure._tag === "GitHubRateLimited") {
+          const limited = DateTime.toEpochMillis(deleted.failure.until);
+          return { next: limited, ran: true, limited };
+        }
+        if (deleted._tag === "Failure") refused.push(ref);
+      }
+      yield* write(id, r, givenUp(r));
+      yield* Effect.logError("a stack run's sweep gave up: what it still owes is left").pipe(
+        Effect.annotateLogs({
+          run: id,
+          sweeps: SWEEPS_MAX,
+          stop: r.stop === null ? null : r.stop.layer,
+          refs: refused.join(" "),
+          counts: (r.asks ?? []).join(" "),
+        }),
+      );
+      return { next: undefined, ran: true };
+    });
+
+  /** A sweep of `id`'s run `after` that met GitHub's rate limit, `limited`: no sweep, as `before`. */
+  const notASweep = (
+    id: string,
+    after: StackRecord,
+    before: NonNullable<StackRecord["swept"]>,
+    limited: number,
+  ) =>
+    Effect.map(write(id, after, unswept(after, before)), () => ({
+      // Due as it was before, which it was: as the limit lifts.
+      next: limited,
+      ran: true,
+      limited,
+    }));
+
+  /**
+   * The alarm's sweep of queue job `id`'s run at `now`, where it is due (`sweepDueAt`): settled
+   * again, as `sweep` does, counted first, so one that hangs or dies backs off too. One still owing
+   * after `SWEEPS_MAX` sweeps with its job closed is given up (`givingUp`); its job open, it is
+   * never given up: the queue's deadline closes it.
+   */
+  const sweepDue = (id: string, now: number): Effect.Effect<Swept, unknown> =>
+    deps.lock.exclusively(
+      id,
+      Effect.gen(function* () {
+        const r = yield* records.read(id);
+        if (r === undefined || settled(r)) return { next: undefined, ran: false };
+        if (r.swept === undefined || now < sweepDueAt(r.swept)) {
+          const seen = r.swept === undefined ? yield* write(id, r, seenAt(r, now)) : r;
+          return { next: sweepDueAt(seen.swept ?? { count: 0, at: now }), ran: false };
+        }
+        const q = yield* queued(id);
+        const closed = q?.open !== true;
+        // Its last sweep its bound's, and it never finished: given up now, not swept again.
+        if (closed && r.swept.closed === true && r.swept.count >= SWEEPS_MAX)
+          return yield* givingUp(id, r);
+        const marked = yield* write(id, r, sweptAt(r, now, closed));
+        const tried = yield* Effect.exit(settledAgain(id, q));
+        if (Exit.isFailure(tried))
+          yield* Effect.logWarning("a stack run's sweep left it owing", tried.cause);
+        const after = yield* records.read(id);
+        if (after === undefined || settled(after)) return { next: undefined, ran: true };
+        // GitHub's rate limit never gives a run up, nor counts as a sweep: it is tried again as
+        // the limit lifts.
+        const limited = Exit.isFailure(tried) ? limitIn(tried.cause) : undefined;
+        if (limited !== undefined) return yield* notASweep(id, after, r.swept, limited);
+        if (closed && (after.swept?.count ?? 0) >= SWEEPS_MAX) {
+          const gave = yield* givingUp(id, after);
+          return gave.limited === undefined
+            ? gave
+            : yield* notASweep(id, after, r.swept, gave.limited);
+        }
+        return {
+          next: sweepDueAt(after.swept ?? marked.swept ?? { count: 0, at: now }),
+          ran: true,
+        };
+      }),
+    );
+
+  /**
+   * Whether the run of queue job `id` has yet to move a branch, as every one moves at its end: by
+   * its record alone. None: no run of it is recorded.
+   */
+  const stoppable = (id: string): Effect.Effect<boolean | undefined, unknown> =>
+    Effect.map(records.read(id), (r) => (r === undefined ? undefined : r.phase === "running"));
+
+  return { begin, delivered, started, cancel, stop, sweep, dueAt, sweepDue, stoppable };
 };

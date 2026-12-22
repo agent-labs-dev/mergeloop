@@ -141,7 +141,7 @@ describe("a run on an earlier head's budget", () => {
     expect(carried([], budget)).toEqual(Option.none());
   });
 
-  it("runs for the review's time, and its base turns and one per file", () => {
+  it("runs for the review's time, and its base turns and three per file", () => {
     const b = budgetOf({ provider: "anthropic", model: "m", effort: "e", depth: "deep" }, 7);
     expect(b).toEqual({
       provider: "anthropic",
@@ -149,7 +149,7 @@ describe("a run on an earlier head's budget", () => {
       effort: "e",
       depth: "deep",
       timeout_secs: REVIEW_TIME_SECS,
-      max_turns: 107,
+      max_turns: 271,
     });
     expect(REVIEW_TIME_SECS).toBe(900);
   });

@@ -9,6 +9,7 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Semaphore from "effect/Semaphore";
 import * as SqlClient from "effect/sql/SqlClient";
+import type * as ContainerPorts from "./containerPorts.ts";
 import type * as C from "./custody.ts";
 import type * as G from "./grants.ts";
 import type * as JR from "./JobRunner.ts";
@@ -164,6 +165,8 @@ export const make = Effect.gen(function* () {
   // The object's key, as its slots port names its lease: kept through a purge, as a release owed
   // after one still names it.
   const slotsKey = one<string>("slotsKey");
+  // The box's row (`containerPorts.ts`): kept through a purge, as a run destroyed stays destroyed.
+  const containers = one<ContainerPorts.Row>("containers");
 
   const storage: JR.Storage = {
     job: job.get,
@@ -185,12 +188,12 @@ export const make = Effect.gen(function* () {
           tries: Number(r.tries),
         })),
     ),
-    owe: (commands, at) =>
+    owe: (commands, at, tries = 0) =>
       Effect.forEach(
         commands,
         (c) =>
           insert(
-            sql`INSERT INTO runner_owed (command, at, tries) VALUES (${JSON.stringify(c)}, ${at}, 0)`,
+            sql`INSERT INTO runner_owed (command, at, tries) VALUES (${JSON.stringify(c)}, ${at}, ${tries})`,
           ),
         { discard: true },
       ),
@@ -401,6 +404,17 @@ export const make = Effect.gen(function* () {
     slotsKey: {
       get: lock.withPermit(slotsKey.get),
       put: (key: string) => lock.withPermit(slotsKey.put(key)),
+    },
+    containers: {
+      get: lock.withPermit(containers.get),
+      /** `f` over the box's row, read, decided and written in one step under the lock. */
+      update: <A>(f: (row: ContainerPorts.Row) => readonly [ContainerPorts.Row, A]) =>
+        lock.withPermit(
+          Effect.flatMap(containers.get, (row) => {
+            const [next, answer] = f(row ?? {});
+            return Effect.as(containers.put(next), answer);
+          }),
+        ),
     },
   };
 });

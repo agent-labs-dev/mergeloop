@@ -8,7 +8,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as SqlClient from "effect/sql/SqlClient";
-import { naturals, option, parseJson, rowFits, stringify } from "./internal.ts";
+import { integers, naturals, option, parseJson, rowFits, stringify } from "./internal.ts";
 import { type StoreError, wrap } from "./StoreError.ts";
 
 export interface Wakeup {
@@ -30,6 +30,34 @@ export interface JobRecord {
   /** What it reported, as the queue encoded it: `None` until it reports, or fails. */
   readonly result: Option.Option<unknown>;
   readonly finishedAt: Option.Option<number>;
+  /**
+   * The request its sandbox was asked, by its requester's id, written before the ask was sent:
+   * `None` while none may have reached it.
+   */
+  readonly asked: Option.Option<string>;
+}
+
+/** What getting ready knows of a PR's head: `prep_marks`. */
+export type PrepMarkKind = "conflict" | "left" | "unavailable" | "since";
+
+export interface PrepMark {
+  readonly pr: number;
+  readonly kind: PrepMarkKind;
+  readonly head: string;
+  readonly at: number;
+  readonly why: Option.Option<string>;
+}
+
+/** What the queue knows of the failed jobs GitHub Actions ran again on a PR's head: `flakes`. */
+export type FlakeKind = "refused" | "reran" | "passed";
+
+export interface Flake {
+  readonly pr: number;
+  readonly head: string;
+  readonly kind: FlakeKind;
+  readonly at: number;
+  /** `reran`: the jobs, as the queue encoded them; `passed`: the note; `refused`: empty. */
+  readonly body: string;
 }
 
 export interface OutboxEntry {
@@ -79,6 +107,7 @@ type JobRow = {
   started: number;
   result: string | null;
   finished_at: number | null;
+  asked: string | null;
 };
 
 type OutboxRow = {
@@ -155,6 +184,7 @@ const jobRecord = (row: JobRow): Effect.Effect<JobRecord, StoreError> =>
           ? Option.none()
           : Option.some(yield* parseJson(row.result, "job result")),
       finishedAt: option(row.finished_at),
+      asked: option(row.asked),
     };
   });
 
@@ -163,6 +193,12 @@ const jobRecord = (row: JobRow): Effect.Effect<JobRecord, StoreError> =>
  * whichever trunk it fails, which only its leaving the queue clears. `:` is in no branch name.
  */
 export const FORK_FAILURES = ":fork";
+
+/**
+ * The key every job beside the lanes is kept under, in place of a trunk: getting ready's. Its
+ * finished rows are results not yet taken, which the jobs' prune leaves.
+ */
+export const PREP_JOBS = ":prep";
 
 export class QueueStore extends Context.Service<
   QueueStore,
@@ -211,13 +247,66 @@ export class QueueStore extends Context.Service<
       now: number,
     ) => Effect.Effect<boolean, StoreError>;
     readonly job: (id: string) => Effect.Effect<Option.Option<JobRecord>, StoreError>;
+    /** The jobs recorded under `trunk`, finished or not, the oldest first. */
+    readonly jobsUnder: (trunk: string) => Effect.Effect<ReadonlyArray<JobRecord>, StoreError>;
+    /** The jobs recorded of PR `pr`, under any key, finished or not, the oldest first. */
+    readonly jobsOfPr: (pr: number) => Effect.Effect<ReadonlyArray<JobRecord>, StoreError>;
+    /** Forgets job `id`, finished or not: whether it was recorded. */
+    readonly deleteJob: (id: string) => Effect.Effect<boolean, StoreError>;
     /**
      * Moves the deadline of job `id` to `deadline`, if later and the job has not finished: whether
      * it moved.
      */
     readonly extendJob: (id: string, deadline: number) => Effect.Effect<boolean, StoreError>;
-    /** Deletes the jobs that finished before `before`: how many. */
+    /**
+     * Records that job `id`'s sandbox is about to be asked `asked` (a requester's id), or that
+     * nothing was sent after all (none), while the job has not finished: whether it was recorded.
+     */
+    readonly markAsked: (
+      id: string,
+      asked: string | undefined,
+    ) => Effect.Effect<boolean, StoreError>;
+    /** The record of queue job `id`'s stack run, as JSON: none before its first write. */
+    readonly stackRecord: (id: string) => Effect.Effect<Option.Option<unknown>, StoreError>;
+    /**
+     * Writes `next` as job `id`'s stack record only while the record is at `version` (0: none
+     * yet), in one statement: whether it did. Never over a record another write moved on.
+     */
+    readonly writeStackRecord: (
+      id: string,
+      version: number,
+      next: { readonly version: number; readonly settled: boolean; readonly record: unknown },
+    ) => Effect.Effect<boolean, StoreError>;
+    /** The queue jobs whose stack records are not settled. */
+    readonly unsettledStacks: Effect.Effect<ReadonlyArray<string>, StoreError>;
+    /**
+     * Deletes the jobs that finished before `before`: how many. Never one beside the lanes
+     * (`PREP_JOBS`): finished, its result is still to be taken, which forgets its row. A stack's
+     * run settled goes with its job's row, this one or one forgotten before; one not settled stays.
+     */
     readonly pruneJobs: (before: number) => Effect.Effect<number, StoreError>;
+
+    /** Every PR's marks of getting ready, by PR and kind. */
+    readonly prepMarks: Effect.Effect<ReadonlyArray<PrepMark>, StoreError>;
+    /** Sets PR `pr`'s mark of `kind`, in place of the one it had. */
+    readonly setPrepMark: (mark: PrepMark) => Effect.Effect<void, StoreError>;
+    /** Forgets PR `pr`'s mark of `kind`: whether it had one. */
+    readonly deletePrepMark: (pr: number, kind: PrepMarkKind) => Effect.Effect<boolean, StoreError>;
+
+    /** Every PR's flakes, by PR, head and kind. */
+    readonly flakes: Effect.Effect<ReadonlyArray<Flake>, StoreError>;
+    /** PR `pr`'s flakes, by head and kind. */
+    readonly flakesOf: (pr: number) => Effect.Effect<ReadonlyArray<Flake>, StoreError>;
+    /** Sets PR `pr`'s flake of `head` and `kind`, in place of the one it had. */
+    readonly setFlake: (flake: Flake) => Effect.Effect<void, StoreError>;
+    /** Forgets PR `pr`'s flake of `head` and `kind`. */
+    readonly deleteFlake: (
+      pr: number,
+      head: string,
+      kind: FlakeKind,
+    ) => Effect.Effect<void, StoreError>;
+    /** Forgets what ran again on PR `pr`, and its notes: not its refusals, which are of a head. */
+    readonly forgetFlakes: (pr: number) => Effect.Effect<void, StoreError>;
 
     /**
      * Appends a GitHub write, to make once the transaction commits. A write with a `replaces` key
@@ -437,7 +526,7 @@ export class QueueStore extends Context.Service<
             return rows.length === 1;
           }).pipe(wrap("finish job")),
         job: (id) =>
-          sql<JobRow>`SELECT id, trunk, pr, spec, started_at, deadline, started, result, finished_at
+          sql<JobRow>`SELECT id, trunk, pr, spec, started_at, deadline, started, result, finished_at, asked
             FROM jobs WHERE id = ${id}`.pipe(
             Effect.flatMap((rows) =>
               rows[0] === undefined
@@ -445,6 +534,65 @@ export class QueueStore extends Context.Service<
                 : Effect.map(jobRecord(rows[0]), Option.some),
             ),
             wrap("read job"),
+          ),
+        jobsUnder: (trunk) =>
+          sql<JobRow>`SELECT id, trunk, pr, spec, started_at, deadline, started, result, finished_at, asked
+            FROM jobs WHERE trunk = ${trunk} ORDER BY started_at, id`.pipe(
+            Effect.flatMap((rows) => Effect.forEach(rows, jobRecord)),
+            wrap("read jobs"),
+          ),
+        jobsOfPr: (pr) =>
+          sql<JobRow>`SELECT id, trunk, pr, spec, started_at, deadline, started, result, finished_at, asked
+            FROM jobs WHERE pr = ${pr} ORDER BY started_at, id`.pipe(
+            Effect.flatMap((rows) => Effect.forEach(rows, jobRecord)),
+            wrap("read a PR's jobs"),
+          ),
+        deleteJob: (id) =>
+          sql<{ id: string }>`DELETE FROM jobs WHERE id = ${id} RETURNING id`.pipe(
+            Effect.map((rows) => rows.length === 1),
+            wrap("delete job"),
+          ),
+        stackRecord: (id) =>
+          sql<{ record: string }>`SELECT record FROM stack_records WHERE id = ${id}`.pipe(
+            Effect.flatMap((rows) =>
+              rows[0] === undefined
+                ? Effect.succeedNone
+                : Effect.map(parseJson(rows[0].record, "stack record"), Option.some),
+            ),
+            wrap("read stack record"),
+          ),
+        writeStackRecord: (id, version, next) =>
+          Effect.gen(function* () {
+            // A write moves the record on: never to its own version, nor back.
+            yield* naturals({ version });
+            yield* integers({ "the next version": next.version }, version + 1);
+            const json = yield* stringify(next.record, "stack record");
+            yield* fits("stack_records", { id, record: json });
+            const settled = next.settled ? 1 : 0;
+            const rows =
+              version === 0
+                ? yield* sql<{
+                    id: string;
+                  }>`INSERT INTO stack_records (id, version, record, settled)
+                    VALUES (${id}, ${next.version}, ${json}, ${settled})
+                    ON CONFLICT (id) DO NOTHING RETURNING id`
+                : yield* sql<{ id: string }>`UPDATE stack_records
+                    SET version = ${next.version}, record = ${json}, settled = ${settled}
+                    WHERE id = ${id} AND version = ${version} AND version < ${next.version}
+                    RETURNING id`;
+            return rows.length === 1;
+          }).pipe(wrap("write stack record")),
+        unsettledStacks: sql<{
+          id: string;
+        }>`SELECT id FROM stack_records WHERE settled = 0 ORDER BY id`.pipe(
+          Effect.map((rows) => rows.map((r) => r.id)),
+          wrap("read unsettled stacks"),
+        ),
+        markAsked: (id, asked) =>
+          sql<{ id: string }>`UPDATE jobs SET asked = ${asked ?? null}
+            WHERE id = ${id} AND finished_at IS NULL RETURNING id`.pipe(
+            Effect.map((rows) => rows.length === 1),
+            wrap("mark a job asked"),
           ),
         extendJob: (id, deadline) =>
           Effect.gen(function* () {
@@ -455,9 +603,73 @@ export class QueueStore extends Context.Service<
             return rows.length === 1;
           }).pipe(wrap("extend job")),
         pruneJobs: (before) =>
-          sql<{ id: string }>`DELETE FROM jobs WHERE finished_at < ${before} RETURNING id`.pipe(
-            Effect.map((rows) => rows.length),
-            wrap("prune jobs"),
+          Effect.gen(function* () {
+            const rows = yield* sql<{ id: string }>`DELETE FROM jobs
+              WHERE finished_at < ${before} AND trunk != ${PREP_JOBS} RETURNING id`;
+            // A settled stack run goes with its job's row: pruned now, or dropped before. One not
+            // settled is kept, for the sweep.
+            yield* sql`DELETE FROM stack_records
+              WHERE settled = 1 AND id NOT IN (SELECT id FROM jobs)`;
+            return rows.length;
+          }).pipe(wrap("prune jobs")),
+
+        prepMarks: sql<{
+          pr: number;
+          kind: PrepMarkKind;
+          head: string;
+          at: number;
+          why: string | null;
+        }>`SELECT pr, kind, head, at, why FROM prep_marks ORDER BY pr, kind`.pipe(
+          Effect.map((rows) =>
+            rows.map((r) => ({
+              pr: r.pr,
+              kind: r.kind,
+              head: r.head,
+              at: r.at,
+              why: Option.fromNullishOr(r.why),
+            })),
+          ),
+          wrap("read prep marks"),
+        ),
+        setPrepMark: (mark) =>
+          Effect.gen(function* () {
+            yield* naturals({ pr: mark.pr, at: mark.at });
+            const why = Option.getOrNull(mark.why);
+            yield* fits("prep_marks", { kind: mark.kind, head: mark.head, why });
+            yield* sql`INSERT INTO prep_marks (pr, kind, head, at, why)
+              VALUES (${mark.pr}, ${mark.kind}, ${mark.head}, ${mark.at}, ${why})
+              ON CONFLICT (pr, kind) DO UPDATE
+                SET head = excluded.head, at = excluded.at, why = excluded.why`;
+          }).pipe(wrap("set prep mark")),
+        deletePrepMark: (pr, kind) =>
+          sql<{ pr: number }>`DELETE FROM prep_marks WHERE pr = ${pr} AND kind = ${kind}
+            RETURNING pr`.pipe(
+            Effect.map((rows) => rows.length === 1),
+            wrap("delete prep mark"),
+          ),
+
+        flakes: sql<Flake>`SELECT pr, head, kind, at, body FROM flakes
+          ORDER BY pr, head, kind`.pipe(wrap("read flakes")),
+        flakesOf: (pr) =>
+          sql<Flake>`SELECT pr, head, kind, at, body FROM flakes WHERE pr = ${pr}
+            ORDER BY head, kind`.pipe(wrap("read flakes")),
+        setFlake: (flake) =>
+          Effect.gen(function* () {
+            yield* naturals({ pr: flake.pr, at: flake.at });
+            yield* fits("flakes", { head: flake.head, kind: flake.kind, body: flake.body });
+            yield* sql`INSERT INTO flakes (pr, head, kind, at, body)
+              VALUES (${flake.pr}, ${flake.head}, ${flake.kind}, ${flake.at}, ${flake.body})
+              ON CONFLICT (pr, head, kind) DO UPDATE SET at = excluded.at, body = excluded.body`;
+          }).pipe(wrap("set flake")),
+        deleteFlake: (pr, head, kind) =>
+          sql`DELETE FROM flakes WHERE pr = ${pr} AND head = ${head} AND kind = ${kind}`.pipe(
+            Effect.asVoid,
+            wrap("delete flake"),
+          ),
+        forgetFlakes: (pr) =>
+          sql`DELETE FROM flakes WHERE pr = ${pr} AND kind != 'refused'`.pipe(
+            Effect.asVoid,
+            wrap("forget flakes"),
           ),
 
         enqueue: (write, now) =>

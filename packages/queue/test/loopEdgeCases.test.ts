@@ -595,7 +595,7 @@ describe("the loop's edge cases, more", () => {
   });
 
   it.effect("aHalfWrittenReQueuePushedToIsQueuedAndRebased", () => {
-    const run = Run.new(
+    const run = Run.onTheLane(
       new Fake((s) => {
         s.config = Option.some(FAILING_CI);
         s.addPr(1);

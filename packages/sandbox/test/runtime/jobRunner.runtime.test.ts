@@ -17,6 +17,7 @@ import * as R from "../../src/runner.ts";
 import { requestOf } from "../../src/testing.ts";
 import type { World } from "./Runner.ts";
 import Stack from "./stack.ts";
+import { GATE_LEASE, UPSTREAM_BYTES } from "./Worker.ts";
 
 const { test, beforeAll, afterAll, deploy, destroy } = Test.make({
   providers: Cloudflare.providers(),
@@ -150,8 +151,9 @@ test(
     });
     expect(yield* r.call("done", first)).toMatchObject({ _tag: "Done" });
     const log = (yield* r.world).log;
-    // The run's read token, minted as its container started, is revoked as the job ends.
-    expect(log.filter((l) => l.startsWith("mint "))).toEqual(["mint read"]);
+    // The PR read's token, minted for its stretch; then the run's read token, minted as its
+    // container started, which is revoked as the job ends.
+    expect(log.filter((l) => l.startsWith("mint "))).toEqual(["mint pr", "mint read"]);
     expect(log.slice(-5)).toEqual([
       "stop 1/1",
       "status 1/1",
@@ -307,7 +309,12 @@ test(
     yield* sleep(1_000);
     expect(yield* r.state).toBe("Running:working");
     const log = (yield* r.world).log;
-    expect(log.filter((l) => /^(revoke|release|deliver)/.test(l))).toEqual([]);
+    // Nothing of the run let go: the PR read's own token, revoked as its stretch ended, aside.
+    expect(
+      log.filter(
+        (l) => /^(revoke|release|deliver)/.test(l) && !l.startsWith("revoke-token fake-pr-"),
+      ),
+    ).toEqual([]);
   }),
 );
 
@@ -328,7 +335,7 @@ test(
     // Told only once the run was stopped, by a check asked after the stop.
     const log = (yield* r.world).log;
     expect(log.indexOf("stop 1/1")).toBeGreaterThan(-1);
-    expect(log.findIndex((l) => l.startsWith("revoke-token "))).toBeGreaterThan(
+    expect(log.findIndex((l) => l.startsWith("revoke-token fake-read-"))).toBeGreaterThan(
       log.indexOf("stop 1/1"),
     );
     expect((yield* r.world).up).toEqual([]);
@@ -456,6 +463,138 @@ test(
     yield* r.logged("release 1");
     const after = (yield* r.world).log.slice(owing);
     expect(after).toContain("release 1");
+  }),
+  { timeout: 120_000 },
+);
+
+test(
+  "the gate's fetch serves one run's requests: each its own handle and services, an upload its length, two streams leasing at once",
+  Effect.gen(function* () {
+    const { url } = yield* stack;
+    const r = yield* runner("gate-two-requests");
+    yield* r.call("start", request());
+    const at = (method: string, host: string, path: string) =>
+      `${url}/gate/${method}/gate-two-requests/1/1/${host}/${path}`;
+    const through = (method: string, host: string, path: string, init: RequestInit = {}) =>
+      Effect.promise(async () => {
+        const res = await fetch(at(method, host, path), { method: "POST", ...init });
+        return { status: res.status, body: await res.text() };
+      });
+    // Separate requests to the Worker: the second's grant is asked of the runner as the first's was.
+    const spec = yield* through("GET", "job.mergeloop.internal", "jobs/self/spec");
+    expect([spec.status, spec.body.startsWith("spec of 1")], spec.body).toEqual([200, true]);
+    const models = yield* through("HEAD", "models.mergeloop.internal", "anthropic/api/hello");
+    expect(models).toEqual({ status: 200, body: "models models.mergeloop.internal HEAD" });
+    // The proxy's record past its response, through that request's own execution context.
+    for (let i = 0; i < 100; i++) {
+      const waited = yield* Effect.promise(async () => (await fetch(`${url}/waited`)).json());
+      if ((waited as Array<string>).length > 0) break;
+      yield* sleep(20);
+    }
+    const waited = yield* Effect.promise(async () => (await fetch(`${url}/waited`)).json());
+    expect(waited).toEqual(["models.mergeloop.internal HEAD"]);
+    // An upload of a declared length reaches the mailbox with it.
+    const result = new TextEncoder().encode('{"ok":true}');
+    const stored = yield* through("POST", "job.mergeloop.internal", "jobs/self/files/result.json", {
+      body: result,
+      headers: { "content-length": String(result.length), "content-type": "application/json" },
+    });
+    expect(stored.status, stored.body).toBe(200);
+    // Two answers from the internet streamed at once, each leasing its bytes as it goes, each lease
+    // slow to answer: the first's container hangs up while both wait on leases; the second's goes
+    // on to its end. Local workerd does not tell the Worker of a hang-up, so the first's lease is
+    // not cut here: what this shows is the two streams' leases, at once, in the runtime.
+    yield* r.call("setWorld", { leaseMs: 300 });
+    const streamed = yield* Effect.promise(async () => {
+      const first = new AbortController();
+      const [a, b] = await Promise.all([
+        fetch(at("GET", "registry.npmjs.org", "a"), { method: "POST", signal: first.signal }),
+        fetch(at("GET", "registry.npmjs.org", "b"), { method: "POST" }),
+      ]);
+      const ra = a.body?.getReader();
+      const rb = b.body?.getReader();
+      const [, firstOfB] = await Promise.all([ra?.read(), rb?.read()]);
+      // Both past their first piece, so each next asks a lease: hang up while they wait.
+      await new Promise((r) => setTimeout(r, 100));
+      first.abort();
+      const firstEnded = await ra?.read().then(
+        () => "read",
+        () => "aborted",
+      );
+      let n = firstOfB?.value?.length ?? 0;
+      for (;;) {
+        const next = await rb?.read();
+        if (next === undefined || next.done) break;
+        n += next.value.length;
+      }
+      return { a: a.status, b: b.status, firstEnded, second: n };
+    });
+    expect(streamed).toEqual({ a: 200, b: 200, firstEnded: "aborted", second: UPSTREAM_BYTES });
+    yield* r.call("setWorld", { leaseMs: 0 });
+    const whole = yield* through("GET", "registry.npmjs.org", "c");
+    expect([whole.status, whole.body.length]).toEqual([200, UPSTREAM_BYTES]);
+    // Leased in the gate's small leases: the two whole streams' bytes at the least, and a few
+    // leases more, for the first's part and what the pool held over.
+    const leased = (yield* r.call<number | null>("leasedBytes")) ?? 0;
+    expect(leased % GATE_LEASE).toBe(0);
+    expect(leased).toBeGreaterThanOrEqual(2 * UPSTREAM_BYTES);
+    expect(leased).toBeLessThanOrEqual(3 * UPSTREAM_BYTES + 4 * GATE_LEASE);
+  }),
+  { timeout: 120_000 },
+);
+
+test(
+  "a container's request, minted by its runner with props, reaches the gate through the Worker's own fetch",
+  Effect.gen(function* () {
+    const r = yield* runner("via-gate");
+    yield* r.call("start", request());
+    const props = {
+      role: "job",
+      key: "via-gate",
+      nonce: "1/1",
+      host: "job.mergeloop.internal",
+      repo: "o/r",
+      agent: true,
+    };
+    const spec = yield* r.call<{ status: number; body: string }>(
+      "viaGate",
+      props,
+      "GET",
+      "http://job.mergeloop.internal/jobs/self/spec",
+    );
+    expect([spec.status, spec.body.startsWith("spec of 1")], spec.body).toEqual([200, true]);
+    // Props that name no run: the gate's bare 404.
+    const none = yield* r.call<{ status: number; body: string }>(
+      "viaGate",
+      { ...props, nonce: "none" },
+      "GET",
+      "http://job.mergeloop.internal/jobs/self/spec",
+    );
+    expect(none).toEqual({ status: 404, body: "" });
+  }),
+  { timeout: 120_000 },
+);
+
+test(
+  "the ports built over the object's own read the record it holds: none, then the job started",
+  Effect.gen(function* () {
+    const r = yield* runner("ports-see");
+    expect(yield* r.call("portsSee")).toBeNull();
+    yield* r.call("start", request());
+    expect(yield* r.call("portsSee")).toBe(1);
+  }),
+  { timeout: 120_000 },
+);
+
+test(
+  "the ports built over the object's own tell its runner of a late refusal: the run's start is owed again",
+  Effect.gen(function* () {
+    const r = yield* runner("refused-late");
+    yield* r.call("start", request());
+    const starts = (owed: Array<string>) => owed.filter((c) => c === "StartContainer").length;
+    expect(starts(yield* r.call<Array<string>>("owed"))).toBe(0);
+    yield* r.call("refusedLate", 1, 1);
+    expect(starts(yield* r.call<Array<string>>("owed"))).toBe(1);
   }),
   { timeout: 120_000 },
 );

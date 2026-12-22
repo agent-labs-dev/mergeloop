@@ -13,7 +13,22 @@ export type Waiting =
    * The sandbox job `id`, committed with the step that decided it: once `started`, its result or
    * its deadline; before, the next step starts it.
    */
-  | { readonly kind: "sandbox"; readonly id: string; readonly started: boolean }
+  | {
+      readonly kind: "sandbox";
+      readonly id: string;
+      readonly started: boolean;
+      /**
+       * Its start was answered "not yet" (the sandbox may hold it): at its deadline the PR is
+       * ejected, never run again for another.
+       */
+      readonly notYet?: boolean;
+      /**
+       * Its PR was pushed past the heads it runs on, as the Rust's `JobSlots` stops a job: its stop
+       * is to be asked (`asking`), until the sandbox takes it (`taken`). Its result, once it comes,
+       * says what it did; one the stop ended starts the unit over on the new heads.
+       */
+      readonly stopping?: "asking" | "taken";
+    }
   /**
    * The merge saved in `lane.merging`, to ask GitHub for; `waited`, the heads it waits at for the
    * review's rows to commit, if it does. Any other wait forgets them.
@@ -98,6 +113,14 @@ export interface JobRun {
    * outright, whatever its heads do.
    */
   readonly checkRefusals?: number;
+  /**
+   * The job's ask of GitHub Actions to run the failed jobs of `head` again, in the `Rerunning`
+   * phase, committed before GitHub hears it: when, and whether GitHub answered. From then it waits,
+   * at most `RERUN_STARTS_WITHIN`, for their checks to show them running.
+   */
+  readonly rerunAsked?: { readonly at: number; readonly head: string; readonly answered: boolean };
+  /** Whether "Rebasing onto" was said of the rebase the lane is on: said once, not at each start. */
+  readonly rebaseSaid?: boolean;
   /** Whether the job counted the fixes its PRs used before, as the Rust's `run_job` does first. */
   readonly fixesCounted: boolean;
   /** When the lane last synced while the job ran: Rust's `SyncWhileRunning`. */

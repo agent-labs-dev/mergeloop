@@ -18,8 +18,15 @@
 // The Rust's job held its read token itself and revoked it once it had fetched, failing the job if
 // the revoke failed. Here the token stays in the runner; a failed revoke fails nothing, it is owed.
 import type { Decision } from "./decide.ts";
-import type { Credential, Props } from "./rows.ts";
+import type { Credential, RunOf } from "./rows.ts";
 import * as Windows from "./windows.ts";
+
+/**
+ * How long a token is owed a revoke from when it is owed, at the least, whatever its expiry: this
+ * clock is no proof GitHub no longer takes it, and a revoke of one it no longer takes is answered
+ * at once.
+ */
+export const OWED_FOR_MS = 3_600_000;
 
 /** A token, and when GitHub stops taking it. */
 export interface Token {
@@ -38,7 +45,7 @@ export interface State {
 }
 
 /** The credentials a run's windows need: what the runner mints as the phase starts. */
-export const needs = (props: Props): ReadonlyArray<Credential> => [
+export const needs = (props: RunOf): ReadonlyArray<Credential> => [
   ...new Set(Windows.open(props, 0, 0).windows.map((w) => w.credential)),
 ];
 
@@ -47,7 +54,7 @@ export const needs = (props: Props): ReadonlyArray<Credential> => [
  * Throws for a credential with no token, or a token that would expire before its window closes.
  */
 export const start = (
-  props: Props,
+  props: RunOf,
   now: number,
   deadline: number,
   tokens: Partial<Readonly<Record<Credential, Token>>>,
@@ -78,7 +85,7 @@ export type Event =
     }
   | { readonly _tag: "Revoked"; readonly token: string }
   | { readonly _tag: "Tick"; readonly now: number }
-  | { readonly _tag: "End" };
+  | { readonly _tag: "End"; readonly now: number };
 
 export type Grant =
   /** No credential: the request goes on as it is. */
@@ -91,19 +98,22 @@ export type Grant =
 const PASS = { _tag: "Pass" } as const;
 const REFUSED = { _tag: "Refused" } as const;
 
-/** `c` closed for good: its token owed a revoke. */
-const close = (s: State, c: Credential): State => {
+/** `c` closed for good at `now`: its token owed a revoke, for `OWED_FOR_MS` at the least. */
+const close = (s: State, c: Credential, now: number): State => {
   const cred = s.creds[c];
   if (cred?._tag !== "Held") return s;
   return {
     ...s,
     creds: { ...s.creds, [c]: { _tag: "Closed" } },
-    owed: [...s.owed, { token: cred.token, expiresAt: cred.expiresAt }],
+    owed: [
+      ...s.owed,
+      { token: cred.token, expiresAt: Math.max(cred.expiresAt, now + OWED_FOR_MS) },
+    ],
   };
 };
 
-const closeAll = (s: State, closed: ReadonlyArray<Windows.Window>) =>
-  closed.reduce((acc, w) => close(acc, w.credential), s);
+const closeAll = (s: State, closed: ReadonlyArray<Windows.Window>, now: number) =>
+  closed.reduce((acc, w) => close(acc, w.credential, now), s);
 
 export const step = (s: State, e: Event): { readonly state: State; readonly answer: Grant } => {
   switch (e._tag) {
@@ -124,13 +134,13 @@ export const step = (s: State, e: Event): { readonly state: State; readonly answ
               : REFUSED;
       // The windows this request closed, its own last use among them, close their credentials:
       // the token goes on this request, and is owed a revoke in the same write.
-      return { state: closeAll({ ...s, run: seen.run }, seen.closed), answer };
+      return { state: closeAll({ ...s, run: seen.run }, seen.closed, e.now), answer };
     }
     case "Revoked":
       return { state: { ...s, owed: s.owed.filter((o) => o.token !== e.token) }, answer: PASS };
     case "Tick": {
       const expired = Windows.expire(s.run, e.now);
-      const next = closeAll({ ...s, run: expired.run }, expired.closed);
+      const next = closeAll({ ...s, run: expired.run }, expired.closed, e.now);
       return {
         state: { ...next, owed: next.owed.filter((o) => o.expiresAt > e.now) },
         answer: PASS,
@@ -138,7 +148,7 @@ export const step = (s: State, e: Event): { readonly state: State; readonly answ
     }
     case "End": {
       const ended = Windows.end(s.run);
-      return { state: closeAll({ ...s, run: ended.run }, ended.closed), answer: PASS };
+      return { state: closeAll({ ...s, run: ended.run }, ended.closed, e.now), answer: PASS };
     }
   }
 };

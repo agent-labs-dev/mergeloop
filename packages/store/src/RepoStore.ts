@@ -145,6 +145,11 @@ export class RepoStore extends Context.Service<
       now: number,
       effectKey?: string,
     ) => Effect.Effect<boolean, StoreError>;
+    /**
+     * When the event of `effectKey` was recorded: none where none was. A keyed event is written
+     * once, and nothing writes over it.
+     */
+    readonly recordedAt: (effectKey: string) => Effect.Effect<Option.Option<number>, StoreError>;
     /** The newest events first, of one PR or all. */
     readonly events: (
       pr: Option.Option<PrNumber>,
@@ -302,6 +307,11 @@ export class RepoStore extends Context.Service<
               RETURNING seq`;
             return rows.length === 1;
           }).pipe(wrap("record event")),
+        recordedAt: (effectKey) =>
+          Effect.map(
+            sql<{ at: number }>`SELECT at FROM events WHERE effect_key = ${effectKey}`,
+            (rows) => Option.fromUndefinedOr(rows[0]?.at),
+          ).pipe(wrap("read an event's time")),
         events: (pr, limit) =>
           Effect.gen(function* () {
             yield* naturals({ limit });

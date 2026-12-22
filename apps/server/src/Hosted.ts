@@ -20,14 +20,15 @@
 // The platform (Cloudflare's documentation, read 2026-12-11): this needs the Workers Paid plan,
 // as the sandbox does. Free allows 50 external subrequests an invocation; an alarm here may send
 // `GITHUB_REQUESTS_PER_ALARM` (900) to GitHub, every page, retry and token mint counted
-// (`RequestCount`), under Paid's 10,000. Paid gives an invocation 30 s of CPU by default and an
-// alarm 15 minutes of wall time, under which `ALARM_WALL_MS` stops the steps; an alarm is
-// delivered at least once, one at a time per object, and retried six times after a throw, which
-// this never does.
+// (`RequestCount`), under Paid's 10,000. Paid gives an invocation 30 s of CPU by default, raised to
+// its most, 5 minutes, for the Api's objects (`Api.ts`), and an alarm 15 minutes of wall time,
+// under which `ALARM_WALL_MS` stops the steps; an alarm is delivered at least once, one at a time
+// per object, and retried six times after a throw, which this never does.
 import type { Views } from "@mergeloop/api/routes";
-import type { Queue } from "@mergeloop/queue";
+import { Loop, type Queue, type StepFailed } from "@mergeloop/queue";
 import type { DoorMessage } from "@mergeloop/webhooks";
 import * as Cause from "effect/Cause";
+import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Option from "effect/Option";
@@ -85,6 +86,7 @@ export const FAILURES = {
   unrecorded: "a step failed in a way the queue did not record",
   slow: "its steps ran past their time",
   unreadable: "its next wakeup could not be read",
+  holds: "it holds something it cannot act on, which the log names",
 } as const;
 export type Failure = keyof typeof FAILURES;
 
@@ -95,18 +97,37 @@ export interface Failing {
   readonly failure: Failure;
 }
 
+/** Whether a step's key is the tick's, or a part of it: each trunk's, under the tick's key. */
+const isTick = (key: string): boolean => key === Loop.TICK || key.startsWith(`${Loop.TICK}:`);
+
 /** What one alarm came to. */
 export type Ran =
-  /** The steps ran (their wakeups' keys), or none was due; the queue's next wakeup. */
+  /**
+   * The steps ran (their wakeups' keys), or none was due; the queue's next wakeup. With `failing`,
+   * the tick met the queue's own defect, which comes again each tick until what the queue holds
+   * changes: counted as the repo's failing, on the queue's own timing, its other work going on.
+   * With `tickRan`, a step failed with something the queue recorded and the tick ran in that alarm
+   * without the defect: clean, or failing with something else.
+   */
   | {
       readonly kind: "ran";
       readonly steps: ReadonlyArray<string>;
       readonly next: Option.Option<number>;
+      readonly failing?: { readonly failure: Failure; readonly detail: string };
+      readonly tickRan?: true;
     }
   /** What the queue did not handle: what, as the lanes say it, and its detail for the log. */
   | { readonly kind: "failed"; readonly failure: Failure; readonly detail: string }
   /** Nothing to run: the switch off, no repository held, or its queue off. No alarm. */
   | { readonly kind: "idle"; readonly why: string };
+
+/**
+ * Whether an alarm that `ran` clears `failing`: the tick's defect, only once the tick ran without
+ * it, so an alarm in which the tick did not run leaves it as it was; any other failure, as the
+ * queue ran.
+ */
+const clears = (ran: Extract<Ran, { readonly kind: "ran" }>, failing: Failing): boolean =>
+  failing.failure !== "holds" || ran.steps.includes(Loop.TICK) || ran.tickRan === true;
 
 /**
  * The alarm after one that `ran` at `now`, and what the repo's failures say now. Nothing to run
@@ -117,6 +138,8 @@ export const alarmAfter = (
   ran: Ran,
   failing: Option.Option<Failing>,
 ): { readonly at: number | null; readonly failing: Option.Option<Failing> } => {
+  const count = Option.match(failing, { onNone: () => 1, onSome: (f) => f.count + 1 });
+  const since = Option.match(failing, { onNone: () => now, onSome: (f) => f.since });
   switch (ran.kind) {
     case "ran":
       return {
@@ -124,11 +147,12 @@ export const alarmAfter = (
           onNone: () => null,
           onSome: (at) => Math.max(at, now + ALARM_FLOOR_MS),
         }),
-        failing: Option.none(),
+        failing:
+          ran.failing === undefined
+            ? Option.filter(failing, (f) => !clears(ran, f))
+            : Option.some({ since, count, failure: ran.failing.failure }),
       };
     case "failed": {
-      const count = Option.match(failing, { onNone: () => 1, onSome: (f) => f.count + 1 });
-      const since = Option.match(failing, { onNone: () => now, onSome: (f) => f.since });
       const wait = Math.min(RETRY_FIRST_MS * 2 ** Math.min(count - 1, 30), RETRY_MAX_MS);
       return { at: now + wait, failing: Option.some({ since, count, failure: ran.failure }) };
     }
@@ -140,6 +164,85 @@ export const alarmAfter = (
 /** The alarm to hold: `at`, or an earlier one a delivery set while the alarm ran. */
 export const keepEarlier = (at: number | null, pending: number | null): number | null =>
   at === null ? pending : pending === null ? at : Math.min(at, pending);
+
+/**
+ * The pending alarm that stands, of `pending` as the platform reports it: the one rule every
+ * reader of the alarm keeps, never pushing one that stands later. While an alarm's handler runs
+ * (`running`), the platform reports the firing alarm's own time until a set: one at or before now
+ * is that, none, as the platform drops it when the handler ends, and only a later one, or one set
+ * while it ran (`setWhileRunning`) however soon, stands. Outside a handler an overdue alarm is
+ * pending still, and runs: it stands.
+ */
+export const livePending = (
+  pending: number | null,
+  running: boolean,
+  setWhileRunning: boolean,
+  now: number,
+): number | null =>
+  pending !== null && (!running || pending > now || setWhileRunning) ? pending : null;
+
+/** The alarm to hold once one has run: `at`, or an earlier one pending that stands. */
+export const heldAfter = (
+  at: number | null,
+  pending: number | null,
+  setWhileRunning: boolean,
+  now: number,
+): number | null => keepEarlier(at, livePending(pending, true, setWhileRunning, now));
+
+/** Whether `at` is to be set: only when it differs from the pending alarm. */
+export const setsAlarm = (at: number | null, pending: number | null): at is number =>
+  at !== null && at !== pending;
+
+/**
+ * The alarm a job's fact calls for: the queue's next wake-up, never at or before now, or the
+ * pending alarm that stands (`live`, `livePending`) where it is sooner. Where the caller does not
+ * say which stands, a later one does.
+ */
+export const alarmForFact = (
+  on: boolean,
+  next: Option.Option<number>,
+  pending: number | null,
+  now: number,
+  live: number | null = pending !== null && pending > now ? pending : null,
+): number | null => {
+  if (!on || Option.isNone(next)) return pending;
+  const wanted = Math.max(next.value, now + 1);
+  return live === null ? wanted : Math.min(live, wanted);
+};
+
+/**
+ * A job's fact and the alarm it calls for, in one transaction, as a delivery's are: an object
+ * ended between the two cannot leave the fact without its wake-up.
+ */
+export const factWithAlarm = <E, R, E2, R2>(
+  transaction: <A, E3, R3>(self: Effect.Effect<A, E3, R3>) => Effect.Effect<A, E3 | E2, R3>,
+  alarms: {
+    readonly get: Effect.Effect<number | null, E2, R2>;
+    readonly set: (at: number) => Effect.Effect<void, E2, R2>;
+    /** The pending alarm, and the one of it that stands, where the caller knows. */
+    readonly pending?: (
+      now: number,
+    ) => Effect.Effect<{ readonly at: number | null; readonly live: number | null }, E2, R2>;
+  },
+  o: {
+    readonly fact: Effect.Effect<void, E, R>;
+    readonly on: Effect.Effect<boolean, E2, R2>;
+    readonly next: Effect.Effect<Option.Option<number>, E2, R2>;
+  },
+) =>
+  transaction(
+    Effect.gen(function* () {
+      yield* o.fact;
+      const next = yield* o.next;
+      const now = yield* Clock.currentTimeMillis;
+      const pending =
+        alarms.pending === undefined
+          ? { at: yield* alarms.get, live: undefined }
+          : yield* alarms.pending(now);
+      const at = alarmForFact(yield* o.on, next, pending.at, now, pending.live);
+      if (setsAlarm(at, pending.at)) yield* alarms.set(at);
+    }),
+  );
 
 /** What `error` says: its tag and message, or its text. */
 const said = (error: unknown): string => {
@@ -201,8 +304,24 @@ export const ranAlarm = (queue: Queue["Service"]): Effect.Effect<Ran> =>
       const what = detail(steps.cause);
       return { kind: "failed", failure: what === SLOW ? "slow" : "unrecorded", detail: what };
     }
+    const failed = Option.getOrUndefined(Cause.findErrorOption(steps.cause)) as StepFailed;
+    // The tick's, or a part of it: each trunk's runs under the tick's key and the trunk's.
+    const tick = isTick(failed.key);
+    // The tick meeting the queue's own defect is the repo's: counted as failing, so the lanes say
+    // it. A lane's own step meeting it is its job's, which the lane's failure path ends and tells.
+    if (
+      tick &&
+      (failed.failure as { readonly _tag?: unknown } | undefined)?._tag === "QueueFailed"
+    ) {
+      const failing = { failure: "holds", detail: detail(steps.cause) } as const;
+      return { kind: "ran", steps: [], next: next.value, failing } as const;
+    }
     yield* Effect.logWarning(`a queue step failed: ${detail(steps.cause)}`);
-    return { kind: "ran", steps: [], next: next.value } as const;
+    // The tick ran beside the failure reported, or is it: the alarm's one failure names every
+    // step that ran in it.
+    return tick || (failed.ran ?? []).some(isTick)
+      ? ({ kind: "ran", steps: [], next: next.value, tickRan: true } as const)
+      : ({ kind: "ran", steps: [], next: next.value } as const);
   });
 
 /**

@@ -382,15 +382,24 @@ export const display = (reason: EjectReason): string => {
 
 /** What happened to a job. Not serialized. */
 export type Event =
-  | { readonly kind: "Rebased"; readonly head: string; readonly base: string }
+  /** Published at `head`, on `base`; a stack's, at `heads`, every layer's, bottom to top. */
+  | {
+      readonly kind: "Rebased";
+      readonly head: string;
+      readonly base: string;
+      readonly heads?: ReadonlyArray<string>;
+    }
   /** The rebase failed for `reason`, on the layers' branch `heads` the sandbox fetched. */
   | {
       readonly kind: "RebaseFailed";
       readonly reason: string;
       readonly heads: ReadonlyArray<string>;
     }
-  /** It conflicts with the trunk, and the lane left that for off the lane. */
-  | { readonly kind: "RebaseConflict" }
+  /**
+   * It conflicts with the trunk, and the lane left that for off the lane: on the layers' branch
+   * `heads` the rebase read, bottom to top, where the sandbox says them.
+   */
+  | { readonly kind: "RebaseConflict"; readonly heads?: ReadonlyArray<string> }
   | { readonly kind: "ChecksPassed" }
   | { readonly kind: "ChecksFailed"; readonly failed: ReadonlyArray<string> }
   /** These required checks failed, and the workflow runs `runs` can run their failed jobs again. */
@@ -407,9 +416,17 @@ export type Event =
   | { readonly kind: "ChecksTimedOut"; readonly names: ReadonlyArray<string> }
   /** These required checks never reported on the head, `CHECKS_MISSING_FOR` after the others finished. */
   | { readonly kind: "ChecksMissing"; readonly names: ReadonlyArray<string> }
-  /** The fix is published: `head` is the new PR head, on the same base. */
-  | { readonly kind: "Fixed"; readonly head: string }
-  | { readonly kind: "FixFailed"; readonly reason: string }
+  /**
+   * The fix is published: `head` is the new PR head, on the same base; a stack's, at `heads`,
+   * every layer's, bottom to top.
+   */
+  | { readonly kind: "Fixed"; readonly head: string; readonly heads?: ReadonlyArray<string> }
+  /** `heads`: the layers' branch heads the fix read, bottom to top, where the sandbox says them. */
+  | {
+      readonly kind: "FixFailed";
+      readonly reason: string;
+      readonly heads?: ReadonlyArray<string>;
+    }
   /**
    * The fix is published on its layer, and the layers above could not go onto it: why, and the
    * layers' heads the restack fetched, which include the fix.
@@ -420,9 +437,13 @@ export type Event =
       readonly heads: ReadonlyArray<string>;
     }
   /** The agent found nothing in the code to fix, and said why. */
-  | { readonly kind: "FixGaveUp"; readonly reason: string }
+  | {
+      readonly kind: "FixGaveUp";
+      readonly reason: string;
+      readonly heads?: ReadonlyArray<string>;
+    }
   /** What failed was the PR's title, which the agent's new title now replaces. */
-  | { readonly kind: "Retitled" }
+  | { readonly kind: "Retitled"; readonly heads?: ReadonlyArray<string> }
   /** The PR head is no longer the SHA we published: the author pushed. */
   | { readonly kind: "HeadMoved" }
   /** The trunk is no longer the SHA we rebased onto. */

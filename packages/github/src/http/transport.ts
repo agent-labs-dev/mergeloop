@@ -130,6 +130,13 @@ const release = (res: HttpClientResponse.HttpClientResponse): Effect.Effect<void
     onSome: (web) => Effect.promise(() => web.body?.cancel().catch(() => {}) ?? Promise.resolve()),
   });
 
+/** An answer as it arrives: its status, its headers, and whether its request carried the token. */
+export interface Heard {
+  readonly status: number;
+  readonly headers: HeaderValues;
+  readonly carriedToken: boolean;
+}
+
 const sendWith = <B>(
   client: HttpClient.HttpClient,
   what: string,
@@ -139,6 +146,7 @@ const sendWith = <B>(
   ) => Effect.Effect<Read<B>, HttpClientError.HttpClientError | GitHubFailed>,
   retries: boolean,
   follow = true,
+  heard?: (answer: Heard) => void,
 ): Effect.Effect<Sent<B>, GitHubError> =>
   Effect.gen(function* () {
     let backoffMs = FIRST_BACKOFF_MS;
@@ -154,6 +162,8 @@ const sendWith = <B>(
           const res = yield* client
             .execute(request)
             .pipe(Effect.provideService(FetchHttpClient.RequestInit, { redirect: "manual" }));
+          // Told before anything is made of it: a retry, a limit or a failure.
+          heard?.({ status: res.status, headers: res.headers, carriedToken: carried });
           // Refusing redirects, any 3xx is one: none is an answer of the resource asked for.
           if (!follow && res.status >= 300 && res.status < 400) {
             yield* release(res);
@@ -251,6 +261,8 @@ export interface SendOptions {
   readonly redirects?: boolean;
   /** The most bytes of a body held: past it, the call fails. By default `MAX_TEXT_BYTES`. */
   readonly maxBytes?: number;
+  /** Told of each answer as it arrives, every hop and every try (`Heard`). */
+  readonly heard?: (answer: Heard) => void;
 }
 
 /**
@@ -315,6 +327,7 @@ export const sendText = (
       })),
     options.retries,
     options.redirects ?? true,
+    options.heard,
   );
 
 /**
@@ -329,6 +342,7 @@ export const sendStream = <A>(
   consume: (
     body: Stream.Stream<Uint8Array, HttpClientError.HttpClientError>,
   ) => Effect.Effect<A, HttpClientError.HttpClientError>,
+  heard?: (answer: Heard) => void,
 ): Effect.Effect<Sent<{ readonly ok: A } | { readonly text: string }>, GitHubError> =>
   sendWith<{ readonly ok: A } | { readonly text: string }>(
     client,
@@ -348,6 +362,8 @@ export const sendStream = <A>(
           )
         : Effect.map(boundedText(what, res, MAX_TEXT_BYTES), (text) => ({ text, value: { text } })),
     true,
+    true,
+    heard,
   );
 
 /**

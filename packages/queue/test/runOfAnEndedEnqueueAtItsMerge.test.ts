@@ -90,7 +90,7 @@ it.effect("aRunWhoseEnqueueEndedBeforeItsMergeIsAskedRetiresWithoutAsking", () =
   );
 });
 
-for (const ending of ["forkStackHere", "forkStackThere"] as const)
+for (const ending of ["forkStackHere"] as const)
   it.effect(`aRunWhoseMergeIsPendingSeesItThroughAsMain:${ending}`, () => {
     // Its merge asked, GitHub has it pending as the sync ejects the PR: the run polls on, the
     // merge lands, and it says so, as main's does. The ejection stays the enqueue's one exit.
@@ -113,3 +113,24 @@ for (const ending of ["forkStackHere", "forkStackThere"] as const)
       run.layer,
     );
   });
+
+// The fork stack on the other trunk waits for main to let PR 1 go, as a PR is in one lane at a
+// time: main's merge lands, and nothing of release's reaches PR 1. Before, release took the stack at
+// once, as the Rust's `units_into` would, and ejected it as the merge landed.
+it.effect("aRunWhoseMergeIsPendingSeesItThroughAsMain:forkStackThere", () => {
+  const { run } = endedEnqueue("forkStackThere", "mergeStatus", false);
+  return Effect.provide(
+    Effect.gen(function* () {
+      yield* run.webhook();
+      yield* run.quiet();
+      expect(run.merged()).toEqual([1]);
+      expect(yield* run.kinds(1)).toEqual(["enqueued", "rebasing", "published", "merged"]);
+      expect((yield* run.exits()).filter(([m]) => m === 1).map(([, k]) => k)).toEqual(["merged"]);
+      expect(run.commentsOn(1).at(-1)).toBe("Merged as merge-1.");
+      expect(run.commentsOn(1).some((c) => c.startsWith("Stacks with a PR from a fork"))).toBe(
+        false,
+      );
+    }),
+    run.layer,
+  );
+});

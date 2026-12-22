@@ -486,6 +486,7 @@ const statusWith = (o: {
             queued: () => Effect.void,
             jobStarted: () => Effect.void,
             jobEnded: () => Effect.void,
+            jobRefused: () => Effect.void,
           }),
         ),
         Layer.succeed(QueueLanes, {
@@ -501,6 +502,7 @@ const statusWith = (o: {
             }),
           review: () => Effect.succeed(Option.none()),
           retryForAuthor: () => Effect.succeed(false),
+          retryPostForAuthor: () => Effect.succeed("not queued" as const),
         }),
         Layer.effect(
           Vault,
@@ -612,6 +614,7 @@ describe("the read's parts", () => {
               queued: () => Effect.void,
               jobStarted: () => Effect.void,
               jobEnded: () => Effect.void,
+              jobRefused: () => Effect.void,
             }),
           ),
           Layer.succeed(QueueLanes, {
@@ -627,6 +630,7 @@ describe("the read's parts", () => {
               }),
             review: () => Effect.succeed(Option.none()),
             retryForAuthor: () => Effect.succeed(false),
+            retryPostForAuthor: () => Effect.succeed("not queued" as const),
           }),
         ),
       ),

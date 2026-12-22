@@ -13,8 +13,8 @@ import * as Schema from "effect/Schema";
 import * as SchemaGetter from "effect/SchemaGetter";
 import * as Hold from "./hold.ts";
 import { PrNumber } from "./pr.ts";
-import type { ReviewStatus } from "./reviewStatus.ts";
-import { defaultArray, defaultFalse, defaultZero, nullishOr, U64 } from "./serde.ts";
+import * as ReviewStatus from "./reviewStatus.ts";
+import { defaultArray, defaultFalse, defaultZero, nullishOr, skipNone, U64 } from "./serde.ts";
 
 export const Person = Schema.Struct({
   login: Schema.String,
@@ -129,7 +129,11 @@ export const layerSummary = (number: PrNumber, pr: PrSummary): LayerSummary => (
 
 /** A labeled pull request, or a stack with a labeled layer, as GitHub shows it now. */
 export interface Candidate {
-  /** The PR's number, or the stack's: GitHub numbers stacks among PRs and issues. */
+  /**
+   * The PR's number, or the stack's. MergeLoop assumes no PR has a stack's number, as GitHub has
+   * numbered every stack seen so far among the repo's PRs and issues, which it does not promise. The
+   * queue's read checks it against every number it holds (`readRepo`), and fails when it does not.
+   */
   readonly number: PrNumber;
   readonly priority: boolean;
   /** `Some(hold)` when the queue may not merge the PR yet: a draft, or missing approvals. */
@@ -255,8 +259,11 @@ export const stage = (state: EntryState): Option.Option<Stage> => {
         case "reviewing":
         case "review_asks":
         case "review_failed":
+        case "review_unposted":
+        case "review_retargeted":
         case "review_changes":
         case "unresolved_threads":
+        case "other_queue":
         case "layer":
           return Hold.ofReview(inner) ? Option.some("review") : Option.none();
       }
@@ -285,6 +292,19 @@ export const Entry = Schema.Struct({
    */
   recheck: nullishOr(Schema.Tuple([Schema.String, Schema.Array(Schema.String)])),
   /**
+   * The agent gave up on a fix of layer `layer`, its layers' heads then `heads`, for checks
+   * `failed`: the re-check it earned holds across a run that failed before the re-check was
+   * recorded, so no second fix is asked on those heads. Cleared by the re-check's record; a head
+   * that moved, or a PR that left the queue, leaves it answering for nothing.
+   */
+  gaveUp: skipNone(
+    Schema.Struct({
+      heads: Schema.Array(Schema.String),
+      layer: Schema.Number,
+      failed: Schema.Array(Schema.String),
+    }),
+  ),
+  /**
    * A stack's PRs that had the trigger label when the entry was saved: one without it now had it
    * taken off. Empty for a PR, and in a lane saved before the queue kept it.
    */
@@ -297,19 +317,36 @@ export const prs = (entry: Entry): Array<PrNumber> =>
   entry.layers.length === 0 ? [entry.number] : [...entry.layers];
 
 /**
- * The entry as its PRs' newest reviews, by `status`, hold it now. A review that holds the entry
- * now shows at once. One that no longer holds it leaves the saved hold for the tick to clear, so
- * the view matches what the queue acts on.
+ * The entry, in the lane into `trunk`, as its PRs' newest reviews (`review`: each one's status and
+ * the branch it was made for) hold it now. A review that holds the entry now shows at once, one
+ * made for another branch as that (`ReviewStatus.onBranch`), as the gate holds it. One that no
+ * longer holds it leaves the saved hold for the tick to clear, so the view matches what the queue
+ * acts on.
  */
 export const withReview = (
   entry: Entry,
-  status: (number: PrNumber) => Option.Option<ReviewStatus>,
+  trunk: string,
+  review: (number: PrNumber) => Option.Option<{
+    readonly status: ReviewStatus.ReviewStatus;
+    readonly trunk: Option.Option<string>;
+  }>,
 ): Entry => {
   if (entry.state.kind !== "held" || !Hold.ofReview(entry.state.hold)) return entry;
-  // Lazy, as the Rust iterator: `status` runs only up to the first layer that holds.
+  // A post given up, or a review made for another branch, is the gate's to hold and to let go:
+  // never a view's, whose status is of that review.
+  const own = Hold.innermost(entry.state.hold).kind;
+  if (own === "review_unposted" || own === "review_retargeted") return entry;
+  // Lazy, as the Rust iterator: `review` runs only up to the first layer that holds.
   // A layer without a review gets one at the next tick.
-  function* layers(): Generator<readonly [PrNumber, ReviewStatus]> {
-    for (const n of prs(entry)) yield [n, Option.getOrElse(status(n), () => "pending" as const)];
+  function* layers(): Generator<readonly [PrNumber, ReviewStatus.Standing]> {
+    for (const n of prs(entry))
+      yield [
+        n,
+        Option.match(review(n), {
+          onNone: () => ReviewStatus.standing("pending"),
+          onSome: (r) => ReviewStatus.onBranch(r, trunk),
+        }),
+      ];
   }
   return Option.match(Hold.ofReviews(entry.layers.length > 0, layers()), {
     onSome: (hold) => ({ ...entry, state: { kind: "held", hold } }),
@@ -334,6 +371,12 @@ export const PendingMerge = Schema.Struct({
   prs: Schema.Array(PrNumber),
   top: PrNumber,
   head: Schema.String,
+  /**
+   * A stack's: every layer's head as tested, bottom to top, each of which its branch must still
+   * show as the merge is asked. None for one PR, whose `head` is its only one, or for an intent
+   * stored before a stack's kept them.
+   */
+  heads: Schema.optionalKey(Schema.Array(Schema.String)),
   /**
    * The heads the merge waits at for the review's rows to commit: kept by the intent, so a merge
    * that leaves it forgets them. None outside such a wait.
@@ -498,6 +541,7 @@ export const sync = (
         layers: c.layers,
         heads: Option.toArray(c.pin),
         recheck: Option.none(),
+        gaveUp: Option.none(),
         labeled: c.labeled,
       });
       changes.push({ kind: "enqueued", number: c.number });
@@ -586,7 +630,37 @@ export const setRecheck = (
   number: PrNumber,
   head: string,
   checks: ReadonlyArray<string>,
-): Lane => updateFirst(lane, number, (e) => ({ ...e, recheck: Option.some([head, checks]) }));
+): Lane =>
+  updateFirst(lane, number, (e) => ({
+    ...e,
+    recheck: Option.some([head, checks]),
+    // The re-check is recorded: the give-up it was earned by is spent.
+    gaveUp: Option.none(),
+  }));
+
+/** The agent's give-up on the PR's heads, if it still stands. */
+export const gaveUp = (
+  lane: Lane,
+  number: PrNumber,
+): Option.Option<{
+  readonly heads: ReadonlyArray<string>;
+  readonly layer: number;
+  readonly failed: ReadonlyArray<string>;
+}> =>
+  Option.flatMap(
+    Option.fromNullishOr(lane.entries.find((e) => e.number === number)),
+    (e) => e.gaveUp,
+  );
+
+/** The agent gave up on a fix of layer `layer` of the PR, at `heads`, for checks `failed`. */
+export const setGaveUp = (
+  lane: Lane,
+  number: PrNumber,
+  heads: ReadonlyArray<string>,
+  layer: number,
+  failed: ReadonlyArray<string>,
+): Lane =>
+  updateFirst(lane, number, (e) => ({ ...e, gaveUp: Option.some({ heads, layer, failed }) }));
 
 /** The queue published `head` to a fork PR: it may merge it too. */
 export const accept = (lane: Lane, number: PrNumber, head: string): Lane =>

@@ -46,6 +46,7 @@ const EVENTS: Record<Exclude<R.Event["_tag"], "Start">, Make> = {
   UpdateSent: (j) => ({ _tag: "UpdateSent", attempt: j.attempt, update: counter(j, "updates") }),
   StartSent: (j) => ({ _tag: "StartSent", ...id(j) }),
   ContainerStarted: (j) => ({ _tag: "ContainerStarted", ...id(j) }),
+  StartRefused: (j) => ({ _tag: "StartRefused", ...id(j) }),
   RunsDestroyed: (j) => ({ _tag: "RunsDestroyed", ...id(j) }),
   BranchUpdated: (j) => ({
     _tag: "BranchUpdated",

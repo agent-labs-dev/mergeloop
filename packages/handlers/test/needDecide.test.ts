@@ -115,6 +115,7 @@ describe("crates/web/src/need.rs", () => {
     expect(kind("reviewing")).toBe("wait");
     expect(kind("prep_fixing")).toBe("wait");
     expect(kind("agent_unavailable")).toBe("human");
+    expect(kind("other_queue")).toBe("wait");
   });
 
   it("a_pr_out_of_the_queue_needs_what_its_exit_says", () => {
@@ -447,4 +448,177 @@ describe("a need's id with characters Rust's `Debug` escapes and this service do
     }
     expect(debugString("\\u{1}")).not.toBe(debugString("\u0001"));
   });
+});
+
+describe("a review whose post was given up", () => {
+  const unposted = (layer: number | null = null) => status(held("review_unposted", layer));
+
+  it("needs its author's retry, a need of its own: the retry's kind, saying its post was given up", () => {
+    const need = needOf(unposted(), Option.none());
+    expect(need).toEqual({
+      kind: "review_failed",
+      layer: null,
+      detail: "the hold",
+      unposted: true,
+    });
+    expect(exitCode(need.kind)).toBe(0);
+    expect(needOf(status(held("review_failed")), Option.none()).unposted).toBeUndefined();
+  });
+
+  it.effect(
+    "is new as each post is given up or dropped, not as the queue logs its hold or the post is retried",
+    () =>
+      Effect.gen(function* () {
+        const gaveUp = logged("00:00", "review-post-given-up", "its post was given up");
+        const first = yield* full(unposted(), null, [gaveUp], null, null, null);
+        // The tick logs the hold, and its author retries the post: the same need.
+        const later = [
+          logged("00:30", "review-post-retried", "its author asked for the post again"),
+          logged("00:10", "held", "the hold"),
+          gaveUp,
+        ];
+        expect((yield* full(unposted(), null, later, null, null, first.id)).id).toBe(first.id);
+        // Given up again after the retry: a new need.
+        const again = [logged("01:00", "review-post-given-up", "its post was given up"), ...later];
+        const anew = yield* full(unposted(), null, again, null, null, first.id);
+        expect(anew.id).not.toBe(first.id);
+        // Dropped as the PR left the queue, then given up on its return: new again.
+        const dropped = [logged("02:00", "review-post-dropped", "its post was dropped"), ...again];
+        expect((yield* full(unposted(), null, dropped, null, null, anew.id)).id).not.toBe(anew.id);
+      }),
+  );
+});
+
+describe("a PR held by a review whose post is owed", () => {
+  const ask = (
+    reason: V1.HoldReasonView,
+    posting: ReadonlyArray<number>,
+    layer: number | null = null,
+  ) =>
+    decide(
+      status(held(reason, layer)),
+      Option.none(),
+      [],
+      Option.none(),
+      Option.none(),
+      Option.none(),
+      posting,
+    );
+
+  it.effect(
+    "waits where the review's hold is its post's to show, and only on that review's PR",
+    () =>
+      Effect.gen(function* () {
+        for (const reason of [
+          "review_changes",
+          "review_asks",
+          "review_failed",
+          "review_unposted",
+        ] as const) {
+          expect((yield* ask(reason, [6])).need, reason).toEqual({
+            kind: "wait",
+            layer: null,
+            detail: "MergeLoop is posting its review on GitHub",
+          });
+          // A stack's layer: that layer's post.
+          expect((yield* ask(reason, [4], 4)).need, reason).toMatchObject({
+            kind: "wait",
+            layer: 4,
+          });
+          expect((yield* ask(reason, [6], 4)).need.kind, reason).not.toBe("wait");
+          // Nothing owed: the review's own need.
+          expect((yield* ask(reason, [])).need.kind, reason).not.toBe("wait");
+        }
+        // A hold that is no review's post to show: as before.
+        for (const reason of ["unresolved_threads", "draft"] as const)
+          expect((yield* ask(reason, [6])).need.kind, reason).not.toBe("wait");
+        // Reviewing waits as it did, saying its own hold.
+        expect((yield* ask("reviewing", [6])).need).toEqual({
+          kind: "wait",
+          layer: null,
+          detail: "the hold",
+        });
+      }),
+  );
+
+  it.effect(
+    "its wait is new as the review's end or a retry owes the post, the same across holds",
+    () =>
+      Effect.gen(function* () {
+        const waitOf = (reason: V1.HoldReasonView, events: ReadonlyArray<NeedEvent>) =>
+          Effect.map(
+            decide(
+              status(held(reason)),
+              Option.none(),
+              events,
+              Option.none(),
+              Option.none(),
+              Option.none(),
+              [6],
+            ),
+            (d) => d.id,
+          );
+        const sentBack = [logged("00:00", "review-sent-back", "sent 1 of 1 things back")];
+        const asks = [logged("01:00", "review-asks", "asks a human about 1"), ...sentBack];
+        expect(yield* waitOf("review_changes", sentBack)).not.toBe(
+          yield* waitOf("review_changes", asks),
+        );
+        // Owed again by its author's retry: one wait, whichever hold the tick has saved.
+        const retried = [
+          logged("03:00", "review-post-retried", "its author asked for the post again"),
+          logged("02:00", "review-post-given-up", "its post was given up"),
+          ...sentBack,
+        ];
+        const before = yield* waitOf("review_unposted", retried);
+        expect(yield* waitOf("review_changes", [logged("03:30", "held", "x"), ...retried])).toBe(
+          before,
+        );
+        expect(before).not.toBe(yield* waitOf("review_changes", sentBack));
+      }),
+  );
+});
+
+describe("a review made for another branch", () => {
+  const retargeted = status(held("review_retargeted"));
+
+  it.effect("needs a person's push, begins as the queue logs it held, and waits on no post", () =>
+    Effect.gen(function* () {
+      expect(needOf(retargeted, Option.none())).toEqual({
+        kind: "human",
+        layer: null,
+        detail: "the hold",
+      });
+      const heldAt = logged("00:10", "held", "the hold");
+      const ended = logged("00:00", "review-sent-back", "sent back");
+      const first = yield* full(retargeted, null, [heldAt, ended], null, null, null);
+      expect(first.id).not.toBe((yield* full(retargeted, null, [ended], null, null, null)).id);
+      const owed = yield* decide(
+        retargeted,
+        Option.none(),
+        [],
+        Option.none(),
+        Option.none(),
+        Option.none(),
+        [6],
+      );
+      expect(owed.need.kind).toBe("human");
+    }),
+  );
+  // As the lanes' view shows it: a stack's layer, or a PR, nothing posting for it.
+  it.effect("needs a person's push on the layer it holds, and on a PR", () =>
+    Effect.gen(function* () {
+      for (const layer of [2, null]) {
+        const { need } = yield* decide(
+          status(held("review_retargeted", layer)),
+          Option.none(),
+          [],
+          Option.none(),
+          Option.none(),
+          Option.none(),
+          [],
+        );
+        expect(need, `${layer}`).toEqual({ kind: "human", layer, detail: "the hold" });
+      }
+    }),
+  );
 });

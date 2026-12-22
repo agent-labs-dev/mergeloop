@@ -31,7 +31,7 @@ it.effect("an extended job reporting before the stale timeout commits keeps its 
           Option.exists(before, (j) => Option.isNone(j.result) && j.deadline <= now)
         ) {
           extended = id;
-          yield* Effect.orDie(queue.jobExtended(id, 40 * 60_000));
+          yield* Effect.orDie(queue.jobExtended(id, now + 40 * 60_000));
           const completion = run.rebase.completions.find((c) => c.id === id);
           if (completion === undefined) return yield* Effect.die("job has no scripted result");
           yield* Effect.orDie(queue.jobFinished(id, completion.result));

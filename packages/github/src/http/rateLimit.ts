@@ -32,7 +32,7 @@ const retryAfterSecs = (headers: HeaderValues, nowSecs: number): number | undefi
     return Number.isSafeInteger(n) ? n : Number.MAX_SAFE_INTEGER;
   }
   const at = Date.parse(v);
-  return Number.isFinite(at) ? Math.max(Math.ceil(at / 1000) - nowSecs, 1) : 60;
+  return Number.isFinite(at) ? Math.max(Math.ceil(at / 1000) - nowSecs, 1) : LIMIT_UNTOLD_SECS;
 };
 
 /**
@@ -56,6 +56,9 @@ const saysLimited = (body: string): boolean => {
     return false;
   }
 };
+
+/** How long a rate limit GitHub gives no time for lasts, as taken here: a minute. */
+export const LIMIT_UNTOLD_SECS = 60;
 
 /**
  * Whether the response is a transient failure. A primary or secondary rate limit: 429; a 403 with
@@ -85,7 +88,7 @@ export const retryAfter = (
       ? told
       : reset !== undefined && exhausted
         ? Math.max(Math.max(0, reset - nowSecs), 1)
-        : 60;
+        : LIMIT_UNTOLD_SECS;
   return { kind: "rateLimit", waitSecs };
 };
 

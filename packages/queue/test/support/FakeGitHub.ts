@@ -6,6 +6,7 @@ import type { CheckFailure, PrNumber, RepoConfig } from "@mergeloop/core";
 import {
   Checks,
   GitHub,
+  GitHubBudgetExceeded,
   type GitHubError,
   GitHubFailed,
   GitHubNotFound,
@@ -100,6 +101,8 @@ export class State {
   mergeMethods: Option.Option<Array<string>> = Option.none();
   /** The checks that pass without running. */
   skipped: Array<string> = [];
+  /** The checks skipped on one commit, in place of `skipped`. */
+  readonly skippedOn = new Map<string, Array<string>>();
   commitMessages = new Map<PrNumber, Array<string>>();
   fixesUsed = new Map<PrNumber, number>();
   /** The merge methods the repo's settings allow, if they narrow them. */
@@ -117,6 +120,16 @@ export class State {
   /** The unresolved threads GitHub has on a PR now, where the PR's read lags behind them. */
   liveThreads = new Map<PrNumber, number>();
   merges = 0;
+  /**
+   * GitHub merges a stack only when its history is linear, every layer's head in the history of
+   * the layer above. Off by default: a test of a lower layer moved under the same top asks GitHub
+   * for no more than the top's head.
+   */
+  linearStacks = false;
+  /** The head of the layer below each head sits on, as its push left it. */
+  readonly sitsOn = new Map<string, string>();
+  /** A commit's parent, where a test needs one: a layer set back to a commit the one above holds. */
+  readonly parents = new Map<string, string>();
   /** Merged PRs stay, closed, as on GitHub. */
   merged: Array<PrNumber> = [];
   /** Trees by commit, as the PRs merged into them in order: `t-1-2`. Unknown commits are `t`. */
@@ -146,6 +159,24 @@ export class State {
   repoLabels: Array<string> = [];
   /** Each stack's PRs, bottom to top. */
   stacks = new Map<PrNumber, Array<PrNumber>>();
+  /**
+   * New: lets a stack have a PR's number, which the queue assumes GitHub never gives one, for the
+   * tests of the queue's check of that alone. Otherwise the fake refuses such a stack (`numbered`).
+   */
+  stackNumbersOfPrs = false;
+
+  /**
+   * Refuses a stack numbered as a PR, however a test made it: in `addPr` and `addStack`, and in each
+   * snapshot and stack listing, for a stack or PR written straight into the maps.
+   */
+  numbered(): void {
+    if (this.stackNumbersOfPrs) return;
+    for (const [stack, layers] of this.stacks)
+      if (this.prs.has(stack) || layers.includes(stack))
+        throw new Error(
+          `stack #${stack} has a PR's number: the queue assumes GitHub never gives one`,
+        );
+  }
   /** How many PR reads fail next, as in a GitHub outage. */
   outage = 0;
   /** Heads with a workflow run that has yet to finish, and no Actions check run. */
@@ -193,20 +224,48 @@ export class State {
   diffIds = new Map<string, string>();
   /** The commits of a head since it left a base, oldest first, by `${base}\n${head}`. */
   commits = new Map<string, Array<string>>();
+  /**
+   * Whether a head's diff id and commits, where a test set none, are what GitHub would say of the
+   * fake's own pushes: a head's changes its own, a clean rebase's those of the head it replays
+   * (`sameChanges`), and a commit pushed on a head listing the commits under it (`history`). Off,
+   * only what a test sets: as the Rust's fake, whose queue carried approvals across its own rebase.
+   */
+  derivesChanges = false;
+  /** A head whose changes are another's: a clean rebase, by the head it replays. */
+  readonly sameChanges = new Map<string, string>();
+  /** A head's commits since the trunk, oldest first, as its pushes made them. */
+  readonly history = new Map<string, Array<string>>();
   /** Heads whose workflow runs wait for a maintainer's approval. */
   awaitingApproval: Array<string> = [];
   /** PRs that change workflow files. */
   changeWorkflows: Array<PrNumber> = [];
   /** The checks are GitHub Actions jobs, in one workflow run per commit, which may run again. */
   actions = false;
-  /** The commits of those workflow runs, by run id from 1. */
+  /** The commits of those workflow runs, by run id from 1: a second workflow's as `<sha>#2`. */
   workflowRuns: Array<string> = [];
-  /** The commits whose failed jobs ran again. */
+  /** New: the checks a second workflow runs, in a run of its own on each commit. */
+  secondWorkflow: Array<string> = [];
+  /** The commits whose failed jobs ran again: a second workflow's as `<sha>#2`. */
   reran: Array<string> = [];
   /** A failed job run again passes. */
   flaky = false;
   /** Why GitHub refuses to run failed jobs again, if it does. */
   rerunRefused: Option.Option<string> = Option.none();
+  /** GitHub takes a rerun's ask, and never starts it: the run stays one to run again. */
+  rerunNeverStarts = false;
+  /** New: GitHub answers a rerun's ask with an error that leaves in doubt whether it started. */
+  rerunInDoubt: Option.Option<string> = Option.none();
+  /**
+   * New: how many reads of a commit's checks still list a run GitHub took to run again, as its
+   * API lags; and asked again meanwhile, GitHub answers that it is already running.
+   */
+  rerunLag = 0;
+  /** The reads each commit's checks still lag by, with what they list meanwhile. */
+  private readonly lagging = new Map<string, { reads: number; listing: Map<string, number> }>();
+  /** New: the failed jobs run again keep running: their checks read pending from then. */
+  rerunPending = false;
+  /** New: how many times GitHub was asked to run again a run already running again. */
+  rerunsAlreadyRunning = 0;
   /** What ended the failed jobs: no step, as a lost runner does, or by default `test`. */
   lostRunner = false;
   /** The comments on the PRs, MergeLoop's status comments among them, by id. */
@@ -228,6 +287,8 @@ export class State {
   failNext: Array<string> = [];
   /** The next call of each name is answered not found, naming no PR: the repo itself gone. */
   notFoundNext: Array<string> = [];
+  /** The next call of each name finds the alarm's budget of requests spent, and sends nothing. */
+  budgetNext: Array<string> = [];
   /** New: the next merge fails with a 502, after GitHub merged it or before. */
   mergeFails: Option.Option<"before" | "after"> = Option.none();
 
@@ -265,6 +326,7 @@ export class State {
       viewerDidAuthor: false,
       details: PullRequest.emptyPrDetails,
     });
+    this.numbered();
     this.timeLabels(this.pr(number), before);
   }
 
@@ -284,15 +346,31 @@ export class State {
     labeled: ReadonlyArray<PrNumber>,
   ): void {
     let base = "main";
+    let below: string | undefined;
     for (const n of layers) {
       this.addPr(n);
       const pr = this.pr(n);
+      // Each layer as the stack began sits on the layer below.
+      if (below !== undefined) this.sitsOn.set(pr.headRefOid, below);
+      below = pr.headRefOid;
       pr.baseRefName = base;
       pr.stack = Option.some({ number, baseRefName: "main" });
       if (!labeled.includes(n)) pr.labels = [];
       base = pr.headRefName;
     }
     this.stacks.set(number, [...layers]);
+    this.numbered();
+  }
+
+  /**
+   * Whether GitHub refuses the next label write `name` on PR `number`, as this fake stands before
+   * the call: a refused write changes nothing on GitHub.
+   */
+  refusesLabelWrite(name: "addLabel" | "removeLabel", number: PrNumber): boolean {
+    if ([this.failingAlways, this.failNext, this.notFoundNext].some((ns) => ns.includes(name)))
+      return true;
+    if (this.refusingLabelsOn.includes(number)) return true;
+    return name === "removeLabel" && this.failingLabelRemovals > 0;
   }
 
   /** The test's clock, which the harness hands over: label changes are timed by it. */
@@ -429,6 +507,30 @@ export class State {
   }
 
   /** The layers of `number`'s stack up to it, or `number` alone. */
+  /** The layer below PR `number` in its stack, if its stack lists one. */
+  below(number: PrNumber): PrNumber | undefined {
+    const stack = this.pr(number).stack;
+    if (Option.isNone(stack)) return undefined;
+    const layers = this.stacks.get(stack.value.number) ?? [];
+    const at = layers.indexOf(number);
+    return at > 0 ? layers[at - 1] : undefined;
+  }
+
+  /**
+   * Whether `upper` holds `lower` in its history: it is it, sits on it, or on a commit whose
+   * parents lead to it. A head whose push the fake never saw sits on whatever is below it.
+   */
+  holds(upper: string, lower: string): boolean {
+    if (upper === lower) return true;
+    let at = this.sitsOn.get(upper);
+    if (at === undefined) return true;
+    for (let hops = 0; at !== undefined && hops < 100; hops++) {
+      if (at === lower) return true;
+      at = this.parents.get(at);
+    }
+    return false;
+  }
+
   upTo(number: PrNumber): Array<PrNumber> {
     const stack = this.pr(number).stack;
     if (Option.isNone(stack)) return [number];
@@ -587,6 +689,11 @@ export class State {
   /** Moves a PR's branch, as a push does. The PR API sees it `lagReads` reads later. */
   push(number: PrNumber, sha: string): void {
     const pr = this.pr(number);
+    // A layer pushed sits on the branch below as it is: the push builds on it.
+    const below = this.below(number);
+    if (below !== undefined) this.sitsOn.set(sha, this.head(below));
+    // A commit on the PR's head: on top of the commits under it.
+    this.history.set(sha, [...(this.history.get(pr.headRefOid) ?? [pr.headRefOid]), sha]);
     this.branches.set(pr.headRefName, sha);
     if (this.lagReads > 0) this.stale.set(number, [pr.headRefOid, this.lagReads]);
     if (this.pullRefLagReads > 0) {
@@ -619,10 +726,11 @@ export class State {
   }
 
   /** The workflow run of the commit `sha`. */
-  workflowRun(sha: string): number {
-    let i = this.workflowRuns.indexOf(sha);
+  workflowRun(sha: string, check = ""): number {
+    const key = this.secondWorkflow.includes(check) ? `${sha}#2` : sha;
+    let i = this.workflowRuns.indexOf(key);
     if (i < 0) {
-      this.workflowRuns.push(sha);
+      this.workflowRuns.push(key);
       i = this.workflowRuns.length - 1;
     }
     return i + 1;
@@ -630,25 +738,50 @@ export class State {
 
   /** The failed checks on `sha` that may run again, by their workflow run. */
   reruns(sha: string): Map<string, number> {
-    if (!this.actions || this.reran.includes(sha)) return new Map();
+    const lag = this.lagging.get(sha);
+    if (lag !== undefined && lag.reads > 0) {
+      lag.reads -= 1;
+      return new Map(lag.listing);
+    }
+    if (!this.actions) return new Map();
     const failed = [...this.checksOf(sha)].filter(([, s]) => s === "Failed").map(([n]) => n);
-    const run = this.workflowRun(sha);
-    return new Map(failed.map((n) => [n, run]));
+    const rerunnable = failed
+      .map((n) => [n, this.workflowRun(sha, n)] as const)
+      .filter(([, run]) => !this.reran.includes(this.workflowRuns[run - 1] ?? ""));
+    return new Map(rerunnable);
   }
 
   /** GitHub Actions runs the failed jobs of `run` again: a flaky one passes now. */
-  rerun(run: number): Option.Option<string> {
-    if (Option.isSome(this.rerunRefused)) return this.rerunRefused;
-    const sha = this.workflowRuns[run - 1];
-    if (sha === undefined) throw new Error(`no workflow run ${run}`);
-    if (this.reran.includes(sha)) throw new Error(`${sha} ran again twice`);
-    this.reran.push(sha);
-    if (this.flaky) {
+  rerun(run: number): Checks.RerunOutcome {
+    if (Option.isSome(this.rerunRefused))
+      return { kind: "refused", reason: this.rerunRefused.value };
+    if (Option.isSome(this.rerunInDoubt))
+      return { kind: "inDoubt", reason: this.rerunInDoubt.value };
+    if (this.rerunNeverStarts) return { kind: "started" };
+    const key = this.workflowRuns[run - 1];
+    if (key === undefined) throw new Error(`no workflow run ${run}`);
+    const sha = key.replace(/#2$/, "");
+    if (this.reran.includes(key)) {
+      // Asked twice only past a lag GitHub's API shows: otherwise the loop asked twice for nothing.
+      if (this.rerunLag === 0) throw new Error(`${sha} ran again twice`);
+      this.rerunsAlreadyRunning += 1;
+      return { kind: "inDoubt", reason: "403 This workflow is already running" };
+    }
+    if (this.rerunLag > 0)
+      this.lagging.set(sha, { reads: this.rerunLag, listing: this.reruns(sha) });
+    this.reran.push(key);
+    if (this.rerunPending) {
       const checks = this.checksOf(sha);
-      for (const [n, s] of checks) if (s === "Failed") checks.set(n, "Passed");
+      for (const [n, s] of checks)
+        if (s === "Failed" && this.workflowRun(sha, n) === run) checks.set(n, "Pending");
+      this.checksOn.set(sha, checks);
+    } else if (this.flaky) {
+      const checks = this.checksOf(sha);
+      for (const [n, s] of checks)
+        if (s === "Failed" && this.workflowRun(sha, n) === run) checks.set(n, "Passed");
       this.checksOn.set(sha, checks);
     }
-    return Option.none();
+    return { kind: "started" };
   }
 
   checksOf(sha: string): CheckMap {
@@ -778,8 +911,14 @@ export class Fake {
     if (allowed.some((m) => !m.includes(method))) {
       return { kind: "rejected", reason: `${method} merges are not allowed on this repository` };
     }
-    s.mergedHeads.push([number, sha]);
     const layers = s.upTo(number).filter((n) => !s.merged.includes(n));
+    for (const [i, n] of s.linearStacks ? layers.entries() : []) {
+      const above = layers[i + 1];
+      if (above !== undefined && !s.holds(s.head(above), s.head(n))) {
+        return { kind: "rejected", reason: "the stack's history is not linear" };
+      }
+    }
+    s.mergedHeads.push([number, sha]);
     if (Option.isSome(s.landsPrefix)) {
       const landed = layers.slice(0, s.landsPrefix.value);
       s.landsPrefix = Option.none();
@@ -879,6 +1018,11 @@ export class Fake {
             s.notFoundNext.splice(gone, 1);
             return notFound(`repo, at ${name}`);
           }
+          const spent = s.budgetNext.indexOf(name);
+          if (spent >= 0) {
+            s.budgetNext.splice(spent, 1);
+            return Effect.fail(new GitHubBudgetExceeded(800));
+          }
           const once = s.failNext.indexOf(name);
           if (once >= 0) {
             s.failNext.splice(once, 1);
@@ -929,6 +1073,7 @@ export class Fake {
       configFile: () => ok(() => ({ at: "current" as const, text: s.config })),
       snapshot: (_, labels) =>
         Effect.suspend(() => {
+          s.numbered();
           if (s.failingSnapshots > 0) {
             s.failingSnapshots -= 1;
             return fail("GraphQL: API rate limit already exceeded");
@@ -1005,6 +1150,7 @@ export class Fake {
         Effect.suspend((): Effect.Effect<Array<PrNumber>, GitHubError> => {
           const layers = s.stacks.get(stack);
           if (layers === undefined) return notFound(`stack ${stack}`);
+          s.numbered();
           const stale = s.staleStacks.get(stack);
           if (stale !== undefined) {
             stale[1] -= 1;
@@ -1015,7 +1161,11 @@ export class Fake {
             layers.filter((n) => !s.merged.includes(n) && s.prs.get(n)?.state === "OPEN"),
           );
         }),
-      branchSha: (_, branch) => ok(() => s.trunkOf(branch)),
+      // A branch deleted, as GitHub answers it: not found.
+      branchSha: (_, branch) =>
+        branch === "main" || s.branches.has(branch)
+          ? ok(() => s.trunkOf(branch))
+          : Effect.fail(new GitHubNotFound({ what: `branch ${branch}` })),
       pullHead: (_, number) =>
         ok(() => {
           const stale = s.stalePullRefs.get(number);
@@ -1025,8 +1175,18 @@ export class Fake {
           return stale[0];
         }),
       behind: (_, _base, head) => ok(() => s.behind.includes(head)),
-      diffId: (_, base, head) => ok(() => Option.fromNullishOr(s.diffIds.get(`${base}\n${head}`))),
-      commits: (_, base, head) => ok(() => Option.fromNullishOr(s.commits.get(`${base}\n${head}`))),
+      diffId: (_, base, head) =>
+        ok(() => {
+          const set = s.diffIds.get(`${base}\n${head}`);
+          if (set !== undefined || !s.derivesChanges) return Option.fromNullishOr(set);
+          return Option.some(s.sameChanges.get(head) ?? head);
+        }),
+      commits: (_, base, head) =>
+        ok(() => {
+          const set = s.commits.get(`${base}\n${head}`);
+          if (set !== undefined || !s.derivesChanges) return Option.fromNullishOr(set);
+          return Option.some(s.history.get(head) ?? [head]);
+        }),
       awaitingApproval: (_, sha) => ok(() => s.awaitingApproval.includes(sha)),
       changesUnder: (_, number, dir) =>
         ok(() => {
@@ -1061,7 +1221,7 @@ export class Fake {
           }
           return Checks.Checks.make({
             byName: s.checksOf(sha),
-            skipped: s.skipped,
+            skipped: s.skippedOn.get(sha) ?? s.skipped,
             workflowsRunning: Option.none(),
             reruns: s.reruns(sha),
           });
@@ -1132,13 +1292,7 @@ export class Fake {
           })),
         ),
       // The TypeScript contract answers a refusal as a value; the Rust failed with it.
-      rerunFailedJobs: (_, _sha, run) =>
-        ok(() =>
-          Option.match(s.rerun(run), {
-            onNone: () => ({ kind: "started" }) as const,
-            onSome: (reason) => ({ kind: "refused", reason }) as const,
-          }),
-        ),
+      rerunFailedJobs: (_, _sha, run) => ok(() => s.rerun(run)),
       merge: (_, number, sha, method) =>
         Effect.suspend((): Effect.Effect<PullRequest.MergeOutcome, GitHubError> => {
           s.mergeAsks += 1;

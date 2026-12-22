@@ -1,7 +1,7 @@
 // A repository's object has one name, made in one place: `RepoQueues`, from GitHub's id of the
 // repository. Every method takes that id, and nothing else addresses an object.
 import type * as Cloudflare from "@alchemy.run/cloudflare";
-import { RepoName } from "@mergeloop/core";
+import { type PrNumber, RepoName } from "@mergeloop/core";
 import { QueueLanes } from "@mergeloop/handlers";
 import type { DoorMessageEncoded } from "@mergeloop/webhooks";
 import * as Effect from "effect/Effect";
@@ -57,6 +57,35 @@ describe("RepoQueues", () => {
     expect(names.at(-1)).toBe(PROBE_OBJECT);
   });
 
+  it("hands an author's retry to the repository's object as asked", async () => {
+    const asked: Array<unknown> = [];
+    const ns = {
+      getByName: () => ({
+        retryForAuthor: (...args: ReadonlyArray<unknown>) => {
+          asked.push(["run", ...args]);
+          return Effect.succeed(true);
+        },
+        retryPostForAuthor: (...args: ReadonlyArray<unknown>) => {
+          asked.push(args);
+          return Effect.succeed("done");
+        },
+      }),
+    } as unknown as Cloudflare.DurableObject<RepoQueue>;
+    const queues = Effect.runSync(
+      Effect.service(RepoQueues).pipe(Effect.provide(RepoQueues.durable(ns))),
+    );
+    expect(
+      await Effect.runPromise(queues.retryPostForAuthor(42, 7, "a".repeat(40), "release", 3)),
+    ).toBe("done");
+    expect(
+      await Effect.runPromise(queues.retryForAuthor(42, 7, "b".repeat(40), "release", 3)),
+    ).toBe(true);
+    expect(asked).toEqual([
+      [42, 7, "a".repeat(40), "release", 3],
+      ["run", 42, 7, "b".repeat(40), "release", 3],
+    ]);
+  });
+
   it("takes only a repository id: a number, never a string", () => {
     expectTypeOf<Parameters<RepoQueues["Service"]["wake"]>>().toEqualTypeOf<[repoId: number]>();
     expectTypeOf<Parameters<RepoQueues["Service"]["status"]>>().toEqualTypeOf<[repoId: number]>();
@@ -97,7 +126,9 @@ describe("the objects' namespace", () => {
           readFileSync(new URL(f, dir), "utf8"),
         ),
     );
-    expect(addressing).toEqual(["RepoQueues.ts"]);
+    // `SandboxPort.ts` addresses the runners' namespace, the Sandbox's, never the repos';
+    // `LoginRenewals.ts` the login writers, by installation, never a repo's object.
+    expect(addressing).toEqual(["LoginRenewals.ts", "RepoQueues.ts", "SandboxPort.ts"]);
   });
 });
 
@@ -126,6 +157,39 @@ describe("the queue route's lanes", () => {
     );
     expect(await lanesOver(queues)).toEqual(Exit.succeed([view]));
     expect(asked).toEqual(["42 o/r"]);
+  });
+
+  it("hands an author's retry to the repository's object as the route asked it", async () => {
+    const asked: Array<ReadonlyArray<unknown>> = [];
+    const queues = Layer.succeed(
+      RepoQueues,
+      RepoQueues.of({
+        ...Effect.runSync(Effect.service(RepoQueues).pipe(Effect.provide(RepoQueues.layerMemory))),
+        retryForAuthor: (...args) =>
+          Effect.as(
+            Effect.sync(() => asked.push(["run", ...args])),
+            true,
+          ),
+        retryPostForAuthor: (...args) =>
+          Effect.as(
+            Effect.sync(() => asked.push(["post", ...args])),
+            "done" as const,
+          ),
+      }),
+    );
+    const retried = await Effect.runPromise(
+      Effect.flatMap(QueueLanes, (l) =>
+        Effect.all([
+          l.retryForAuthor(42, 7 as PrNumber, "h", "release", 3),
+          l.retryPostForAuthor(42, 7 as PrNumber, "h", "release", 3),
+        ]),
+      ).pipe(Effect.provide(RepoQueues.lanes.pipe(Layer.provide(queues)))),
+    );
+    expect(retried).toEqual([true, "done"]);
+    expect(asked).toEqual([
+      ["run", 42, 7, "h", "release", 3],
+      ["post", 42, 7, "h", "release", 3],
+    ]);
   });
 
   it("fails, saying which, when the object does not answer", async () => {

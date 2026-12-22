@@ -5,8 +5,9 @@
 import * as Cloudflare from "@alchemy.run/cloudflare";
 import type * as cf from "@cloudflare/workers-types";
 import * as SqliteClient from "@effect/sql-sqlite-do/SqliteClient";
+import type { Custody, Gate } from "@mergeloop/gate";
 import { type Access, emptyKept } from "@mergeloop/proxy";
-import type { RuntimeContext } from "alchemy/RuntimeContext";
+import { RuntimeContext } from "alchemy/RuntimeContext";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
@@ -47,6 +48,8 @@ export interface World {
   readonly branch: string;
   /** The leases the fake slots object holds: `key attempt`. */
   readonly leases: ReadonlyArray<string>;
+  /** How long a lease of response bytes takes to answer, as a slow object's would. */
+  readonly leaseMs: number;
 }
 
 const WORLD: World = {
@@ -61,6 +64,7 @@ const WORLD: World = {
   broken: [],
   branch: "a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0a0",
   leases: [],
+  leaseMs: 0,
 };
 
 const pr: J.Pr = {
@@ -99,11 +103,32 @@ export interface RunnerShape {
     stream: ReadableStream<Uint8Array>,
   ) => Effect.Effect<M.Answer>;
   readonly done: (caller: M.Caller) => Effect.Effect<M.Answer>;
+  /** The gate's calls (`gateFetch.ts`). */
+  readonly grant: (
+    caller: M.Caller,
+    decision: Gate.Decision,
+    external: boolean,
+  ) => Effect.Effect<Custody.Grant>;
+  readonly responseBytes: (caller: M.Caller, bytes: number) => Effect.Effect<boolean>;
+  readonly denied: (caller: M.Caller, denial: Gate.Denial) => Effect.Effect<boolean>;
   /** What the model proxy reads of the job for a call from `caller`. */
   readonly access: (caller: M.Caller) => Effect.Effect<Access | null>;
   readonly confirm: (lease: Lease) => Effect.Effect<"stopped" | "running">;
   /** A stored part's length and SHA-256, or nothing. */
   readonly part: (key: M.PartKey) => Effect.Effect<{ length: number; sha256: string } | null>;
+  /**
+   * A container's request as the platform would send it through an intercept: to the Worker's own
+   * default fetch, minted by this object with `props` (`ctx.exports.default({ props })`).
+   */
+  readonly viaGate: (
+    props: Record<string, unknown>,
+    method: string,
+    url: string,
+  ) => Effect.Effect<{ status: number; body: string }>;
+  /** The attempt of the record the object's ports read, through what they were built over. */
+  readonly portsSee: () => Effect.Effect<number | null>;
+  /** The platform's later word that a start of `run` never ran, as the ports are given to tell. */
+  readonly refusedLate: (attempt: number, run: number) => Effect.Effect<void>;
   readonly world: () => Effect.Effect<World>;
   readonly setWorld: (patch: Partial<World>) => Effect.Effect<World>;
   /**
@@ -115,6 +140,8 @@ export interface RunnerShape {
   readonly evict: () => Effect.Effect<void>;
   /** The key the slots port keeps in the rows, or nothing. */
   readonly slotsKey: () => Effect.Effect<string | null>;
+  /** The response bytes the attempt has leased, as its budget's row holds them; none before any. */
+  readonly leasedBytes: () => Effect.Effect<number | null>;
   /** The commands owed, by tag. */
   readonly owed: () => Effect.Effect<Array<string>>;
   /**
@@ -159,6 +186,7 @@ export default class TestRunner extends Cloudflare.DurableObject<TestRunner>()(
     const state = yield* Cloudflare.DurableObjectState;
     return Effect.gen(function* () {
       const native = state.raw as unknown as cf.DurableObjectState;
+      const runtime = yield* RuntimeContext;
       const context = yield* Layer.buildWithScope(
         SqliteClient.layer({ storage: native.storage }),
         Scope.makeUnsafe(),
@@ -227,7 +255,7 @@ export default class TestRunner extends Cloudflare.DurableObject<TestRunner>()(
             const job = (yield* one("job")) as R.Job | undefined;
             const owed = yield* sql<{ command: string }>`SELECT command FROM runner_owed`;
             const revoking = owed.some((o) => JSON.parse(o.command)._tag === "Revoke");
-            return revoking || !C.owes(ledger, C.live(job, now()), now());
+            return revoking || !C.owes(ledger, C.liveOf(job, now()), now());
           }),
         ),
       );
@@ -379,7 +407,17 @@ export default class TestRunner extends Cloudflare.DurableObject<TestRunner>()(
           Effect.succeed({ _tag: "Output", output: parts.map((p) => p.sha256).join(",") }),
       };
 
-      const runner: Runner = yield* timed(JO.activate(state, ports));
+      // Built over the object's own, as the Worker's object builds its ports: what they read of the
+      // object's record is kept to ask.
+      let own: JO.Own | undefined;
+      const runner: Runner = yield* timed(
+        JO.activate(state, (o) =>
+          Effect.sync(() => {
+            own = o;
+            return ports;
+          }),
+        ),
+      );
 
       return {
         start: (request) => timed(Effect.orDie(runner.start(request))),
@@ -402,6 +440,13 @@ export default class TestRunner extends Cloudflare.DurableObject<TestRunner>()(
         spec: (c) => timed(runner.spec(c)),
         upload: (c, name, length, stream) => timed(runner.uploadStream(c, name, length, stream)),
         done: (c) => timed(runner.done(c)),
+        grant: (c, decision, external) => timed(runner.grant(c, decision, external)),
+        responseBytes: (c, bytes) =>
+          Effect.andThen(
+            Effect.flatMap(load, (w) => Effect.sleep(w.leaseMs ?? 0)),
+            timed(runner.responseBytes(c, bytes)),
+          ),
+        denied: (c, denial) => timed(runner.denied(c, denial)),
         access: (c) => timed(Effect.map(runner.access(c), (a) => a ?? null)),
         confirm: (lease) => timed(runner.confirm(lease)),
         part: (key) =>
@@ -553,6 +598,18 @@ export default class TestRunner extends Cloudflare.DurableObject<TestRunner>()(
         evict: () =>
           Effect.sync(() => (native as unknown as { abort: (r: string) => void }).abort("evicted")),
         // Read from the object's storage as it is, not through rows that keep their own view.
+        leasedBytes: () =>
+          db(
+            Effect.flatMap(SqlClient.SqlClient, (sql) =>
+              Effect.map(
+                sql<{ value: string }>`SELECT value FROM runner_one WHERE key = 'budget'`,
+                (rows) =>
+                  rows[0] === undefined
+                    ? null
+                    : (JSON.parse(rows[0].value) as { readonly bytes: number }).bytes,
+              ),
+            ),
+          ),
         slotsKey: () =>
           Effect.sync(() => {
             if (!stored("runner_one")) return null;
@@ -571,6 +628,20 @@ export default class TestRunner extends Cloudflare.DurableObject<TestRunner>()(
               : [],
           ),
 
+        refusedLate: (attempt, run) =>
+          timed(own === undefined ? Effect.void : own.startRefused(attempt, run)),
+        portsSee: () =>
+          Effect.map(own?.job ?? Effect.succeed(undefined), (j) => j?.attempt ?? null),
+        viaGate: (props, method, url) =>
+          Effect.gen(function* () {
+            const gate = yield* (
+              state.exports.default as NonNullable<typeof state.exports.default>
+            )({ props });
+            return yield* Effect.promise(async () => {
+              const res = await gate.raw.fetch(url, { method });
+              return { status: res.status, body: await res.text() };
+            });
+          }).pipe(Effect.provideService(RuntimeContext, runtime), Effect.orDie),
         alarm: () => timed(runner.alarm),
       } satisfies RunnerShape;
     }).pipe(Effect.orDie);

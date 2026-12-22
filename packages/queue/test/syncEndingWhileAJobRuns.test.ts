@@ -7,7 +7,7 @@ import { Fake } from "./support/FakeGitHub.ts";
 import { Run } from "./support/Run.ts";
 
 it.effect("finishEndingsRunsBeforeSyncWhileRunningCanDequeue", () => {
-  const run = Run.new(
+  const run = Run.onTheLane(
     new Fake((s) => {
       s.required = ["ci"];
       s.addPr(1);

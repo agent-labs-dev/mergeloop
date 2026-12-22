@@ -22,7 +22,7 @@ import * as Exit from "effect/Exit";
 import * as Option from "effect/Option";
 import { TestClock } from "effect/testing";
 import { Fake, type State } from "./support/FakeGitHub.ts";
-import { type Env, Run } from "./support/Run.ts";
+import { type Env, intentsStoredBefore, Run } from "./support/Run.ts";
 import {
   against,
   behind,
@@ -216,6 +216,7 @@ describe("what the gate writes", () => {
         }),
       queued: () => Effect.void,
       jobStarted: () => Effect.void,
+      jobRefused: () => Effect.void,
       jobEnded: () => Effect.void,
     };
     return against(
@@ -236,7 +237,13 @@ describe("what the gate writes", () => {
   // Nothing is told the gate after a rebase, whoever ran it: it compares the new head itself.
   it.effect("tellsTheGateNothingAfterARebaseButAsksOfThePublishedHead", () => {
     const run = Run.new(new Fake(behind));
-    run.prep = { hold: () => Effect.succeedNone, takesAgentWork: () => Effect.succeed(true) };
+    run.prep = {
+      read: () => Effect.succeed({ held: new Map(), marks: new Map() }),
+      hold: () => Effect.succeedNone,
+      takesAgentWork: () => Effect.succeed(true),
+      conflicted: () => Effect.void,
+      beside: () => Effect.succeed(false),
+    };
     const g = gate(run);
     return against(
       run,
@@ -407,6 +414,7 @@ const billing = (run: Run, calls: Array<string>, refusing: () => boolean) => {
       }),
     queued: () => Effect.void,
     jobStarted: () => Effect.void,
+    jobRefused: () => Effect.void,
     jobEnded: () => Effect.void,
   };
 };
@@ -642,6 +650,7 @@ describe("what the gate writes on GitHub", () => {
         }),
       queued: () => Effect.void,
       jobStarted: () => Effect.void,
+      jobRefused: () => Effect.void,
       jobEnded: () => Effect.void,
     };
     return against(
@@ -909,14 +918,19 @@ describe("what a merge that waited for the review's rows leaves", () => {
 
   // A stack's merge waited once at its layers' heads; the layer below moves before the next ask,
   // its top the same, and the gate's rows are of its new head: those are other heads, and the
-  // merge waits for them once more rather than fail.
+  // merge waits for them once more rather than fail. Its intent is one stored before a stack's
+  // kept its layers' heads, which a moved layer below would withhold.
   it.effect("waitsAgainWhenALowerLayerMovedUnderTheSameTop", () => {
     const run = Run.new(
       new Fake((s) => {
         s.addStack(10, [1, 2], [1, 2]);
         s.mergeFails = Option.some("before");
+        s.linearStacks = true;
+        // The layer below moves along commits its top already has.
+        s.parents.set("pr-1-r1", "pr-1-moved");
       }),
     );
+    run.repoStore = intentsStoredBefore;
     const g = gate(run);
     // The job's merge asks the gate afresh: its rows wait once, at the layers' first heads.
     g.knobs.freshAt = 4;

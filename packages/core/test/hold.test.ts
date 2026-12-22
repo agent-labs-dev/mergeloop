@@ -2,11 +2,22 @@ import { describe, expect, it } from "@effect/vitest";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as Hold from "../src/hold.ts";
+import * as Lane from "../src/lane.ts";
+import type { PrNumber } from "../src/pr.ts";
+import * as ReviewStatus from "../src/reviewStatus.ts";
 
 const toJson = (hold: Hold.Hold): string => JSON.stringify(Schema.encodeSync(Hold.Hold)(hold));
 const fromJson = (json: string): Hold.Hold => Schema.decodeUnknownSync(Hold.Hold)(JSON.parse(json));
 
 describe("hold", () => {
+  it("anotherQueueSaysWhichPrAndWhere", () => {
+    const hold: Hold.Hold = { kind: "other_queue", trunk: "release", number: 1 };
+    expect(Hold.display(hold)).toBe(
+      "#1 is in `release`'s queue: it waits there, and keeps its place here until that queue lets it go",
+    );
+    expect(Hold.ofReview(hold) || Hold.ofPrep(hold)).toBe(false);
+  });
+
   it("aLayerSaysWhichAndWhy", () => {
     const hold: Hold.Hold = { kind: "layer", number: 7, hold: { kind: "draft" } };
     expect(Hold.display(hold)).toBe("#7 is not ready: the PR is a draft");
@@ -58,6 +69,14 @@ describe("hold", () => {
       [{ kind: "reviewing" }, `{"kind":"reviewing"}`],
       [{ kind: "review_asks" }, `{"kind":"review_asks"}`],
       [{ kind: "review_failed" }, `{"kind":"review_failed"}`],
+      [
+        { kind: "other_queue", trunk: "release", number: 1 },
+        `{"kind":"other_queue","trunk":"release","number":1}`,
+      ],
+      [
+        { kind: "other_queue", trunk: "release", number: 1, over: { kind: "draft" } },
+        `{"kind":"other_queue","trunk":"release","number":1,"over":{"kind":"draft"}}`,
+      ],
       [{ kind: "review_changes" }, `{"kind":"review_changes"}`],
       [{ kind: "unresolved_threads", count: 2 }, `{"kind":"unresolved_threads","count":2}`],
       [
@@ -123,16 +142,56 @@ describe("hold", () => {
 
   // Not in the Rust suite: `of_reviews`.
   it("ofReviewsHoldsForTheFirstLayerItsReviewDoesNotLetOn", () => {
-    const layers = [
-      [1, "approved"],
-      [2, "changes"],
-      [3, "asks"],
-    ] as const;
+    const layers = (
+      [
+        [1, "approved"],
+        [2, "changes"],
+        [3, "asks"],
+      ] as const
+    ).map(([n, status]) => [n, ReviewStatus.standing(status)] as const);
     expect(Hold.ofReviews(true, layers)).toEqual(
       Option.some({ kind: "layer", number: 2, hold: { kind: "review_changes" } }),
     );
     expect(Hold.ofReviews(false, layers)).toEqual(Option.some({ kind: "review_changes" }));
-    expect(Hold.ofReviews(true, [[1, "approved"]])).toEqual(Option.none());
+    expect(Hold.ofReviews(true, [[1, ReviewStatus.standing("approved")]])).toEqual(Option.none());
     expect(Hold.ofReviews(false, [])).toEqual(Option.none());
+  });
+});
+
+describe("a review whose post was given up", () => {
+  it("is a review's hold of one kind, said as the post could not be made, kept as the queue keeps one", () => {
+    const hold: Hold.Hold = { kind: "review_unposted" };
+    expect(Hold.ofReview(hold)).toBe(true);
+    expect(Hold.ofPrep(hold)).toBe(false);
+    expect(Hold.display(hold)).toBe(
+      "MergeLoop's review of this PR's head could not be posted in full: its author can post it again with `retry_agent_review`, or push, and it is reviewed again",
+    );
+    expect(Schema.decodeUnknownSync(Hold.Hold)(Schema.encodeSync(Hold.Hold)(hold))).toEqual(hold);
+    expect(Schema.encodeSync(Hold.Hold)(hold)).toEqual({ kind: "review_unposted" });
+    expect(Lane.stage({ kind: "held", hold })).toEqual(Option.some("review"));
+  });
+});
+
+describe("a review made for another branch", () => {
+  it("is a review's hold, said as made for that branch with what has it reviewed for this one, kept as the queue keeps one", () => {
+    const hold: Hold.Hold = { kind: "review_retargeted", reviewed_for: "main", trunk: "release" };
+    expect(Hold.ofReview(hold)).toBe(true);
+    expect(Hold.ofReview({ kind: "layer", number: 3 as PrNumber, hold })).toBe(true);
+    expect(Hold.ofPrep(hold)).toBe(false);
+    expect(Hold.display(hold)).toBe(
+      "its review was for `main`, not `release`: push a new commit to have it reviewed for `release`",
+    );
+    expect(Schema.encodeSync(Hold.Hold)(hold)).toEqual({
+      kind: "review_retargeted",
+      reviewed_for: "main",
+      trunk: "release",
+    });
+    expect(Schema.decodeUnknownSync(Hold.Hold)(Schema.encodeSync(Hold.Hold)(hold))).toEqual(hold);
+    // Each branch is named: a hold without either is none.
+    for (const part of [{ reviewed_for: "main" }, { trunk: "release" }])
+      expect(() =>
+        Schema.decodeUnknownSync(Hold.Hold)({ kind: "review_retargeted", ...part }),
+      ).toThrow();
+    expect(Lane.stage({ kind: "held", hold })).toEqual(Option.some("review"));
   });
 });

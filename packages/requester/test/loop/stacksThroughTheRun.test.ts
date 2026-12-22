@@ -93,7 +93,8 @@ describe("a stack through the queue's loop, the adapter and the stack's run", ()
   });
 
   it.effect("a conflict the agent could not resolve ejects the stack, nothing moved", () => {
-    const run = Run.new(new Fake(stack));
+    // The lane's own agent at work: no getting ready takes the conflict off the lane.
+    const run = Run.onTheLane(new Fake(stack));
     run.rebase.conflictsOn = [10];
     return Effect.provide(
       Effect.gen(function* () {
@@ -193,4 +194,96 @@ describe("a stack through the queue's loop, the adapter and the stack's run", ()
       run.layer,
     );
   });
+});
+
+// A failed check on a stack's layer, fixed in the lane through the adapter and the stack's run: the
+// fix only created, the layer above restacked onto it, every branch moved by one update.
+describe("a stack's failed check fixed in the lane, through the adapter and the stack's run", () => {
+  /** `ci` fails on the bottom's first rebase; the stack is queued as #10. */
+  const failingBottom = (s: State) => {
+    s.addStack(pr(10), [pr(1), pr(2)], [pr(1), pr(2)]);
+    s.required = ["ci"];
+    s.behind = [s.head(pr(1)), s.head(pr(2))];
+    s.checksOn.set("pr-1-r1", new Map([["ci", "Failed"]]));
+  };
+
+  it.effect(
+    "the fix and the layer above move together, the fix unforced, and the stack merges",
+    () => {
+      // The lane's own fix: no getting ready takes the failure off the lane.
+      const run = Run.onTheLane(new Fake(failingBottom));
+      return Effect.provide(
+        Effect.gen(function* () {
+          yield* wake;
+          yield* until(run, 60);
+          expect(run.rebase.fixes).toEqual([["ci"]]);
+          // The rebase's update, then the fix's: pr-1 by its fix, unforced; pr-2 onto it, forced.
+          expect(github(run).moves.at(-1)).toEqual([
+            ["pr-1", "pr-1-r1-f1", false],
+            ["pr-2", "pr-2-r1-s1", true],
+          ]);
+          expect([github(run).refs, run.merged()]).toEqual([[], [1, 2]]);
+        }),
+        run.layer,
+      );
+    },
+  );
+
+  // Differs from the Rust on purpose: its `a_restack_that_fails_after_the_fix_leaves_the_stack_to_the_lane`
+  // kept the fix on the bottom's branch for the lane to rebase onto. Here no branch moves before
+  // every layer is ready: the fix is dropped, and the lane ejects the stack, the fix having failed.
+  it.effect(
+    "a restack that fails after the fix drops the fix and ejects, differing from the Rust on purpose",
+    () => {
+      // The lane's own fix: no getting ready takes the failure off the lane.
+      const run = Run.onTheLane(new Fake(failingBottom));
+      runnerOf(run).restackFails = "the agent broke";
+      return Effect.provide(
+        Effect.gen(function* () {
+          yield* wake;
+          yield* until(run, 60);
+          expect(run.rebase.fixes).toEqual([["ci"]]);
+          // Only the rebase's update: the fix never reached its branch.
+          expect(github(run).moves).toHaveLength(1);
+          expect([run.gh.state.head(pr(1)), run.gh.state.head(pr(2))]).toEqual([
+            "pr-1-r1",
+            "pr-2-r1",
+          ]);
+          expect(github(run).refs).toEqual([]);
+          expect(yield* run.kinds(pr(1))).toContain("ejected");
+          expect(
+            (yield* run.messages(pr(1), "ejected")).some((m) =>
+              m.includes("restacking after it: #2: the agent broke"),
+            ),
+          ).toBe(true);
+          expect(run.merged()).toEqual([]);
+        }),
+        run.layer,
+      );
+    },
+  );
+
+  // The Rust's `recheck` restacked the layers above onto the re-check's commit, as the run does
+  // here, and the queue's script.
+  it.effect(
+    "a layer the agent gave up on is re-checked, the layer above restacked onto it, and merges",
+    () => {
+      // The lane's own fix: no getting ready takes the failure off the lane.
+      const run = Run.onTheLane(new Fake(failingBottom));
+      run.rebase.fixGivesUp = "the agent gave up: a flaky test";
+      run.rebase.recheckPasses = true;
+      return Effect.provide(
+        Effect.gen(function* () {
+          yield* wake;
+          yield* until(run, 60);
+          expect(github(run).moves.at(-1)).toEqual([
+            ["pr-1", "pr-1-r1-c", false],
+            ["pr-2", "pr-2-r1-s1", true],
+          ]);
+          expect(run.merged()).toEqual([1, 2]);
+        }),
+        run.layer,
+      );
+    },
+  );
 });

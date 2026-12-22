@@ -7,7 +7,7 @@ import { FAILED, Fake } from "./support/FakeGitHub.ts";
 import { Run } from "./support/Run.ts";
 
 it.effect("syncWhileRunningLaggingSnapshotDoesNotDiscardEndingMark", () => {
-  const run = Run.new(
+  const run = Run.onTheLane(
     new Fake((s) => {
       s.required = ["ci"];
       s.addPr(1);

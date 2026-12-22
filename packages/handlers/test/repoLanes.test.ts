@@ -8,7 +8,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import { expect } from "vitest";
-import { repoLanes } from "../src/laneViews.ts";
+import { lanesRead, repoLanes } from "../src/laneViews.ts";
 
 const Stores = Layer.mergeAll(RepoStore.layer, ReviewStore.layer).pipe(
   Layer.provideMerge(Layer.effectDiscard(Migrations.migrate)),
@@ -27,6 +27,7 @@ const entry = (number: number, layers: ReadonlyArray<number>, state: Lane.EntryS
   layers: layers.map(pr),
   heads: [],
   recheck: Option.none(),
+  gaveUp: Option.none(),
   labeled: [],
 });
 
@@ -88,7 +89,7 @@ describe("a repository's lanes", () => {
         ...Lane.emptyLane,
         entries: [entry(8, [], { kind: "waiting" })],
       });
-      yield* reviews.startReview(pr(7), "h", Option.none(), Option.none(), T0);
+      yield* reviews.startReview(pr(7), "h", "main", Option.none(), Option.none(), T0);
       const views = yield* repoLanes(REPO);
       expect(views.map((v) => [v.repo, v.trunk, v.entries.map((e) => e.number)])).toEqual([
         ["o/r", "main", [8]],
@@ -96,6 +97,90 @@ describe("a repository's lanes", () => {
       ]);
       expect(views[1]?.entries[0]?.review?.status).toBe("pending");
       expect(views[0]?.entries[0]?.review).toBeNull();
+    }).pipe(Effect.provide(Stores)),
+  );
+});
+
+// A review is of a PR on the branch it merges into: the lanes' view never lets one made for another
+// branch than the lane's answer for it. Where the gate would hold as made for another branch, the
+// view shows that; a post owed by such a review makes nothing wait.
+describe("a review made for another branch than its lane's, in the lanes' view", () => {
+  /** PR `n`'s review of `head`, made for `trunk`, ended `status`, its post owed. */
+  const ended = (n: number, trunk: string, status: "approved" | "changes" | "asks" | "failed") =>
+    Effect.gen(function* () {
+      const reviews = yield* ReviewStore;
+      yield* reviews.startReview(pr(n), `h${n}`, trunk, Option.none(), Option.none(), T0);
+      const c = Option.getOrThrow(yield* reviews.claimReview(0, T0 + 1));
+      const done = {
+        status,
+        error: Option.none(),
+        refused: false,
+        ranOut: Option.none(),
+        summary: "",
+        findings: [],
+        asked: [],
+      } as const;
+      yield* reviews.concludeReview(
+        c.id,
+        { kind: "claim", claim: c.claim },
+        { kind: "done", done, settles: [] },
+        T0 + 2,
+      );
+    });
+  const LINE =
+    "its review was for `main`, not `release`: push a new commit to have it reviewed for `release`";
+
+  for (const status of ["changes", "asks", "failed"] as const)
+    it.effect(`shows a stack's upper layer held as made for another branch: ${status}`, () =>
+      Effect.gen(function* () {
+        yield* ended(1, "release", "approved");
+        yield* ended(2, "main", status);
+        // Saved while the lower layer was still reviewing; it has approved since.
+        yield* (yield* RepoStore).saveLane("release", {
+          ...Lane.emptyLane,
+          entries: [
+            entry(10, [1, 2], {
+              kind: "held",
+              hold: { kind: "layer", number: pr(1), hold: { kind: "reviewing" } },
+            }),
+          ],
+        });
+        const read = yield* lanesRead(REPO);
+        const hold = read.lanes[0]?.entries[0]?.hold;
+        expect([hold?.reason, hold?.layer, hold?.message]).toEqual([
+          "review_retargeted",
+          2,
+          `#2 is not ready: ${LINE}`,
+        ]);
+        // Its post owed makes nothing wait.
+        expect(
+          (yield* (yield* ReviewStore).latestReview(pr(2))).pipe(Option.map((r) => r.postDue)),
+        ).toEqual(Option.some(true));
+        expect(read.posting).toEqual([]);
+      }).pipe(Effect.provide(Stores)),
+    );
+
+  it.effect("shows a PR held as made for another branch, and waits on no post of it", () =>
+    Effect.gen(function* () {
+      yield* ended(1, "main", "changes");
+      yield* ended(2, "release", "changes");
+      yield* (yield* RepoStore).saveLane("release", {
+        ...Lane.emptyLane,
+        entries: [
+          entry(1, [], { kind: "held", hold: { kind: "reviewing" } }),
+          entry(2, [], { kind: "held", hold: { kind: "reviewing" } }),
+        ],
+      });
+      const read = yield* lanesRead(REPO);
+      const [one, two] = read.lanes[0]?.entries ?? [];
+      expect([one?.hold?.reason, one?.hold?.layer, one?.hold?.message]).toEqual([
+        "review_retargeted",
+        null,
+        LINE,
+      ]);
+      // The lane's own branch answers as before.
+      expect(two?.hold?.reason).toBe("review_changes");
+      expect(read.posting).toEqual([pr(2)]);
     }).pipe(Effect.provide(Stores)),
   );
 });

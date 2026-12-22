@@ -8,6 +8,8 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import * as Statement from "effect/sql/Statement";
+import { TestClock } from "effect/testing";
 import { REPO_ID } from "../src/Delivery.ts";
 import { FAILING_AFTER, FAILURES } from "../src/Hosted.ts";
 import {
@@ -60,6 +62,7 @@ describe("a repository object's read for a PR's status", () => {
       const store = yield* Store.RepoStore;
       expect(yield* store.transaction(objectRead(42, "o/r", [4]))).toEqual({
         lanes: [],
+        posting: [],
         exits: [],
       });
     }).pipe(Effect.provide(stores)),
@@ -106,11 +109,11 @@ describe("a repository object's events, as a status reads them", () => {
 });
 
 describe("a repository object's review of a PR, as the review's routes read it", () => {
-  /** PR 7's review of `head`, failed by the agent. */
-  const failed = (head: string, now: number) =>
+  /** PR `pr`'s review of `head`, failed by the agent. */
+  const failed = (head: string, now: number, pr = 7 as PrNumber) =>
     Effect.gen(function* () {
       const reviews = yield* Store.ReviewStore;
-      const r = yield* reviews.startReview(7 as PrNumber, head, Option.none(), Option.none(), now);
+      const r = yield* reviews.startReview(pr, head, "main", Option.none(), Option.none(), now);
       const claimed = yield* reviews.claimReview(60_000, now);
       const claim = Option.getOrThrow(claimed).claim;
       yield* reviews.finishReview(
@@ -141,11 +144,151 @@ describe("a repository object's review of a PR, as the review's routes read it",
       expect(head(yield* store.transaction(objectReview(42, "o/r", 7, null)))).toBe("b");
       expect(head(yield* store.transaction(objectReview(42, "o/r", 7, "a")))).toBe("a");
       expect(yield* store.transaction(objectReview(42, "o/r", 7, "c"))).toBeNull();
-      expect(yield* store.transaction(objectRetryForAuthor(42, 7, "c", 3))).toBe(false);
-      expect(yield* store.transaction(objectRetryForAuthor(42, 7, "a", 3))).toBe(true);
+      expect(yield* store.transaction(objectRetryForAuthor(42, 7, "c", "main", 3))).toBe(false);
+      expect(yield* store.transaction(objectRetryForAuthor(42, 7, "a", "release", 3))).toBe(false);
+      expect(yield* store.transaction(objectRetryForAuthor(42, 7, "a", "main", 3))).toBe(true);
       const again = yield* store.transaction(objectReview(42, "o/r", 7, "a"));
       expect(again?.view.status).toBe("pending");
     }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect(
+    "says people's replies to it are held, and until when, only while they are kept and not yet read",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* Store.RepoStore;
+        const heard = yield* Store.Heard;
+        yield* store.setMeta(REPO_ID, "42");
+        yield* failed("a", 1);
+        yield* failed("a", 2, 8 as PrNumber);
+        const read = (pr: number) =>
+          Effect.gen(function* () {
+            let statements = 0;
+            const r = yield* store.transaction(objectReview(42, "o/r", pr, null)).pipe(
+              Effect.provideService(Statement.CurrentTransformer, (st) =>
+                Effect.sync(() => {
+                  statements += 1;
+                  return st;
+                }),
+              ),
+            );
+            return { view: r?.view, statements };
+          });
+        // None kept: none said, the view as before; the review, whether one is kept.
+        const none = yield* read(7);
+        expect(none.view).not.toHaveProperty("replies_held");
+        expect(none.statements).toBe(3);
+        // Kept, and read at the next wake: none said; the pace read too.
+        for (const pr of [7, 8] as const)
+          yield* heard.keep(`d${pr}`, [{ kind: "said", pr: pr as PrNumber, by: "ann" }], 3);
+        const due = yield* read(7);
+        expect(due.view).toEqual(none.view);
+        expect(due.statements).toBe(4);
+        // The step held: until its end, for each PR kept.
+        yield* heard.setPace({ start: 0, spent: 171, hold: 30_000, backoff: [] });
+        for (const pr of [7, 8])
+          expect((yield* read(pr)).view?.replies_held, String(pr)).toEqual({
+            until: new Date(30_000).toISOString(),
+            reason: "held",
+          });
+        // PR 7 backing off past the hold: its own; PR 8, not backing off, none at all.
+        yield* heard.setPace({
+          start: 0,
+          spent: 0,
+          hold: 0,
+          backoff: [{ pr: 7 as PrNumber, n: 2, until: 240_000 }],
+        });
+        expect((yield* read(7)).view?.replies_held).toEqual({
+          until: new Date(240_000).toISOString(),
+          reason: "backed_off",
+        });
+        expect((yield* read(8)).view).not.toHaveProperty("replies_held");
+        // Both, the step's hold the later: held, until it.
+        yield* heard.setPace({
+          start: 0,
+          spent: 171,
+          hold: 300_000,
+          backoff: [{ pr: 7 as PrNumber, n: 1, until: 60_000 }],
+        });
+        expect((yield* read(7)).view?.replies_held).toEqual({
+          until: new Date(300_000).toISOString(),
+          reason: "held",
+        });
+        // A pace that is not one: none said, never a throw.
+        yield* store.setMeta(Store.REPLIES_PACE_KEY, "{");
+        expect((yield* read(7)).view).toEqual(none.view);
+      }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect(
+    "says replies held of the PR whose replies they are, by its own back-off, on a clock past zero",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.adjust(100_000);
+        const now = 100_000;
+        const store = yield* Store.RepoStore;
+        const heard = yield* Store.Heard;
+        yield* store.setMeta(REPO_ID, "42");
+        yield* failed("a", 1);
+        yield* failed("a", 2, 8 as PrNumber);
+        const read = (pr: number) =>
+          Effect.gen(function* () {
+            let statements = 0;
+            const r = yield* store.transaction(objectReview(42, "o/r", pr, null)).pipe(
+              Effect.provideService(Statement.CurrentTransformer, (st) =>
+                Effect.sync(() => {
+                  statements += 1;
+                  return st;
+                }),
+              ),
+            );
+            return { held: r?.view.replies_held, statements };
+          });
+        const at = (t: number) => new Date(t).toISOString();
+        const pace = (
+          hold: number,
+          backoff: ReadonlyArray<{ pr: PrNumber; n: number; until: number }> = [],
+        ) => heard.setPace({ start: now, spent: 171, hold, backoff });
+        // A reply kept on PR 7 alone, the step held: PR 8, none kept, nothing said, its cost as
+        // ever.
+        yield* heard.keep("d7", [{ kind: "said", pr: 7 as PrNumber, by: "ann" }], 3);
+        yield* pace(130_000);
+        expect(yield* read(8)).toEqual({ held: undefined, statements: 3 });
+        expect((yield* read(7)).held).toEqual({ until: at(130_000), reason: "held" });
+        // Both kept, PR 7 backing off past the hold: its own back-off for it, the hold for PR 8.
+        yield* heard.keep("d8", [{ kind: "said", pr: 8 as PrNumber, by: "ann" }], 3);
+        yield* pace(130_000, [{ pr: 7 as PrNumber, n: 2, until: 340_000 }]);
+        expect((yield* read(7)).held).toEqual({ until: at(340_000), reason: "backed_off" });
+        expect((yield* read(8)).held).toEqual({ until: at(130_000), reason: "held" });
+        // The hold and the back-off ending together: its back-off.
+        yield* pace(200_000, [{ pr: 7 as PrNumber, n: 2, until: 200_000 }]);
+        expect((yield* read(7)).held).toEqual({ until: at(200_000), reason: "backed_off" });
+        // A hold at exactly now, and a hold and a back-off past: nothing said.
+        yield* pace(now);
+        expect((yield* read(7)).held).toBeUndefined();
+        yield* pace(50_000, [{ pr: 7 as PrNumber, n: 1, until: 60_000 }]);
+        expect((yield* read(7)).held).toBeUndefined();
+        // A hold past the most: until the most.
+        yield* pace(now + 9 * Store.REPLIES_HOLD_MOST_MS);
+        expect((yield* read(8)).held).toEqual({
+          until: at(now + Store.REPLIES_HOLD_MOST_MS),
+          reason: "held",
+        });
+        // A row listing a PR twice: no pace, nothing said, never a throw.
+        yield* store.setMeta(
+          Store.REPLIES_PACE_KEY,
+          JSON.stringify({
+            start: now,
+            spent: 0,
+            hold: 300_000,
+            backoff: [
+              { pr: 7, n: 1, until: 300_000 },
+              { pr: 7, n: 2, until: 400_000 },
+            ],
+          }),
+        );
+        expect((yield* read(7)).held).toBeUndefined();
+      }).pipe(Effect.provide(stores)),
   );
 
   it.effect("refuses a repository id that is not the object's own", () =>
@@ -154,7 +297,8 @@ describe("a repository object's review of a PR, as the review's routes read it",
       yield* store.setMeta(REPO_ID, "42");
       const messages = [
         (yield* Effect.flip(store.transaction(objectReview(43, "o/r", 7, null)))).message,
-        (yield* Effect.flip(store.transaction(objectRetryForAuthor(43, 7, "a", 3)))).message,
+        (yield* Effect.flip(store.transaction(objectRetryForAuthor(43, 7, "a", "main", 3))))
+          .message,
       ];
       expect(messages).toEqual(Array(2).fill("the object holds repository 42, not 43"));
     }).pipe(Effect.provide(stores)),
@@ -167,7 +311,14 @@ describe("a review's retries at the object", () => {
       const store = yield* Store.RepoStore;
       const reviews = yield* Store.ReviewStore;
       yield* store.setMeta(REPO_ID, "42");
-      const r = yield* reviews.startReview(7 as PrNumber, "a", Option.none(), Option.none(), 1);
+      const r = yield* reviews.startReview(
+        7 as PrNumber,
+        "a",
+        "main",
+        Option.none(),
+        Option.none(),
+        1,
+      );
       /** The agent's run of it fails: claimed, and finished failed. */
       const fail = (now: number) =>
         Effect.gen(function* () {
@@ -190,7 +341,7 @@ describe("a review's retries at the object", () => {
       const ran: Array<boolean> = [];
       for (let k = 0; k < 4; k++) {
         yield* fail(10 + k);
-        ran.push(yield* store.transaction(objectRetryForAuthor(42, 7, "a", 3)));
+        ran.push(yield* store.transaction(objectRetryForAuthor(42, 7, "a", "main", 3)));
       }
       expect(ran).toEqual([true, true, true, false]);
     }).pipe(Effect.provide(stores)),
@@ -203,7 +354,7 @@ describe("a repository object's read of a PR for its need", () => {
       const store = yield* Store.RepoStore;
       yield* store.setMeta(REPO_ID, "42");
       expect(yield* store.transaction(objectNeed(42, "o/r", 8, 10))).toEqual({
-        read: { lanes: [], exits: [] },
+        read: { lanes: [], posting: [], exits: [] },
         exit: null,
         events: [],
         enqueued: null,

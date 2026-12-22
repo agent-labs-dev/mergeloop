@@ -477,7 +477,7 @@ describe("a fork's spend and wait, case by case", () => {
   // then 35m later hits 1 more GitHub 502 -> must NOT eject on try #1!
   it.effect("finishHeldClearsTrunkFailureClock", () => {
     const run = webhooks(
-      Run.new(
+      Run.onTheLane(
         new Fake((s) => {
           s.required = ["ci"];
           s.addPr(1);

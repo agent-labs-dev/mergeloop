@@ -112,6 +112,7 @@ const REASONS: ReadonlyArray<V1.HoldReasonView> = [
   "review_failed",
   "review_changes",
   "unresolved_threads",
+  "other_queue",
 ];
 
 /** The first `{name}` left in `text`, a placeholder no one filled. */
@@ -370,4 +371,18 @@ describe("each brief, byte for byte the Rust's", () => {
       expect([waiting(seen).needs, waiting(seen).exit_code]).toEqual(["wait", 0]);
     }),
   );
+});
+
+describe("the brief of a review whose post was given up", () => {
+  it("is its own: the retry with its arguments, the stack's layer, and what a refusal or spent retries leave", () => {
+    const then = "mergeloop o/r#6 --after abc";
+    for (const layer of [null, 4]) {
+      const need: Need = { kind: "review_failed", layer, detail: "the hold", unposted: true };
+      const pr = layer ?? 6;
+      const on = layer === null ? "" : " on #4, a layer of its stack,";
+      expect(brief(need, status(null), then)).toBe(
+        `MergeLoop's review${on} could not be posted in full on GitHub. If you authored #${pr}, post it again with \`mergeloop call retry_agent_review '{"repo":"o/r","number":${pr}}'\`, which runs no review, then run \`${then}\`. If the retry is refused as you are not its author, tell the user its author can post it again the same way, or push to #${pr} to have it reviewed again, then run \`${then}\` in the background. If its retries are spent, push to #${pr}, and it is reviewed again; then run \`${then}\`.`,
+      );
+    }
+  });
 });

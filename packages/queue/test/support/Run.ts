@@ -7,7 +7,7 @@ import {
   Billing,
   Builders,
   defaultSettings,
-  Flakes,
+  GettingReady,
   Loop,
   Prep,
   Queue,
@@ -17,7 +17,7 @@ import {
   Sandbox,
   Workspace,
 } from "@mergeloop/queue";
-import { Migrations, QueueStore, RepoStore } from "@mergeloop/store";
+import { Migrations, QueueStore, RepoStore, ReviewStore, StoreError } from "@mergeloop/store";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -29,7 +29,7 @@ import * as Result from "effect/Result";
 import * as Statement from "effect/sql/Statement";
 import { TestClock } from "effect/testing";
 import { type Fake, Hung, type Intercept, TRIGGER } from "./FakeGitHub.ts";
-import { Scripted } from "./Scripted.ts";
+import { Scripted, scriptRun } from "./Scripted.ts";
 
 export const REPO = Option.getOrThrow(RepoName.parse("o/r"));
 
@@ -46,6 +46,18 @@ export const Hooked = Context.Reference<boolean>("test/Hooked", { defaultValue: 
 /** A test's setup, written to the store as an earlier run or a webhook left it: no step's. */
 export const seed = <A, E, R>(setup: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> =>
   Effect.provideService(setup, Hooked, true);
+
+/** Every lane read with its merge intent as one stored before a stack's kept its layers' heads. */
+export const intentsStoredBefore = (store: RepoStore["Service"]): Partial<RepoStore["Service"]> => {
+  const before = (lane: Lane.Lane): Lane.Lane => ({
+    ...lane,
+    merging: Option.map(lane.merging, ({ heads: _, ...merge }) => merge),
+  });
+  return {
+    loadLane: (trunk) => Effect.map(store.loadLane(trunk), before),
+    lanes: Effect.map(store.lanes, (all) => all.map((l) => ({ ...l, lane: before(l.lane) }))),
+  };
+};
 
 /** A write to the store outside a hooked transaction. */
 export class WriteOutsideTransaction extends Error {}
@@ -107,6 +119,12 @@ export class Run {
   settings: RepoConfig.RepoSettings = defaultSettings();
   /** What the dashboard was told of the config file. */
   configError: Option.Option<string> = Option.none();
+  /** What each read of the repo recorded: its visibility, and the trigger label it ran with. */
+  repoReads: Array<{ readonly isPrivate: boolean; readonly label: string }> = [];
+  /** How recording a read goes wrong, where it does: a store's failure, a defect, a hang, an interruption. */
+  repoReadFails: false | "fails" | "dies" | "hangs" | "interrupts" = false;
+  /** How many times a read was recorded, or tried to be. */
+  repoReadCalls = 0;
   /** Every GitHub and sandbox call so far. */
   calls = 0;
   evictions = 0;
@@ -124,8 +142,15 @@ export class Run {
   prep: Prep["Service"] | undefined;
   /** The review gate, what a test sets of it: off otherwise. */
   review: Partial<ReviewGate["Service"]> | undefined;
+  /**
+   * A whole review gate in its place, over the run's own reviews (`ReviewStore`, on the run's
+   * database): the real one, where a test of the review package wires it.
+   */
+  reviewGate: Layer.Layer<ReviewGate, never, ReviewStore> | undefined;
   /** The queue store's calls as a test makes them, over the real ones. */
   queueStore: ((q: QueueStore["Service"]) => Partial<QueueStore["Service"]>) | undefined;
+  /** The repo's store, as a test changes it. */
+  repoStore: ((r: RepoStore["Service"]) => Partial<RepoStore["Service"]>) | undefined;
   /** How the queue runs, over the defaults. */
   config: Partial<QueueConfig["Service"]> = {};
   /** Each alarm goes off twice at once, as a duplicate delivery does. */
@@ -153,12 +178,135 @@ export class Run {
     this.rebase = new Scripted(gh);
   }
 
-  /** Rust's `Run::new`. Getting ready is off in this slice, so the lane takes every PR. */
+  /**
+   * Rust's `Run::new`: getting a PR ready is on, as the Rust's `config.prep`. Its jobs are asked
+   * for, and run only where a test runs them, as the Rust's `prep::drain`.
+   */
   static new(gh: Fake): Run {
-    return new Run(gh);
+    const run = new Run(gh);
+    // As the Rust's tests of the tick: what is asked waits, and no job beside the lane runs.
+    run.prep = GettingReady.prepOn({ jobs: () => run.prepJobs });
+    return run;
   }
 
-  /** Rust's `Run::on_the_lane`: the same here, getting ready being off. */
+  /** Whether getting ready's jobs beside the lane run: `jobsBesideTheLane`. */
+  prepJobs = false;
+
+  /** The rows of the jobs getting ready asked for, or runs, on `trunk`. */
+  private prepRows(trunk: string) {
+    return Effect.map(
+      Effect.flatMap(QueueStore, (q) => q.jobsUnder(GettingReady.PREP_KEY)),
+      (rows) => rows.filter((r) => GettingReady.askedOf(r.spec)?.trunk === trunk),
+    );
+  }
+
+  /** The failed jobs run again, their notes and refusals, as the store keeps them. */
+  flakes() {
+    return Effect.flatMap(QueueStore, (q) => q.flakes);
+  }
+
+  /**
+   * The jobs getting ready asked for on `trunk` and that have not started: Rust's `asked`. A stop
+   * still asked of a job is none, nor a rerun already asked of GitHub.
+   */
+  prepAsked(trunk = "main") {
+    return Effect.map(this.prepRows(trunk), (rows) =>
+      rows
+        .filter(
+          (r) =>
+            !r.started && !("stopping" in (r.spec as object)) && !("rerun" in (r.spec as object)),
+        )
+        .map((r) => [r.pr, (r.spec as { asked: GettingReady.Asked }).asked.work] as const),
+    );
+  }
+
+  /** Its jobs on `trunk` start, as Rust's `take` hands them to their tasks: they hold their PRs. */
+  prepTake(trunk = "main") {
+    return seed(
+      Effect.flatMap(QueueStore, (q) =>
+        Effect.flatMap(this.prepRows(trunk), (rows) =>
+          Effect.forEach(rows, (r) => q.jobStarted(r.id), { discard: true }),
+        ),
+      ),
+    );
+  }
+
+  /** PR `n`'s job ends, its claim with it: Rust's `end_job`. */
+  prepEnd(n: number, trunk = "main") {
+    return seed(
+      Effect.flatMap(QueueStore, (q) =>
+        Effect.flatMap(this.prepRows(trunk), (rows) =>
+          Effect.forEach(
+            rows.filter((r) => r.pr === n),
+            (r) => q.deleteJob(r.id),
+            { discard: true },
+          ),
+        ),
+      ),
+    );
+  }
+
+  /** Holds PR `n` as a running job would, if no job has it: Rust's `claim`. Its row's id. */
+  prepClaim(n: number, trunk = "main") {
+    return seed(
+      Effect.flatMap(QueueStore, (q) =>
+        Effect.flatMap(q.jobsUnder(GettingReady.PREP_KEY), (rows) =>
+          rows.some((r) => r.pr === n)
+            ? Effect.succeedNone
+            : Effect.map(
+                q.addJob({
+                  id: `claim/${n}/${rows.length}`,
+                  trunk: GettingReady.PREP_KEY,
+                  pr: n,
+                  spec: {
+                    asked: { trunk, hold: { kind: "prep_fixing" }, work: { kind: "rebase" } },
+                  },
+                  startedAt: 0,
+                  deadline: Number.MAX_SAFE_INTEGER,
+                }),
+                () => Option.some(`claim/${n}/${rows.length}`),
+              ),
+        ),
+      ),
+    );
+  }
+
+  /** The jobs asked for that never started are gone: Rust's `start_over`, and `abort_wanted`. */
+  prepStartOver(trunk = "main") {
+    return seed(
+      Effect.flatMap(QueueStore, (q) =>
+        Effect.flatMap(this.prepRows(trunk), (rows) =>
+          Effect.forEach(
+            rows.filter((r) => !r.started),
+            (r) => q.deleteJob(r.id),
+            { discard: true },
+          ),
+        ),
+      ),
+    );
+  }
+
+  /** Getting ready could not settle PR `n` at `head`: Rust's `leave_to_lane`. */
+  prepLeave(n: number, head: string) {
+    return seed(
+      Effect.flatMap(Clock.currentTimeMillis, (at) =>
+        Effect.flatMap(QueueStore, (q) =>
+          q.setPrepMark({ pr: n, kind: "left", head, at, why: Option.none() }),
+        ),
+      ),
+    );
+  }
+
+  /**
+   * Getting ready on, its jobs beside the lane run as a deployment runs them, or not, as the Rust's
+   * tests of the tick run it: what is asked then waits. Its memory kept.
+   */
+  jobsBesideTheLane(on: boolean): this {
+    this.prepJobs = on;
+    return this;
+  }
+
+  /** Rust's `Run::on_the_lane`: getting ready off, so the lane takes every PR. */
   static onTheLane(gh: Fake): Run {
     return new Run(gh);
   }
@@ -255,6 +403,7 @@ export class Run {
       Effect.map(RepoStore, (store) =>
         RepoStore.of({
           ...store,
+          ...self.repoStore?.(store),
           transaction: (body) =>
             Effect.gen(function* () {
               if (yield* Hooked) return yield* store.transaction(body);
@@ -274,7 +423,24 @@ export class Run {
             QueueStore,
             Effect.map(QueueStore, (q) => QueueStore.of({ ...q, ...patch(q) })),
           ).pipe(Layer.provide(QueueStore.layer));
-    const stores = Layer.mergeAll(hooked, queueStore).pipe(Layer.provideMerge(db));
+    // The reviews' store too, for a review gate a test wires: its layer reads nothing until asked.
+    const stores = Layer.mergeAll(hooked, queueStore, ReviewStore.layer).pipe(
+      Layer.provideMerge(db),
+    );
+    // The sandbox reports its runs to the test's billing, as the server binds the requester's: read
+    // as each is told, for a test that sets its billing after the run is made.
+    this.rebase.runs = {
+      counted: (run, isPrivate) =>
+        Effect.suspend(() => this.billing?.jobStarted(isPrivate, run) ?? Effect.void),
+      // A run refused, or never held, taken back as the billing's own refusal; one not run, as
+      // the proxy's record says, as a run not run. As the server binds it.
+      takenBack: (run, isPrivate, why) =>
+        Effect.suspend(() =>
+          why === "not run"
+            ? (this.billing?.jobEnded(isPrivate, run) ?? Effect.void)
+            : (this.billing?.jobRefused(isPrivate, run) ?? Effect.void),
+        ),
+    };
     const through = jobsThrough.current?.sandbox(this);
     const sandbox = Layer.succeed(
       Sandbox,
@@ -287,6 +453,20 @@ export class Run {
           ),
         // Not a call a fault is placed at: a cancel is best effort, and changes nothing here.
         cancel: (id) => (through === undefined ? this.rebase.cancel(id) : through.cancel(id)),
+        // The scripted sandbox counts nothing of its own: nothing to settle as a job ends.
+        ending: (id) => (through === undefined ? Effect.void : through.ending(id)),
+        ...(through === undefined
+          ? { stop: (id: string) => this.rebase.stop(id) }
+          : through.stop === undefined
+            ? {}
+            : { stop: through.stop }),
+        ...(through === undefined
+          ? this.rebase.saysStoppable
+            ? { stoppable: (id: string) => this.rebase.stoppable(id) }
+            : {}
+          : through.stoppable === undefined
+            ? {}
+            : { stoppable: through.stoppable }),
         ...((through?.waitsMs ?? this.rebase.waitsMs) === undefined
           ? {}
           : { waitsMs: through?.waitsMs ?? this.rebase.waitsMs }),
@@ -298,6 +478,26 @@ export class Run {
         setConfigError: (error) =>
           Effect.sync(() => {
             this.configError = error;
+          }),
+        setRepoRead: (isPrivate, settings) =>
+          Effect.suspend(() => {
+            this.repoReadCalls++;
+            switch (this.repoReadFails) {
+              case "fails":
+                return Effect.fail(
+                  new StoreError({ message: "save repo read", cause: "D1_OVERLOADED_42" }),
+                );
+              case "dies":
+                return Effect.die(new Error("the store's driver threw"));
+              case "hangs":
+                return Effect.never;
+              case "interrupts":
+                return Effect.interrupt;
+              default:
+                return Effect.sync(() => {
+                  this.repoReads.push({ isPrivate, label: settings.label });
+                });
+            }
           }),
       }),
     );
@@ -322,11 +522,11 @@ export class Run {
       QueueConfig.layer(this.config),
       this.billing === undefined ? Billing.off : Layer.succeed(Billing, this.billing),
       Analytics.off,
-      this.review === undefined
-        ? ReviewGate.off
-        : Layer.succeed(ReviewGate, { hold: () => Effect.succeedNone, ...this.review }),
+      this.reviewGate ??
+        (this.review === undefined
+          ? ReviewGate.off
+          : Layer.succeed(ReviewGate, { hold: () => Effect.succeedNone, ...this.review })),
       this.prep === undefined ? Prep.off : Layer.succeed(Prep, this.prep),
-      Flakes.off,
       this.builders === undefined ? Builders.off : Layer.succeed(Builders, this.builders),
     );
     // Fresh: a run built inside another's test shares none of its database.
@@ -679,7 +879,9 @@ export class Run {
 
   /**
    * What holds by construction after every step, checked as the driver runs: a PR is in one lane
-   * at most; a lane's job runs on one of its lane's entries.
+   * at most; a lane's job runs on one of its lane's entries. An entry is known by its number alone,
+   * as no PR has a stack's number here: the queue's read fails when one does, and this fake builds
+   * none (`State.numbered`) but for the tests of that check.
    */
   invariants() {
     return Effect.gen(function* () {
@@ -690,7 +892,9 @@ export class Run {
         for (const e of lane.entries) {
           const other = seen.get(e.number);
           if (other !== undefined) {
-            return yield* Effect.die(new Error(`#${e.number} is in ${other} and ${trunk}`));
+            return yield* Effect.die(
+              new Error(`#${e.number} is in ${other} and ${trunk}: one number is one unit`),
+            );
           }
           seen.set(e.number, trunk);
         }
@@ -724,7 +928,21 @@ export class Run {
       if (through !== undefined) return yield* through.results(self, queue);
       // A callback the object was evicted in is delivered again, as the sandbox retries it.
       for (const c of self.rebase.completions.filter((c) => c.at <= now)) {
-        yield* self.entry(queue.jobFinished(c.id, c.result));
+        // A run whose agent the provider would not run has its count taken back as its result is
+        // delivered; one that cannot be is delivered again, later.
+        if (c.result.kind === "error" && c.result.agentUnavailable !== null) {
+          const back = yield* Effect.result(
+            self.rebase.runs.takenBack(scriptRun(c.id), c.private ?? false, "not run"),
+          );
+          if (back._tag === "Failure") {
+            // As a runner brings an unacked delivery again, a minute on.
+            self.rebase.completions = self.rebase.completions.map((d) =>
+              d === c ? { ...d, at: now + 60_000 } : d,
+            );
+            continue;
+          }
+        }
+        yield* self.entry(queue.jobFinished(c.id, self.rebase.delivered(c)));
         self.rebase.completions = self.rebase.completions.filter((d) => d !== c);
       }
     });
@@ -792,6 +1010,11 @@ export class Run {
     return Effect.map(this.exitRecords(), (es) =>
       es.map((e) => [e.pr, e.outcome, e.summary.title] as const),
     );
+  }
+
+  /** Each exit's PR and its id, oldest first. */
+  exitIds() {
+    return Effect.map(this.exitRecords(), (es) => es.map((e) => [e.pr, e.id] as const));
   }
 
   /** Each exit's PR, and the head its ejection judged. */

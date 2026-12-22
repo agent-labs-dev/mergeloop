@@ -319,12 +319,229 @@ const OUTBOX_EFFECTS_DDL = [
   "CREATE INDEX label_reads_at ON label_reads (at)",
 ];
 
+// Getting a PR ready off the lane. Its jobs are rows of `jobs` under one key: `jobs_by_trunk`
+// reads one key's rows without a scan of the lane's finished jobs.
+//
+// `prep_marks`: what getting ready knows of a PR's head, by kind, each with when, kept with the
+// step that decides it: `conflict`, a conflict the lane found there that GitHub may not show yet;
+// `left`, a head it left to the lane; `unavailable`, a head whose agent the provider would not
+// run, and `why`; `since`, when its checks were first seen pending there.
+const PREP_DDL = [
+  "CREATE INDEX jobs_by_trunk ON jobs (trunk, started_at, id)",
+  `CREATE TABLE prep_marks (
+    pr INTEGER NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('conflict', 'left', 'unavailable', 'since')),
+    head TEXT NOT NULL,
+    at INTEGER NOT NULL,
+    why TEXT,
+    PRIMARY KEY (pr, kind)
+  ) STRICT`,
+  "CREATE INDEX prep_marks_at ON prep_marks (at)",
+];
+
+// `flakes`: the failed jobs GitHub Actions ran again, by PR and the head they ran on, kept with the
+// step that decides it: `refused`, a head on which GitHub ran none again, never asked again;
+// `reran`, the jobs asked to run again there, as JSON, until its checks are read; `passed`, the
+// note its checks passing made, for the comment the PR merges with.
+const FLAKES_DDL = [
+  `CREATE TABLE flakes (
+    pr INTEGER NOT NULL,
+    head TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('refused', 'reran', 'passed')),
+    at INTEGER NOT NULL,
+    body TEXT NOT NULL,
+    PRIMARY KEY (pr, head, kind)
+  ) STRICT`,
+];
+
+// `jobs.asked`: the request of a job its sandbox was asked, by its requester's id, written before
+// the ask is sent and kept: whether a start may have reached the sandbox, and as which request.
+const JOB_ASKED_DDL = ["ALTER TABLE jobs ADD COLUMN asked TEXT"];
+
+/**
+ * A stack's run, by its queue job's id: its record as JSON, the version a write is made over, and
+ * whether it is settled (nothing owed), for the sweep to find those that are not.
+ */
+const STACK_RECORDS_DDL = [
+  `CREATE TABLE stack_records (
+    id TEXT PRIMARY KEY,
+    version INTEGER NOT NULL CHECK (version > 0),
+    record TEXT NOT NULL,
+    settled INTEGER NOT NULL CHECK (settled IN (0, 1))
+  ) STRICT`,
+];
+
+/**
+ * The runs a review's worker asked of the job runner, each recorded as awaited before it is sent:
+ * a review's attempt, or an answer's to one of its questions (`question`, none for a review's).
+ * One a delivery ended is concluded; one whose count was taken back, as never held, is gone.
+ * Rows go with their review.
+ */
+const REVIEW_ATTEMPTS_DDL = [
+  `CREATE TABLE review_attempts (
+    review INTEGER NOT NULL REFERENCES reviews (id) ON DELETE CASCADE,
+    kind TEXT NOT NULL CHECK (kind IN ('review', 'answer')),
+    question TEXT NOT NULL CHECK ((kind = 'review') = (question = '')),
+    attempt INTEGER NOT NULL CHECK (attempt >= 1),
+    awaited_at INTEGER NOT NULL CHECK (awaited_at >= 0),
+    concluded_at INTEGER CHECK (concluded_at IS NULL OR concluded_at >= awaited_at),
+    PRIMARY KEY (review, kind, question, attempt)
+  ) STRICT`,
+  "CREATE INDEX review_attempts_awaiting ON review_attempts (review) WHERE concluded_at IS NULL",
+];
+
+/**
+ * What a delivery of an attempt brought, kept on its row as it concludes it (`delivery`), and
+ * whether the review's end is still the conclusion's to take from it (`conclusion_due`): only a
+ * review's, only of a delivery kept.
+ */
+const ATTEMPT_DELIVERY_DDL = [
+  `ALTER TABLE review_attempts ADD COLUMN delivery TEXT
+    CHECK (delivery IS NULL OR (concluded_at IS NOT NULL AND json_valid(delivery)))`,
+  `ALTER TABLE review_attempts ADD COLUMN conclusion_due INTEGER NOT NULL DEFAULT 0
+    CHECK (conclusion_due IN (0, 1)
+      AND (conclusion_due = 0 OR (kind = 'review' AND delivery IS NOT NULL)))`,
+  // One end due per review, kept by SQLite itself.
+  "CREATE UNIQUE INDEX review_attempts_due ON review_attempts (review) WHERE conclusion_due = 1",
+];
+
+/**
+ * Whether a concluded review's post to GitHub is still owed (`post_due`): set in the transaction
+ * that concludes it, cleared once the post is made. A post owed is of one end: a review that is
+ * not ended owes none, which SQLite keeps.
+ */
+const REVIEW_POST_DDL = [
+  `ALTER TABLE reviews ADD COLUMN post_due INTEGER NOT NULL DEFAULT 0
+    CHECK (post_due IN (0, 1)
+      AND (post_due = 0 OR status IN ('approved', 'changes', 'asks', 'failed')))`,
+  "CREATE INDEX reviews_post_due ON reviews (id) WHERE post_due = 1",
+];
+
+/**
+ * How many ends a review has had (`ends`): moved on by each end the agent's review writes, and by
+ * nothing else. A post owed is of the end it names, so a post fenced by it is settled for that
+ * end alone, whatever else moves the review's claim.
+ */
+const REVIEW_ENDS_DDL = [
+  "ALTER TABLE reviews ADD COLUMN ends INTEGER NOT NULL DEFAULT 0 CHECK (ends >= 0)",
+];
+
+/**
+ * When the post owed was last tried and left owed (`post_tried_at`): written in its own small
+ * write when a try leaves it owed (`postTried`, only while it is owed), and cleared by the doors
+ * that settle or replace the post (`postDone`, an author's retry), which clear `post_due`. A
+ * review comes to an end only owing no post, so its time is none then.
+ */
+const REVIEW_POST_TRIED_DDL = [
+  "ALTER TABLE reviews ADD COLUMN post_tried_at INTEGER CHECK (post_tried_at IS NULL OR post_tried_at >= 0)",
+];
+
+/**
+ * An end due's tries, on its attempt's row: the wait after its last failed try
+ * (`conclusion_wait`), and when it is next due (`conclusion_next_at`), both none until a try
+ * fails; written only while the end is due (`endTried`). And when a review last began waiting to
+ * start (`waiting_since`): none reads as its `created_at`; set where a review starts waiting
+ * again (a stale one revived, an author's retry, a run's delivery that retries it).
+ */
+const REVIEW_BACKOFF_DDL = [
+  `ALTER TABLE review_attempts ADD COLUMN conclusion_wait INTEGER
+    CHECK (conclusion_wait IS NULL OR conclusion_wait > 0)`,
+  `ALTER TABLE review_attempts ADD COLUMN conclusion_next_at INTEGER
+    CHECK (conclusion_next_at IS NULL OR conclusion_next_at >= 0)`,
+  "ALTER TABLE reviews ADD COLUMN waiting_since INTEGER CHECK (waiting_since IS NULL OR waiting_since >= 0)",
+];
+
+/**
+ * The runs of stacks not settled, read whole by the sweep: by a partial index, not a scan of every
+ * record kept.
+ */
+export const STACK_UNSETTLED_DDL = [
+  "CREATE INDEX IF NOT EXISTS stack_records_unsettled ON stack_records (id) WHERE settled = 0",
+];
+
+/**
+ * A person's word on a PR, kept for the agent's review beside the queue's facts: four more kinds
+ * of `heard_facts` (`approved`, `changes_requested`, `thread`, `said`), by whom in `label` and the
+ * commit in `head`, and a request's note in `note`, '' for every other kind. SQLite cannot widen a
+ * CHECK, so the table is made again, its rows and its sequence kept: no generation is given twice.
+ */
+export const HEARD_REPLIES_DDL = [
+  `CREATE TABLE heard_facts_next (
+    gen INTEGER PRIMARY KEY AUTOINCREMENT,
+    pr INTEGER NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN
+      ('pushed', 'labeled', 'approved', 'changes_requested', 'thread', 'said')),
+    label TEXT NOT NULL,
+    head TEXT NOT NULL,
+    note TEXT NOT NULL DEFAULT '',
+    delivery TEXT NOT NULL,
+    heard_at INTEGER NOT NULL,
+    UNIQUE (pr, kind, label)
+  ) STRICT`,
+  `INSERT INTO heard_facts_next (gen, pr, kind, label, head, delivery, heard_at)
+    SELECT gen, pr, kind, label, head, delivery, heard_at FROM heard_facts`,
+  "DELETE FROM sqlite_sequence WHERE name = 'heard_facts_next'",
+  `INSERT INTO sqlite_sequence (name, seq)
+    SELECT 'heard_facts_next', seq FROM sqlite_sequence WHERE name = 'heard_facts'`,
+  "DROP TABLE heard_facts",
+  "ALTER TABLE heard_facts_next RENAME TO heard_facts",
+  "CREATE INDEX heard_facts_by_kind ON heard_facts (kind, gen)",
+  "CREATE INDEX heard_facts_by_age ON heard_facts (heard_at)",
+];
+
+/**
+ * The end whose post owed has had a try begun (`post_begun`): marked before a try sends anything
+ * (`postBegun`), so a post whose mark is not its review's end has never been tried. A post owed
+ * when the column arrives is marked begun: a try GitHub's limits held left no record of itself
+ * before, so whether one was made is not known, and only a post known never to have begun is
+ * given up without a try.
+ */
+const REVIEW_POST_BEGUN_DDL = [
+  "ALTER TABLE reviews ADD COLUMN post_begun INTEGER CHECK (post_begun IS NULL OR post_begun >= 1)",
+  "UPDATE reviews SET post_begun = ends WHERE post_due = 1 AND ends >= 1",
+];
+
+/**
+ * How a post owed ended where it did not go out (`post_ended`): `dropped`, its PR no longer in the
+ * queue, owed again (`reowePost`) once the PR is back on that head; or `given_up`, never posted.
+ * When a post was last owed again (`post_owed_at`), what its bound is reckoned from; and how many
+ * times it has been (`post_round`), which names its activity lines apart and caps the rounds.
+ */
+const REVIEW_POST_REOWE_DDL = [
+  "ALTER TABLE reviews ADD COLUMN post_ended TEXT CHECK (post_ended IS NULL OR post_ended IN ('dropped', 'given_up'))",
+  "ALTER TABLE reviews ADD COLUMN post_owed_at INTEGER CHECK (post_owed_at IS NULL OR post_owed_at >= 0)",
+  "ALTER TABLE reviews ADD COLUMN post_round INTEGER NOT NULL DEFAULT 0 CHECK (post_round >= 0)",
+];
+
+/**
+ * The branch a review was made for (`trunk`): the one its PR merged into then. A review of another
+ * branch does not answer for the PR. NULL on rows from before it was kept, which answer for any.
+ */
+const REVIEW_TRUNK_DDL = [
+  "ALTER TABLE reviews ADD COLUMN trunk TEXT CHECK (trunk IS NULL OR trunk <> '')",
+];
+
 /** By `<id>_<name>`, as `Migrator.fromRecord` reads them: no files, so a Durable Object can run them. */
 export const migrations = {
   "1_repo_store": statements(...REPO_STORE_DDL),
   "2_heard": statements(...HEARD_DDL),
   "3_queue_steps": statements(...QUEUE_STEPS_DDL),
   "4_outbox_effects": statements(...OUTBOX_EFFECTS_DDL),
+  "5_prep": statements(...PREP_DDL),
+  "6_flakes": statements(...FLAKES_DDL),
+  "7_job_asked": statements(...JOB_ASKED_DDL),
+  "8_stack_records": statements(...STACK_RECORDS_DDL),
+  "9_review_attempts": statements(...REVIEW_ATTEMPTS_DDL),
+  "10_attempt_delivery": statements(...ATTEMPT_DELIVERY_DDL),
+  "11_review_post": statements(...REVIEW_POST_DDL),
+  "12_review_ends": statements(...REVIEW_ENDS_DDL),
+  "13_review_post_tried": statements(...REVIEW_POST_TRIED_DDL),
+  "14_review_backoff": statements(...REVIEW_BACKOFF_DDL),
+  "15_stack_unsettled": statements(...STACK_UNSETTLED_DDL),
+  "16_heard_replies": statements(...HEARD_REPLIES_DDL),
+  "17_review_post_begun": statements(...REVIEW_POST_BEGUN_DDL),
+  "18_review_post_reowe": statements(...REVIEW_POST_REOWE_DDL),
+  "19_review_trunk": statements(...REVIEW_TRUNK_DDL),
 };
 
 /**

@@ -3,14 +3,18 @@ import * as SQL from "@alchemy.run/cloudflare/D1/SQL";
 import { ROUTER_CONFIG } from "@mergeloop/handlers";
 import * as Alchemy from "alchemy";
 import * as Http from "alchemy/Http";
+import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as HttpRouter from "effect/http/HttpRouter";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Stream from "effect/Stream";
 import { Database } from "./Database.ts";
 import { devRoutesAtRuntime } from "./DevRoutes.ts";
 import { ApiLive } from "./Http.ts";
+import { JobResults } from "./JobResults.ts";
 import { webhookServices } from "./Mount.ts";
+import { NOTICE_RETRIES, NOTICE_RETRY_DELAY, onNotice } from "./Notices.ts";
 import { Site } from "./Page.ts";
 import { publicUrlAtRuntime, publicUrlForStack } from "./PublicUrl.ts";
 import { rateLimits } from "./RateLimits.ts";
@@ -53,6 +57,13 @@ const secretKey = Effect.gen(function* () {
 });
 
 /**
+ * How long one invocation may compute, a repo object's alarm among them (the objects take their
+ * Worker's limit): the platform's most, as the code bounds an alarm only by its wall time
+ * (`ALARM_WALL_MS` and `REVIEW_WALL_MS`, 7 minutes together), which is past it.
+ */
+export const CPU_MS = 300_000;
+
+/**
  * The Worker: the API, MCP, GitHub's webhook, and the crons of `Runs.ts`. Its constructor runs at
  * plan time and once per isolate: it binds resources (the crons too) and builds the services and
  * the HTTP app, so a request only runs the app's handler, and a cron only its run.
@@ -71,12 +82,14 @@ export default class Api extends Cloudflare.Worker<Api>()(
     const env = plan ? yield* bindingsForStack(yield* stackIsDev) : yield* bindingsAtRuntime;
     // The dashboard, built by the deploy and uploaded as the Worker's assets (`Dashboard.ts`).
     // Not under `alchemy dev`, where `vite dev` serves it, and not as the Worker runs.
-    if (!plan || (yield* stackIsDev)) return { main: import.meta.url, env };
+    const limits = { cpuMs: CPU_MS };
+    if (!plan || (yield* stackIsDev)) return { main: import.meta.url, env, limits };
     // Loaded at plan alone: the Worker's bundle carries it as a chunk it never loads.
     const { dashboardAssets } = yield* Effect.promise(() => import("./Dashboard.ts"));
-    return { main: import.meta.url, env, assets: yield* dashboardAssets() };
+    return { main: import.meta.url, env, limits, assets: yield* dashboardAssets() };
   }),
   Effect.gen(function* () {
+    const plan = (yield* Alchemy.ALCHEMY_PHASE) === "plan";
     const d1 = yield* Cloudflare.D1.QueryDatabase(Database);
     // The deployment's rate-limit bindings, and the limiter over them (`RateLimits.ts`).
     const url = yield* publicUrl;
@@ -114,10 +127,21 @@ export default class Api extends Cloudflare.Worker<Api>()(
     );
     // Each on its own schedule, bound to the Worker at plan, each invocation one bounded run.
     yield* registerCrons(CRONS, context);
+    // The runners' notices of jobs' ends, outside dev, as the Sandbox is deployed: each forwarded
+    // to its repository's object (`Notices.ts`).
+    if (!(plan ? yield* stackIsDev : yield* devRoutesAtRuntime)) {
+      const notice = onNotice(Context.get(context, RepoQueues));
+      yield* Cloudflare.Queues.consumeQueueMessages<unknown>(
+        yield* JobResults,
+        { maxRetries: NOTICE_RETRIES, retryDelay: NOTICE_RETRY_DELAY },
+        (messages) => Stream.runForEach(messages, notice),
+      );
+    }
     return { fetch };
   }).pipe(
     Effect.provide(Cloudflare.D1.QueryDatabaseBinding),
     Effect.provide(Cloudflare.Workers.RateLimitBinding),
     Effect.provide(Cloudflare.Workers.CronEventSourceLive),
+    Effect.provide(Cloudflare.Queues.EventSourceLive),
   ),
 ) {}

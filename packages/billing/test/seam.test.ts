@@ -66,6 +66,7 @@ const recording = (down = false) => {
     queued: call("queued", undefined),
     jobStarted: call("jobStarted", undefined),
     jobEnded: call("jobEnded", undefined),
+    jobRefused: call("jobRefused", undefined),
   };
   return { calls, b };
 };
@@ -79,11 +80,13 @@ describe("forQueue", () => {
       yield* loop.queued(false, ["ada"], KEY);
       yield* loop.jobStarted(false, "node/main/1/2/0");
       yield* loop.jobEnded(true, "node/main/1/2/0");
+      yield* loop.jobRefused(false, "node/main/1/2/0");
       expect(calls).toEqual([
         ["gate", 7, "o", true],
         ["queued", 7, false, ["ada"], enqueueKey(KEY)],
         ["jobStarted", 7, false, "node/main/1/2/0"],
         ["jobEnded", 7, true, "node/main/1/2/0"],
+        ["jobRefused", 7, false, "node/main/1/2/0"],
       ]);
     }),
   );
@@ -327,6 +330,8 @@ describe("every failure of the store is exactly one answer (generated)", () => {
             // A job that ran starts; one the provider would not run ends.
             outcome(yield* Effect.exit(loop.jobStarted(isPrivate, "ran"))),
             outcome(yield* Effect.exit(loop.jobEnded(isPrivate, "refused"))),
+            // A run its runner refused to start: its count taken back, unverified.
+            outcome(yield* Effect.exit(loop.jobRefused(isPrivate, "refused"))),
           ];
           // What each reads and writes: a private repo's enqueue its seats, a public one's its
           // count; a job on a public repo its verdict and count, on a private one nothing.
@@ -339,6 +344,9 @@ describe("every failure of the store is exactly one answer (generated)", () => {
               : "done",
             !isPrivate && (down === "notRun" || down === "uncount")
               ? `unavailable: the job's count could not be taken back: ${down} down`
+              : "done",
+            !isPrivate && down === "uncount"
+              ? `unavailable: the refused run's count could not be taken back: ${down} down`
               : "done",
           ];
           expect([down, isPrivate, got]).toEqual([down, isPrivate, expected]);

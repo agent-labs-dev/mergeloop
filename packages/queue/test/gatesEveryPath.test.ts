@@ -27,7 +27,8 @@ const ticks = (run: Run, n: number) =>
 const refuses = (feature: string) =>
   Effect.fail(new NotPorted({ feature, where: "this deployment" }));
 const BILLING = "Ejected: MergeLoop cannot yet check this workspace's plan here.";
-const REVIEW = "Ejected: MergeLoop cannot yet review a PR with its agent here.";
+const REVIEW =
+  "Ejected: MergeLoop cannot yet review this PR with its agent: this deployment runs no agent review now. Queue it again once it does, or have a maintainer turn the review off for this repo.";
 
 /** The gate `which` refusing from when `refusing()` says, passing before. */
 const gate = (run: Run, which: "billing" | "review", refusing: () => boolean) => {
@@ -36,6 +37,7 @@ const gate = (run: Run, which: "billing" | "review", refusing: () => boolean) =>
       gate: () => (refusing() ? refuses("billing") : Effect.succeedNone),
       queued: () => Effect.void,
       jobStarted: () => Effect.void,
+      jobRefused: () => Effect.void,
       jobEnded: () => Effect.void,
     };
   } else {
@@ -205,6 +207,7 @@ describe("a billing gate that cannot read the plan", () => {
         down ? Effect.fail(new BillingUnavailable({ reason: "D1 is down" })) : Effect.succeedNone,
       queued: () => Effect.void,
       jobStarted: () => Effect.void,
+      jobRefused: () => Effect.void,
       jobEnded: () => Effect.void,
     };
     return against(
@@ -239,6 +242,7 @@ describe("what billing is told", () => {
           keys.push(`${key.repo} #${key.pr}`);
         }),
       jobStarted: () => Effect.void,
+      jobRefused: () => Effect.void,
       jobEnded: () => Effect.void,
     };
     return against(
@@ -266,6 +270,7 @@ describe("what billing is told", () => {
       gate: () => Effect.succeedNone,
       queued: () => Effect.void,
       jobStarted: (_, id) => Effect.sync(() => void told.push(`started ${id}`)),
+      jobRefused: () => Effect.void,
       jobEnded: (_, id) => Effect.sync(() => void told.push(`ended ${id}`)),
     };
     return against(
@@ -431,7 +436,7 @@ describe("a waiting unit refused while a job waits on its checks", () => {
   const MIN = 60_000;
   for (const labelRefused of [false, true]) {
     it.effect(`isEjectedOnceByTheTick${labelRefused ? "AfterItsLabelWasRefusedOnce" : ""}`, () => {
-      const run = Run.new(
+      const run = Run.onTheLane(
         new Fake((s) => {
           s.required = ["ci"];
           s.addPr(1);
@@ -493,6 +498,7 @@ describe("a resumed merge's billing ask", () => {
         }),
       queued: () => Effect.void,
       jobStarted: () => Effect.void,
+      jobRefused: () => Effect.void,
       jobEnded: () => Effect.void,
     };
     let flipped = false;
@@ -536,6 +542,7 @@ describe("a job's merge left pending by a failed step", () => {
         }),
       queued: () => Effect.void,
       jobStarted: () => Effect.void,
+      jobRefused: () => Effect.void,
       jobEnded: () => Effect.void,
     };
     let statuses = 0;

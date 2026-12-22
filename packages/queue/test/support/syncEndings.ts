@@ -21,6 +21,7 @@
 //   removed unless the person removed it;
 // - no ending mark is left, and no lane keeps a merge intent for an entry it no longer has.
 import { expect } from "@effect/vitest";
+import type { PrNumber } from "@mergeloop/core";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import { TestClock } from "effect/testing";
@@ -98,11 +99,27 @@ export const MAKINGS: ReadonlyArray<Making> = [
     ejects: true,
   },
   {
+    scenario: "aWaitingPrBillingCannotCheckIsEjectedWhenGithubTakesItsLabels",
+    prs: [1],
+    said: "Ejected: MergeLoop cannot yet check this workspace's plan",
+    ejects: true,
+  },
+  {
     scenario: "aWaitingStackAGateRefusesIsEjectedWhole",
     prs: [2, 3],
     said: "Ejected: MergeLoop cannot yet review",
     ejects: true,
   },
+  ...[
+    "aPrAskedForBesideTheLaneAGateRefusesIsEjected",
+    "aPrWhoseJobBesideTheLaneRunsAGateRefusesIsEjected",
+    "aPrAGateRefusesInTheTickItsJobWouldStartIsEjected",
+  ].map((scenario) => ({
+    scenario,
+    prs: [1],
+    said: "Ejected: MergeLoop cannot yet check this workspace's plan",
+    ejects: true,
+  })),
   {
     scenario: "aFailedRequiredCheckEjects",
     prs: [1],
@@ -161,11 +178,11 @@ export const mainsOwn = (
 
 /**
  * Main's own on the job path, kept failing as the control: a job's replay of a stack's `ejecting`
- * judges from its own read of each PR, and the tick's sync from the snapshot. A read behind the
- * ejection's trigger removal queues the stack again, and the next read takes the queue's own
- * removal for a person's (`the label was removed`). A person who took the trigger off, or closed
- * the PRs with the PR read current, leaves nothing for it to misread; a job's ejection of one PR
- * passes every lag.
+ * judges from its own read of each PR. A PR's read behind the ejection's trigger removal queues the
+ * stack again, and the next read takes the queue's own removal for a person's (`the label was
+ * removed`). A person who took the trigger off leaves nothing for it to misread; a snapshot behind
+ * alone does not either, once the replay's writes are finished; a job's ejection of one PR passes
+ * every lag.
  */
 const jobsLaggingReplay = (
   m: Making,
@@ -174,9 +191,8 @@ const jobsLaggingReplay = (
 ): boolean =>
   m.job === true &&
   m.scenario === "aStackWhoseChecksFailIsEjectedWhole" &&
-  (lag.snapshot !== "current" || lag.pull !== "current") &&
-  a !== "untrigger" &&
-  !(a === "close" && lag.pull === "current");
+  lag.pull !== "current" &&
+  a !== "untrigger";
 
 export type Act =
   | "none"
@@ -282,8 +298,11 @@ export const endingCase = (
     // ending's, whatever they did.
     let early = false;
     let failedAt = -1;
-    // The ending's PRs as they were before each of its label writes, by the write's call.
-    const history: Array<readonly [number, ReadonlyArray<Pr>]> = [];
+    // The ending's PRs as they were before each of its label writes, by the write's call, and
+    // whether GitHub refused the write: one refused changed nothing, so no read is behind it.
+    const history: Array<readonly [number, ReadonlyArray<Pr>, boolean]> = [];
+    // After the cut, the commit count at each of the ending's PRs' last landed label write.
+    const rewritten = new Map<number, number>();
     const played = yield* play(scenario, (run) => {
       if (cut.kind === "evict") run.fault = { at: cut.at, when: cut.when };
       if (cut.kind === "commit") run.commitFault = cut.at;
@@ -294,8 +313,25 @@ export const endingCase = (
           const s = run.gh.state;
           const label = name === "addLabel" || name === "removeLabel";
           if (label && m.prs.includes(args[1] as number) && !acted) {
-            history.push([n, m.prs.map((p) => ({ ...s.pr(p), labels: [...s.pr(p).labels] }))]);
+            const refused = s.refusesLabelWrite(
+              name as "addLabel" | "removeLabel",
+              args[1] as PrNumber,
+            );
+            history.push([
+              n,
+              m.prs.map((p) => ({ ...s.pr(p), labels: [...s.pr(p).labels] })),
+              refused,
+            ]);
           }
+          if (label && m.prs.includes(args[1] as number) && acted) {
+            if (!s.refusesLabelWrite(name as "addLabel" | "removeLabel", args[1] as PrNumber))
+              rewritten.set(args[1] as number, run.committed);
+          }
+          // Once the replay wrote every PR's labels and committed since, a snapshot still behind
+          // is behind the queue's finished writes: what follows any ending, cut or not
+          // (`syncEndingLagAsMain`), and not this sweep's.
+          if (m.prs.every((p) => (rewritten.get(p) ?? Number.POSITIVE_INFINITY) < run.committed))
+            for (const p of m.prs) s.frozen.delete(p as PrNumber);
           if (cut.kind === "fail" && n === cut.at) {
             s.failNext.push(name);
             failedAt = n;
@@ -306,7 +342,9 @@ export const endingCase = (
             acted = true;
             // The writes GitHub took: each before this call, but one the cut kept from it.
             const kept = cut.kind === "evict" && cut.when === "before" ? cut.at : -1;
-            const landed = history.filter(([k]) => k < n && k !== kept && k !== failedAt);
+            const landed = history.filter(
+              ([k, , refused]) => k < n && k !== kept && k !== failedAt && !refused,
+            );
             const at = (l: Lag) =>
               l === "current" ? undefined : l === "oneWriteBehind" ? landed.at(-1) : landed[0];
             const snap = at(lag.snapshot);

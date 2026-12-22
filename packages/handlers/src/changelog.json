@@ -1,5 +1,11 @@
 [
   {
+    "slug": "reviews-get-more-turns",
+    "title": "Reviews get a turn budget sized for reviewing",
+    "date": "2026-12-21",
+    "kind": "fixed"
+  },
+  {
     "slug": "labeled-prs-queue-while-a-rebase-or-fix-runs",
     "title": "A PR labeled while another rebases or gets a fix joins the queue at once",
     "date": "2026-12-18",

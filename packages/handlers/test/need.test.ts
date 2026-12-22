@@ -19,7 +19,14 @@ import { type AppOptions, app, github, req, T0 } from "./support.ts";
 import { seed } from "./walk.ts";
 
 const NEXT = "/api/w/1/repos/o/r/pulls/7/next";
-type View = { needs: string; id: string; brief: string; then: string; exit_code: number };
+type View = {
+  needs: string;
+  id: string;
+  brief: string;
+  then: string;
+  exit_code: number;
+  layer: number | null;
+};
 
 const world = (o: AppOptions = {}) =>
   app({
@@ -47,15 +54,25 @@ const testClock = Effect.withFiber((f) =>
   Effect.succeed(f.getRef(Clock.Clock) as TestClock.TestClock),
 );
 
-/** Moves the world's clock on by `ms`, a second at a time, letting the held call run between. */
-const pass = (ms: number) =>
+/**
+ * Moves the world's clock on by `ms`, a second at a time. Before each second every call of `held`
+ * has answered or sleeps on the clock, so its reads fall on the seconds a test names, however long
+ * its work between them takes.
+ */
+const pass = (ms: number, held: ReadonlyArray<Fiber.Fiber<unknown, unknown>>) =>
   Effect.gen(function* () {
     const clock = yield* testClock;
+    const asleep = Effect.promise(async () => {
+      const waiting = () => held.filter((f) => f.pollUnsafe() === undefined).length;
+      while (clock.stateUnsafe().sleeps.length < waiting()) {
+        await new Promise((r) => setTimeout(r, 1));
+      }
+    });
     for (let t = 0; t < ms; t += 1000) {
-      yield* Effect.promise(() => new Promise((r) => setTimeout(r, 2)));
+      yield* asleep;
       yield* clock.adjust(1000);
     }
-    yield* Effect.promise(() => new Promise((r) => setTimeout(r, 2)));
+    yield* asleep;
   });
 
 const next = (a: ReturnType<typeof world>, query = "") =>
@@ -105,7 +122,7 @@ describe("crates/web/src/need.rs next_need", () => {
         yield* known(1, 501, "o/r");
         const first = yield* next(a);
         const fiber = yield* Effect.forkChild(next(a, `?after=${first.id}&wait=7`));
-        yield* pass(POLL_MS * 3);
+        yield* pass(POLL_MS * 3, [fiber]);
         const v = yield* Fiber.join(fiber);
         expect([v.needs, v.id, v.exit_code]).toEqual(["wait", first.id, 0]);
         expect(v.brief).toBe(`Nothing new since \`${first.id}\`. Run \`${v.then}\` again.`);
@@ -132,7 +149,7 @@ describe("crates/web/src/need.rs next_need", () => {
           const first = yield* next(a);
           reads = 0;
           const fiber = yield* Effect.forkChild(next(a, `?after=${first.id}&wait=3600`));
-          yield* pass(60_000);
+          yield* pass(60_000, [fiber]);
           expect((yield* Fiber.join(fiber)).needs).toBe("wait");
           // Reads at 0, 3, … 48 seconds: the next would end past 50.
           expect(reads).toBe(17);
@@ -175,7 +192,7 @@ describe("crates/web/src/need.rs next_need", () => {
           expect([v.needs, heads]).toEqual(["queue", 1]);
           // Held on that need for its wait, the request reads the head once, not at each read.
           const fiber = yield* Effect.forkChild(next(a, `?after=${v.id}&wait=7`));
-          yield* pass(POLL_MS * 3);
+          yield* pass(POLL_MS * 3, [fiber]);
           expect((yield* Fiber.join(fiber)).needs).toBe("wait");
           expect(heads).toBe(2);
         }),
@@ -266,6 +283,19 @@ describe("what next_need reads, and of whom", () => {
         const v = yield* next(a);
         expect([v.needs, asked]).toEqual(["threads", [9]]);
         expect(v.brief).toContain("on #9, a layer of its stack");
+      }),
+    );
+  });
+
+  it.effect("the layer that holds it whose review's post is owed: it waits for the post", () => {
+    const a = world({ queueRead: () => ({ ...heldOn9("review_changes"), posting: [9] }) });
+    return a.run(
+      Effect.gen(function* () {
+        yield* seed;
+        yield* known(1, 501, "o/r");
+        const v = yield* next(a);
+        expect([v.needs, v.layer]).toEqual(["wait", 9]);
+        expect(v.brief).toContain("MergeLoop is posting its review on GitHub");
       }),
     );
   });
@@ -397,7 +427,7 @@ describe("an unknown is never read as a state", () => {
         yield* seed;
         yield* known(1, 501, "o/r");
         const res = yield* Effect.forkChild(raw(a));
-        yield* pass(60_000);
+        yield* pass(60_000, [res]);
         expect((yield* Fiber.join(res)).status).toBeGreaterThanOrEqual(500);
       }),
     );
@@ -465,16 +495,16 @@ describe("what a held call costs", () => {
           const holding = yield* Effect.forEach(Array.from({ length: MAX_HELD }), () =>
             Effect.forkChild(next(a, `?after=${first.id}&wait=${MAX_WAIT}`)),
           );
-          yield* pass(1000);
+          yield* pass(1000, holding);
           // The cap is reached: this one holds nothing, and answers `wait` at once.
           const past = yield* next(a, `?after=${first.id}&wait=${MAX_WAIT}`);
           expect([past.needs, past.id]).toEqual(["wait", first.id]);
-          yield* pass(MAX_WAIT * 1000);
+          yield* pass(MAX_WAIT * 1000, holding);
           for (const f of holding) expect((yield* Fiber.join(f)).needs).toBe("wait");
           // Those ended, the caller holds a call again: read at 0, 3 and 6 seconds.
           reads = 0;
           const again = yield* Effect.forkChild(next(a, `?after=${first.id}&wait=7`));
-          yield* pass(POLL_MS * 3);
+          yield* pass(POLL_MS * 3, [again]);
           expect([(yield* Fiber.join(again)).needs, reads]).toEqual(["wait", 3]);
         }),
       );

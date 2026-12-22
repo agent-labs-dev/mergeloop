@@ -36,12 +36,19 @@ describe("queries", () => {
     for (const [name, query] of Object.entries({
       SNAPSHOT: Q.SNAPSHOT,
       PULL_REQUEST_NODE: Q.PULL_REQUEST_NODE,
-      PULL_REQUEST: Q.PULL_REQUEST,
+      // Differs from the Rust on purpose: the standing reviews, on the single-PR read alone.
+      PULL_REQUEST: Q.PULL_REQUEST.replace(
+        `{ ${Q.PR_FIELDS} ${Q.STANDING_REVIEWS} }`,
+        `{ ${Q.PR_FIELDS} }`,
+      ),
       UNRESOLVED_THREADS: Q.UNRESOLVED_THREADS,
       COMMIT_MESSAGES: Q.COMMIT_MESSAGES,
     })) {
       expect(literals, name).toContain(query);
     }
+    expect(Q.STANDING_REVIEWS).toBe(
+      "standingReviews: latestOpinionatedReviews(last: 20, writersOnly: true) { nodes { state author { __typename login } commit { oid } } }",
+    );
     expect(Q.SNAPSHOT_FAILED).toBe(Q.SNAPSHOT.replace("labels: [$label]", "labels: [$failed]"));
     // `config_file_query` in `files.rs`, as it formats.
     expect(Q.CONFIG_FILE).toBe(

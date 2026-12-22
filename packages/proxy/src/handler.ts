@@ -176,8 +176,9 @@ const onAbort = (signal: AbortSignal, then: () => void) => {
 
 /**
  * `res`, its body failing as soon as `signal` aborts, whatever the platform's fetch does with the
- * signal: no read of the provider's answer outlives the call. An abort leaves the provider's own
- * stream to the platform; the relay's cancel cancels it.
+ * signal: no read of the provider's answer outlives the call. An abort cancels the provider's own
+ * stream too: a stream that has failed is never cancelled after, so the relay's cancel would not
+ * reach it. Before an abort, the relay's cancel cancels it.
  */
 const failingOn = (res: Response, signal: AbortSignal): Response => {
   if (res.body === null) return res;
@@ -185,14 +186,17 @@ const failingOn = (res: Response, signal: AbortSignal): Response => {
   const body = new ReadableStream<Uint8Array>(
     {
       start(c) {
-        onAbort(signal, () => c.error(new Error("the call was aborted")));
+        onAbort(signal, () => {
+          c.error(new Error("the call was aborted"));
+          void source.cancel(signal.reason).catch(() => {});
+        });
       },
       async pull(c) {
         const r = await source.read();
         if (r.done) c.close();
         else c.enqueue(r.value);
       },
-      // The relay's cancel reaches the provider's stream; the abort is left to the platform.
+      // The relay's cancel, before any abort, reaches the provider's stream.
       cancel(reason) {
         return source.cancel(reason).catch(() => {});
       },

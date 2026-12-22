@@ -43,13 +43,13 @@ describe("a rebase's attempt", () => {
       );
   });
 
-  it("left with a conflict and no agent asked for: the conflict, for off the lane", () => {
+  it("left with a conflict and no agent asked for: the conflict, for off the lane, on the head it read", () => {
     expect(nextOf(delivered(leave, failure("Conflict")), FIRST, "main")).toEqual(
-      event({ kind: "RebaseConflict" }),
+      event({ kind: "RebaseConflict", heads: [leave.expectedHead] }),
     );
     const left = unfinished("failed", `${LEFT_CONFLICT} in a.rs`);
     expect(nextOf(delivered(leave, failure("Unfinished"), left), FIRST, "main")).toEqual(
-      event({ kind: "RebaseConflict" }),
+      event({ kind: "RebaseConflict", heads: [leave.expectedHead] }),
     );
   });
 
@@ -97,6 +97,7 @@ describe("a rebase's attempt", () => {
     ).toEqual({
       kind: "again",
       variant: { beforeFix: false, merge: true },
+      reason: "past 42 min",
       why: "past 42 min: merging `main` in instead",
     });
   });

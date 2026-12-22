@@ -91,13 +91,17 @@ describe("the read row a layer's Publisher fetches through", () => {
       // The layer's spec is written, so its Publisher starts and holds the read token.
       expect(h.started).toEqual(["publisher 1/1"]);
       const props = {
-        ...C.propsOf(job, {
-          _tag: "StartContainer",
-          attempt: 1,
-          run: 1,
-          container: "publisher",
-          inactivityTimeoutMs: 1,
-        }),
+        ...C.propsOf(
+          job,
+          {
+            _tag: "StartContainer",
+            attempt: 1,
+            run: 1,
+            container: "publisher",
+            inactivityTimeoutMs: 1,
+          },
+          "fake-runner-key",
+        ),
         host: "github.com",
       };
       // What the gate decides on: the method, the URL and the headers; no body, which is where
@@ -172,15 +176,20 @@ describe("the read row a layer's JobBox fetches through", () => {
         const runner = yield* JR.make(h.storage, h.alarm, h.ports);
         yield* runner.start(requestOf("rebase", { ...layer, ontoRef: RESTACK }));
         yield* runner.settled;
-        const job = h.s.job as R.Job;
+        // The record as it is once its JobBox runs, after its Publisher prepared.
+        const job = { ...(h.s.job as R.Job), phase: { _tag: "Running" } } as R.Job;
         const props = {
-          ...C.propsOf(job, {
-            _tag: "StartContainer",
-            attempt: 1,
-            run: 2,
-            container: "jobbox",
-            inactivityTimeoutMs: 1,
-          }),
+          ...C.propsOf(
+            job,
+            {
+              _tag: "StartContainer",
+              attempt: 1,
+              run: 2,
+              container: "jobbox",
+              inactivityTimeoutMs: 1,
+            },
+            "fake-runner-key",
+          ),
           host: "github.com",
         };
         // The restack ref, the layer below's branch and the head are all in the fetch's body, which

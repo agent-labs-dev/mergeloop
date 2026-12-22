@@ -13,6 +13,7 @@ import {
 } from "@mergeloop/github";
 import type { JobResult, SandboxJob } from "@mergeloop/queue";
 import { type Front, type Job, JobRunner, type Runner } from "@mergeloop/sandbox";
+import * as Data from "effect/Data";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -62,10 +63,15 @@ export interface Options {
   readonly unrelated?: ReadonlyArray<string>;
   /** GitHub does not answer a commit's read. */
   readonly unreadable?: boolean;
+  /** GitHub does not answer a commit's tree. */
+  readonly treeless?: boolean;
 }
 
 /** How GitHub answers the branches' update: refused while unmoved, or moved and its answer lost. */
 export type UpdateFault = "refused" | "lost" | "limited" | "budget";
+
+/** The plan's store down, as the billing service raises it. */
+class Unavailable extends Data.TaggedError("BillingUnavailable")<{ readonly reason: string }> {}
 
 export const world = (o: Options = {}) => {
   const runner = new FakeRunner();
@@ -76,13 +82,45 @@ export const world = (o: Options = {}) => {
     ["refs/heads/main", TRUNK_SHA],
   ]);
   const log: Array<string> = [];
+  /** Whether the stack left the queue, as GitHub reads its PRs: closed. */
+  /**
+   * The stack as GitHub has it now: closed (`left`), a layer's label off, its base moved, out of the
+   * stack, or gone, and the stack's layers if they changed.
+   */
+  const queue = {
+    left: false,
+    unlabeled: new Set<number>(),
+    bases: new Map<number, string>(),
+    unstacked: new Set<number>(),
+    gone: new Set<number>(),
+    layers: undefined as ReadonlyArray<number> | undefined,
+  };
+  /** A layer's PR as GitHub reads it: open on the layer below, in the stack, labeled. */
+  const pullRequest = (_: unknown, number: number) =>
+    queue.gone.has(number)
+      ? Effect.fail(new GitHubNotFound({ what: `#${number}` }))
+      : Effect.succeed({
+          number,
+          state: queue.left ? "CLOSED" : "OPEN",
+          isCrossRepository: false,
+          headRefName: `pr-${number}`,
+          baseRefName: queue.bases.get(number) ?? (number === 1 ? "main" : `pr-${number - 1}`),
+          stack: queue.unstacked.has(number)
+            ? Option.none()
+            : Option.some({ number: 1, baseRefName: queue.bases.get(1) ?? "main" }),
+          labels: queue.unlabeled.has(number) ? [] : ["mergeloop"],
+        } as never);
+  const stackLayers = () => Effect.succeed((queue.layers ?? [1, 2, 3]) as never);
   /** Deletes GitHub refuses, by ref: how many times more. */
   const refusing = new Map<string, number>();
+  /** Until when GitHub's rate limit holds the refs' deletes: none at 0; and the deletes asked in it. */
+  const limit = { until: 0, asked: 0, only: undefined as string | undefined };
   const records = new Map<string, StackRecord>();
   const locks = new Map<string, Semaphore.Semaphore>();
-  const jobs = new Map<string, { spec: SandboxJob; open: boolean }>([
-    [ID, { spec: stack(), open: true }],
-  ]);
+  const jobs = new Map<
+    string,
+    { spec: SandboxJob; open: boolean; startedAt: number; deadline: number }
+  >([[ID, { spec: stack(), open: true, startedAt: 0, deadline: Number.MAX_SAFE_INTEGER }]]);
   const ended: Array<[string, StackOutcome]> = [];
   /** Commits made in this world, by sha, as GitHub reads them; titles set on PRs; a key held. */
   const made = new Map<string, { parents: ReadonlyArray<string>; tree: string; message: string }>();
@@ -161,7 +199,7 @@ export const world = (o: Options = {}) => {
   const endDeps: EndDeps = {
     repo: REPO,
     repoNodeId: Effect.succeed("R"),
-    github: { branchSha: (_, name) => branchOf(name) },
+    github: { branchSha: (_, name) => branchOf(name), pullRequest, stackLayers },
     git: {
       setTitle: (_, pr, title) =>
         act(
@@ -209,11 +247,42 @@ export const world = (o: Options = {}) => {
         }),
       ),
   };
+  const runsCounted: Array<[string, number]> = [];
+  const takenBack: Array<[string, string]> = [];
+  const counts = { down: false, backDown: false, backTried: 0 };
+  /** Whether each count and take-back was told of a private repo. */
+  const privately: Array<[string, boolean]> = [];
   const end = ending(endDeps);
+  /** Whether a layer may be asked: the deployment's switch, which a test may turn off. */
+  let switchOn = true;
   const runDeps: StackDeps = {
+    get starts() {
+      return switchOn;
+    },
     place: PLACE,
     repo: REPO,
     repoNodeId: Effect.succeed("R"),
+    runs: {
+      counted: (run, isPrivate) =>
+        Effect.suspend(() =>
+          counts.down
+            ? Effect.fail(new Unavailable({ reason: "the plan's store is down" }))
+            : Effect.sync(() => {
+                runsCounted.push([run, runner.calls.filter((c) => c.startsWith("start")).length]);
+                privately.push(["counted", isPrivate]);
+              }),
+        ),
+      takenBack: (run, isPrivate, why) =>
+        Effect.suspend(() => {
+          counts.backTried += 1;
+          return counts.backDown
+            ? Effect.fail(new Unavailable({ reason: "the plan's store is down" }))
+            : Effect.sync(() => {
+                takenBack.push([run, why]);
+                privately.push(["takenBack", isPrivate]);
+              });
+        }),
+    },
     runner: front,
     github: {
       behind: (_, base, head) =>
@@ -240,7 +309,10 @@ export const world = (o: Options = {}) => {
                 message: "m",
               });
         }),
-      commitTree: (_, c) => Effect.succeed(`tree of ${c}`),
+      commitTree: (_, c) =>
+        o.treeless
+          ? Effect.fail(new GitHubFailed({ reason: "GitHub would not answer" }))
+          : Effect.succeed(`tree of ${c}`),
     },
     hasKey: () => Effect.sync(() => keyed),
     gitData: {
@@ -265,7 +337,11 @@ export const world = (o: Options = {}) => {
           }),
         ),
       deleteRef: (_, ref) =>
-        Effect.suspend(() => {
+        Effect.suspend((): Effect.Effect<void, GitHubFailed | GitHubRateLimited> => {
+          if (limit.until > 0 && (limit.only === undefined || limit.only === ref)) {
+            limit.asked++;
+            return Effect.fail(new GitHubRateLimited({ until: DateTime.makeUnsafe(limit.until) }));
+          }
           const left = refusing.get(ref) ?? 0;
           if (left > 0) {
             refusing.set(ref, left - 1);
@@ -328,10 +404,11 @@ export const world = (o: Options = {}) => {
     place: PLACE,
     repo: REPO,
     repoNodeId: runDeps.repoNodeId,
+    runs: runDeps.runs,
     runner: front,
     lock,
     stacks: runDeps.records,
-    github: runDeps.github,
+    github: { ...runDeps.github, pullRequest, stackLayers },
     // A stack's run moves branches only by the one update (`endDeps.git`), never one alone.
     gitData: {
       ...runDeps.gitData,
@@ -342,6 +419,7 @@ export const world = (o: Options = {}) => {
     onPlan: runDeps.onPlan,
     job: runDeps.job,
     finished: endDeps.finished,
+    asked: () => Effect.void,
     extended: runDeps.extended,
     history: runDeps.history,
   });
@@ -367,6 +445,15 @@ export const world = (o: Options = {}) => {
       .filter((h) => h.state === "Running:working")
       .map((h) => h.request.requesterId);
   return {
+    /** Whether the stack left the queue: set, GitHub reads its PRs closed. */
+    queue,
+    /** Each run counted: its key, and how many layers were asked before it. */
+    runsCounted,
+    /** Each run taken back, by its key. */
+    takenBack,
+    /** Whether the plan's store is down: each count fails, or each take-back. */
+    counts,
+    privately,
     runner,
     front,
     invalid,
@@ -374,6 +461,7 @@ export const world = (o: Options = {}) => {
     refs,
     log,
     refusing,
+    limit,
     records,
     jobs,
     ended,
@@ -407,6 +495,10 @@ export const world = (o: Options = {}) => {
     },
     closeWhen: (f: (what: string) => boolean) => {
       closeWhen = f;
+    },
+    /** The deployment's sandbox switched off, or on: as each alarm's port is built. */
+    switched: (on: boolean) => {
+      switchOn = on;
     },
     killWhen: (f: (what: string) => boolean) => {
       killWhen = f;

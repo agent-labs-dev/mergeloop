@@ -713,6 +713,35 @@ describe("the job's end", () => {
     expect(memory.spent).toBeGreaterThan(0);
   });
 
+  it("a provider that answers only after the call was aborted has its answer's stream cancelled", async () => {
+    const answered = Promise.withResolvers<void>();
+    const s = { cancelled: false };
+    // A provider that ignores the call's signal and answers late, its stream still open.
+    const up = upstream(async () => {
+      await answered.promise;
+      return new Response(
+        new ReadableStream<Uint8Array>({
+          cancel: () => {
+            s.cancelled = true;
+          },
+        }),
+        { status: 200, headers: { "content-type": "text/event-stream" } },
+      );
+    });
+    const { proxy, clock } = proxyOf(
+      access("anthropic", "claude-opus-5-5", { deadline: T0 + 50 }),
+      up.fetch,
+    );
+    const handled = handle(proxy, request(claude));
+    await until(() => up.sent.length === 1);
+    clock.advance(50);
+    answered.resolve();
+    // Its own body fails, as an aborted call's does: a cancelled stream alone would end it cleanly.
+    expect((await drain(await handled)).ended).toBe("error");
+    await until(() => s.cancelled);
+    expect(s.cancelled).toBe(true);
+  });
+
   it("when the job leaves running, the next poll aborts the call in flight, and polling stops", async () => {
     const up = upstream("hang");
     const { proxy, memory, record, clock } = proxyOf(opus(), up.fetch, { pollMs: 20 });
@@ -1185,8 +1214,11 @@ describe("one settle or one cut, whichever way the call ends (review 5, G4)", ()
           pull(c) {
             return new Promise<void>((resolve) => {
               unblock = () => {
-                c.enqueue(text("{}"));
-                c.close();
+                // Its stream may have been cancelled by then, as a call's abort cancels it.
+                try {
+                  c.enqueue(text("{}"));
+                  c.close();
+                } catch {}
                 resolve();
               };
             });

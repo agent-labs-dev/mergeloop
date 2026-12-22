@@ -3,5 +3,5 @@ import { describe } from "@effect/vitest";
 import { todo } from "../../../support/conformance.ts";
 
 describe("outcomes_regression", () => {
-  todo("aLaterFixSettlesEveryReviewThatSentTheSameFindingBack", "prep");
+  todo("aLaterFixSettlesEveryReviewThatSentTheSameFindingBack", "reviews");
 });

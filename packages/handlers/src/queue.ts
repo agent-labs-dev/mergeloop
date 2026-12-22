@@ -103,16 +103,32 @@ export class QueueLanes extends Context.Service<
     ) => Effect.Effect<Option.Option<ReviewRead>, QueueLanesFailed>;
     /**
      * Runs PR `pr`'s failed review of exactly `head` again, as its author asked, unless it ran
-     * `max` times: whether it will run.
+     * `max` times or was made for another branch than `trunk`: whether it will run.
      */
     readonly retryForAuthor: (
       repoId: number,
       pr: PrNumber,
       head: string,
+      trunk: string,
       max: number,
     ) => Effect.Effect<boolean, QueueLanesFailed>;
+    /**
+     * Owes PR `pr`'s given-up post of its review of `head` again, as its author asked: done; at
+     * the author's retries' `max`; changed, the review no longer one whose post was given up; or
+     * not queued, the PR in no lane, which spends no retry.
+     */
+    readonly retryPostForAuthor: (
+      repoId: number,
+      pr: PrNumber,
+      head: string,
+      trunk: string,
+      max: number,
+    ) => Effect.Effect<PostRetry, QueueLanesFailed>;
   }
 >()("@mergeloop/handlers/QueueLanes") {}
+
+/** What an author's retry of a review's given-up post came to (`QueueLanes.retryPostForAuthor`). */
+export type PostRetry = "done" | "limit" | "changed" | "not queued";
 
 /** How many repositories' objects one request asks at once. */
 export const LANES_AT_ONCE = 8;

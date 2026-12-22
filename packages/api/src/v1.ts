@@ -48,8 +48,11 @@ const HOLD_REASONS = [
   "reviewing",
   "review_asks",
   "review_failed",
+  "review_unposted",
+  "review_retargeted",
   "review_changes",
   "unresolved_threads",
+  "other_queue",
 ] as const;
 export type HoldReasonView = (typeof HOLD_REASONS)[number];
 export const HoldReasonView: Schema.Codec<HoldReasonView> = Schema.Literals(HOLD_REASONS);

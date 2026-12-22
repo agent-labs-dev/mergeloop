@@ -44,6 +44,7 @@ const views = (c: Case) =>
       if (r.repo !== repo) continue;
       reviews.set(r.pr, {
         status: decodeStatus(r.status),
+        trunk: Option.none(),
         findings: r.findings,
         asked: r.asked,
         answeredBy: Option.fromNullishOr(r.answered_by),
@@ -90,4 +91,130 @@ describe("the lane views", () => {
     );
     expect(asked.sort()).toEqual(expected.sort());
   });
+});
+
+describe("a review whose post was given up, in the lane's view", () => {
+  const brief: Brief = {
+    status: "changes",
+    trunk: Option.none(),
+    findings: [],
+    asked: [],
+    answeredBy: Option.none(),
+  };
+  const view = (hold: unknown) =>
+    laneView(
+      "o/r",
+      "main",
+      decodeLane({
+        entries: [{ number: 7, priority: false, state: { Held: hold } }],
+        merging: null,
+      }),
+      { kinds: () => Effect.succeed([]), review: () => Option.some(brief) },
+    );
+
+  it.effect(
+    "shows the hold the tick saved, its line the comment's; a status hold, by the status",
+    () =>
+      Effect.gen(function* () {
+        const saved = (yield* view({ kind: "review_unposted" })).entries[0];
+        expect(saved?.hold).toEqual({
+          reason: "review_unposted",
+          layer: null,
+          message:
+            "MergeLoop's review of this PR's head could not be posted in full: its author can post it again with `retry_agent_review`, or push, and it is reviewed again",
+        });
+        expect(saved?.detail).toBe(saved?.hold?.message);
+        expect((yield* view({ kind: "reviewing" })).entries[0]?.hold?.reason).toBe(
+          "review_changes",
+        );
+      }),
+  );
+});
+
+describe("a review made for another branch, in the lane's view", () => {
+  const brief: Brief = {
+    status: "approved",
+    trunk: Option.none(),
+    findings: [],
+    asked: [],
+    answeredBy: Option.none(),
+  };
+
+  it.effect("shows the hold the tick saved, not the status of the review made for the other", () =>
+    Effect.gen(function* () {
+      const v = yield* laneView(
+        "o/r",
+        "release",
+        decodeLane({
+          entries: [
+            {
+              number: 7,
+              priority: false,
+              state: {
+                Held: { kind: "review_retargeted", reviewed_for: "main", trunk: "release" },
+              },
+            },
+          ],
+          merging: null,
+        }),
+        { kinds: () => Effect.succeed([]), review: () => Option.some(brief) },
+      );
+      expect(v.entries[0]?.hold).toEqual({
+        reason: "review_retargeted",
+        layer: null,
+        message:
+          "its review was for `main`, not `release`: push a new commit to have it reviewed for `release`",
+      });
+    }),
+  );
+});
+
+describe("a review made for another branch than the lane's, in its view", () => {
+  const brief = (status: ReviewStatus.ReviewStatus, trunk: string): Brief => ({
+    status,
+    trunk: Option.some(trunk),
+    findings: [],
+    asked: [],
+    answeredBy: Option.none(),
+  });
+  const LINE =
+    "its review was for `main`, not `release`: push a new commit to have it reviewed for `release`";
+  const view = (state: unknown, layers: ReadonlyArray<number>, reviews: Record<number, Brief>) =>
+    laneView(
+      "o/r",
+      "release",
+      decodeLane({
+        entries: [{ number: 10, priority: false, state, ...(layers.length > 0 ? { layers } : {}) }],
+        merging: null,
+      }),
+      { kinds: () => Effect.succeed([]), review: (n) => Option.fromNullishOr(reviews[n]) },
+    );
+
+  it.effect("shows a stack's layer held as that once the layer below approved", () =>
+    Effect.gen(function* () {
+      for (const status of ["changes", "asks", "failed"] as const) {
+        const v = yield* view(
+          { Held: { kind: "layer", number: 1, hold: { kind: "reviewing" } } },
+          [1, 2],
+          { 1: brief("approved", "release"), 2: brief(status, "main") },
+        );
+        expect(v.entries[0]?.hold, status).toEqual({
+          reason: "review_retargeted",
+          layer: 2,
+          message: `#2 is not ready: ${LINE}`,
+        });
+      }
+    }),
+  );
+
+  it.effect("shows a PR held as that", () =>
+    Effect.gen(function* () {
+      const v = yield* view({ Held: { kind: "reviewing" } }, [], { 10: brief("changes", "main") });
+      expect(v.entries[0]?.hold).toEqual({
+        reason: "review_retargeted",
+        layer: null,
+        message: LINE,
+      });
+    }),
+  );
 });

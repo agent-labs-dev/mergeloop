@@ -183,6 +183,17 @@ export interface QueueBillingShape {
     isPrivate: boolean,
     jobKey: string,
   ) => Effect.Effect<void, BillingUnavailable>;
+  /**
+   * The run `jobKey` never started: its runner refused the start for now (at capacity, GitHub
+   * unavailable), as its requester heard from the runner itself, never from the job. Its count is
+   * taken back, unverified by the proxy, which has no record of a run that never began. It never
+   * takes back more than was counted: a key never counted, or taken back already, changes nothing.
+   */
+  readonly jobRefused: (
+    installationId: number,
+    isPrivate: boolean,
+    jobKey: string,
+  ) => Effect.Effect<void, BillingUnavailable>;
 }
 
 /**
@@ -229,6 +240,7 @@ export class QueueBilling extends Context.Service<QueueBilling, QueueBillingShap
       queued: () => Effect.void,
       jobStarted: () => Effect.void,
       jobEnded: () => Effect.void,
+      jobRefused: () => Effect.void,
     }),
   );
 
@@ -300,6 +312,15 @@ export class QueueBilling extends Context.Service<QueueBilling, QueueBillingShap
                   ),
                   Effect.asVoid,
                   unavailable("the job's count could not be taken back"),
+                ),
+          jobRefused: (installationId, isPrivate, jobKey) =>
+            isPrivate
+              ? Effect.void
+              : Effect.flatMap(countKey(jobKey), (k) =>
+                  plans.uncount(installationId, "job", k),
+                ).pipe(
+                  Effect.asVoid,
+                  unavailable("the refused run's count could not be taken back"),
                 ),
         });
       }),

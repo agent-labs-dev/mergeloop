@@ -32,7 +32,7 @@ it.effect("an extension committed before a timeout's commit keeps the job runnin
         ) {
           extended = id;
           // A callback request runs after the read and before the lane decides and commits.
-          yield* Effect.orDie(queue.jobExtended(id, 40 * 60_000));
+          yield* Effect.orDie(queue.jobExtended(id, now + 40 * 60_000));
           expect(Option.getOrThrow(yield* q.job(id)).deadline).toBe(now + 40 * 60_000);
         }
         return before;

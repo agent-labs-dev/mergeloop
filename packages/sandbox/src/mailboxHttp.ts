@@ -26,33 +26,35 @@ import type * as JR from "./JobRunner.ts";
 import type * as Mailbox from "./mailbox.ts";
 import type * as PM from "./publisherMailbox.ts";
 
-/** The runner's mailbox calls, as its object serves them. */
-export interface Box {
-  readonly spec: (caller: Mailbox.Caller) => Effect.Effect<Mailbox.Answer>;
+/** The runner's mailbox calls, as its object serves them; each may fail with `E`, needing `R`. */
+export interface Box<E = never, R = never> {
+  readonly spec: (caller: Mailbox.Caller) => Effect.Effect<Mailbox.Answer, E, R>;
   readonly uploadStream: (
     caller: Mailbox.Caller,
     name: string,
     length: number | undefined,
     stream: ReadableStream<Uint8Array>,
-  ) => Effect.Effect<Mailbox.Answer>;
-  readonly done: (caller: Mailbox.Caller) => Effect.Effect<Mailbox.Answer>;
+  ) => Effect.Effect<Mailbox.Answer, E, R>;
+  readonly done: (caller: Mailbox.Caller) => Effect.Effect<Mailbox.Answer, E, R>;
   /** A Publisher's call, judged and done by its sequence (`publisherMailbox.ts`). */
   readonly publisher: (
     caller: Mailbox.Caller,
     phase: Rows.Phase | undefined,
     call: JR.PublisherCall,
-  ) => Effect.Effect<JR.PublisherAnswer>;
+  ) => Effect.Effect<JR.PublisherAnswer, E, R>;
   /** Whether a Publisher's call would be taken now; changes nothing. */
   readonly publisherMay: (
     caller: Mailbox.Caller,
     phase: Rows.Phase | undefined,
     call: PM.Call,
-  ) => Effect.Effect<PM.Refusal | undefined>;
+  ) => Effect.Effect<PM.Refusal | undefined, E, R>;
   /** A stored part's bytes, streamed a chunk at a time as they are read from its rows; or none. */
   readonly readStream: (
     key: Mailbox.PartKey,
   ) => Effect.Effect<
-    { readonly length: number; readonly stream: ReadableStream<Uint8Array> } | undefined
+    { readonly length: number; readonly stream: ReadableStream<Uint8Array> } | undefined,
+    E,
+    R
   >;
 }
 
@@ -198,14 +200,14 @@ const unlike = (request: Request, host: string): string | undefined => {
 };
 
 /** A Publisher's request, on its own host. */
-const publisher = (
-  box: Box,
+const publisher = <E, R>(
+  box: Box<E, R>,
   p: Gate.Props,
   caller: Mailbox.Caller,
   request: Request,
   path: string,
   reading: { n: number },
-): Effect.Effect<Response> =>
+): Effect.Effect<Response, E, R> =>
   Effect.gen(function* () {
     const refuse = (r: PM.Refusal) => text(r.status, `mergeloop mailbox: ${r.reason}`);
     const letGo = Effect.promise(() => request.body?.cancel().catch(() => {}) ?? Promise.resolve());
@@ -226,11 +228,22 @@ const publisher = (
       const a = yield* call({ _tag: "part", index: part });
       if (a._tag === "Refused") return refuse(a);
       if (a._tag !== "Part") return text(500, "mergeloop mailbox: not a part");
-      const stored = yield* box.readStream(a.key);
-      if (stored === undefined || stored.length !== a.part.length) {
-        yield* Effect.promise(() => stored?.stream.cancel().catch(() => {}) ?? Promise.resolve());
-        return text(502, "mergeloop mailbox: the part is not stored");
-      }
+      // Not asked once the request is given up; once asked, the read and the letting go of what
+      // it hands back are one step no interruption splits, so a stream not handed on is always
+      // cancelled. A read that never answers is waited on no longer than the gate fetch's stop
+      // bound, whether the request was interrupted or the container hung up.
+      if (request.signal.aborted) return text(502, "mergeloop mailbox: the request was given up");
+      const stored = yield* Effect.uninterruptible(
+        Effect.gen(function* () {
+          const read = yield* box.readStream(a.key);
+          if (request.signal.aborted || read === undefined || read.length !== a.part.length) {
+            void read?.stream.cancel().catch(() => {});
+            return undefined;
+          }
+          return read;
+        }),
+      );
+      if (stored === undefined) return text(502, "mergeloop mailbox: the part is not stored");
       return new Response(sized(stored.stream, stored.length), {
         status: 200,
         headers: {
@@ -287,10 +300,10 @@ const publisher = (
   });
 
 /** The container's request to the mailbox, served with the props bound to it. */
-export const serve = (box: Box) => {
+export const serve = <E = never, R = never>(box: Box<E, R>) => {
   /** Publisher's reports being read by this instance now. */
   const reading = { n: 0 };
-  return (props: unknown, request: Request): Effect.Effect<Response> =>
+  return (props: unknown, request: Request): Effect.Effect<Response, E, R> =>
     Effect.gen(function* () {
       const p = Gate.decodeProps(props);
       const caller = p === undefined ? undefined : callerOf(p.nonce);

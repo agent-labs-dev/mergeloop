@@ -11,6 +11,7 @@ export * from "./QueueStore.ts";
 export * from "./ReadCache.ts";
 export * from "./RepoStore.ts";
 export * from "./ReviewStore.ts";
+export * from "./reviewEnd.ts";
 export { StoreError } from "./StoreError.ts";
 
 /** The repo's stores over the `SqlClient` given, built once the database is migrated. */

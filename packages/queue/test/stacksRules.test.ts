@@ -297,6 +297,7 @@ describe("a stack's rules", () => {
         Effect.succeedSome({ reason: { kind: "no_subscription" }, comment: "Subscribe to queue." }),
       queued: () => Effect.void,
       jobStarted: () => Effect.void,
+      jobRefused: () => Effect.void,
       jobEnded: () => Effect.void,
     };
     return against(
@@ -315,8 +316,11 @@ describe("a stack's rules", () => {
   it.effect("aLayerJoiningAStackGettingReadyIsToldSo", () => {
     const run = Run.new(new Fake((s) => s.addStack(10, [1, 2], [1, 2])));
     run.prep = {
+      read: () => Effect.succeed({ held: new Map(), marks: new Map() }),
       hold: () => Effect.succeedSome({ kind: "prep_rebasing" }),
       takesAgentWork: () => Effect.succeed(false),
+      conflicted: () => Effect.void,
+      beside: () => Effect.succeed(false),
     };
     return against(
       run,

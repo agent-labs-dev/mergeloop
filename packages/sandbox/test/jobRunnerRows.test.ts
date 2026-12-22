@@ -63,6 +63,22 @@ describe("the runner's rows with no tables", () => {
     }).pipe(Effect.provide(Db)),
   );
 
+  it.effect("owe a command at its time, as tried as many times as it is owed as tried", () =>
+    Effect.gen(function* () {
+      const { storage } = yield* Rows.make;
+      yield* storage.transaction(
+        Effect.gen(function* () {
+          yield* storage.owe([{ _tag: "Purge", attempt: 1 }], 5_000, 3);
+          yield* storage.owe([{ _tag: "Purge", attempt: 2 }], 7_000);
+        }),
+      );
+      expect((yield* storage.owed).map((o) => [o.at, o.tries])).toEqual([
+        [5_000, 3],
+        [7_000, 0],
+      ]);
+    }).pipe(Effect.provide(Db)),
+  );
+
   it.effect(
     "make them on the first insert, and run an update and a delete after it in its transaction",
     () =>
@@ -143,7 +159,7 @@ describe("an object that wakes", () => {
       yield* first.storage.setLastAttempt(s.last);
       yield* first.storage.putCustody(s.custody);
       // Held, in its open window: nothing owed while the run is live.
-      expect(C.owed(C.ended(s.custody, C.live(job, 0), 0), 0)).toEqual([]);
+      expect(C.owed(C.ended(s.custody, C.liveOf(job, 0), 0), 0)).toEqual([]);
       yield* first.storage.owe(
         s.owed.map((o) => o.command),
         0,
@@ -158,7 +174,7 @@ describe("an object that wakes", () => {
       // Its custody as it was, the token held; and owed a revoke once its window closes.
       const custody = yield* woken.storage.custody;
       expect(custody).toEqual(s.custody);
-      expect(C.owed(C.ended(custody as C.Ledger, undefined, 0), 0)).toEqual([s.token]);
+      expect(C.owed(C.ended(custody as C.Ledger, C.liveOf(undefined, 0), 0), 0)).toEqual([s.token]);
       expect((yield* woken.storage.owed).map((o) => o.command)).toEqual(
         s.owed.map((o) => o.command),
       );
@@ -181,6 +197,60 @@ describe("an object that wakes", () => {
       expect(at).not.toBeNull();
       expect(yield* woken.storage.job).toMatchObject({ attempt: job.attempt });
     }).pipe(Effect.provide(Db)),
+  );
+});
+
+describe("the box's row", () => {
+  it.effect("is none before it is written, and once written outlives the record and a purge", () =>
+    Effect.gen(function* () {
+      const first = yield* Rows.make;
+      expect(yield* first.containers.get).toBeUndefined();
+      const row = {
+        runs: { jobbox: { attempt: 1, run: 2, try: 1 }, publisher: { attempt: 1, run: 1, try: 3 } },
+        destroyed: { attempt: 1, run: 1 },
+      };
+      expect(yield* first.containers.update((was) => [row, was])).toEqual({});
+      const job = { attempt: 1, phase: { _tag: "Delivered" } } as unknown as R.Job;
+      yield* first.storage.transaction(first.storage.putJob(job));
+      yield* first.storage.transaction(first.storage.purge(1));
+      expect(yield* first.storage.job).toBeUndefined();
+      expect(yield* first.containers.get).toEqual(row);
+      const again = yield* Rows.make;
+      expect(yield* again.containers.get).toEqual(row);
+    }).pipe(Effect.provide(Db)),
+  );
+
+  it.effect(
+    "updated while a transaction is open waits for it, reads what it left, and is kept when it is rolled back",
+    () =>
+      Effect.gen(function* () {
+        const { storage, containers } = yield* Rows.make;
+        const open = yield* Deferred.make<void>();
+        const writing = yield* Deferred.make<void>();
+        const failing = yield* Effect.forkChild(
+          Effect.exit(
+            storage.transaction(
+              Effect.gen(function* () {
+                yield* storage.putSpec("lost");
+                yield* Deferred.succeed(writing, undefined);
+                yield* Deferred.await(open);
+                return yield* Effect.die("crash");
+              }),
+            ),
+          ),
+        );
+        yield* Deferred.await(writing);
+        const destroyed = { attempt: 1, run: 1 };
+        const update = yield* Effect.forkChild(
+          Effect.exit(containers.update((was) => [{ ...was, destroyed }, was])),
+        );
+        yield* Effect.yieldNow;
+        yield* Deferred.succeed(open, undefined);
+        expect(Exit.isFailure(yield* Fiber.join(failing))).toBe(true);
+        expect(yield* Fiber.join(update)).toEqual(Exit.succeed({}));
+        expect(yield* storage.spec).toBeUndefined();
+        expect(yield* containers.get).toEqual({ destroyed });
+      }).pipe(Effect.provide(Db)),
   );
 });
 
@@ -234,6 +304,31 @@ describe("the slots port's key", () => {
         expect(Exit.isSuccess(yield* Fiber.join(put))).toBe(true);
         expect(yield* storage.spec).toBeUndefined();
         expect(yield* slotsKey.get).toBe("the runner's key");
+      }).pipe(Effect.provide(Db)),
+  );
+});
+
+describe("custody's stretch tokens in the rows", () => {
+  it.effect(
+    "a ledger written before stretches held any reads as none, and one held is read back as written",
+    () =>
+      Effect.gen(function* () {
+        const first = yield* Rows.make;
+        // As an object written before this change kept it: no `held`.
+        const before = { runs: [], pending: [], loose: [], owing: false } as C.Ledger;
+        yield* first.storage.transaction(first.storage.putCustody(before));
+        const read = (yield* first.storage.custody) as C.Ledger;
+        expect(C.heldOf(read, 1, "move")).toBeUndefined();
+        expect(C.owes(read, C.liveOf(undefined, 0), 0)).toBe(false);
+        const token = { token: "fake-move-1", expiresAt: 3_600_000 };
+        yield* first.storage.transaction(
+          first.storage.putCustody(C.hold(read, 1, "move", token, 0)),
+        );
+        // The object woken again over the same storage holds it; with the record gone, owes it.
+        const again = yield* Rows.make;
+        const held = (yield* again.storage.custody) as C.Ledger;
+        expect(C.heldOf(held, 1, "move")).toEqual(token);
+        expect(C.owed(C.ended(held, C.liveOf(undefined, 0), 0), 0)).toEqual(["fake-move-1"]);
       }).pipe(Effect.provide(Db)),
   );
 });

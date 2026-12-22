@@ -1203,6 +1203,7 @@ const EVENTS: Record<Exclude<R.Event["_tag"], "Start">, Make> = {
   UpdateSent: ev.sent,
   StartSent: (j) => ({ _tag: "StartSent", ...id(j) }),
   ContainerStarted: (j) => ({ _tag: "ContainerStarted", ...id(j) }),
+  StartRefused: (j) => ({ _tag: "StartRefused", ...id(j) }),
   RunsDestroyed: (j) => ({ _tag: "RunsDestroyed", ...id(j) }),
   BranchUpdated: ev.updated,
   BranchUpdateFailed: ev.updateFailed,
@@ -1221,6 +1222,8 @@ const box = (name: string) => ({
   StartSent: `${name}:booting []`,
   ContainerStarted: `${name}:booting []`,
   NotStarted: "Stopping [StopContainer CheckContainer]",
+  // The platform's word, later, that a start never ran: started again.
+  StartRefused: `${name}:booting [StartContainer]`,
   // Its container's word that it has its spec: the JobBox's from the mailbox, a Publisher's own.
   [name === "Running" ? "SpecFetched" : "PublisherFetched"]: `${name}:working []`,
   ContainerStatus: `${name}:booting []`,
@@ -2131,5 +2134,50 @@ describe("the runner over interleavings", () => {
       "told output",
     ])
       expect(reached.get(what) ?? 0, what).toBeGreaterThan(0);
+  });
+});
+
+describe("a refusal the platform reports after a start, heard during a send", () => {
+  const booting = () => drive({}, ...accepted).job as R.Job;
+  const sendIn = (j: R.Job, at: number) =>
+    R.step(j, { _tag: "StartSent", ...id(j) }, at).job as R.Job;
+  const refusal = (j: R.Job): R.Event => ({ _tag: "StartRefused", ...id(j) });
+  const started = (j: R.Job, at: number) => R.step(j, { _tag: "ContainerStarted", ...id(j) }, at);
+
+  it("twice during one send: kept once, from the first; the send's start owes one paced start", () => {
+    const one = sendIn(booting(), 1);
+    const first = R.step(one, refusal(one), 10);
+    expect(first).toEqual({
+      job: { ...one, phase: { ...one.phase, refusedAt: 10 } },
+      effects: [],
+    });
+    const second = R.step(first.job, refusal(first.job as R.Job), 20);
+    expect(second).toEqual({ job: first.job, effects: [] });
+    const answered = started(second.job as R.Job, 30);
+    expect(answered.effects).toEqual([
+      {
+        _tag: "StartContainer",
+        attempt: one.attempt,
+        run: id(one).run,
+        container: "jobbox",
+        inactivityTimeoutMs: R.JOB_CEILING_MS,
+        sent: 1,
+        after: 10,
+      },
+    ]);
+    expect((answered.job as R.Job).phase).toMatchObject({ starts: 0, sending: false });
+    expect((answered.job as R.Job).phase).not.toHaveProperty("refusedAt", 10);
+  });
+
+  it("its send answered after the spec's fetch, a refusal recorded: owes nothing", () => {
+    const one = sendIn(booting(), 1);
+    const refused = R.step(one, refusal(one), 10);
+    expect(refused.effects).toEqual([]);
+    const fetched = R.step(refused.job, ev.fetched(refused.job as R.Job), 20);
+    expect(fetched.effects).toEqual([]);
+    const answered = started(fetched.job as R.Job, 30);
+    expect(answered.effects).toEqual([]);
+    expect((answered.job as R.Job).phase).toMatchObject({ starts: 0, sending: false });
+    expect((answered.job as R.Job).phase).not.toHaveProperty("refusedAt", 10);
   });
 });

@@ -14,11 +14,11 @@ import * as S from "./sender.ts";
  * The queue's producer, as the runner sends on it: the message's text, as text, so the consumer
  * reads the one encoding (`S.encode`) and not that text encoded again as JSON.
  */
-export interface Queue {
+export interface Queue<R = never> {
   readonly send: (
     body: string,
     options: { readonly contentType: "text" },
-  ) => Effect.Effect<void, unknown>;
+  ) => Effect.Effect<void, unknown, R>;
 }
 
 /** The runner's `deliver` port over `queue`. */

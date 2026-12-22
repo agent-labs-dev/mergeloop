@@ -1,6 +1,6 @@
 // The local platform test's Worker (test only), in local workerd:
-// - `POST /start`, a request as its body: the runner named by the request's digest, which the
-//   platform binds into each box's props as the job's key, started on it; answers the name.
+// - `POST /start`, a request as its body: the runner named by the request's key (`J.keyOf`), as the
+//   platform names it, which it binds into each box's props, started on it; answers the name.
 // - `POST /runner/<name>/<call>`, the call's arguments a JSON array: calls that runner.
 // - `/gate`: a box's request, as the router hands it on, with the props bound to the box in
 //   `x-mergeloop-props` and the URL it was sent to in `x-mergeloop-url`. Answered by the real gate's
@@ -11,7 +11,6 @@ import { Gate, Rows, Send } from "@mergeloop/gate";
 import * as Effect from "effect/Effect";
 import * as HttpServerRequest from "effect/http/HttpServerRequest";
 import * as HttpServerResponse from "effect/http/HttpServerResponse";
-import * as JR from "../../src/JobRunner.ts";
 import * as J from "../../src/job.ts";
 import * as MH from "../../src/mailboxHttp.ts";
 import PlatformRunner, { type PlatformShape } from "./Runner.ts";
@@ -26,7 +25,7 @@ export default class PlatformWorker extends Cloudflare.Worker<PlatformWorker>()(
     const runners = yield* PlatformRunner;
     const runnerOf = (name: string) => runners.getByName(name) as unknown as PlatformShape & Calls;
     /** One sender for each container run, as the platform holds one for its intercept. */
-    const senders = new Map<string, ReturnType<typeof Send.sender>>();
+    const senders = new Map<string, ReturnType<typeof Send.sender<void>>>();
 
     const gate = (raw: Request) =>
       Effect.gen(function* () {
@@ -43,7 +42,7 @@ export default class PlatformWorker extends Cloudflare.Worker<PlatformWorker>()(
         const run = `${p.key}/${p.nonce}`;
         const send =
           senders.get(run) ??
-          Send.sender({
+          Send.sender<void>({
             grant: (decision, external) =>
               Effect.runPromise(runner().grant(caller, decision, external)) as never,
             budgets: {
@@ -99,7 +98,7 @@ export default class PlatformWorker extends Cloudflare.Worker<PlatformWorker>()(
           const decoded = J.decodeRequest(yield* req.json);
           if (decoded._tag === "Invalid")
             return HttpServerResponse.text(decoded.reason, { status: 400 });
-          const name = yield* JR.digestOf(decoded.request);
+          const name = yield* J.keyOf(decoded.request);
           const reply = yield* runnerOf(name).start(decoded.request);
           return yield* HttpServerResponse.json({ name, reply });
         }

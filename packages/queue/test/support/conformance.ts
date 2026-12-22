@@ -35,10 +35,8 @@ export type Missing =
   | "stacks"
   | "forks"
   | "fixes"
-  | "reruns"
   | "billing"
-  | "job slots"
-  | "git cache"
-  | "repo status";
+  | "repo status"
+  | "a runner's publish that asks the queue";
 
 export const todo = (name: string, needs: Missing) => it.todo(`${name} [needs ${needs}]`);

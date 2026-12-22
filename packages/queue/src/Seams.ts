@@ -2,14 +2,17 @@
 // and the sandbox. The settings it inherits and the status it reports are real. The rest are the
 // smallest seam the loop calls, with a layer that does what the Rust does with the feature off.
 import { type Hold, type Lane, type PrNumber, RepoConfig, ReviewSettings } from "@mergeloop/core";
-import type { GitHub, GitHubRateLimited, PullRequest } from "@mergeloop/github";
-import type { StoreError } from "@mergeloop/store";
+import type { GitHub, GitHubError, GitHubRateLimited, PullRequest } from "@mergeloop/github";
+import type { QueueStore, RepoStore, StoreError } from "@mergeloop/store";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import type * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import type { Beside, PrepAsk, PrepRead } from "./Prep.ts";
+import type { Sandbox } from "./Sandbox.ts";
+import type { Pending } from "./Step.ts";
 
 /**
  * A path of the Rust loop this slice has not ported: a step that reaches one fails with this,
@@ -37,6 +40,17 @@ export class BillingUnavailable extends Schema.TaggedError<BillingUnavailable>()
   }
 }
 
+/**
+ * Whether `e` is a `BillingUnavailable`: this one, or a billing service's own, which is another
+ * class under the same tag. Read by its tag, never by its class.
+ */
+export const isBillingUnavailable = (
+  e: unknown,
+): e is { readonly _tag: "BillingUnavailable"; readonly reason: string } =>
+  typeof e === "object" &&
+  e !== null &&
+  (e as { readonly _tag?: unknown })._tag === "BillingUnavailable";
+
 /** An enqueue as billing counts it: each once, however often a replay tells it. */
 export interface QueuedKey {
   /** `owner/name`. */
@@ -61,8 +75,8 @@ export class QueueConfig extends Context.Service<
     /** How long a sandbox job may run before it counts as failed. */
     readonly jobTimeout: Duration.Duration;
     /**
-     * What one alarm does at most: steps, and GitHub calls, a Worker invocation's subrequests
-     * being about 1,000. What is left stays due, for the next alarm at once.
+     * What one alarm does at most: steps, and GitHub calls, well under an invocation's 10,000
+     * subrequests on Workers Paid. What is left stays due, for the next alarm at once.
      */
     readonly stepBudget: number;
     readonly callBudget: number;
@@ -112,12 +126,21 @@ export class RepoStatus extends Context.Service<
   {
     /** Why the config file does not parse, or `None` once it does: Rust's `set_config_error`. */
     readonly setConfigError: (error: Option.Option<string>) => Effect.Effect<void, StoreError>;
+    /**
+     * What a read of the repo saw, for those who read the repo without GitHub: whether it is
+     * private, and the settings it runs with, whose agent's tasks are recorded. Rust's
+     * `set_repo_read`.
+     */
+    readonly setRepoRead: (
+      isPrivate: boolean,
+      settings: RepoConfig.RepoSettings,
+    ) => Effect.Effect<void, StoreError>;
   }
 >()("@mergeloop/queue/RepoStatus") {
   /** Nothing to show it on. */
   static readonly off = Layer.succeed(
     RepoStatus,
-    RepoStatus.of({ setConfigError: () => Effect.void }),
+    RepoStatus.of({ setConfigError: () => Effect.void, setRepoRead: () => Effect.void }),
   );
 }
 
@@ -147,24 +170,28 @@ export class Billing extends Context.Service<
       key: QueuedKey,
     ) => Effect.Effect<void, BillingUnavailable>;
     /**
-     * A sandbox job is starting, by its id (`<repo node id>/<trunk>/<pr>/<run>/<n>`, fixed as its
-     * run starts: one job in the whole deployment). Told as the sandbox is asked to take it, after
-     * the step checked its PR again, as the Rust's `counted` counts a job just before it runs: a job
-     * the queue ends before then is never told. Told again with the same id when a replay or a
-     * failure repeats the step, never for another job. `BillingUnavailable` fails the job, as the
-     * Rust's `counted` does.
+     * A run asked of the sandbox's runner, by its key (its job's id and the run's own name): the
+     * Rust's `counted`, once per run, however often the same run is asked. The loop never tells
+     * it: the sandbox does, where it asks for the run (the requester's `RunCounts`, bound here).
      */
     readonly jobStarted: (
       isPrivate: boolean,
       jobId: string,
     ) => Effect.Effect<void, BillingUnavailable>;
     /**
-     * A sandbox job did no work, by its id: its result says the model provider would not run its
-     * agent, and its count is taken back, as the Rust's `counted` takes it back (`job_not_run`).
-     * No other end is told: a job that failed, timed out or was dropped still counts. Told again
-     * with the same id when the step repeats. `BillingUnavailable` fails the job, as the Rust's.
+     * A run did no work, by its key: its agent the model provider would not run, as the proxy's
+     * record of it says. Its own count is taken back, as the Rust's `job_not_run`, no other run's.
+     * Told by the sandbox as the run's result is delivered, never by the loop.
      */
     readonly jobEnded: (
+      isPrivate: boolean,
+      jobId: string,
+    ) => Effect.Effect<void, BillingUnavailable>;
+    /**
+     * A run its runner refused to start for now: its count taken back, on the runner's answer, no
+     * other run's. Told by the sandbox, never by the loop.
+     */
+    readonly jobRefused: (
       isPrivate: boolean,
       jobId: string,
     ) => Effect.Effect<void, BillingUnavailable>;
@@ -178,6 +205,7 @@ export class Billing extends Context.Service<
       queued: () => Effect.void,
       jobStarted: () => Effect.void,
       jobEnded: () => Effect.void,
+      jobRefused: () => Effect.void,
     }),
   );
 }
@@ -284,33 +312,59 @@ export class ReviewGate extends Context.Service<
   );
 }
 
-/** Getting a PR ready off the lane: Rust's `ctx.prep` and `prep::hold`. */
+/** Getting a PR ready off the lane: Rust's `ctx.prep` and `prep::hold` (`Prep.ts`). */
 export class Prep extends Context.Service<
   Prep,
   {
-    /** Why the unit waits off the lane, starting what it needs. */
-    readonly hold: (number: PrNumber, head: string) => Effect.Effect<Option.Option<Hold.Hold>>;
-    /** Whether the unit's agent work is for prep to do, not for its job in the lane. */
-    readonly takesAgentWork: (number: PrNumber, head: string) => Effect.Effect<boolean>;
+    /** What getting ready holds and knows, read once for a lane's sync. */
+    readonly read: (p: Pending) => Effect.Effect<PrepRead, StoreError, QueueStore>;
+    /** Why the unit waits off the lane, asking for what it needs. */
+    readonly hold: (
+      ask: PrepAsk,
+    ) => Effect.Effect<
+      Option.Option<Hold.Hold>,
+      GitHubError | NotPorted | StoreError,
+      GitHub | QueueStore
+    >;
+    /**
+     * Whether the unit's agent work is for getting ready to do, not for its job in the lane: never
+     * a fork's, nor one getting ready left to the lane at that head.
+     */
+    readonly takesAgentWork: (
+      p: Pending,
+      number: PrNumber,
+      head: string,
+      fork: boolean,
+    ) => Effect.Effect<boolean, StoreError, QueueStore>;
+    /**
+     * The lane's job found a conflict on the unit's `head`, the head its rebase judged, which
+     * GitHub may not show yet: kept with the step.
+     */
+    readonly conflicted: (p: Pending, number: PrNumber, head: string) => Effect.Effect<void>;
+    /**
+     * A step of the jobs beside the lane of a trunk, after the tick's: what was asked starts, and
+     * what ended is taken. Whether a job ended, for the tick to go on at once.
+     */
+    readonly beside: (
+      b: Beside,
+    ) => Effect.Effect<
+      boolean,
+      GitHubError | StoreError,
+      Analytics | GitHub | QueueStore | RepoStore | Sandbox | QueueConfig
+    >;
   }
 >()("@mergeloop/queue/Prep") {
   /** `config.prep = false`: nothing waits off the lane, and the lane's job runs the agent. */
   static readonly off = Layer.succeed(
     Prep,
-    Prep.of({ hold: () => Effect.succeedNone, takesAgentWork: () => Effect.succeed(false) }),
+    Prep.of({
+      read: () => Effect.succeed({ held: new Map(), marks: new Map() }),
+      hold: () => Effect.succeedNone,
+      takesAgentWork: () => Effect.succeed(false),
+      conflicted: () => Effect.void,
+      beside: () => Effect.succeed(false),
+    }),
   );
-}
-
-/** The failed jobs the queue ran again, for the comment a PR merges with: Rust's `ctx.flakes`. */
-export class Flakes extends Context.Service<
-  Flakes,
-  {
-    /** What passing showed of the PR's flaky jobs, for its merge comment. */
-    readonly notes: (number: PrNumber) => Effect.Effect<Option.Option<string>>;
-  }
->()("@mergeloop/queue/Flakes") {
-  /** No job ran again: no notes. */
-  static readonly off = Layer.succeed(Flakes, Flakes.of({ notes: () => Effect.succeedNone }));
 }
 
 /** The developer behind a PR the build lane opened: Rust's `Builders`. */
@@ -335,7 +389,6 @@ export const FeaturesOff = Layer.mergeAll(
   Analytics.off,
   ReviewGate.off,
   Prep.off,
-  Flakes.off,
   Builders.off,
 );
 

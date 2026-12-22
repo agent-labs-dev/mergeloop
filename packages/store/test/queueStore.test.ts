@@ -3,9 +3,16 @@ import { describe, expect, it } from "@effect/vitest";
 import { Lane } from "@mergeloop/core";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
-import { FORK_FAILURES, QueueStore } from "../src/QueueStore.ts";
+import * as Statement from "effect/sql/Statement";
+import {
+  type FlakeKind,
+  FORK_FAILURES,
+  PREP_JOBS,
+  type PrepMarkKind,
+  QueueStore,
+} from "../src/QueueStore.ts";
 import { RepoStore } from "../src/RepoStore.ts";
-import { Stores, T0 } from "./support.ts";
+import { exec, Stores, T0 } from "./support.ts";
 
 const write = (pr: number, op: unknown) => ({ pr, op });
 
@@ -74,11 +81,300 @@ describe("QueueStore", () => {
       expect(Option.map(read, (j) => [j.started, j.startedAt, j.result, j.finishedAt])).toEqual(
         Option.some([true, T0, Option.some({ event: "Rebased" }), Option.some(T0 + 3)]),
       );
-      // Pruned once long finished; one still running stays.
+      // Pruned once long finished; one still running stays, and one beside the lanes, finished,
+      // whose result is still to be taken.
       yield* q.addJob({ ...job, id: "j2" });
+      yield* q.addJob({ ...job, id: "beside", trunk: PREP_JOBS });
+      yield* q.finishJob("beside", { event: "Fixed" }, T0 + 1);
       expect(yield* q.pruneJobs(T0 + 3)).toBe(0);
       expect(yield* q.pruneJobs(T0 + 4)).toBe(1);
       expect(Option.isSome(yield* q.job("j2"))).toBe(true);
+      expect(Option.isSome(yield* q.job("beside"))).toBe(true);
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("theJobsUnderAKeyAreReadOldestFirstAndOneIsForgottenAlone", () =>
+    Effect.gen(function* () {
+      const q = yield* QueueStore;
+      const job = (id: string, trunk: string, startedAt: number) => ({
+        id,
+        trunk,
+        pr: 7,
+        spec: { task: "fix" },
+        startedAt,
+        deadline: startedAt + 10,
+      });
+      yield* q.addJob(job("b", "prep:main", T0 + 1));
+      yield* q.addJob(job("a", "prep:main", T0 + 1));
+      yield* q.addJob(job("c", "prep:main", T0));
+      yield* q.addJob(job("lane", "main", T0));
+      yield* q.finishJob("a", { event: "Fixed" }, T0 + 2);
+      const under = yield* q.jobsUnder("prep:main");
+      expect(under.map((j) => [j.id, Option.isSome(j.result)])).toEqual([
+        ["c", false],
+        ["a", true],
+        ["b", false],
+      ]);
+      expect(yield* q.jobsUnder("prep:other")).toEqual([]);
+      expect([yield* q.deleteJob("a"), yield* q.deleteJob("a")]).toEqual([true, false]);
+      expect((yield* q.jobsUnder("prep:main")).map((j) => j.id)).toEqual(["c", "b"]);
+      // One not finished goes as well.
+      expect(yield* q.deleteJob("c")).toBe(true);
+      expect((yield* q.jobsUnder("prep:main")).map((j) => j.id)).toEqual(["b"]);
+      expect(Option.isSome(yield* q.job("lane"))).toBe(true);
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("records what a job's sandbox is asked, while the job is open", () =>
+    Effect.gen(function* () {
+      const q = yield* QueueStore;
+      yield* q.addJob({ id: "j", trunk: "main", pr: 1, spec: {}, startedAt: T0, deadline: T0 + 9 });
+      // None until a start is about to be sent.
+      expect(Option.getOrThrow(yield* q.job("j")).asked).toEqual(Option.none());
+      expect(yield* q.markAsked("j", "q/1/1/0")).toBe(true);
+      expect(Option.getOrThrow(yield* q.job("j")).asked).toEqual(Option.some("q/1/1/0"));
+      // Nothing sent after all: none again.
+      expect(yield* q.markAsked("j", undefined)).toBe(true);
+      expect(Option.getOrThrow(yield* q.job("j")).asked).toEqual(Option.none());
+      // A finished job's row is no longer written; an unknown job's never was.
+      yield* q.markAsked("j", "q/1/1/0");
+      yield* q.finishJob("j", { event: "Rebased" }, T0 + 1);
+      expect(yield* q.markAsked("j", "q/1/1/0~merge")).toBe(false);
+      expect(Option.getOrThrow(yield* q.job("j")).asked).toEqual(Option.some("q/1/1/0"));
+      expect(yield* q.markAsked("nope", "q/1/1/0")).toBe(false);
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("writes a stack's record only over the version it was read at", () =>
+    Effect.gen(function* () {
+      const q = yield* QueueStore;
+      const at = (version: number, settled = false) => ({
+        version,
+        settled,
+        record: { version, phase: settled ? "done" : "running" },
+      });
+      expect(yield* q.stackRecord("j")).toEqual(Option.none());
+      expect(yield* q.unsettledStacks).toEqual([]);
+      expect(yield* q.writeStackRecord("j", 0, at(1))).toBe(true);
+      // Replayed, the first write finds one there and writes nothing.
+      expect(yield* q.writeStackRecord("j", 0, at(1))).toBe(false);
+      expect(yield* q.writeStackRecord("j", 1, at(2))).toBe(true);
+      // A write over a version another moved on writes nothing.
+      expect(yield* q.writeStackRecord("j", 1, at(2, true))).toBe(false);
+      expect(yield* q.stackRecord("j")).toEqual(Option.some({ version: 2, phase: "running" }));
+      expect(yield* q.unsettledStacks).toEqual(["j"]);
+      yield* q.writeStackRecord("k", 0, at(1));
+      expect(yield* q.unsettledStacks).toEqual(["j", "k"]);
+      expect(yield* q.writeStackRecord("j", 2, at(3, true))).toBe(true);
+      expect(yield* q.unsettledStacks).toEqual(["k"]);
+      expect(yield* q.stackRecord("j")).toEqual(Option.some({ version: 3, phase: "done" }));
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("reads the stack runs not settled through their partial index, as its query runs", () =>
+    Effect.gen(function* () {
+      const q = yield* QueueStore;
+      // The statement as the store ran it, its parameters too.
+      const ran: Array<readonly [string, ReadonlyArray<unknown>]> = [];
+      yield* q.unsettledStacks.pipe(
+        Effect.provideService(Statement.CurrentTransformer, (self) =>
+          Effect.sync(() => {
+            ran.push(self.compile());
+            return self;
+          }),
+        ),
+      );
+      expect(ran).toHaveLength(1);
+      const [text, params] = ran[0] ?? ["", []];
+      const plan = (yield* exec(
+        `EXPLAIN QUERY PLAN ${text}`,
+        ...(params as ReadonlyArray<number>),
+      )) as ReadonlyArray<{ detail: string }>;
+      const detail = plan.map((p) => p.detail).join("\n");
+      expect(detail).toContain("USING COVERING INDEX stack_records_unsettled");
+      expect(detail).not.toContain("TEMP B-TREE");
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("forgets a settled stack's run with its job's row, and keeps one not settled", () =>
+    Effect.gen(function* () {
+      const q = yield* QueueStore;
+      const job = (id: string, trunk = "main") =>
+        q.addJob({ id, trunk, pr: 10, spec: {}, startedAt: T0, deadline: T0 + 100 });
+      const record = (id: string, settled: boolean) =>
+        q.writeStackRecord(id, 0, { version: 1, settled, record: { id } });
+      // Settled, its job finished before the bound: both go.
+      yield* job("old");
+      yield* q.finishJob("old", { kind: "error" }, T0 + 1);
+      yield* record("old", true);
+      // Settled, its job finished since: both stay, for a late notice to find.
+      yield* job("late");
+      yield* q.finishJob("late", { kind: "error" }, T0 + 50);
+      yield* record("late", true);
+      // Settled, its job still open: it stays.
+      yield* job("open");
+      yield* record("open", true);
+      // Settled, its job's row forgotten before, as a job beside the lanes is: it goes.
+      yield* record("dropped", true);
+      // Not settled, its job pruned: it stays, owed, for the sweep.
+      yield* job("owing");
+      yield* q.finishJob("owing", { kind: "error" }, T0 + 1);
+      yield* record("owing", false);
+      // A job beside the lanes is never pruned: its run stays with it.
+      yield* job("beside", PREP_JOBS);
+      yield* q.finishJob("beside", { kind: "error" }, T0 + 1);
+      yield* record("beside", true);
+      expect(yield* q.pruneJobs(T0 + 10)).toBe(2);
+      const kept = (yield* exec("SELECT id FROM stack_records ORDER BY id")) as ReadonlyArray<{
+        id: string;
+      }>;
+      expect(kept.map((r) => r.id)).toEqual(["beside", "late", "open", "owing"]);
+      expect(yield* q.stackRecord("old")).toEqual(Option.none());
+      expect(yield* q.unsettledStacks).toEqual(["owing"]);
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("refuses a stack's record write that would not move it on, writing nothing", () =>
+    Effect.gen(function* () {
+      const q = yield* QueueStore;
+      const at = (version: number, tag: string) => ({
+        version,
+        settled: false,
+        record: { version, tag },
+      });
+      yield* q.writeStackRecord("j", 0, at(1, "one"));
+      yield* q.writeStackRecord("j", 1, at(2, "two"));
+      // To its own version, or back: refused, as every door refuses what is no version at all.
+      for (const [version, next] of [
+        [2, 2],
+        [2, 1],
+        [0, 0],
+        [-1, 1],
+        [1.5, 3],
+        [2, 2.5],
+      ] as const) {
+        const refused = yield* Effect.flip(q.writeStackRecord("j", version, at(next, "bad")));
+        expect(refused._tag, `${version} -> ${next}`).toBe("StoreError");
+      }
+      expect(yield* q.stackRecord("j")).toEqual(Option.some({ version: 2, tag: "two" }));
+      // Moved on, it is written.
+      expect(yield* q.writeStackRecord("j", 2, at(3, "three"))).toBe(true);
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("keeps a stack's record whatever became of its job's row", () =>
+    Effect.gen(function* () {
+      const q = yield* QueueStore;
+      const rec = (version: number) => ({ version, settled: false, record: { version } });
+      // Its job finished, or never a row here: the record is the run's, read and written still.
+      yield* q.addJob({ id: "f", trunk: "main", pr: 1, spec: {}, startedAt: T0, deadline: T0 + 9 });
+      yield* q.finishJob("f", { event: "Rebased" }, T0 + 1);
+      expect(yield* q.writeStackRecord("f", 0, rec(1))).toBe(true);
+      expect(yield* q.writeStackRecord("gone", 0, rec(1))).toBe(true);
+      expect(yield* q.writeStackRecord("gone", 1, rec(2))).toBe(true);
+      expect(yield* q.stackRecord("gone")).toEqual(Option.some({ version: 2 }));
+      expect(yield* q.unsettledStacks).toEqual(["f", "gone"]);
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("reads a PR's jobs under any key, the oldest first, and no other PR's", () =>
+    Effect.gen(function* () {
+      const q = yield* QueueStore;
+      const add = (id: string, trunk: string, pr: number, startedAt: number) =>
+        q.addJob({ id, trunk, pr, spec: {}, startedAt, deadline: startedAt + 10 });
+      yield* add("seven-lane", "main", 7, T0 + 1);
+      yield* add("seven-prep", "prep:main", 7, T0);
+      yield* add("eight", "main", 8, T0);
+      yield* q.finishJob("seven-lane", { event: "Rebased" }, T0 + 2);
+      expect((yield* q.jobsOfPr(7)).map((j) => [j.id, j.trunk, Option.isSome(j.result)])).toEqual([
+        ["seven-prep", "prep:main", false],
+        ["seven-lane", "main", true],
+      ]);
+      expect((yield* q.jobsOfPr(8)).map((j) => j.id)).toEqual(["eight"]);
+      expect(yield* q.jobsOfPr(9)).toEqual([]);
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("theJobsUnderAKeyAreReadByTheirIndexWithNoSort", () =>
+    Effect.gen(function* () {
+      const plan = (yield* exec(
+        "EXPLAIN QUERY PLAN SELECT id, trunk, pr, spec, started_at, deadline, started, result, finished_at FROM jobs WHERE trunk = ? ORDER BY started_at, id",
+        ":prep",
+      )) as ReadonlyArray<{ detail: string }>;
+      const detail = plan.map((r) => r.detail).join("\n");
+      expect(detail).toContain("jobs_by_trunk");
+      expect(detail).not.toContain("TEMP B-TREE");
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("aPrepMarkIsOnePerPrAndKind", () =>
+    Effect.gen(function* () {
+      const q = yield* QueueStore;
+      const mark = (pr: number, kind: PrepMarkKind, head: string, at: number, why?: string) => ({
+        pr,
+        kind,
+        head,
+        at,
+        why: Option.fromNullishOr(why),
+      });
+      yield* q.setPrepMark(mark(7, "conflict", "h1", T0));
+      yield* q.setPrepMark(mark(7, "unavailable", "h1", T0, "no key"));
+      yield* q.setPrepMark(mark(3, "left", "h0", T0 + 5));
+      // A new head takes the old one's place.
+      yield* q.setPrepMark(mark(7, "conflict", "h2", T0 + 1));
+      expect(yield* q.prepMarks).toEqual([
+        mark(3, "left", "h0", T0 + 5),
+        mark(7, "conflict", "h2", T0 + 1),
+        mark(7, "unavailable", "h1", T0, "no key"),
+      ]);
+      expect([
+        yield* q.deletePrepMark(7, "conflict"),
+        yield* q.deletePrepMark(7, "conflict"),
+      ]).toEqual([true, false]);
+      expect(yield* q.prepMarks).toEqual([
+        mark(3, "left", "h0", T0 + 5),
+        mark(7, "unavailable", "h1", T0, "no key"),
+      ]);
+      // Why goes with the mark it replaces: a new reason, or none.
+      yield* q.setPrepMark(mark(7, "unavailable", "h2", T0 + 2, "rate limited"));
+      expect((yield* q.prepMarks).at(-1)).toEqual(
+        mark(7, "unavailable", "h2", T0 + 2, "rate limited"),
+      );
+      yield* q.setPrepMark(mark(7, "unavailable", "h3", T0 + 3));
+      expect((yield* q.prepMarks).at(-1)).toEqual(mark(7, "unavailable", "h3", T0 + 3));
+      // A PR or a time that is no natural number is refused, and nothing is written.
+      for (const bad of [mark(-1, "left", "h", T0), mark(4, "left", "h", -1)]) {
+        const e = yield* Effect.flip(q.setPrepMark(bad));
+        expect(e._tag).toBe("StoreError");
+      }
+      expect((yield* q.prepMarks).map((m) => m.pr)).toEqual([3, 7]);
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("aFlakeIsOnePerPrHeadAndKindAndAPrLeavingKeepsOnlyItsRefusals", () =>
+    Effect.gen(function* () {
+      const q = yield* QueueStore;
+      const flake = (pr: number, head: string, kind: FlakeKind, at: number, body = "") => ({
+        pr,
+        head,
+        kind,
+        at,
+        body,
+      });
+      yield* q.setFlake(flake(7, "h1", "reran", T0, "[1]"));
+      yield* q.setFlake(flake(7, "h1", "refused", T0));
+      yield* q.setFlake(flake(7, "h0", "passed", T0, "note"));
+      yield* q.setFlake(flake(3, "h1", "reran", T0, "[3]"));
+      // The same PR, head and kind: the later in its place.
+      yield* q.setFlake(flake(7, "h1", "reran", T0 + 1, "[1,2]"));
+      expect(yield* q.flakesOf(7)).toEqual([
+        flake(7, "h0", "passed", T0, "note"),
+        flake(7, "h1", "refused", T0),
+        flake(7, "h1", "reran", T0 + 1, "[1,2]"),
+      ]);
+      yield* q.forgetFlakes(7);
+      yield* q.deleteFlake(3, "h1", "reran");
+      expect(yield* q.flakes).toEqual([flake(7, "h1", "refused", T0)]);
     }).pipe(Effect.provide(Stores)),
   );
 

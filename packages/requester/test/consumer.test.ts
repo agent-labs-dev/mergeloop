@@ -55,12 +55,15 @@ const adapterOf = (runner: RunnerPort) => {
     place: HERE,
     repo: Option.getOrThrow(RepoName.parse("o/r")),
     repoNodeId: Effect.succeed("R"),
+    runs: { counted: () => Effect.void, takenBack: () => Effect.void },
     lock: memoryJobLock(),
     runner,
     github: {
       behind: nothing,
       branchRules: nothing,
       branchSha: nothing,
+      pullRequest: nothing,
+      stackLayers: nothing,
       commitTree: nothing,
       commit: nothing,
     },
@@ -77,6 +80,7 @@ const adapterOf = (runner: RunnerPort) => {
     hasKey: nothing,
     job: nothing,
     finished: nothing,
+    asked: () => Effect.void,
     extended: nothing,
     history: { record: nothing, spent: nothing },
   });

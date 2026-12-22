@@ -9,7 +9,7 @@
 // `poll_chatgpt_login`), each with the tests that show it. "providers" is
 // `test/providers.test.ts`, "routes" `test/providerRoutes.test.ts`, "sign-in" `test/signIn.ts`,
 // "walk" the caller walk (`walk.test.ts`, its rules in `walk.ts`), "fixtures" the wrong ports it
-// rejects (`test/sweeps/fixtures.test.ts`, "a model provider called subtly wrong" and "the
+// rejects (`test/sweeps/fixturesProviders.test.ts`, "a model provider called subtly wrong" and "the
 // sign-in run subtly wrong").
 //
 // 1. The same requests as the Rust's. For the same inputs, each request's method, URL, headers and
@@ -140,6 +140,26 @@ export type KeyCheck =
  * The provider could not be asked, or its answer made no sense: the route's 502, or for a poll,
  * the end of the sign-in. `transient`: the provider decided nothing, so a poll keeps the sign-in.
  */
+/**
+ * OpenAI's refusal of a login's refresh token itself: spent, revoked, expired or not its. Only
+ * these answers are: `REFRESH_REFUSALS`. The login cannot be renewed again; every other failure of
+ * a refresh (an outage, a rate limit, a timeout, an answer that does not read) is a
+ * `ProviderFailed`, and the next call may try again.
+ */
+export class RefreshRefused extends Data.TaggedError("RefreshRefused")<{
+  readonly message: string;
+}> {}
+
+/**
+ * The answers that refuse a refresh token, by status and OAuth error code (RFC 6749 §5.2): a
+ * grant that is invalid, expired, revoked or issued to another client is `invalid_grant`, sent
+ * with a 400, or a 401 by some servers. A closed list: anything else is no refusal of the token.
+ */
+export const REFRESH_REFUSALS: ReadonlyArray<{ readonly status: number; readonly code: string }> = [
+  { status: 400, code: "invalid_grant" },
+  { status: 401, code: "invalid_grant" },
+];
+
 export class ProviderFailed extends Data.TaggedError("ProviderFailed")<{
   /** As the Rust's `{e:#}` says it, for the user. Never holds the key or a token. */
   readonly message: string;
@@ -215,9 +235,10 @@ export class ModelProviders extends Context.Service<
      * A new access token for the stored login: its refresh token works once, so the result is
      * stored before anything else renews it.
      */
+    /** A refusal of the refresh token itself is `RefreshRefused`; every other failure is not. */
     readonly refreshChatGpt: (
       login: StoredLogin,
-    ) => Effect.Effect<ChatGptLogin, ProviderFailed | NotImplemented>;
+    ) => Effect.Effect<ChatGptLogin, ProviderFailed | RefreshRefused | NotImplemented>;
   }
 >()("@mergeloop/handlers/ModelProviders") {
   /** No provider is called: each call is the route's 501. */
@@ -535,11 +556,13 @@ const refresh = (client: HttpClient.HttpClient) => (login: StoredLogin) =>
     ).pipe(Effect.mapError((e) => unreached(`${renew}: could not reach ${SIGN_IN}`, e)));
     if (!isSuccess(res.status)) {
       const body = parse(res.text);
+      const code = codeOf(OAUTH_CODES, [at(body, "error", "code"), at(body, "error")]);
+      const message = `${renew}: ${SIGN_IN} answered ${answered(res.status, code)}`;
+      // The token itself refused, by the closed list alone; any other answer may pass.
+      if (REFRESH_REFUSALS.some((r) => r.status === res.status && r.code === code))
+        return yield* new RefreshRefused({ message });
       return yield* new ProviderFailed({
-        message: `${renew}: ${SIGN_IN} answered ${answered(
-          res.status,
-          codeOf(OAUTH_CODES, [at(body, "error", "code"), at(body, "error")]),
-        )}`,
+        message,
         transient: res.status >= 500 || res.status === 429,
       });
     }

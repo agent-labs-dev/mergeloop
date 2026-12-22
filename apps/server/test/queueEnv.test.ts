@@ -2,6 +2,7 @@
 // honest "off" where it gates nothing, or a refusal where the Rust would check before it acts and
 // this deployment cannot. Never a pass. GitHub is the App's, read fresh; webhooks counted on only
 // where GitHub delivers them.
+
 import { generateKeyPairSync } from "node:crypto";
 import * as SqliteClient from "@effect/sql-sqlite-node/SqliteClient";
 import { describe, expect, it } from "@effect/vitest";
@@ -14,7 +15,7 @@ import {
   Billing,
   Builders,
   defaultSettings,
-  Flakes,
+  Loop,
   Prep,
   Queue,
   RepoStatus,
@@ -22,6 +23,7 @@ import {
   Sandbox,
   Workspace,
 } from "@mergeloop/queue";
+import type { RunCounts } from "@mergeloop/requester";
 import * as Store from "@mergeloop/store";
 import { Scope, SecretRowsError, Vault } from "@mergeloop/vault";
 import { Billing as BillingStore, History, Settings, Workspaces } from "@mergeloop/workspace";
@@ -29,6 +31,7 @@ import * as Cause from "effect/Cause";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import { FetchHttpClient, HttpClient, HttpClientResponse } from "effect/http";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -41,8 +44,12 @@ import {
   appGitHub,
   type BillingSetup,
   billingSetup,
+  nodeIdKept,
+  nodeIdOf,
   queueEnv,
+  RECORD_HUNG,
   readApp,
+  runCountsOf,
   webhooksOn,
 } from "../src/QueueEnv.ts";
 
@@ -75,6 +82,8 @@ interface World {
   readonly planDown?: boolean;
   /** Its billing store, for a test to read back; else one of its own. */
   readonly plans?: BillingStore["Service"];
+  /** A read's record on the workspace's row never answers, or fails. */
+  readonly record?: "hangs" | "fails";
   /** What history holds of each job's calls, by its key: none, unless given. */
   readonly calls?: Readonly<Record<string, { refusals: number; responses: number }>>;
 }
@@ -150,6 +159,29 @@ const around = (w: World = {}) =>
     Layer.succeed(Workspaces, {
       setConfigError: (installationId: number, repoId: number, error: Option.Option<string>) =>
         Effect.sync(() => void asked.push(["configError", installationId, repoId, error])),
+      setRepoRead: (
+        installationId: number,
+        repoId: number,
+        isPrivate: boolean,
+        agent: ReadonlyArray<{ readonly task: string }>,
+      ) =>
+        Effect.andThen(
+          Effect.sync(
+            () =>
+              void asked.push([
+                "repoRead",
+                installationId,
+                repoId,
+                isPrivate,
+                agent.map((t) => t.task),
+              ]),
+          ),
+          w.record === "hangs"
+            ? Effect.never
+            : w.record === "fails"
+              ? Effect.fail(new Store.StoreError({ message: "D1 is busy" }))
+              : Effect.void,
+        ),
     } as unknown as Workspaces["Service"]),
     Layer.succeed(BillingStore, w.plans ?? plansOf(w)),
     // A job's record of its calls, as `w.calls` gives it: else none, and it counts as run.
@@ -165,13 +197,19 @@ const objectStores = Store.layer.pipe(
   Layer.provideMerge(SqliteClient.layer({ filename: ":memory:" })),
 );
 
-const env = (w: World = {}, billing: BillingSetup = "off", sandbox?: Sandbox["Service"]) =>
+const env = (
+  w: World = {},
+  billing: BillingSetup = "off",
+  sandbox?: Sandbox["Service"],
+  reviews?: boolean,
+) =>
   queueEnv(held, {
     github: failingGitHub(held.installationId, "no call expected"),
     webhooks: false,
     billing,
     publicUrl: "https://mergeloop.test",
     ...(sandbox === undefined ? {} : { sandbox }),
+    ...(reviews === undefined ? {} : { reviews }),
   }).pipe(Layer.provide(around(w)), Layer.provideMerge(objectStores));
 
 /** A repo's settings, its review overrides as given. */
@@ -191,6 +229,7 @@ const reviewOf = (w: World, repo: RepoConfig.RepoSettings) =>
 const aSandbox = Sandbox.of({
   start: () => Effect.die("no job is started here"),
   cancel: () => Effect.void,
+  ending: () => Effect.void,
 });
 
 /** A step that keeps nothing the gate writes. */
@@ -221,8 +260,55 @@ describe("the queue's world in a repository's object", () => {
       const refused = yield* Effect.flip(sandbox.start({} as never));
       expect(refused._tag).toBe("NotPorted");
       expect(refused._tag === "NotPorted" && refused.feature).toBe("sandbox");
+      expect(refused._tag === "NotPorted" && refused.where).toBe("this deployment has no sandbox");
     }).pipe(Effect.provide(env())),
   );
+
+  it.effect("startsJobsOnTheRunnersPortOverTheReposBillingAndStillRefusesTheReview", () => {
+    const started: Array<string> = [];
+    const port = (runs: RunCounts) =>
+      Sandbox.of({
+        start: (job) =>
+          Effect.gen(function* () {
+            started.push(job.id);
+            yield* Effect.orDie(runs.counted(`run of ${job.id}`, false)) as Effect.Effect<void>;
+            return undefined;
+          }),
+        cancel: () => Effect.void,
+        ending: () => Effect.void,
+      });
+    // Billing on: the port's count is the repo's own, read back from its plans.
+    const plans = plansOf({});
+    const w: World = { plans };
+    return Effect.gen(function* () {
+      yield* (yield* Sandbox).start({ id: "j1" } as never);
+      expect(started).toEqual(["j1"]);
+      expect(yield* plans.fairUseSince(7, "job", 0)).toBe(1);
+      const review = yield* Effect.result(
+        (yield* ReviewGate).hold(
+          repoWith(Option.some(true)),
+          false,
+          [[1 as never, "h", 0]],
+          "main",
+          NO_STEP,
+          [],
+        ),
+      );
+      expect(Result.isFailure(review) && (review.failure as { feature?: string }).feature).toBe(
+        "review",
+      );
+    }).pipe(
+      Effect.provide(
+        queueEnv(held, {
+          github: failingGitHub(7, "no call expected"),
+          webhooks: false,
+          billing: "on",
+          publicUrl: "https://mergeloop.test",
+          port,
+        }).pipe(Layer.provide(around(w)), Layer.provideMerge(objectStores)),
+      ),
+    );
+  });
 
   it.effect("startsJobsOnTheSandboxItIsGivenOnADevStack", () => {
     const started: Array<string> = [];
@@ -233,6 +319,7 @@ describe("the queue's world in a repository's object", () => {
           return undefined;
         }),
       cancel: () => Effect.void,
+      ending: () => Effect.void,
     });
     return Effect.gen(function* () {
       yield* (yield* Sandbox).start({ id: "j1" } as never);
@@ -260,6 +347,66 @@ describe("the queue's world in a repository's object", () => {
         ["configError", 7, 42, Option.some("bad yaml")],
       ]);
     }).pipe(Effect.provide(env())),
+  );
+
+  it.effect("recordsWhatAReadSawOnTheRowOfTheRepoItHolds", () =>
+    Effect.gen(function* () {
+      asked.length = 0;
+      yield* (yield* RepoStatus).setRepoRead(true, repoWith(Option.some(true)));
+      yield* (yield* RepoStatus).setRepoRead(false, repoWith(Option.some(false)));
+      expect(asked.filter((a) => a[0] === "repoRead")).toEqual([
+        ["repoRead", 7, 42, true, ["rebase", "fix", "review"]],
+        ["repoRead", 7, 42, false, ["rebase", "fix"]],
+      ]);
+    }).pipe(Effect.provide(env())),
+  );
+
+  /** A read's record, bounded as the queue bounds it, run until it ends: how it failed. */
+  const recordOnce = Effect.gen(function* () {
+    const record = yield* Effect.forkChild(
+      (yield* RepoStatus)
+        .setRepoRead(false, repoWith(Option.none()))
+        .pipe(Effect.timeout(Loop.RECORD_READ_WITHIN), Effect.flip),
+    );
+    yield* Effect.yieldNow;
+    return { atOnce: record.pollUnsafe() !== undefined, record };
+  });
+
+  it.effect("cutsAReadsRecordThatHungForTheRestOfItsAlarmAndTriesItAgainAtTheNext", () =>
+    Effect.gen(function* () {
+      asked.length = 0;
+      const alarm = Effect.gen(function* () {
+        const first = yield* recordOnce;
+        expect(first.atOnce).toBe(false);
+        yield* TestClock.adjust(Loop.RECORD_READ_WITHIN);
+        expect((yield* Fiber.join(first.record))._tag).toBe("TimeoutError");
+        // The reads after it: failed at once, the store not asked.
+        for (let i = 0; i < 2; i++) {
+          const later = yield* recordOnce;
+          expect(later.atOnce, `${i}`).toBe(true);
+          expect(yield* Fiber.join(later.record), `${i}`).toMatchObject({
+            _tag: "StoreError",
+            message: RECORD_HUNG,
+          });
+        }
+      });
+      // Each alarm builds the world again: the next asks the store again.
+      yield* alarm.pipe(Effect.provide(env({ record: "hangs" })));
+      yield* alarm.pipe(Effect.provide(env({ record: "hangs" })));
+      expect(asked.filter((a) => a[0] === "repoRead").length).toBe(2);
+    }),
+  );
+
+  it.effect("triesEachReadsRecordAgainAfterOneThatFailedWithoutHanging", () =>
+    Effect.gen(function* () {
+      asked.length = 0;
+      for (let i = 0; i < 3; i++) {
+        const r = yield* recordOnce;
+        expect(r.atOnce, `${i}`).toBe(true);
+        expect(yield* Fiber.join(r.record), `${i}`).toMatchObject({ message: "D1 is busy" });
+      }
+      expect(asked.filter((a) => a[0] === "repoRead").length).toBe(3);
+    }).pipe(Effect.provide(env({ record: "fails" }))),
   );
 
   it.effect("givesTheQueueTheGitHubItIsHanded", () =>
@@ -297,6 +444,27 @@ describe("the review gate", () => {
       }),
     );
   }
+
+  // The deployment's reviews, as the review's switch with the runners gives them: off, the review
+  // on is refused as not ported, as with no sandbox; on, the gate decides it, as with one.
+  it.effect("refusesTheReviewWhereTheDeploymentRunsNoneAndDecidesItWhereItRunsThem", () =>
+    Effect.gen(function* () {
+      for (const [reviews, isRefused] of [
+        [undefined, true],
+        [false, true],
+        [true, false],
+      ] as const) {
+        const r = yield* Effect.gen(function* () {
+          return yield* Effect.result(
+            (yield* ReviewGate)
+              .hold(repoWith(Option.some(true)), false, [[1 as never, "h", 0]], "main", NO_STEP, [])
+              .pipe(Effect.provideService(GitHub, failingGitHub(held.installationId, "none"))),
+          );
+        }).pipe(Effect.provide(env({}, "off", undefined, reviews)));
+        expect(refused(r), `${reviews}`).toBe(isRefused);
+      }
+    }),
+  );
 
   // With a sandbox, a repo with the review on is held for the review the gate starts, in the
   // object's own store once the step commits; it reads GitHub as the step does, each call the
@@ -357,7 +525,7 @@ describe("the review gate", () => {
     it.effect(name, () =>
       Effect.gen(function* () {
         const store = yield* Store.ReviewStore;
-        yield* store.startReview(1 as never, "h", Option.none(), Option.none(), 1);
+        yield* store.startReview(1 as never, "h", "main", Option.none(), Option.none(), 1);
         const c = Option.getOrThrow(yield* store.claimReview(600_000, 2));
         yield* store.finishReview(
           c.id,
@@ -454,6 +622,17 @@ describe("the billing gate", () => {
     }).pipe(Effect.provide(env({ plans: store }, "on")));
   });
 
+  it.effect("takesBackARunTheRunnerRefusedOutOfThePlansStore", () => {
+    const store = plansOf({});
+    return Effect.gen(function* () {
+      const billing = yield* Billing;
+      yield* billing.jobStarted(false, "node/main/1/1/0 q/1/1/0");
+      expect(yield* store.fairUseSince(7, "job", 0)).toBe(1);
+      yield* billing.jobRefused(false, "node/main/1/1/0 q/1/1/0");
+      expect(yield* store.fairUseSince(7, "job", 0)).toBe(0);
+    }).pipe(Effect.provide(env({ plans: store }, "on")));
+  });
+
   it.effect("takesBackAJobItsRecordSaysWasNotRunAndKeepsOneItSaysRan", () => {
     const store = plansOf({});
     return Effect.gen(function* () {
@@ -537,6 +716,7 @@ describe("the billing gate", () => {
           queued: () => Effect.void,
           jobStarted: () => Effect.void,
           jobEnded: () => Effect.void,
+          jobRefused: () => Effect.void,
         }),
         { installationId: 7, account: "o" },
       );
@@ -545,13 +725,60 @@ describe("the billing gate", () => {
   );
 });
 
+// The adapter's runs reported to the same billing the queue's gate reads: each by its run's key.
+describe("the adapter's runs", () => {
+  it.effect("countsEachRunAndTakesItBackByItsKeyAndWhyInTheQueuesBilling", () =>
+    Effect.gen(function* () {
+      const told: Array<string> = [];
+      const runs = runCountsOf({
+        gate: () => Effect.succeedNone,
+        queued: () => Effect.void,
+        jobStarted: (isPrivate, run) =>
+          Effect.sync(() => void told.push(`counted ${run} ${isPrivate}`)),
+        jobEnded: (isPrivate, run) =>
+          Effect.sync(() => void told.push(`not run ${run} ${isPrivate}`)),
+        jobRefused: (isPrivate, run) =>
+          Effect.sync(() => void told.push(`refused ${run} ${isPrivate}`)),
+      });
+      const run = "R/main/1/1/0 q/1/1/0";
+      for (const isPrivate of [false, true]) {
+        yield* runs.counted(run, isPrivate);
+        yield* runs.takenBack(run, isPrivate, "not run");
+        yield* runs.takenBack(run, isPrivate, "refused");
+        // Never held by the runner: nothing ran, so its count goes as a refused run's does.
+        yield* runs.takenBack(run, isPrivate, "not held");
+      }
+      expect(told).toEqual([
+        `counted ${run} false`,
+        `not run ${run} false`,
+        `refused ${run} false`,
+        `refused ${run} false`,
+        `counted ${run} true`,
+        `not run ${run} true`,
+        `refused ${run} true`,
+        `refused ${run} true`,
+      ]);
+    }),
+  );
+});
+
 // What gates nothing: the queue goes on as the Rust does with the feature off.
 describe("the seams that gate nothing", () => {
   it.effect("areOff", () =>
     Effect.gen(function* () {
-      expect(yield* (yield* Prep).hold(1 as never, "h")).toEqual(Option.none());
-      expect(yield* (yield* Prep).takesAgentWork(1 as never, "h")).toBe(false);
-      expect(yield* (yield* Flakes).notes(1 as never)).toEqual(Option.none());
+      const prep = yield* Prep;
+      // Off, it reads nothing: what its type allows it to read is not provided here.
+      const holds = prep.hold({} as never) as Effect.Effect<Option.Option<unknown>>;
+      expect(yield* holds).toEqual(Option.none());
+      const takes = prep.takesAgentWork(
+        {} as never,
+        1 as never,
+        "h",
+        false,
+      ) as Effect.Effect<boolean>;
+      expect(yield* takes).toBe(false);
+      const runs = prep.beside({} as never) as Effect.Effect<boolean>;
+      expect(yield* runs, "no job runs beside the lane").toBe(false);
       const summary = { title: "t" } as never;
       expect(yield* (yield* Builders).summary(1 as never, summary)).toBe(summary);
       yield* (yield* Analytics).queueEvent(1 as never, "k");
@@ -717,4 +944,55 @@ describe("an alarm's cap on requests to GitHub", () => {
       expect(new Set(seen)).toEqual(new Set([7]));
     }).pipe(Effect.scoped);
   });
+});
+
+describe("a repository's node id, as the App reads it", () => {
+  it.effect("is GitHub's REST record's node_id, read by the repository's id, else it fails", () =>
+    Effect.gen(function* () {
+      const asked: Array<string> = [];
+      const apiOf = (json: unknown) =>
+        ({
+          rest: (method: string, path: string) =>
+            Effect.sync(() => {
+              asked.push(`${method} ${path}`);
+              return json;
+            }),
+        }) as never;
+      expect(yield* nodeIdOf(apiOf({ id: 42, node_id: "R_kgDOfake" }), 42)).toBe("R_kgDOfake");
+      expect(asked).toEqual(["GET /repositories/42"]);
+      // Another repository's record, or one without a node id, is no answer.
+      for (const json of [
+        { id: 99, node_id: "R_other" },
+        { node_id: "R_kgDOfake" },
+        { id: 42 },
+        { id: 42, node_id: "" },
+        { id: 42, node_id: 7 },
+        null,
+      ])
+        expect((yield* Effect.flip(nodeIdOf(apiOf(json), 42)))._tag).toBe("GitHubFailed");
+    }),
+  );
+
+  it.effect("is read once while it is kept, and a failed read is read again", () =>
+    Effect.gen(function* () {
+      const known = new Map<number, string>();
+      let reads = 0;
+      const read = Effect.suspend(() => {
+        reads += 1;
+        return reads === 1 ? Effect.fail("down" as const) : Effect.succeed("R_kgDOfake");
+      });
+      expect(yield* Effect.flip(nodeIdKept(known, 42, read))).toBe("down");
+      expect(yield* nodeIdKept(known, 42, read)).toBe("R_kgDOfake");
+      expect(yield* nodeIdKept(known, 42, read)).toBe("R_kgDOfake");
+      expect(reads).toBe(2);
+      // Another repository's is its own.
+      expect(yield* nodeIdKept(known, 43, Effect.succeed("R_other"))).toBe("R_other");
+      expect(known).toEqual(
+        new Map([
+          [42, "R_kgDOfake"],
+          [43, "R_other"],
+        ]),
+      );
+    }),
+  );
 });

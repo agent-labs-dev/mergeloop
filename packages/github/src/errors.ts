@@ -87,6 +87,22 @@ export class GitHubFailed extends Schema.TaggedError<GitHubFailed>()("GitHubFail
 /** How any call of `GitHub` or `Reads` fails. */
 export type GitHubError = GitHubRateLimited | GitHubNotFound | GitHubFailed;
 
+/** Whether `e` is a call of GitHub's failing. */
+export const isGitHubError = (e: unknown): e is GitHubError =>
+  e instanceof GitHubFailed || e instanceof GitHubNotFound || e instanceof GitHubRateLimited;
+
+/** A call of GitHub's failure, said by its tag: the Rust's `format!("{e:#}")` of it. */
+export const describeGitHub = (e: GitHubError): string => {
+  switch (e._tag) {
+    case "GitHubFailed":
+      return e.reason;
+    case "GitHubNotFound":
+      return `not found: ${e.what}`;
+    case "GitHubRateLimited":
+      return "GitHub's API rate limit is used up";
+  }
+};
+
 /**
  * A call reached the request ceiling its caller set (`countRequests`'s `limit`): it sent nothing
  * more, and is not retried. A `GitHubFailed`, so the three tags callers switch on stay all there
@@ -102,9 +118,41 @@ export const isBudgetExceeded = (e: unknown): e is GitHubBudgetExceeded =>
   e instanceof GitHubBudgetExceeded;
 
 /**
+ * A write GitHub refused for what it asked (422): sent again, it is refused again. A
+ * `GitHubFailed`, as `GitHubBudgetExceeded` is; `isRefused` tells it apart.
+ */
+export class GitHubRefused extends GitHubFailed {}
+
+export const isRefused = (e: unknown): e is GitHubRefused => e instanceof GitHubRefused;
+
+/**
+ * A request not sent: its caller asked for the floor (`AllowanceFloor`), and GitHub's last word on
+ * its pool left less than `ALLOWANCE_FLOOR` of the installation's allowance, until `reset` (ms). A
+ * `GitHubFailed`, as `GitHubBudgetExceeded` is; `isFloored` tells it apart, and it is neither
+ * GitHub's limit nor the call's budget.
+ */
+export class GitHubFloored extends GitHubFailed {
+  readonly pool: string;
+  readonly remaining: number;
+  readonly limit: number;
+  readonly reset: number;
+  constructor(r: { pool: string; remaining: number; limit: number; reset: number }) {
+    super({
+      reason: `the installation's ${r.pool} allowance is down to ${r.remaining} of ${r.limit}`,
+    });
+    this.pool = r.pool;
+    this.remaining = r.remaining;
+    this.limit = r.limit;
+    this.reset = r.reset;
+  }
+}
+
+export const isFloored = (e: unknown): e is GitHubFloored => e instanceof GitHubFloored;
+
+/**
  * Handles a call's own failure, `GitHubFailed` or `GitHubNotFound`, with `f`, and passes on
  * everything else as it is: a rate limit, and a spent budget, which has `GitHubFailed`'s tag but
- * is the caller's limit, never an answer to fold into another. Every handler of a `GitHubFailed`
+ * is the caller's limit, and a floored request, never an answer to fold into another. Every handler of a `GitHubFailed`
  * in this package goes through it.
  */
 export const catchFailure =
@@ -113,7 +161,8 @@ export const catchFailure =
     Effect.catch(
       self,
       (e: E): Effect.Effect<B, E | E2, R2> =>
-        (e instanceof GitHubFailed && !isBudgetExceeded(e)) || e instanceof GitHubNotFound
+        (e instanceof GitHubFailed && !isBudgetExceeded(e) && !isFloored(e)) ||
+        e instanceof GitHubNotFound
           ? f(e)
           : Effect.fail(e),
     );

@@ -6,7 +6,7 @@ import type { CheckFailure, Job, PrNumber } from "@mergeloop/core";
 import * as Context from "effect/Context";
 import type * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
-import type { NotPorted } from "./Seams.ts";
+import type { BillingUnavailable, NotPorted } from "./Seams.ts";
 
 /** A layer of the unit as the job reads it: its PR, branch and head. */
 export interface LayerSpec {
@@ -26,6 +26,8 @@ export interface LayerSpec {
  */
 export interface JobContext {
   readonly repo: string;
+  /** Whether the repo is private, as the run read it: what billing counts its runs by. */
+  readonly private?: boolean;
   readonly trunk: string;
   readonly trunkSha: string;
   /** `RepoSettings`, encoded. */
@@ -68,6 +70,13 @@ export type Task =
 
 export type SandboxJob = JobContext & Task & { readonly id: string };
 
+/**
+ * Whether `job` is a re-check that is only its commit: one PR's, or a stack's top layer's, with no
+ * layer above to go onto it. It asks the runner for no run, so it is never counted.
+ */
+export const commitOnly = (job: SandboxJob): boolean =>
+  job.task === "recheck" && job.layer === job.layers.length - 1;
+
 /** What a job reported: the `Event` the Rust method returned, or the error it failed with. */
 export type JobResult =
   | { readonly kind: "event"; readonly event: Job.Event }
@@ -76,6 +85,8 @@ export type JobResult =
       readonly reason: string;
       /** Set when the model provider would not run the agent: Rust's `AgentUnavailable`. */
       readonly agentUnavailable: string | null;
+      /** A stack's run's: the layers' branch heads it read as it began, bottom to top. */
+      readonly heads?: ReadonlyArray<string>;
     };
 
 /** The job could not be started: transient, as an executor that is down. */
@@ -108,10 +119,17 @@ export class Sandbox extends Context.Service<
      * deployment has no sandbox at all: the PR leaves once, told why, and nothing runs again.
      * Fails with `SandboxNotYet` while the sandbox has yet to say whether it takes the job: the
      * same job is started again at the next poll, until its deadline.
+     *
+     * The sandbox reports each run it asks of its runner to billing, counted just before it is
+     * asked, and taken back if its agent was not run. A count it could not make fails the start
+     * with `BillingUnavailable`, and asks nothing.
      */
     readonly start: (
       job: SandboxJob,
-    ) => Effect.Effect<JobResult | undefined, SandboxError | SandboxNotYet | NotPorted>;
+    ) => Effect.Effect<
+      JobResult | undefined,
+      SandboxError | SandboxNotYet | NotPorted | BillingUnavailable
+    >;
     /**
      * Asks that job `id`, which its run no longer waits for, stop: its run ended (its enqueue
      * ended, it was ejected, it left) with the job outstanding. Once its step has committed, so a
@@ -120,6 +138,22 @@ export class Sandbox extends Context.Service<
      * nothing. A job already done, or never started, is no matter.
      */
     readonly cancel: (id: string) => Effect.Effect<void>;
+    /**
+     * Job `id` is about to end: what was asked for it that no runner holds is settled first. Stops
+     * nothing, and never fails: what it cannot settle stays as it is, and the job ends all the same.
+     */
+    readonly ending: (id: string) => Effect.Effect<void>;
+    /**
+     * Asks that job `id` stop, as `cancel` does: whether the sandbox took the ask. One not taken
+     * is asked again. None: `cancel` is asked, and taken as taken.
+     */
+    readonly stop?: (id: string) => Effect.Effect<boolean>;
+    /**
+     * Whether job `id`'s run is still before its publish, where a stop ends it with nothing
+     * pushed: a push to its PR stops it only then, as the Rust's stopped only a job still running.
+     * One past it says what it did. None: taken as before it.
+     */
+    readonly stoppable?: (id: string) => Effect.Effect<boolean>;
     /**
      * How long, from its record, a job may take to report as this sandbox runs it, in ms: the
      * queue waits at least as long before it takes the job for lost. None: the queue's own

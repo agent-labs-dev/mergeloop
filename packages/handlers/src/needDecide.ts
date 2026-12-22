@@ -40,6 +40,8 @@ export interface Need {
   readonly layer: number | null;
   /** The hold, or how it left. */
   readonly detail: string;
+  /** A review whose post was given up: its retry posts it, and runs nothing. */
+  readonly unposted?: true;
 }
 
 /**
@@ -101,7 +103,12 @@ export const needOf = (status: V1.PullStateView, exit: Option.Option<NeedExit>):
     return of("wait", `it is number ${queue.position} in line`);
   }
   const hold = queue.hold;
-  return { kind: kindOfHold(hold.reason), layer: hold.layer, detail: hold.message };
+  return {
+    kind: kindOfHold(hold.reason),
+    layer: hold.layer,
+    detail: hold.message,
+    ...(hold.reason === "review_unposted" ? { unposted: true as const } : {}),
+  };
 };
 
 const kindOfHold = (reason: V1.HoldReasonView): NeedKind => {
@@ -114,8 +121,10 @@ const kindOfHold = (reason: V1.HoldReasonView): NeedKind => {
     case "draft":
       return "draft";
     case "review_failed":
+    case "review_unposted":
       return "review_failed";
     case "review_asks":
+    case "review_retargeted":
     case "review_required":
     case "workflow_approval":
     case "fork_edits_off":
@@ -125,6 +134,7 @@ const kindOfHold = (reason: V1.HoldReasonView): NeedKind => {
       return "human";
     // Each lifts by itself.
     case "fair_use_limit":
+    case "other_queue":
     case "prep_rebasing":
     case "prep_checks":
     case "prep_fixing":
@@ -135,6 +145,23 @@ const kindOfHold = (reason: V1.HoldReasonView): NeedKind => {
 
 /** How the agent's review ends, as the review logs it. */
 const REVIEW_ENDS = ["review-sent-back", "review-asks", "review-failed"];
+
+/** The holds of a review that are its post's to show: each waits while the post is owed. */
+const POSTED: ReadonlyArray<V1.HoldReasonView> = [
+  "review_changes",
+  "review_asks",
+  "review_failed",
+  "review_unposted",
+];
+
+/** How a review's post ends where it does not go out, as the review logs it. */
+const POST_ENDS = ["review-post-given-up", "review-post-dropped"];
+
+/**
+ * What begins the wait for a review's post, as the review logs it: its end, which owes the post,
+ * or the post's last end unposted, after which only a retry or the gate owes it again.
+ */
+const OWES = [...REVIEW_ENDS, ...POST_ENDS];
 
 /**
  * The newest of `events`, newest first, that began `hold`. A hold the agent's review ended in
@@ -149,9 +176,11 @@ export const began = (
     hold.reason === "review_changes" ||
     hold.reason === "review_asks" ||
     hold.reason === "review_failed";
+  // A post given up began as its post was given up, or dropped before: each new one is a new need.
+  const ends = hold.reason === "review_unposted" ? POST_ENDS : ofReview ? REVIEW_ENDS : undefined;
   return Option.fromNullishOr(
     events.find((e) =>
-      ofReview ? REVIEW_ENDS.includes(e.kind) : e.kind === "held" && e.message === hold.message,
+      ends !== undefined ? ends.includes(e.kind) : e.kind === "held" && e.message === hold.message,
     ),
   );
 };
@@ -227,6 +256,8 @@ export const decide = (
   enqueued: Option.Option<string>,
   head: Option.Option<string>,
   after: Option.Option<string>,
+  /** The PRs whose newest review's post is owed, not yet on GitHub. */
+  posting: ReadonlyArray<number> = [],
 ): Effect.Effect<Decided> =>
   Effect.gen(function* () {
     // The queue logs `enqueued` as it takes the PR back, before its lane is saved: an exit older
@@ -240,11 +271,24 @@ export const decide = (
     const judged = Option.flatMap(exit, (e) => e.head);
     const stale = Option.isSome(judged) && Option.isSome(head) && judged.value !== head.value;
     const kept = Option.filter(exit, () => status.queue === null && !joining && !stale);
+    const hold = status.queue?.hold ?? null;
+    // Held by a review whose post is still on its way: what it asks is not on GitHub yet.
+    const owed =
+      hold !== null &&
+      POSTED.includes(hold.reason) &&
+      posting.includes(hold.layer ?? status.number);
     let need: Need = joining
       ? { kind: "wait", layer: null, detail: "it is joining the queue" }
-      : needOf(status, kept);
-    const hold = status.queue?.hold ?? null;
-    let id = yield* needId(need, kept, hold === null ? Option.none() : began(hold, events));
+      : owed
+        ? { kind: "wait", layer: hold.layer, detail: "MergeLoop is posting its review on GitHub" }
+        : needOf(status, kept);
+    // The wait for a post began as the post was owed, whichever hold shows it meanwhile.
+    const begun = owed
+      ? Option.fromNullishOr(events.find((e) => OWES.includes(e.kind)))
+      : hold === null
+        ? Option.none()
+        : began(hold, events);
+    let id = yield* needId(need, kept, begun);
     // The agent saw it ejected, and runs `then`: it queues it again, and waits on that until the
     // queue takes it. Not one someone took out: only they, or the user, queue it again.
     const requeue = `${id}-q`;

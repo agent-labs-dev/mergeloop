@@ -18,6 +18,14 @@
 // failed review the agent can run again, 400; the caller's login, which an App's installation
 // token has none of, 403; the PR's author only, 403; then at most `AUTHOR_REVIEW_RETRIES` runs,
 // 409 past them. It never answers a finding: it only runs the review again.
+//
+// A review the agent cannot run again (one that sent findings back, asks, approved, or failed
+// refused or out of its time or turns), answered by no one, is retried by its post instead:
+// owed already, 400; dropped as its PR left the queue, 400; given up, owed again, never run: the
+// PR closed, 400; then the author, 403; then, with the update in the queue's object, the PR in no
+// lane, 400, no retry spent, and the same `AUTHOR_REVIEW_RETRIES`, 409 past them. What needs only
+// the review and the PR comes before the author; whether the PR is in a lane is read with the
+// update, after it. Differs from the Rust on purpose, which has no post to owe again.
 
 import { BadRequest, Conflict, Forbidden, NotFound } from "@mergeloop/api/errors";
 import { AgentReviewHandlers } from "@mergeloop/api/handlers";
@@ -25,7 +33,7 @@ import type { ReviewViews } from "@mergeloop/api/routes";
 import { CurrentCaller } from "@mergeloop/auth";
 import { type PrNumber, RepoName, Review } from "@mergeloop/core";
 import { PullRequest } from "@mergeloop/github";
-import type { ReviewRecord } from "@mergeloop/store";
+import { type RepliesPace, type ReviewRecord, repliesDueAt } from "@mergeloop/store";
 import { isOn, Workspaces } from "@mergeloop/workspace";
 import type * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -143,11 +151,33 @@ export const reviewView = (r: ReviewRecord, repo: RepoName): View => {
 export interface ReviewRead {
   readonly view: View;
   readonly ranOut: string | null;
+  /** Its post: owed, dropped as its PR left the queue, given up, or none of these. */
+  readonly postState: "owed" | "dropped" | "given_up" | null;
+  /** The branch it was made for: null for one made before it was kept, which is for any. */
+  readonly trunk: string | null;
 }
+
+/**
+ * People's replies to PR `pr`'s review, kept and not read until a time past `now`, by the pace
+ * kept (`repliesDueAt`; none, where none is kept or it does not read as one): `backed_off` where
+ * the PR's own back-off is what holds them, else `held`. None where they are read at the next wake.
+ */
+export const repliesHeld = (
+  pace: RepliesPace | undefined,
+  pr: PrNumber,
+  now: number,
+): ReviewViews.RepliesHeldView | undefined => {
+  const due = repliesDueAt(pace, [pr], now) ?? 0;
+  if (due <= now) return undefined;
+  const own = pace?.backoff.find((b) => b.pr === pr)?.until ?? 0;
+  return { until: new Date(due).toISOString(), reason: own >= due ? "backed_off" : "held" };
+};
 
 export const reviewRead = (r: ReviewRecord, repo: RepoName): ReviewRead => ({
   view: reviewView(r, repo),
   ranOut: Option.getOrNull(Option.map(r.ranOut, Review.displayRanOut)),
+  postState: r.postDue === true ? "owed" : (r.postEnded ?? null),
+  trunk: Option.getOrNull(r.trunk),
 });
 
 export interface AgentReviewDeps {
@@ -233,6 +263,69 @@ export const make = (d: AgentReviewDeps) => {
           const at = yield* reviewOf(a, Option.some(head));
           if (Option.isNone(at)) return yield* noFailedReview;
           const review = at.value.view;
+          // A review is of the PR on the branch it merges into: one for another answers nothing.
+          const trunk = PullRequest.mergesInto(pull);
+          const madeFor = at.value.trunk;
+          if (madeFor !== null && madeFor !== trunk)
+            return yield* new BadRequest({
+              message: `Its review was made for \`${madeFor}\`, not \`${trunk}\`, the branch the PR merges into now: push a new commit to have it reviewed for \`${trunk}\`.`,
+            });
+          // The author is a person: a bot's PR has no author to retry it, whatever a person's login.
+          // The Rust compares the login alone: differs on purpose.
+          const byTheAuthor = Effect.gen(function* () {
+            const login = yield* Effect.flatMap(CurrentCaller, (c) =>
+              Effect.catch(c.login, authError),
+            );
+            const byUser = Option.exists(pull.details.author, (au) => au.typename === "User");
+            if (!byUser || !PullRequest.authoredBy(pull, login)) {
+              return yield* new Forbidden({
+                message: "Only the pull request author may retry its review.",
+              });
+            }
+          });
+          // A failed review the agent can run again is run again, whatever its post, as the Rust's.
+          // Any other, answered by no one, is retried by its post: one given up is owed again.
+          // Differs from the Rust on purpose, which has no post to owe again.
+          const runsAgain =
+            review.status === "failed" && !review.refused && at.value.ranOut === null;
+          if (!runsAgain && review.answered_by === null) {
+            const post = at.value.postState;
+            // Whether a retry can help comes first: it is the same answer whoever asks.
+            if (post === "owed")
+              return yield* new BadRequest({
+                message: "Its review's post is owed already: MergeLoop posts it on its own.",
+              });
+            if (post === "dropped")
+              return yield* new BadRequest({
+                message: "Its review's post goes out once the PR is queued again.",
+              });
+            if (post === "given_up") {
+              if (!PullRequest.isOpen(pull))
+                return yield* new BadRequest({
+                  message:
+                    "The PR is closed: reopen it and queue it, then retry posting its review.",
+                });
+              yield* byTheAuthor;
+              const retried = yield* d.queues
+                .retryPostForAuthor(a.repoId, a.number, head, trunk, AUTHOR_REVIEW_RETRIES)
+                .pipe(Effect.mapError(failed));
+              if (retried === "not queued")
+                return yield* new BadRequest({
+                  message:
+                    "The PR is not in the queue: queue it again, then retry posting its review.",
+                });
+              if (retried === "limit")
+                return yield* new Conflict({ message: "The review retry limit has been reached." });
+              if (retried === "changed")
+                return yield* new BadRequest({
+                  message:
+                    "Its review changed meanwhile: read it with `get_agent_review`, then retry if it still needs one.",
+                });
+              return Option.getOrNull(
+                Option.map(yield* reviewOf(a, Option.some(head)), (r) => r.view),
+              );
+            }
+          }
           // Whether a retry can help comes first: it is the same answer whoever asks.
           if (review.status === "failed" && review.refused) {
             const why = (review.error ?? "").replace(/\.+$/, "");
@@ -251,19 +344,9 @@ export const make = (d: AgentReviewDeps) => {
                 "The current review is not a failed review the agent can run again: read why with `get_agent_review`.",
             });
           }
-          const login = yield* Effect.flatMap(CurrentCaller, (c) =>
-            Effect.catch(c.login, authError),
-          );
-          // The author is a person: a bot's PR has no author to retry it, whatever a person's login.
-          // The Rust compares the login alone: differs on purpose.
-          const byUser = Option.exists(pull.details.author, (au) => au.typename === "User");
-          if (!byUser || !PullRequest.authoredBy(pull, login)) {
-            return yield* new Forbidden({
-              message: "Only the pull request author may retry its review.",
-            });
-          }
+          yield* byTheAuthor;
           const ran = yield* d.queues
-            .retryForAuthor(a.repoId, a.number, head, AUTHOR_REVIEW_RETRIES)
+            .retryForAuthor(a.repoId, a.number, head, trunk, AUTHOR_REVIEW_RETRIES)
             .pipe(Effect.mapError(failed));
           if (!ran)
             return yield* new Conflict({ message: "The review retry limit has been reached." });

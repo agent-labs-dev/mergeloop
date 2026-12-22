@@ -186,17 +186,24 @@ import {
   Checks,
   GitHub,
   type GitHubError,
+  type GitHubFailed,
+  type GitHubNotFound,
   type GitHubRateLimited,
+  isBudgetExceeded,
   PullRequest,
 } from "@mergeloop/github";
 import { FORK_FAILURES, QueueStore, RepoStore, type StoreError } from "@mergeloop/store";
+import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Result from "effect/Result";
 import * as Schema from "effect/Schema";
+import * as Flakes from "./Flakes.ts";
+import { RERUN_POLL, RERUN_STARTS_WITHIN } from "./Flakes.ts";
 import { META, metaNumber } from "./Meta.ts";
+import { askedOf, type Beside, PREP_KEY, type Queued, type RerunTick } from "./Prep.ts";
 import {
   decodeJob,
   decodeMerge,
@@ -225,7 +232,7 @@ import {
   Billing,
   type BillingUnavailable,
   Builders,
-  Flakes,
+  isBillingUnavailable,
   NotPorted,
   Prep,
   QueueConfig,
@@ -260,6 +267,15 @@ export const MERGE_STATUS_POLL = Duration.seconds(2);
  * on purpose: the wait is bounded.
  */
 export const MERGE_PENDING_FOR = Duration.minutes(30);
+export { RERUN_POLL, RERUN_STARTS_WITHIN };
+/**
+ * How long a read's record of what it saw may take (`RepoStatus.setRepoRead`): a few statements on
+ * the workspace's database, milliseconds each when it answers. Past it, the record is a warning
+ * and the tick goes on; it is well within `TICK_GAP`, so a store that hangs never holds a tick past
+ * the next one's turn.
+ */
+export const RECORD_READ_WITHIN = Duration.seconds(5);
+
 /** The least time between two ticks a webhook starts: Rust's `TICK_GAP`. */
 export const TICK_GAP = Duration.seconds(10);
 /** What a tick keeps of finished jobs and of failures: a day. */
@@ -317,6 +333,12 @@ export class JobFailed extends Schema.TaggedError<JobFailed>()("JobFailed", {
   agentUnavailable: Schema.NullOr(Schema.String),
   /** A time-out's: the job's deadline the step found past. */
   deadline: Schema.optionalKey(Schema.Number),
+  /**
+   * A time-out of a job whose start the sandbox answered "not yet" to the end, never saying it took
+   * it: the PR is ejected at once, never run again for a second deadline. A job whose start never
+   * reached the sandbox (its step failing first) is not one.
+   */
+  neverStarted: Schema.optionalKey(Schema.Boolean),
 }) {}
 
 /**
@@ -360,7 +382,6 @@ export type LoopEnv =
   | Billing
   | ReviewGate
   | Prep
-  | Flakes
   | Builders
   | QueueConfig
   | Sandbox
@@ -461,12 +482,21 @@ const unitRef = (u: Unit): UnitRef => ({
 
 /**
  * Rust's `units`: each labeled PR, and each stack with a labeled layer, with all its open layers,
- * bottom to top. In the order of `labeled`, a stack where its first labeled layer is.
+ * bottom to top. In the order of `labeled`, a stack where its first labeled layer is. Apart
+ * (`behind`), each labeled PR that says it is in a stack but is a layer of no unit read: the read
+ * is behind for it, as a unit of its own on the stack's trunk. So no PR is both in a unit and
+ * behind, whichever of its stack and the stacks' listings the read has older.
+ *
+ * A stack is read once, though a PR of its number is a unit too: `readRepo` fails such a read.
  */
 const units = (
   repo: RepoName,
   labeled: ReadonlyArray<PullRequest.PullRequest>,
-): Effect.Effect<Array<Unit>, GitHubError, GitHub> =>
+): Effect.Effect<
+  { readonly all: Array<Unit>; readonly behind: Array<Unit> },
+  GitHubError,
+  GitHub
+> =>
   Effect.gen(function* () {
     const gh = yield* GitHub;
     const out: Array<Unit> = [];
@@ -476,7 +506,7 @@ const units = (
         continue;
       }
       const stack = pr.stack.value;
-      if (out.some((u) => u.number === stack.number)) continue;
+      if (out.some((u) => u.stacked && u.number === stack.number)) continue;
       const layers: Array<PullRequest.PullRequest> = [];
       for (const n of yield* gh.stackLayers(repo, stack.number)) {
         layers.push(labeled.find((l) => l.number === n) ?? (yield* gh.pullRequest(repo, n)));
@@ -484,7 +514,14 @@ const units = (
       if (layers.length === 0) continue;
       out.push({ number: stack.number, base: stack.baseRefName, layers, stacked: true });
     }
-    return out;
+    const behind = labeled.flatMap((pr): Array<Unit> => {
+      if (Option.isNone(pr.stack)) return [];
+      const listed = out.some((u) => u.layers.some((l) => l.number === pr.number));
+      return listed
+        ? []
+        : [{ number: pr.number, base: pr.stack.value.baseRefName, layers: [pr], stacked: false }];
+    });
+    return { all: out, behind };
   });
 
 /**
@@ -493,6 +530,12 @@ const units = (
  * failed label off. A layer the stack's entry saved as labeled, now without the label, had it
  * taken off by a person: the stack leaves the queue, and its other layers lose the label too. A
  * stack with a PR from a fork is left as it is: its sync ejects it.
+ *
+ * A layer another lane holds is that lane's: no label of it is written, put on or taken off, and
+ * it counts as labeled before. So a person taking its label off takes this stack out, and the
+ * other lane reads that removal for itself. A label taken off another layer leaves its label on,
+ * and the removal half done: the stack is left, its entry kept, until that lane lets it go and a
+ * tick takes its label off too. Nothing a person took off is put back.
  *
  * Its writes are a tick's (`write`): a read while a job runs makes none, and a stack it would write
  * to is left for the tick, as one whose write GitHub refuses is left for the next tick. A stack left
@@ -510,8 +553,13 @@ const labelLayers = (
   us: ReadonlyArray<Unit>,
   lanes: ReadonlyArray<readonly [string, Lane.Lane]>,
   write: boolean,
+  trunkOf: (base: string) => string,
 ): Effect.Effect<
-  { readonly kept: ReadonlyArray<Unit>; readonly left: ReadonlyArray<PrNumber> },
+  {
+    readonly kept: ReadonlyArray<Unit>;
+    readonly left: ReadonlyArray<PrNumber>;
+    readonly removing: ReadonlyArray<PrNumber>;
+  },
   GitHubRateLimited,
   GitHub
 > =>
@@ -519,18 +567,28 @@ const labelLayers = (
     const gh = yield* GitHub;
     const kept: Array<Unit> = [];
     const left: Array<PrNumber> = [];
+    // Those left with their label's removal under way: on their way out of the queue.
+    const removing: Array<PrNumber> = [];
     for (const unit of us) {
       if (!unit.stacked || unit.layers.some((pr) => pr.isCrossRepository)) {
         kept.push(unit);
         continue;
       }
-      const queued = lanes.flatMap(([, lane]) =>
-        lane.entries.filter((e) => e.number === unit.number).flatMap((e) => e.labeled),
+      const trunk = trunkOf(unit.base);
+      const elsewhere = new Set(
+        lanes.flatMap(([t, lane]) => (t === trunk ? [] : lane.entries.flatMap((e) => Lane.prs(e)))),
       );
+      const ours = (pr: PullRequest.PullRequest) => !elsewhere.has(pr.number);
+      const queued = [
+        ...lanes.flatMap(([, lane]) =>
+          lane.entries.filter((e) => e.number === unit.number).flatMap((e) => e.labeled),
+        ),
+        ...unit.layers.filter((pr) => !ours(pr)).map((pr) => pr.number),
+      ];
       const on = (pr: PullRequest.PullRequest) => PullRequest.hasLabel(pr, labels.trigger);
       const removed = unit.layers.some((pr) => !on(pr) && queued.includes(pr.number));
-      const unlabeled = unit.layers.filter((pr) => !on(pr));
-      const stale = unit.layers.filter((pr) => PullRequest.hasLabel(pr, labels.failed));
+      const unlabeled = unit.layers.filter((pr) => !on(pr) && ours(pr));
+      const stale = unit.layers.filter((pr) => PullRequest.hasLabel(pr, labels.failed) && ours(pr));
       if (!removed && unlabeled.length === 0 && stale.length === 0) {
         kept.push(unit);
         continue;
@@ -541,8 +599,9 @@ const labelLayers = (
       }
       const written = yield* Effect.result(
         removed
-          ? Effect.forEach(unit.layers.filter(on), (pr) =>
-              gh.removeLabel(repo, pr.number, labels.trigger),
+          ? Effect.forEach(
+              unit.layers.filter((pr) => on(pr) && ours(pr)),
+              (pr) => gh.removeLabel(repo, pr.number, labels.trigger),
             )
           : Effect.andThen(
               Effect.forEach(unlabeled, (pr) => gh.addLabel(repo, pr.number, labels.trigger)),
@@ -553,19 +612,29 @@ const labelLayers = (
         if (written.failure._tag === "GitHubRateLimited") return yield* written.failure;
         yield* Effect.logWarning("could not label a stack's layers", unit.number, written.failure);
         left.push(unit.number);
+        if (removed) removing.push(unit.number);
         continue;
       }
+      // Taken out once no layer of it keeps the label; one another lane holds keeps it for now.
+      if (removed && unit.layers.some((pr) => on(pr) && !ours(pr))) {
+        left.push(unit.number);
+        removing.push(unit.number);
+      }
       if (removed) continue;
-      const layers = unit.layers.map((pr) => ({
-        ...pr,
-        labels: [
-          ...pr.labels.filter((l) => l !== labels.failed && l !== labels.trigger),
-          labels.trigger,
-        ],
-      }));
+      const layers = unit.layers.map((pr) =>
+        !ours(pr)
+          ? pr
+          : {
+              ...pr,
+              labels: [
+                ...pr.labels.filter((l) => l !== labels.failed && l !== labels.trigger),
+                labels.trigger,
+              ],
+            },
+      );
       kept.push({ ...unit, layers });
     }
-    return { kept, left };
+    return { kept, left, removing };
   });
 
 /** The people whose PRs the unit has: no App, nor a deleted account. Rust's `Unit::authors`. */
@@ -587,6 +656,20 @@ export interface RepoRead {
   readonly units: ReadonlyArray<Unit>;
   /** The stacks whose labels this read left to a tick: each lane keeps their entries as they are. */
   readonly left: ReadonlyArray<PrNumber>;
+  /**
+   * Of those, the stacks left with their label's removal under way (a refused removal, a layer
+   * another lane holds): on their way out of the queue, not staying.
+   */
+  readonly removing: ReadonlyArray<PrNumber>;
+  /** Those stacks, as the read listed them: still queued, read again at a later tick. */
+  readonly leftUnits: ReadonlyArray<Unit>;
+  /**
+   * The labeled PRs in a stack, by their own read, that no unit read has as a layer (`units`):
+   * neither queued nor gone by this read: a rerun's row of one waits, asking nothing. The lanes
+   * read each as not queued. No PR here is a layer of `units` or `leftUnits`, both of the units
+   * read.
+   */
+  readonly behind: ReadonlyArray<Unit>;
   lanes: ReadonlyArray<readonly [string, Lane.Lane]>;
   readonly gate: Option.Option<{ readonly reason: Hold.Hold; readonly comment: string }>;
   /** The billing gate this deployment cannot check: every unit leaves, saying so. */
@@ -602,18 +685,119 @@ export interface RepoRead {
 const laneOf = (read: RepoRead, base: string): string =>
   RepoConfig.queues(read.settings, base, read.snap.defaultBranch) ? base : read.snap.defaultBranch;
 
+/**
+ * The trunks a tick visits, the default branch first: each with a lane, and each a unit of the
+ * read is queued into, kept, left or behind. So a rerun's row, worked in the pass of the trunk the
+ * read gives its PR, is worked each tick, or the read holds its PR in no unit at all.
+ */
 const trunks = (read: RepoRead): Array<string> => {
   const others = new Set<string>();
-  for (const u of read.units) others.add(laneOf(read, u.base));
+  for (const u of [...read.units, ...read.leftUnits, ...read.behind])
+    others.add(laneOf(read, u.base));
   for (const [trunk] of read.lanes) others.add(trunk);
   others.delete(read.snap.defaultBranch);
   return [read.snap.defaultBranch, ...[...others].sort()];
 };
 
+/**
+ * Each PR of a unit the read queues into a trunk with a queue, with every such unit: taken in, then
+ * left, then behind (`Prep.Beside`). Read once for the tick: which lane holds which unit is for
+ * each pass to read from its lane as committed.
+ */
+const queuedOf = (read: RepoRead): Map<PrNumber, Array<Queued>> => {
+  const queued = new Map<PrNumber, Array<Queued>>();
+  const add = (unit: Unit, behind: boolean) => {
+    if (laneOf(read, unit.base) !== unit.base) return;
+    for (const l of unit.layers)
+      queued.set(l.number, [...(queued.get(l.number) ?? []), { unit, trunk: unit.base, behind }]);
+  };
+  for (const unit of read.units) add(unit, false);
+  for (const unit of read.leftUnits) add(unit, false);
+  for (const unit of read.behind) add(unit, true);
+  return queued;
+};
+
+/**
+ * What each PR of an entry in `state` was told of it, as a state. A wait for another lane tells
+ * nothing: its PRs were told of the hold of its own it outranked (`Hold.over`), or that they wait.
+ */
+const told = (state: Lane.EntryState): Lane.EntryState =>
+  state.kind !== "held" || state.hold.kind !== "other_queue"
+    ? state
+    : state.hold.over === undefined
+      ? { kind: "waiting" }
+      : { kind: "held", hold: state.hold.over };
+
+/** The review holds a PR is told of, unlike the rest, which its review's own post says. */
+const SAID_OF_REVIEW: ReadonlyArray<Hold.Hold["kind"]> = [
+  "unresolved_threads",
+  "review_failed",
+  "review_unposted",
+  "review_retargeted",
+];
+
+/**
+ * Whether a PR was told, of `state`, that its review's post was given up, or that its review was
+ * made for another branch.
+ */
+const unpostedIn = (state: Lane.EntryState): boolean =>
+  state.kind === "held" &&
+  (Hold.innermost(state.hold).kind === "review_unposted" ||
+    Hold.innermost(state.hold).kind === "review_retargeted");
+
+/** Whether a PR told `a` is told nothing new by `b`: the same hold, getting ready again, waiting. */
+const toldAlready = (a: Lane.EntryState, b: Lane.EntryState): boolean =>
+  a.kind === "held" && b.kind === "held"
+    ? Hold.equals(a.hold, b.hold) || (Hold.ofPrep(a.hold) && Hold.ofPrep(b.hold))
+    : a.kind === "waiting" && b.kind === "waiting";
+
+/** The hold of its own an entry had, that one held for another lane keeps (`Hold.over`). */
+const overOf = (e: Lane.Entry): { readonly over?: Hold.Hold } => {
+  if (e.state.kind !== "held") return {};
+  const hold = e.state.hold;
+  if (hold.kind !== "other_queue") return { over: hold };
+  return hold.over === undefined ? {} : { over: hold.over };
+};
+
+/** Each PR another lane than `trunk`'s holds, with that lane's trunk. */
+const elsewhereOf = (read: RepoRead, trunk: string): Map<PrNumber, string> =>
+  new Map(
+    read.lanes.flatMap(([t, lane]) =>
+      t === trunk ? [] : lane.entries.flatMap((e) => Lane.prs(e).map((n) => [n, t] as const)),
+    ),
+  );
+
+/**
+ * The units the read gives `trunk`'s lane: none of whose PRs another lane holds, as an entry or a
+ * layer of one. A PR is in one lane at a time. A unit another lane holds a PR of waits for that lane
+ * to let it go, as its next sync does, or the end of its running job (`contestedInto`). The Rust's
+ * `units_into` asks only of the PR itself: its lanes ran one job at a time and read the repo again
+ * after each. A layer still settling is in no unit at all (`readRepo`).
+ */
 const unitsInto = (read: RepoRead, trunk: string): Array<Unit> => {
-  const elsewhere = (n: PrNumber) =>
-    read.lanes.some(([t, lane]) => t !== trunk && lane.entries.some((e) => e.number === n));
-  return read.units.filter((u) => laneOf(read, u.base) === trunk && !elsewhere(u.number));
+  const elsewhere = elsewhereOf(read, trunk);
+  return read.units.filter(
+    (u) => laneOf(read, u.base) === trunk && !unitPrs(u).some((n) => elsewhere.has(n)),
+  );
+};
+
+/**
+ * The stacks of `trunk`'s lane another lane holds a PR of, each with that PR and its lane's trunk;
+ * a lone PR another lane holds is that lane's. One this lane has an entry of keeps it, held, until
+ * that lane lets the PR go: it keeps its place,
+ * and is not queued again. It holds only the layers no other lane holds, so a PR is in one lane's
+ * entries at a time, and the lanes sync one after another, each reading the lanes as the one before
+ * committed them: of two waiting stacks that want each other's PR, the earlier lane's is held, and
+ * the later one, its PR given up, goes on.
+ */
+const contestedInto = (read: RepoRead, trunk: string): Array<readonly [Unit, PrNumber, string]> => {
+  const elsewhere = elsewhereOf(read, trunk);
+  return read.units.flatMap((u) => {
+    if (!u.stacked || laneOf(read, u.base) !== trunk) return [];
+    const n = unitPrs(u).find((n) => elsewhere.has(n));
+    const there = n === undefined ? undefined : elsewhere.get(n);
+    return n === undefined || there === undefined ? [] : [[u, n, there] as const];
+  });
 };
 
 /**
@@ -720,6 +904,56 @@ const encodeEnding = Schema.encodeSync(EndingJson);
 const decodeEnding = Schema.decodeUnknownSync(EndingJson);
 
 /**
+ * A unit is known by its number alone, in the lanes, the rows beside them and everywhere after.
+ * That holds while no PR has a stack's number: MergeLoop assumes GitHub numbers a stack among the
+ * repo's PRs and issues, as it has every stack seen on a repo so far, which GitHub does not
+ * promise. So the read fails (`QueueFailed`) when a number it holds as a stack's is one it holds
+ * as a PR's, this tick or from an earlier one, and no unit is acted on as the other.
+ */
+const oneKindEach = (
+  snap: {
+    readonly labeled: ReadonlyArray<PullRequest.PullRequest>;
+    readonly failed: ReadonlyArray<PullRequest.PullRequest>;
+  },
+  merged: ReadonlyArray<number>,
+  all: ReadonlyArray<Unit>,
+  lanes: ReadonlyArray<readonly [string, Lane.Lane]>,
+): Effect.Effect<void, QueueFailed | StoreError, QueueStore> =>
+  Effect.gen(function* () {
+    const entries = lanes.flatMap(([, lane]) => lane.entries);
+    const merges = lanes.flatMap(([, lane]) => Option.toArray(lane.merging));
+    const rows = (yield* (yield* QueueStore).jobsUnder(PREP_KEY)).flatMap((row) => {
+      // A row whose record does not say which it is for is of neither kind.
+      const asked = askedOf(row.spec);
+      return typeof asked?.stacked === "boolean" ? [{ pr: row.pr, asked }] : [];
+    });
+    // A stack's: a stacked unit of this read, or the stack a failed PR of it says it is in; a lane's
+    // entry with layers; a stacked row's own; a pending merge's of layers.
+    const stacks = [
+      ...all.filter((u) => u.stacked).map((u) => u.number),
+      ...snap.failed.flatMap((pr) => Option.toArray(pr.stack).map((stack) => stack.number)),
+      ...entries.filter((e) => e.layers.length > 0).map((e) => e.number),
+      ...rows.filter((r) => r.asked.stacked).map((r) => r.pr),
+      ...merges.filter((m) => m.prs.join() !== String(m.number)).map((m) => m.number),
+    ];
+    // A PR's: GitHub's PRs of the read, the merges remembered, and every unit's, entry's or row's.
+    const prs = new Set<number>([
+      ...snap.labeled.map((pr) => pr.number),
+      ...snap.failed.map((pr) => pr.number),
+      ...merged,
+      ...all.flatMap((u) => u.layers.map((l) => l.number)),
+      ...entries.flatMap(Lane.prs),
+      ...rows.flatMap((r) => (r.asked.stacked ? r.asked.layers : [r.pr])),
+      ...merges.flatMap((m) => m.prs),
+    ]);
+    const clash = stacks.find((n) => prs.has(n));
+    if (clash !== undefined)
+      return yield* new QueueFailed({
+        reason: `stack #${clash} has the number of a PR: MergeLoop assumes GitHub numbers a stack among the repo's PRs and issues, and acts on none of the repo's PRs while that does not hold`,
+      });
+  });
+
+/**
  * Rust's `read_repo`. `None` while the config file does not parse: the queue is paused. GitHub's
  * labels, read fresh, say who is in the queue: every open PR with the trigger label, whatever else
  * it carries, but one seen merged within `MERGED_FOR`, which a lagging read may still show open:
@@ -753,13 +987,29 @@ export const readRepo = (
       ...(yield* (yield* QueueStore).mergedRecently(p.now)),
       ...(yield* settlingLayers),
     ];
+    const lanes = yield* p.allLanes;
+    // The repo's units, checked one of a kind each before the tick writes anything on GitHub. A
+    // stack whose read still lists a layer seen merged waits for the read to catch up: one queued
+    // keeps its entry as it was.
+    const unitsOf = (read: typeof snap) =>
+      Effect.tap(
+        units(
+          repo,
+          read.labeled.filter((pr) => !merged.includes(pr.number)),
+        ),
+        ({ all }) => oneKindEach(read, merged, all, lanes),
+      );
+    let { all, behind } = yield* unitsOf(snap);
     let moreToRequeue = false;
     if (tick) {
       const failed = snap.failed.filter((pr) => !merged.includes(pr.number));
       const pass = yield* requeue(repo, failed, labels, p);
       moreToRequeue = pass.more;
       // So a PR queued again joins on this tick, read with its new labels, and not on the next.
-      if (pass.requeued) snap = yield* gh.snapshot(repo, labels);
+      if (pass.requeued) {
+        snap = yield* gh.snapshot(repo, labels);
+        ({ all, behind } = yield* unitsOf(snap));
+      }
       // So people find the labels in GitHub's picker, not only in the docs.
       for (const spec of RepoConfig.labelSpecs(labels)) {
         if (snap.missingLabels.includes(spec.name)) yield* gh.createLabel(repo, spec);
@@ -767,7 +1017,6 @@ export const readRepo = (
       p.forgetMerged(p.now);
     }
     const labeled = snap.labeled.filter((pr) => !merged.includes(pr.number));
-    const lanes = yield* p.allLanes;
     // A fork PR labeled again waits afresh for its pin.
     p.keepForkWaits(labeled.map((pr) => pr.number));
     // Housekeeping only: whether a pin stands is asked of the PR's timeline. The table holds the
@@ -791,14 +1040,33 @@ export const readRepo = (
       const old = !shown.includes(failing.pr) && p.now - failing.since >= ms(KEEP_FOR);
       if (old) p.clearFailing(FORK_FAILURES, failing.pr);
     }
-    // A stack whose read still lists a layer seen merged waits for the read to catch up: one queued
-    // keeps its entry as it was.
-    const all = yield* units(repo, labeled);
+    // So are getting ready's marks: kept while their PR, or stack, is queued, whatever their age;
+    // one of a PR no longer queued goes a day after it was set.
+    const queued = new Set<number>([...shown, ...all.map((u) => u.number)]);
+    for (const mark of yield* (yield* QueueStore).prepMarks) {
+      if (!queued.has(mark.pr) && p.now - mark.at >= ms(KEEP_FOR))
+        p.dropPrepMark(mark.pr as PrNumber, mark.kind);
+    }
+    // And the flakes, a refusal among them, as getting ready's marks; but kept by a layer's PR, so
+    // kept while any layer of a unit read, of a lane's entry, or of a merge still settling is.
+    const layered = new Set<number>([
+      ...shown,
+      ...all.flatMap((u) => u.layers.map((pr) => pr.number)),
+      ...lanes.flatMap(([, l]) => l.entries.flatMap((e) => Lane.prs(e))),
+      ...(yield* settlingLayers),
+    ]);
+    for (const flake of yield* (yield* QueueStore).flakes) {
+      if (!layered.has(flake.pr) && p.now - flake.at >= ms(KEEP_FOR))
+        p.dropFlake(flake.pr as PrNumber, flake.head, flake.kind);
+    }
     const lagging = all.filter((u) => u.layers.some((pr) => merged.includes(pr.number)));
     const read = all.filter((u) => !lagging.includes(u));
-    const labelled = yield* labelLayers(repo, labels, read, lanes, tick);
+    const labelled = yield* labelLayers(repo, labels, read, lanes, tick, (base) =>
+      RepoConfig.queues(settings, base, snap.defaultBranch) ? base : snap.defaultBranch,
+    );
     const us = labelled.kept;
     const left = [...labelled.left, ...lagging.map((u) => u.number)];
+    const leftUnits = all.filter((u) => left.includes(u.number));
     const builders = yield* Builders;
     const summaries = new Map<PrNumber, Lane.PrSummary>();
     for (const [, lane] of lanes) yield* entrySummaries(lane.entries, summaries);
@@ -815,11 +1083,28 @@ export const readRepo = (
       failed,
       (e): e is BillingUnavailable => e._tag === "BillingUnavailable",
     );
+    // What this read saw, recorded where the Rust records it: last, after the gate. Its failing,
+    // however (a defect too), or taking past `RECORD_READ_WITHIN`, is said with the repo and its
+    // cause, and the read goes on: the row is the dashboard's and the review's, not the queue's.
+    // Only an interruption, as the alarm's wall time, stops the read.
+    yield* status.setRepoRead(snap.private, settings).pipe(
+      Effect.timeout(RECORD_READ_WITHIN),
+      Effect.catchCause((cause) =>
+        Cause.hasInterruptsOnly(cause)
+          ? Effect.interrupt
+          : Effect.logWarning("what the repo's read saw could not be recorded").pipe(
+              Effect.annotateLogs({ repo: repo.toString(), why: Cause.pretty(cause) }),
+            ),
+      ),
+    );
     return Option.some({
       settings,
       snap,
       units: us,
       left,
+      removing: labelled.removing,
+      leftUnits,
+      behind,
       lanes,
       gate,
       refused,
@@ -1777,6 +2062,8 @@ const merged = (
       const confirmed = yield* confirmLayer(repo, n);
       if (confirmed.kind === "merged") prs.push([n, Option.some(confirmed.head)]);
       if (confirmed.kind === "unconfirmed") unconfirmed.push(n);
+      // Let go, not merged: its notes were for a merge comment it will not get, as `settle`'s.
+      if (confirmed.kind === "notMerged") p.forgetFlakes(n);
     }
     yield* finalize(repo, p, summaries, trunk, settings, prs, sha);
     if (unconfirmed.length > 0) {
@@ -1812,6 +2099,8 @@ const settle = (
         const confirmed = yield* confirmLayer(repo, n);
         if (confirmed.kind === "merged") prs.push([n, Option.some(confirmed.head)]);
         if (confirmed.kind === "unconfirmed") unconfirmed.push(n);
+        // Let go, not merged: its notes were for a merge comment it will not get.
+        if (confirmed.kind === "notMerged") p.forgetFlakes(n);
       }
       yield* finalize(repo, p, new Map(m.summaries), m.trunk, settings, prs, m.sha);
       if (unconfirmed.length > 0) {
@@ -1852,9 +2141,8 @@ const finalize = (
       }
       exit(p, summaries, trunk, n, "merged", sha, Option.none(), head);
     }
-    const flakes = yield* Flakes;
     for (const n of prs) {
-      const note = yield* flakes.notes(n);
+      const note = yield* Flakes.notes(p, n);
       comment(
         p,
         n,
@@ -1864,6 +2152,7 @@ const finalize = (
         }),
       );
     }
+    // Forgotten with the exit, as its step commits (`Pending`): one cut short says them again.
     const labels = RepoConfig.labels(settings);
     for (const n of prs) {
       for (const label of [labels.trigger, labels.priority, labels.failed]) {
@@ -1933,6 +2222,12 @@ export const tickStep = (
     let next = read.moreToRequeue ? now : now + poll;
     const visited = new Set<string>();
     const q = yield* QueueStore;
+    // Each rerun row's PR, read once for the tick, and the rows its passes worked.
+    const queued = queuedOf(read);
+    const tick: RerunTick = { worked: new Set(), synced: new Set() };
+    let all = true;
+    const beside = (b: Omit<Beside, "queued" | "tick">) =>
+      Effect.flatMap(Prep, (prep) => prep.beside({ ...b, queued, tick }));
     for (;;) {
       const trunk = trunks(read).find((t) => !visited.has(t));
       if (trunk === undefined) break;
@@ -1941,18 +2236,82 @@ export const tickStep = (
       // A trunk that runs a job syncs its other entries, from the read that wrote their labels,
       // as the Rust's `sync_lane` does: the run's own entries are its run's.
       const running = Option.isSome(yield* q.run(trunk));
+      // The entries its sync set aside: let go of past its share, or their labels refused.
+      const aside: Array<PrNumber> = [];
       const ran = yield* Effect.result(
-        running ? syncRunning(repo, read, trunk, p) : tickLane(repo, read, trunk, p),
+        running ? syncRunning(repo, read, trunk, p, aside) : tickLane(repo, read, trunk, p, aside),
       );
       if (Result.isSuccess(ran)) {
         const limited = yield* p.commit(Option.none());
         // PRs left to let go: the tick goes on with them at once. Armed by the tick's end, after
         // it takes the wakeup it ran for, which one armed now would be taken with.
-        if (ran.success) next = now;
+        const [more, synced] = ran.success;
+        if (more) next = now;
         // GitHub's limit, met by what the step said after its commit, holds every trunk too.
         if (Option.isSome(limited)) {
           next = Math.max(now, limited.value);
+          all = false;
           break;
+        }
+        // Then the jobs beside the trunk's lane, as the Rust's `prep::drain` runs them: what the
+        // tick asked starts, and what ended is taken, for the next tick to read at once.
+        const jobs = yield* Effect.result(
+          Effect.gen(function* () {
+            // The units the sync kept in the lane: one it ejected or let go has left, its job too.
+            const lane = yield* p.loadLane(trunk);
+            // Less those it set aside: on their way out, no job of theirs starts or goes on.
+            const us = unitsInto(read, trunk).filter(
+              (u) => lane.entries.some((e) => e.number === u.number) && !aside.includes(u.number),
+            );
+            return yield* beside({
+              repo,
+              trunk,
+              synced,
+              units: us,
+              // Less the entries on their way out of the lane this tick: set aside by the sync (let
+              // go of past its share, or its labels refused), or left by the read with their
+              // label's removal under way. They hold no rerun's PR.
+              entries: new Map(
+                lane.entries
+                  .filter((e) => !aside.includes(e.number) && !read.removing.includes(e.number))
+                  .map((e) => [e.number, new Set(Lane.prs(e))]),
+              ),
+              gettingReady: new Set(
+                lane.entries
+                  .filter((e) => e.state.kind === "held" && Hold.ofPrep(e.state.hold))
+                  .map((e) => e.number),
+              ),
+              settings: read.settings,
+              // Billing's gate holding the workspace, or not to be checked: nothing new starts.
+              gated: Option.isSome(read.gate) || Option.isSome(read.refused),
+              deferred: new Set(read.left),
+              context: {
+                repo: repo.toString(),
+                private: read.snap.private,
+                trunk,
+                settings: encodeSettings(read.settings),
+                mergeMethod: read.snap.mergeMethod,
+                mergeMethods: read.snap.mergeMethods,
+              },
+              trunkSha: laneTrunkSha(repo, read, trunk, us),
+              repoId: read.snap.id,
+              key: `${key}/${trunk}`,
+              now,
+              trunks: trunks(read),
+            });
+          }),
+        );
+        if (Result.isSuccess(jobs)) {
+          if (jobs.success) next = now;
+        } else {
+          failures.push([trunk, jobs.failure]);
+          if (jobs.failure._tag === "GitHubRateLimited") {
+            const until = DateTime.toEpochMillis(jobs.failure.until);
+            end.limitUntil(until);
+            next = Math.max(now, until);
+            all = false;
+            break;
+          }
         }
       } else {
         failures.push([trunk, ran.failure]);
@@ -1962,11 +2321,53 @@ export const tickStep = (
           const until = DateTime.toEpochMillis(ran.failure.until);
           end.limitUntil(until);
           next = Math.max(now, until);
+          all = false;
           break;
         }
       }
       // The lane may have let a retargeted PR go, for the next lane to take.
       read.lanes = yield* new Pending(key, now).allLanes;
+    }
+    // The rerun rows no lane held, each in its pass no more: worked once every trunk's pass ran.
+    if (all) {
+      const trunk = read.snap.defaultBranch;
+      const rest = yield* Effect.result(
+        beside({
+          repo,
+          trunk,
+          synced: true,
+          units: [],
+          entries: new Map(),
+          gettingReady: new Set(),
+          settings: read.settings,
+          gated: Option.isSome(read.gate) || Option.isSome(read.refused),
+          deferred: new Set(read.left),
+          context: {
+            repo: repo.toString(),
+            private: read.snap.private,
+            trunk,
+            settings: encodeSettings(read.settings),
+            mergeMethod: read.snap.mergeMethod,
+            mergeMethods: read.snap.mergeMethods,
+          },
+          trunkSha: Effect.succeed(read.snap.trunkSha),
+          repoId: read.snap.id,
+          key: `${key}/rest`,
+          now,
+          trunks: trunks(read),
+          rest: true,
+        }),
+      );
+      if (Result.isSuccess(rest)) {
+        if (rest.success) next = now;
+      } else {
+        failures.push([trunk, rest.failure]);
+        if (rest.failure._tag === "GitHubRateLimited") {
+          const until = DateTime.toEpochMillis(rest.failure.until);
+          end.limitUntil(until);
+          next = Math.max(now, until);
+        }
+      }
     }
     end.arm(TICK, next);
     yield* end.commit(Option.some(due));
@@ -1992,11 +2393,12 @@ const syncRunning = (
   read: RepoRead,
   trunk: string,
   p: Pending,
-): Effect.Effect<boolean, LoopError, LoopEnv> =>
+  asideOut: Array<PrNumber>,
+): Effect.Effect<readonly [boolean, boolean], LoopError, LoopEnv> =>
   Effect.gen(function* () {
     if (Option.isSome(read.planUnread)) return yield* read.planUnread.value;
     const lane = laneFor(read, trunk);
-    const [, more] = yield* syncLane(
+    const [, more, aside] = yield* syncLane(
       repo,
       read,
       trunk,
@@ -2006,16 +2408,45 @@ const syncRunning = (
       p,
       true,
     );
-    return more;
+    asideOut.push(...aside);
+    yield* tellPushed(read, trunk, p);
+    return [more, true] as const;
   });
 
-/** Rust's `tick_lane`, up to the start of a job. Whether PRs are left to let go. */
+/**
+ * The Rust's tick telling its job slots each layer's head as it read it (`JobSlots::saw`): a lane's
+ * job running on heads the read no longer shows is woken, to read its branches and stop if they
+ * moved. A head the read shows is the PR's own, never a webhook's word for it.
+ */
+const tellPushed = (read: RepoRead, trunk: string, p: Pending) =>
+  Effect.gen(function* () {
+    const run = Option.getOrUndefined(yield* p.run(trunk)) as LaneRun | undefined;
+    if (run === undefined || run.kind === "resume") return;
+    const w = run.waiting;
+    if (w.kind !== "sandbox" || !w.started || w.stopping !== undefined) return;
+    const record = Option.getOrUndefined(yield* p.job(w.id));
+    if (record === undefined || Option.isSome(record.result)) return;
+    const spec = record.spec as SandboxJob;
+    const unit = unitsInto(read, trunk).find(
+      (u) => u.number === spec.number && u.stacked === spec.stacked,
+    );
+    if (unit === undefined) return;
+    const now = new Map(unit.layers.map((l) => [l.number as number, l.headRefOid]));
+    if (spec.layers.some((l) => (now.get(l.number) ?? l.headRefOid) !== l.headRefOid))
+      p.arm(laneKey(trunk), p.now);
+  });
+
+/**
+ * Rust's `tick_lane`, up to the start of a job. Whether PRs are left to let go, and whether it synced
+ * the lane: a merge it is still resuming ends its tick before the sync.
+ */
 const tickLane = (
   repo: RepoName,
   read: RepoRead,
   trunk: string,
   p: Pending,
-): Effect.Effect<boolean, LoopError, LoopEnv> =>
+  asideOut: Array<PrNumber>,
+): Effect.Effect<readonly [boolean, boolean], LoopError, LoopEnv> =>
   Effect.gen(function* () {
     // A plan that could not be read holds nothing and merges nothing: the trunk tries again.
     if (Option.isSome(read.planUnread)) return yield* read.planUnread.value;
@@ -2028,28 +2459,29 @@ const tickLane = (
     if (Option.isSome(lane.merging)) {
       const merge = lane.merging.value;
       const resumed = yield* resumeMerge(repo, read, trunk, lane, us, merge, p);
-      if (resumed === "pending") return false;
+      if (resumed === "pending") return [false, false] as const;
       // A refusal learned here ends the lane's tick: the next, at once, reads it and ejects the
       // unit; nothing starts on this tick's older read.
-      if (resumed === "refused") return true;
+      if (resumed === "refused") return [true, false] as const;
       // The review's rows commit with this step, and the next tick merges from them, at once.
-      if (resumed === "committing") return true;
+      if (resumed === "committing") return [true, false] as const;
       lane = yield* p.loadLane(trunk);
       if (resumed === true) us = us.filter((u) => u.number !== merge.number);
       if (resumed === "screened") kept.push(merge.number);
     }
     const [synced, more, aside] = yield* syncLane(repo, read, trunk, lane, us, kept, p, true);
     lane = synced;
+    asideOut.push(...aside);
     // Its entry is still the lane's active one, of a read the refusal was newer than: no job is
     // chosen from it. The next tick, at once, reads the PR again.
-    if (kept.length > 0) return true;
+    if (kept.length > 0) return [true, true] as const;
     if (Option.isSome(lane.batchBranch)) {
       return yield* new NotPorted({ feature: "batches", where: "a batch a restart cut short" });
     }
     const pickable = setAside(read, lane, aside);
     // An active entry set aside for this tick keeps its place: nothing else starts, as the Rust's
     // picks from the whole lane.
-    if (Lane.active(lane).some((n) => !Lane.isActive(pickable, n))) return more;
+    if (Lane.active(lane).some((n) => !Lane.isActive(pickable, n))) return [more, true] as const;
     let next = Lane.active(pickable);
     // Batches are not ported: one PR at a time, whatever `batch_size` says.
     if (next.length === 0) next = Lane.next(pickable, 1);
@@ -2057,7 +2489,7 @@ const tickLane = (
     if (number === undefined) {
       // The default branch's lane stays, empty, on the dashboard. Another goes once drained.
       if (trunk !== read.snap.defaultBranch && sameLane(lane, Lane.emptyLane)) p.deleteLane(trunk);
-      return more;
+      return [more, true] as const;
     }
     const unit = us.find((u) => u.number === number);
     if (unit === undefined) {
@@ -2080,7 +2512,12 @@ const tickLane = (
     // No agent fixes a fork PR: its job is told it is one (`LayerSpec.isCrossRepository`), and
     // has no fixes. `agent` is whether this job, not the prep, works on the PR's checks.
     const fixAttempts = isFork(unit) ? 0 : RepoConfig.fixCiAllowed(read.settings.fix_ci);
-    const agent = !(yield* (yield* Prep).takesAgentWork(number, top(unit).headRefOid));
+    const agent = !(yield* (yield* Prep).takesAgentWork(
+      p,
+      number,
+      top(unit).headRefOid,
+      isFork(unit),
+    ));
     const started = (yield* metaNumber(META.runs)) + 1;
     p.setMeta(META.runs, String(started));
     const atBound = isFork(unit) ? yield* spendForkStart(p, number, read.settings.label) : false;
@@ -2113,7 +2550,7 @@ const tickLane = (
     };
     p.saveRun(trunk, run);
     p.arm(laneKey(trunk), p.now);
-    return more;
+    return [more, true] as const;
   });
 
 /**
@@ -2142,6 +2579,8 @@ const syncLane = (
     const gate = read.gate;
     const us = us0.filter((u) => !running.includes(u.number));
     const prep = yield* Prep;
+    // Once for the sync, not once for each unit.
+    const prepRead = yield* prep.read(p);
     const review = yield* ReviewGate;
     const builders = yield* Builders;
 
@@ -2286,9 +2725,26 @@ const syncLane = (
         hold = Option.some(noQueue(unit.base, read.snap.defaultBranch, settings));
       } else if (Option.isSome(draft)) hold = draft;
       else {
-        hold = Lane.isActive(lane0, unit.number)
-          ? Option.none()
-          : yield* prep.hold(unit.number, t.headRefOid);
+        if (Lane.isActive(lane0, unit.number)) hold = Option.none();
+        else {
+          const prepared = yield* Effect.result(
+            prep.hold({
+              repo,
+              trunk,
+              unit,
+              settings,
+              p,
+              read: prepRead,
+              gaveUp: Lane.gaveUp(lane0, unit.number),
+            }),
+          );
+          if (Result.isFailure(prepared)) {
+            if (prepared.failure._tag !== "NotPorted") return yield* prepared.failure;
+            yield* refuse(unit, prepared.failure);
+            continue;
+          }
+          hold = prepared.success;
+        }
         if (Option.isNone(hold)) {
           const heads = unit.layers.map((pr) =>
             pr.number === t.number
@@ -2366,6 +2822,33 @@ const syncLane = (
     for (const e of lane0.entries.filter((e) => running.includes(e.number))) {
       candidates.push({ ...stay(e), hold: Option.none() });
     }
+    const held: Array<readonly [PrNumber, Array<PrNumber>]> = [];
+    const elsewhere = elsewhereOf(read, trunk);
+    for (const [unit, n, there] of contestedInto(read, trunk)) {
+      // The stack's own entry: one of no layers is a lone PR's.
+      const e = lane0.entries.find((e) => e.number === unit.number && e.layers.length > 0);
+      if (e === undefined || candidates.some((c) => c.number === e.number)) continue;
+      // Held as the read shows the stack, less a layer another lane holds. An entry left with none
+      // of its layers is the stack no more, and leaves.
+      const layers = unit.layers.filter((l) => !elsewhere.has(l.number));
+      if (layers.length === 0) continue;
+      const stack: Array<Lane.LayerSummary> = [];
+      for (const pr of layers) {
+        const layer = yield* builders.summary(pr.number, PullRequest.summary(pr));
+        stack.push(Lane.layerSummary(pr.number, layer));
+      }
+      candidates.push({
+        ...stay(e),
+        hold: Option.some({ kind: "other_queue", trunk: there, number: n, ...overOf(e) }),
+        summary: { ...e.summary, stack },
+        layers: layers.map((l) => l.number),
+        // Each layer labeled, another lane's too: its label taken off is a removal (`labelLayers`).
+        labeled: unit.layers
+          .filter((pr) => PullRequest.hasLabel(pr, labels.trigger))
+          .map((pr) => pr.number),
+      });
+      held.push([unit.number, layers.map((l) => l.number)]);
+    }
     const leaving = lane0.entries.filter(
       (e) => !running.includes(e.number) && !candidates.some((c) => c.number === e.number),
     );
@@ -2380,24 +2863,69 @@ const syncLane = (
       lane0.entries.map((e) => [e.number, Lane.prs(e)]),
     );
     for (const u of us) prsOf0.set(u.number, unitPrs(u));
+    for (const [n, prs] of held) prsOf0.set(n, prs);
     const prsOf = (n: PrNumber): Array<PrNumber> => prsOf0.get(n) ?? [n];
     // A unit this sync did not take in as it read it (leaving, left to the tick, its labels
     // refused, set aside) is shown nothing of its review in this step: `GateStep.afterCommit`.
     for (const u of us) if (!admitted.has(u.number)) p.drop(unitPrs(u));
     const queued = new Set(candidates.flatMap((c) => prsOf(c.number)));
-    const gettingReady = new Set(
-      lane0.entries
-        .filter((e) => e.state.kind === "held" && Hold.ofPrep(e.state.hold))
-        .map((e) => e.number),
-    );
     const billing = yield* Billing;
-    const comments: Array<readonly [PrNumber, string]> = [];
-    const [lane, changes] = Lane.sync(lane0, candidates);
+    // What each PR is to be told: the last word of this sync on it that it was not told already.
+    const say = new Map<PrNumber, string>();
+    // An entry no run holds waits, whatever its stored state says (a run dropped, a merge given
+    // up): held for another lane, it is held as any other entry is.
+    const heldHere = new Set(held.map(([n]) => n));
+    const [lane, changes] = Lane.sync(
+      {
+        ...lane0,
+        entries: lane0.entries.map((e) =>
+          heldHere.has(e.number) && e.state.kind === "active"
+            ? { ...e, state: { kind: "waiting" } }
+            : e,
+        ),
+      },
+      candidates,
+    );
+    // Told once: a PR is told a word of an entry only if it differs from what it was last told of
+    // that entry; one new to the entry (a new entry's PRs among them: a sync keeps each number's
+    // entry) was told nothing of it. A word it was told already replaces no other. Of two entries'
+    // words, the later in this sync wins: the changes as the sync makes them, then the layers
+    // joined, each entry in the lane's order.
+    const tell = (n: PrNumber, number: PrNumber, body: string) => {
+      const before = lane0.entries.find((e) => e.number === number);
+      const after = lane.entries.find((e) => e.number === number);
+      if (
+        before !== undefined &&
+        after !== undefined &&
+        Lane.prs(before).includes(n) &&
+        toldAlready(told(before.state), told(after.state))
+      )
+        return;
+      say.set(n, body);
+    };
+    // The layers that joined a stack that stays, each enqueued once, before the stack's hold is
+    // recorded on it. A layer joining brings no note of another queueing, as one enqueued.
+    const joinedOf = new Map<PrNumber, Array<PrNumber>>();
+    for (const e of lane.entries) {
+      const before = lane0.entries.find((b) => b.number === e.number);
+      if (before === undefined) continue;
+      joinedOf.set(
+        e.number,
+        Lane.prs(e).filter((n) => !Lane.prs(before).includes(n)),
+      );
+    }
+    const enqueueJoined = (number: PrNumber) => {
+      const joined = joinedOf.get(number) ?? [];
+      joinedOf.delete(number);
+      recordAll(p, joined, "enqueued", "added to the queue");
+      for (const n of joined) p.forgetFlakes(n);
+    };
     for (const change of changes) {
       let number: PrNumber;
       let kind: string;
       let message: string;
       let said: Option.Option<string>;
+      let on: ReadonlyArray<PrNumber> | undefined;
       switch (change.kind) {
         case "enqueued": {
           const unit = us.find((u) => u.number === change.number);
@@ -2411,6 +2939,9 @@ const syncLane = (
           kind = "enqueued";
           message = "added to the queue";
           said = Option.some(ENQUEUED);
+          // A note is of one queueing, on one trunk: one from before, or from another lane's, is
+          // not this merge's. A refusal is of a head, and stays.
+          for (const n of prsOf(number)) p.forgetFlakes(n);
           break;
         }
         case "dequeued": {
@@ -2430,16 +2961,23 @@ const syncLane = (
           number = change.number;
           kind = "held";
           message = Hold.display(reason);
-          if (Option.isSome(gate) && Hold.equals(gate.value.reason, reason)) {
+          // What it was told before: a post given up or a review for another branch, which a
+          // review hold it moves to unsaid would leave standing in its comment.
+          const was = lane0.entries.find((e) => e.number === number);
+          const toldUnposted = was !== undefined && unpostedIn(told(was.state));
+          // The queue's own move: nothing for its author to do, and nothing said.
+          if (reason.kind === "other_queue") {
+            said = Option.none();
+          } else if (Option.isSome(gate) && Hold.equals(gate.value.reason, reason)) {
             said = Option.some(gate.value.comment);
           } else if (
             Hold.ofReview(reason) &&
-            Hold.innermost(reason).kind !== "unresolved_threads" &&
-            Hold.innermost(reason).kind !== "review_failed"
+            !SAID_OF_REVIEW.includes(Hold.innermost(reason).kind) &&
+            !toldUnposted
           ) {
             said = Option.none();
           } else if (Hold.ofPrep(reason)) {
-            said = gettingReady.has(number) ? Option.none() : Option.some(GETTING_READY);
+            said = Option.some(GETTING_READY);
           } else {
             said = Option.some(onHold(reason));
           }
@@ -2449,19 +2987,18 @@ const syncLane = (
           number = change.number;
           kind = "released";
           message = "can merge again";
+          const was = lane0.entries.find((e) => e.number === number);
           said = Option.some("No longer on hold. Waiting in its place in the queue.");
+          // Of the PRs it held: one let in only now joins it (below), never held.
+          if (was !== undefined) on = Lane.prs(was).filter((n) => prsOf(number).includes(n));
           break;
         }
       }
-      recordAll(p, prsOf(number), kind, message);
-      if (Option.isSome(said)) {
-        const i = comments.findIndex(([n]) => n === number);
-        if (i >= 0) comments.splice(i, 1);
-        comments.push([number, said.value]);
-      }
+      if (kind === "held") enqueueJoined(number);
+      recordAll(p, on ?? prsOf(number), kind, message);
+      if (Option.isSome(said)) for (const n of prsOf(number)) tell(n, number, said.value);
     }
     // The layers that joined or left a stack that stays, which its own changes do not cover.
-    const joinedComments: Array<readonly [ReadonlyArray<PrNumber>, string]> = [];
     for (const e of lane.entries) {
       const before = lane0.entries.find((b) => b.number === e.number);
       if (before === undefined) continue;
@@ -2478,17 +3015,14 @@ const syncLane = (
           left.filter((n) => !queued.has(n) && !dropped.has(n)),
         );
       }
-      if (joined.length > 0) {
-        recordAll(p, joined, "enqueued", "added to the queue");
-        // The stack's own comment covers its layers before; a layer new to it says it joined.
-        const said = standing(e.state, gate);
-        if (Option.isSome(said)) joinedComments.push([joined, said.value]);
+      enqueueJoined(e.number);
+      // A layer new to the stack was told nothing of it yet: told where the stack stands.
+      for (const n of joined) {
+        const said = standing(told(e.state), gate);
+        if (Option.isSome(said)) tell(n, e.number, said.value);
       }
     }
-    for (const [number, body] of comments) {
-      for (const n of prsOf(number)) comment(p, n, body);
-    }
-    for (const [prs, body] of joinedComments) for (const n of prs) comment(p, n, body);
+    for (const [n, body] of say) comment(p, n, body);
     // Saved when it changed, or has no row yet: the default branch's shows, empty, on the dashboard.
     if (!sameLane(laneIn, lane) || !read.lanes.some(([t]) => t === trunk)) p.saveLane(trunk, lane);
     return [lane, more, aside] as const;
@@ -2666,6 +3200,11 @@ const mayMerge = (
       !p.rowsPending(merge.prs),
     );
     if (Option.isSome(last)) return refuse(last.value);
+    // The last call before the ask: a stack's every layer at the head it was tested at.
+    if (merge.heads !== undefined) {
+      const branches = yield* branchHeads(repo, layers);
+      if (branches.join("\n") !== merge.heads.join("\n")) return refuse("a layer's head moved");
+    }
     return { kind: "passed", heads: reviewed.map(([n, h]) => `${n}@${h}`).join(" ") } as const;
   });
 
@@ -3052,10 +3591,26 @@ const retire = (
       } satisfies JobResult);
     }
     p.saveLane(trunk, leaveLane(p, trunk, yield* p.loadLane(trunk), number));
+    // The ending logged one layer's exit; every layer leaves with the unit, its notes too.
+    for (const l of run.unit.layers) p.forgetFlakes(l.number);
     p.deleteRun(trunk);
     p.arm(TICK, p.now);
     return "finished" as const;
   });
+
+const HEAD_MOVED: JobResult = { kind: "event", event: { kind: "HeadMoved" } };
+
+/** Whether `result` moved the PR's branch: a rebase or fix that published. */
+const published = (result: JobResult): boolean =>
+  result.kind === "event" && (result.event.kind === "Rebased" || result.event.kind === "Fixed");
+
+/**
+ * The PR was pushed past the heads its job ran on, as the Rust's `Outdated` ends a job: what the
+ * job did is for heads gone, and the unit starts over, rebasing the new ones in its place. As the
+ * Rust's, nothing is recorded of it, nor read: the rebase that follows reads the PR.
+ */
+const pushedAsItRan = (c: Ctx): Effect.Effect<StepResult, LoopError, LoopEnv> =>
+  step(c, Option.none(), { kind: "HeadMoved" });
 
 export const laneStep = (
   repo: RepoName,
@@ -3110,26 +3665,71 @@ export const laneStep = (
         if (record === undefined) {
           return yield* new QueueFailed({ reason: `the sandbox job ${w.id} was never recorded` });
         }
-        const isPrivate = c.run.snap.private;
         if (Option.isSome(record.result)) {
           const result = record.result.value as JobResult;
-          // As the Rust's `counted`: a job whose agent the model provider would not run did no
-          // work, and its count is taken back. No other end is told: a job that failed or was
-          // dropped as it ran still counts.
-          if (result.kind === "error" && result.agentUnavailable !== null) {
-            yield* counting((yield* Billing).jobEnded(isPrivate, w.id));
-          }
+          // Asked to stop as its PR was pushed past it, the run the stop ended starts over on the
+          // new heads. One that ended otherwise, its own publish among them, says what it did.
+          if (w.stopping !== undefined && !published(result)) return yield* pushedAsItRan(c);
           const at = Option.getOrElse(record.finishedAt, () => p.now);
-          return yield* afterSandbox(c, result, at);
+          // The head the rebase judged: the job's own, which a push since may have left behind.
+          const judged = (record.spec as SandboxJob).layers.at(-1)?.headRefOid ?? "";
+          return yield* afterSandbox(c, result, at, judged);
         }
         if (p.now >= record.deadline) {
+          // By its deadline the sandbox has ended a job asked to stop: the unit starts over.
+          if (w.stopping !== undefined) {
+            // Only while the job is as read: one that reported, or was given more time, meanwhile
+            // stands, for the next step to take.
+            p.whileDue(w.id, record.deadline);
+            yield* p.endJob(w.id, HEAD_MOVED);
+            return yield* pushedAsItRan(c);
+          }
           return yield* new JobFailed({
             reason: w.started ? "the job timed out" : "the job could not start before its deadline",
+            ...(!w.started && w.notYet === true ? { neverStarted: true } : {}),
             agentUnavailable: null,
             deadline: record.deadline,
           });
         }
         if (w.started) {
+          const spec = record.spec as SandboxJob;
+          // Its stop asked, once that decision committed, and again each poll until taken; its
+          // result, or its deadline, then ends it.
+          if (w.stopping === "asking") {
+            const sandbox = yield* Sandbox;
+            const taken =
+              sandbox.stop === undefined
+                ? yield* Effect.as(sandbox.cancel(w.id), true)
+                : yield* sandbox.stop(w.id);
+            // A stack's run, stopped, tells the queue nothing, and moved no branch: it starts over
+            // at once. One PR's job tells its end, its result or its deadline then ending it.
+            if (taken && spec.stacked) {
+              // Only while it has no result: one its run told meanwhile stands, for the next step.
+              p.whileUnfinished(w.id);
+              p.finishJob(w.id, HEAD_MOVED, false);
+              return yield* pushedAsItRan(c);
+            }
+            const next = taken
+              ? record.deadline
+              : Math.min(record.deadline, p.now + ms(CHECKS_POLL));
+            return save(c, { waiting: { ...w, stopping: taken ? "taken" : "asking" } }, next);
+          }
+          // Told the PR moved: its branches, read now, not the heads the job runs on, as the Rust's
+          // slot reads them. One that cannot be read leaves the job running, as the Rust's.
+          if (w.stopping === undefined) {
+            const live = yield* bestEffort(
+              branchHeads(repo, spec.layers),
+              spec.layers.map((l) => l.headRefOid),
+              "could not read the branches of a running job's PR",
+            );
+            const sandbox = yield* Sandbox;
+            if (
+              live.join("\n") !== spec.layers.map((l) => l.headRefOid).join("\n") &&
+              sandbox.stoppable !== undefined &&
+              (yield* sandbox.stoppable(w.id))
+            )
+              return save(c, { waiting: { ...w, stopping: "asking" } }, p.now);
+          }
           p.arm(laneKey(trunk), record.deadline);
           return "continue" as const;
         }
@@ -3137,11 +3737,9 @@ export const laneStep = (
         // again first: a PR that left meanwhile gets no job.
         const screened = yield* screen(c);
         if (Result.isFailure(screened)) return screened.failure;
-        // Counted as the sandbox is asked to take it, as the Rust's `counted` counts a job just
-        // before its executor runs it: a job the queue ends before this is never counted. A step
-        // that repeats tells it again by the same id.
-        yield* counting((yield* Billing).jobStarted(isPrivate, w.id));
-        const answered = yield* (yield* Sandbox).start(record.spec as SandboxJob);
+        // The sandbox counts each run it asks of its runner, and a count it could not make
+        // fails the job, as the Rust's `counted` does.
+        const answered = yield* counting((yield* Sandbox).start(record.spec as SandboxJob));
         p.jobStarted(w.id);
         // Answered at its start: its result, read by the next step, as any job's.
         if (answered !== undefined) {
@@ -3225,11 +3823,15 @@ const judge = (
   c: Ctx,
   now: Unit,
   ejecting = false,
+  /** Set once it decides the job ends: what fails after is the ending's, not a read's. */
+  deciding?: { value: boolean },
 ): Effect.Effect<Result.Result<Unit, StepResult>, LoopError, LoopEnv> =>
   Effect.gen(function* () {
     const gh = yield* GitHub;
-    const ended = (outcome: Outcome) =>
-      Effect.map(finish(c, Option.some(now), outcome), (r) => Result.fail(r));
+    const ended = (outcome: Outcome, unit: Unit = now) => {
+      if (deciding !== undefined) deciding.value = true;
+      return Effect.map(finish(c, Option.some(unit), outcome), (r) => Result.fail(r));
+    };
     // The merge whose intent is recorded may have landed, its answer lost: it is that merge, and
     // is never asked for again. GitHub may still show the PR open for a moment.
     const merge = Option.getOrUndefined(c.lane.merging);
@@ -3237,7 +3839,21 @@ const judge = (
       const sha = yield* gh.mergedAs(c.repo, merge.top, merge.head);
       if (Option.isSome(sha)) return yield* ended({ kind: "merged", sha: sha.value });
     }
-    if (!unitHasLabel(now, c.settings.label)) {
+    // The stack as GitHub lists it now, read once: a layer it lists no more is no layer of it, and
+    // its label says nothing of the stack (another lane's stack may hold it now); that it left is
+    // the reshape below. An ejection whose read of the stack fails goes ahead on the stack the run
+    // holds, as its own read of the PRs does.
+    const listed = now.stacked
+      ? ejecting
+        ? yield* bestEffort(
+            gh.stackLayers(c.repo, now.number),
+            unitPrs(now),
+            "could not read an ejected stack's layers",
+          )
+        : yield* gh.stackLayers(c.repo, now.number)
+      : unitPrs(now);
+    const still = { ...now, layers: now.layers.filter((l) => listed.includes(l.number)) };
+    if (!unitHasLabel(still, c.settings.label)) {
       // The trigger an ejection was taking off when its step was cut, or GitHub refused the
       // rest, is no person's doing: the job ends as that ejection, for its reason and at the
       // heads it judged, differing from the Rust on purpose, whose next tick reads a
@@ -3245,25 +3861,22 @@ const judge = (
       // of that, a person did.
       const cut = c.run.ejecting;
       const failed = RepoConfig.labels(c.settings).failed;
-      return yield* ended(
-        cut !== undefined && now.layers.every((pr) => PullRequest.hasLabel(pr, failed))
-          ? { kind: "ejected", reason: decodeReason(cut.reason), heads: cut.heads }
-          : { kind: "cancelled" },
-      );
+      if (cut !== undefined && now.layers.every((pr) => PullRequest.hasLabel(pr, failed))) {
+        return yield* ended({
+          kind: "ejected",
+          reason: decodeReason(cut.reason),
+          heads: cut.heads,
+        });
+      }
+      // Of the layers the stack still lists: one gone to another stack keeps its label.
+      return yield* ended({ kind: "cancelled" }, still);
     }
     if (!now.layers.every(PullRequest.isOpen)) return yield* ended({ kind: "left" });
     // Rust's `reshaped`: a PR joined or left the stack since the job read it. A PR that was not
     // stacked when its job began and is a layer now restarts too, differing from the Rust on
-    // purpose: the tick reads its stack whole, a fork layer included. An ejection whose read of
-    // the stack fails goes ahead on the stack the run holds, as its own read of the PRs does.
-    if (now.stacked) {
-      const read = gh.stackLayers(c.repo, now.number);
-      const layers = ejecting
-        ? yield* bestEffort(read, unitPrs(now), "could not read an ejected stack's layers")
-        : yield* read;
-      if (layers.join() !== unitPrs(now).join()) {
-        return yield* ended({ kind: "restarted", why: `the stack of ${refs(now)} changed` });
-      }
+    // purpose: the tick reads its stack whole, a fork layer included.
+    if (now.stacked && listed.join() !== unitPrs(now).join()) {
+      return yield* ended({ kind: "restarted", why: `the stack of ${refs(now)} changed` });
     }
     if (!now.stacked && Option.isSome(top(now).stack)) {
       return yield* ended({ kind: "restarted", why: `${refs(now)} is now a layer of a stack` });
@@ -3308,9 +3921,34 @@ const judge = (
     return Result.succeed(now);
   });
 
+/**
+ * The screen of a step that waits on a rerun GitHub was asked for. A read of it that fails as
+ * `GitHubFailed` (the alarm's budget spent included) decides nothing: the step polls again in place,
+ * within the wait from the ask, and a read that fails past it ends the wait as a rerun that never
+ * started. Only what the screen decides from a read (the PR gone, retargeted, reshaped or pushed
+ * to) ends the job; a rate limit, or a PR not found, goes on as from any step.
+ */
+const screenAwaitingRerun = (
+  c: Ctx,
+  asked: { readonly head: string; readonly at: number },
+): Effect.Effect<Result.Result<Unit, StepResult>, LoopError, LoopEnv> =>
+  Effect.gen(function* () {
+    const deciding = { value: false };
+    const read = yield* Effect.result(
+      Effect.flatMap(readUnit(c), (now) => judge(c, now, false, deciding)),
+    );
+    if (Result.isSuccess(read)) return read.success;
+    const e = read.failure;
+    if (deciding.value || e._tag !== "GitHubFailed") return yield* Effect.fail(e);
+    return Result.fail(yield* rerunRetry(c, Option.none(), asked.head, asked.at, e));
+  });
+
 const iterate = (c: Ctx): Effect.Effect<StepResult, LoopError, LoopEnv> =>
   Effect.gen(function* () {
-    const screened = yield* screen(c);
+    // Every way out of the wait forgets its ask: one recorded is the wait's.
+    const awaited = c.job.phase.kind === "Rerunning" ? c.run.rerunAsked : undefined;
+    const screened =
+      awaited === undefined ? yield* screen(c) : yield* screenAwaitingRerun(c, awaited);
     if (Result.isFailure(screened)) return screened.failure;
     const now = screened.success;
     const phase = c.job.phase;
@@ -3322,22 +3960,13 @@ const iterate = (c: Ctx): Effect.Effect<StepResult, LoopError, LoopEnv> =>
       case "Merging":
         return yield* merging(c, now, phase.head);
       case "Fixing":
-      case "Rerunning":
+        return yield* fixing(c, now, phase);
       case "Rechecking":
-        return yield* new NotPorted({ feature: phaseFeature(phase.kind), where: "run_job" });
+        return yield* rechecking(c, now, phase);
+      case "Rerunning":
+        return yield* rerunning(c, now, phase);
     }
   });
-
-const phaseFeature = (kind: "Fixing" | "Rerunning" | "Rechecking"): string => {
-  switch (kind) {
-    case "Fixing":
-      return "fixes";
-    case "Rerunning":
-      return "reruns";
-    case "Rechecking":
-      return "rechecks";
-  }
-};
 
 /** Rust's `green_and_clean`: a PR that merges into `trunk` as it is, its checks passed. */
 const greenAndClean = (
@@ -3407,7 +4036,11 @@ const rebasing = (c: Ctx, now: Unit): Effect.Effect<StepResult, LoopError, LoopE
       }
     }
     recordAll(c.p, prs, "rebasing", `onto ${c.trunk}`);
-    for (const n of prs) comment(c.p, n, `Rebasing onto \`${c.trunk}\`.`);
+    // Said once while the lane is on this rebase: a start that found the branch pushed to begins
+    // it again with nothing new to say.
+    if (c.run.rebaseSaid !== true)
+      for (const n of prs) comment(c.p, n, `Rebasing onto \`${c.trunk}\`.`);
+    c.run = { ...c.run, rebaseSaid: true };
     return yield* addJob(c, now, {
       task: "rebase",
       conflicts: c.run.agent ? "resolve" : "leave",
@@ -3415,14 +4048,337 @@ const rebasing = (c: Ctx, now: Unit): Effect.Effect<StepResult, LoopError, LoopE
   });
 
 /**
+ * Rust's `run_job` for `Phase::Fixing`: the failing layer's fix, its checks' failures read from
+ * GitHub, on the head the checks ran on, onto the trunk's head for the bottom layer or the layer
+ * below's head above it.
+ */
+const fixing = (
+  c: Ctx,
+  now: Unit,
+  phase: Extract<Job.Phase, { readonly kind: "Fixing" }>,
+): Effect.Effect<StepResult, LoopError, LoopEnv> =>
+  Effect.gen(function* () {
+    const gh = yield* GitHub;
+    const prs = unitPrs(now);
+    const failing = c.run.failing;
+    const attempt = `attempt ${c.job.fixes} of ${c.job.fixAttempts}`;
+    const on = now.stacked ? ` on #${now.layers[failing]?.number ?? top(now).number}` : "";
+    const failed = phase.failed.join(", ");
+    recordAll(c.p, prs, "fixing", `${failed}${on}, ${attempt}`);
+    for (const n of prs)
+      comment(c.p, n, `Required checks failed${on}: ${failed}. Fixing them, ${attempt}.`);
+    const head = c.run.heads[failing] ?? phase.head;
+    const below = failing === 0 ? phase.base : (c.run.heads[failing - 1] ?? phase.base);
+    const failures = yield* gh.checkFailures(c.repo, head, phase.failed);
+    return yield* addJob(c, now, { task: "fix", layer: failing, head, base: below, failures });
+  });
+
+/**
+ * Rust's `run_job` for `Phase::Rechecking`: the agent found nothing to fix, so the failing layer's
+ * checks run again on a new commit of its head's files.
+ */
+const rechecking = (
+  c: Ctx,
+  now: Unit,
+  phase: Extract<Job.Phase, { readonly kind: "Rechecking" }>,
+): Effect.Effect<StepResult, LoopError, LoopEnv> =>
+  Effect.gen(function* () {
+    const prs = unitPrs(now);
+    const failed = phase.failed.join(", ");
+    recordAll(c.p, prs, "rechecking", failed);
+    for (const n of prs)
+      comment(
+        c.p,
+        n,
+        `The agent found nothing to fix in the code for ${failed}. Running the checks again.`,
+      );
+    const failing = c.run.failing;
+    return yield* addJob(c, now, {
+      task: "recheck",
+      layer: failing,
+      head: c.run.heads[failing] ?? phase.head,
+    });
+  });
+
+/**
+ * Rust's `run_job` for `Phase::Rerunning` and its `rerun_failed`: GitHub Actions runs the failed
+ * jobs of the workflow runs `runs` again, on the failing layer's head as the checks were judged on
+ * it, once; the job waits, at most `RERUN_STARTS_WITHIN` from the ask, for its checks to show none
+ * of the runs still to run again, and reads them again from then. A rerun asks GitHub, not the
+ * runner: nothing counts toward fair use.
+ *
+ * Where it differs from the Rust, on purpose:
+ * - The wait is the job's, polled, where the Rust slept inside one pass.
+ * - The ask is committed before GitHub hears it (`JobRun.rerunAsked`). A step that finds it with
+ *   no answer asks again only the runs still listed to run again, and an answer that may be to a
+ *   rerun GitHub already took is no refusal: the wait from the ask decides.
+ * - A GitHub failure other than a rate limit, in the ask or a read of the wait, is tried again in
+ *   place until the wait from the ask is past, where the Rust took the ask's as a failed rerun.
+ * - The branch is read again before the ask is recorded: a push since is judged afresh.
+ */
+const rerunning = (
+  c: Ctx,
+  now: Unit,
+  phase: Extract<Job.Phase, { readonly kind: "Rerunning" }>,
+): Effect.Effect<StepResult, LoopError, LoopEnv> =>
+  Effect.gen(function* () {
+    // The head the runs were read on: a push since leaves them the old head's.
+    const head = c.run.heads[c.run.failing] ?? phase.head;
+    const recorded = c.run.rerunAsked;
+    if (recorded?.head === head) {
+      return yield* recorded.answered
+        ? rerunWait(c, now, phase, head, recorded.at)
+        : rerunAsk(c, now, phase, head, recorded.at, false);
+    }
+    const prs = unitPrs(now);
+    // The branch read again: a push since is judged afresh, and the old head's runs not asked. A
+    // branch gone is no head to run again: polled, the next step reads the PR as it is. A read
+    // that fails otherwise leaves the ask as the Rust's, which read nothing.
+    if (!isFork(now)) {
+      const branch = yield* rerunCall(branchHeads(c.repo, now.layers));
+      if (Result.isFailure(branch)) {
+        if (branch.failure._tag === "GitHubNotFound")
+          return save(c, { waiting: { kind: "poll" } }, c.p.now + ms(RERUN_POLL));
+        yield* Effect.logWarning(
+          "asking for a rerun on the head read: its branch read failed",
+          branch.failure,
+        );
+      } else if (branch.success.join("\n") !== c.run.heads.join("\n")) {
+        recordAll(c.p, prs, "head-moved", "the PR branch was pushed to");
+        c.run = { ...c.run, heads: branch.success };
+        return yield* step(c, Option.some(now), { kind: "HeadMoved" });
+      }
+    }
+    const asked = { at: c.p.now, head, answered: false };
+    const writing = new Pending(`${c.p.key}/rerun`, c.p.now);
+    const what = phase.failed.join(", ");
+    recordAll(writing, prs, "rerunning", what);
+    for (const n of prs)
+      comment(
+        writing,
+        n,
+        `Required checks failed: ${what}. Running the failed jobs again once, as a failure may not be the code's.`,
+      );
+    // On the run as stored, as an ejection's intent is (`JobRun.ejecting`): a step cut short after
+    // it commits nothing else of its own, and its replay finds the ask.
+    const stored = Option.getOrUndefined(yield* c.p.run(c.trunk)) as LaneRun | undefined;
+    writing.saveRun(c.trunk, {
+      ...(stored?.kind === "job" ? stored : c.run),
+      rerunAsked: asked,
+    } satisfies JobRun);
+    // Guards no job's row, so it stands, or fails the step, which asks nothing.
+    yield* writing.commit(Option.none());
+    c.run = { ...c.run, rerunAsked: asked };
+    return yield* rerunAsk(c, now, phase, head, asked.at, true);
+  });
+
+/**
+ * A GitHub call of the rerun: its failure, rate limits aside, is the rerun's to try again in place
+ * (`rerunRetry`), never the lane's, which would delete the run and rebase it again.
+ */
+const rerunCall = <A>(
+  e: Effect.Effect<A, GitHubError, GitHub>,
+): Effect.Effect<Result.Result<A, GitHubFailed | GitHubNotFound>, GitHubRateLimited, GitHub> =>
+  Effect.catch(Effect.map(e, Result.succeed), (err) =>
+    err._tag === "GitHubRateLimited" ? Effect.fail(err) : Effect.succeed(Result.fail(err)),
+  );
+
+const rerunNeverStarted = () =>
+  `GitHub did not start the failed jobs again within ${Duration.toMinutes(RERUN_STARTS_WITHIN)} minutes`;
+
+/** A failed GitHub call of the rerun: polled again, until the wait from the ask is past. */
+const rerunRetry = (
+  c: Ctx,
+  now: Option.Option<Unit>,
+  head: string,
+  at: number,
+  e: GitHubFailed | GitHubNotFound,
+): Effect.Effect<StepResult, LoopError, LoopEnv> =>
+  Effect.gen(function* () {
+    if (c.p.now - at >= ms(RERUN_STARTS_WITHIN)) {
+      // A wait the alarm's spent budget ended: the step after it runs in another alarm.
+      const after = isBudgetExceeded(e) ? ms((yield* QueueConfig).poll) : 0;
+      return yield* rerunFailed(c, now, head, rerunNeverStarted(), after);
+    }
+    yield* Effect.logWarning("running the failed jobs again", e);
+    return save(c, { waiting: { kind: "poll" } }, c.p.now + ms(RERUN_POLL));
+  });
+
+/**
+ * Asks GitHub to run the failed jobs again: `first`, every run judged; otherwise only those still
+ * listed to run again, as GitHub may have taken an ask whose answer was lost.
+ */
+const rerunAsk = (
+  c: Ctx,
+  now: Unit,
+  phase: Extract<Job.Phase, { readonly kind: "Rerunning" }>,
+  head: string,
+  at: number,
+  first: boolean,
+): Effect.Effect<StepResult, LoopError, LoopEnv> =>
+  Effect.gen(function* () {
+    const gh = yield* GitHub;
+    const prs = unitPrs(now);
+    let runs = phase.runs;
+    if (!first) {
+      const listed = yield* rerunCall(gh.checks(c.repo, head));
+      if (Result.isFailure(listed))
+        return yield* rerunRetry(c, Option.some(now), head, at, listed.failure);
+      const still = new Set(listed.success.reruns.values());
+      runs = runs.filter((run) => still.has(run));
+    }
+    const jobs: Array<Checks.FailedJob> = [];
+    for (const run of runs) {
+      // What failed, read before the run's latest attempt is the next one: a report only, so a
+      // failed read leaves it out and the jobs still run again.
+      const failed = yield* bestEffort(
+        gh.failedJobs(c.repo, run, phase.failed),
+        [],
+        "reading failed jobs",
+      );
+      const outcome = yield* rerunCall(gh.rerunFailedJobs(c.repo, head, run));
+      if (Result.isFailure(outcome)) {
+        // The runs already started are recorded: the replay asks only those still listed.
+        if (jobs.length > 0) yield* Flakes.ranAgain(c.p, prs, head, jobs);
+        return yield* rerunRetry(c, Option.some(now), head, at, outcome.failure);
+      }
+      const answer = outcome.success;
+      // Only a first ask knows no rerun of its own is going: a later one's doubt is the wait's.
+      if (answer.kind === "refused" || (answer.kind === "inDoubt" && first)) {
+        return yield* rerunFailed(c, Option.some(now), head, answer.reason);
+      }
+      // Started, or a later ask's doubt, which the wait reads as running: its jobs ran again.
+      jobs.push(...failed);
+    }
+    if (jobs.length > 0) yield* Flakes.ranAgain(c.p, prs, head, jobs);
+    c.run = { ...c.run, rerunAsked: { at, head, answered: true } };
+    return save(c, { waiting: { kind: "poll" } }, c.p.now + ms(RERUN_POLL));
+  });
+
+/** Waits for GitHub to show the runs running again, at most `RERUN_STARTS_WITHIN` from the ask. */
+const rerunWait = (
+  c: Ctx,
+  now: Unit,
+  phase: Extract<Job.Phase, { readonly kind: "Rerunning" }>,
+  head: string,
+  at: number,
+): Effect.Effect<StepResult, LoopError, LoopEnv> =>
+  Effect.gen(function* () {
+    const checks = yield* rerunCall((yield* GitHub).checks(c.repo, head));
+    if (Result.isFailure(checks))
+      return yield* rerunRetry(c, Option.some(now), head, at, checks.failure);
+    if (![...checks.success.reruns.values()].some((run) => phase.runs.includes(run))) {
+      c.run = { ...c.run, publishedAt: c.p.now, rerunAsked: undefined };
+      return yield* step(c, Option.some(now), { kind: "ChecksRerun" });
+    }
+    if (c.p.now - at >= ms(RERUN_STARTS_WITHIN)) {
+      return yield* rerunFailed(c, Option.some(now), head, rerunNeverStarted());
+    }
+    return save(c, { waiting: { kind: "poll" } }, c.p.now + ms(RERUN_POLL));
+  });
+
+/**
+ * GitHub ran no failed job again on `head`: kept in the store, by the failing layer's PR, so it
+ * is not asked again there; and the fix follows.
+ */
+const rerunFailed = (
+  c: Ctx,
+  now: Option.Option<Unit>,
+  head: string,
+  why: string,
+  after = 0,
+): Effect.Effect<StepResult, LoopError, LoopEnv> =>
+  Effect.gen(function* () {
+    // With no read of the unit, as the job holds it: the same PRs, which a read that showed them
+    // changed would have ended the job for.
+    const layers = Option.match(now, {
+      onNone: () => c.run.unit.layers.map((l) => l.number),
+      onSome: unitPrs,
+    });
+    Flakes.refusedRerun(c.p, layers[c.run.failing] ?? c.run.unit.number, head);
+    recordAll(c.p, layers, "rerun-failed", why);
+    c.run = { ...c.run, rerunAsked: undefined };
+    return yield* step(c, now, { kind: "RerunFailed", reason: why }, after);
+  });
+
+/**
+ * Whether a stack's layer is not at the head its publish names, read as `branches`: pushed to since
+ * the queue published it. A stack's tested heads are the heads it published, so a layer elsewhere
+ * is a push. A publish that names no heads (one PR's, or one told before a stack's named them) is
+ * taken as the branches show it.
+ */
+const pushedSincePublish = (
+  unit: UnitRef,
+  event: { readonly heads?: ReadonlyArray<string> },
+  branches: ReadonlyArray<string>,
+): boolean =>
+  unit.stacked && event.heads !== undefined && event.heads.join("\n") !== branches.join("\n");
+
+/** A stack pushed to since its publish: started over on the branches, as a push anywhere. */
+const pushedAfterPublish = (c: Ctx): Effect.Effect<StepResult, LoopError, LoopEnv> => {
+  const prs = c.run.unit.layers.map((l) => l.number);
+  recordAll(c.p, prs, "head-moved", "the PR branch was pushed to");
+  return step(c, Option.none(), { kind: "HeadMoved" });
+};
+
+/**
+ * What the Rust's `run_job` does with a fix's or a re-check's event: the heads the restack judged,
+ * or the branches as they are once published, said on every PR; a re-check's head kept, for its
+ * checks to count only if what failed ran again.
+ */
+const afterFix = (
+  c: Ctx,
+  phase: Extract<Job.Phase, { readonly kind: "Fixing" | "Rechecking" }>,
+  event: Job.Event,
+  at: number,
+): Effect.Effect<StepResult, LoopError, LoopEnv> =>
+  Effect.gen(function* () {
+    c.run = { ...c.run, publishedAt: at };
+    if (event.kind === "RestackFailed") c.run = { ...c.run, heads: event.heads };
+    const layers = c.run.unit.layers;
+    const prs = layers.map((l) => l.number);
+    const said =
+      event.kind === "Fixed"
+        ? phase.kind === "Fixing"
+          ? `Pushed a fix as ${event.head}. Waiting for checks.`
+          : `Pushed ${event.head}. Waiting for checks.`
+        : event.kind === "Rebased" && phase.kind === "Fixing"
+          ? `Rebased to ${event.head}, as the fix needs what \`${c.trunk}\` has. Waiting for checks.`
+          : undefined;
+    if (said !== undefined && (event.kind === "Fixed" || event.kind === "Rebased")) {
+      const heads = yield* branchHeads(c.repo, layers);
+      c.run = { ...c.run, heads };
+      if (pushedSincePublish(c.run.unit, event, heads)) {
+        recordAll(c.p, prs, "published", event.head);
+        return yield* pushedAfterPublish(c);
+      }
+      if (phase.kind === "Rechecking") {
+        const rechecked = heads[c.run.failing] ?? event.head;
+        c.lane = Lane.setRecheck(c.lane, c.run.unit.number, rechecked, phase.failed);
+        c.p.saveLane(c.trunk, c.lane);
+      }
+      recordAll(c.p, prs, "published", event.head);
+      for (const n of prs) comment(c.p, n, said);
+    }
+    // Unlike the Rust, whose give-up lived only in its job: kept with the lane, in the step that
+    // decides the re-check, so a run that fails before the re-check is recorded cannot earn a
+    // second fix on the same heads.
+    if ((event.kind === "FixGaveUp" || event.kind === "Retitled") && phase.kind === "Fixing") {
+      c.lane = Lane.setGaveUp(c.lane, c.run.unit.number, c.run.heads, c.run.failing, phase.failed);
+      c.p.saveLane(c.trunk, c.lane);
+    }
+    return yield* step(c, Option.none(), event);
+  });
+
+/**
  * A job's count told to billing: the plan unread fails the job, as the Rust's `counted` fails it,
  * on the PR's clock of failures (`JOB_ERRORS_FOR`).
  */
-const counting = (told: Effect.Effect<void, BillingUnavailable>) =>
-  Effect.mapError(
-    told,
-    (e) =>
-      new JobFailed({ reason: `the plan could not be read: ${e.reason}`, agentUnavailable: null }),
+const counting = <A, E, R>(told: Effect.Effect<A, E | BillingUnavailable, R>) =>
+  Effect.mapError(told, (e) =>
+    isBillingUnavailable(e)
+      ? new JobFailed({ reason: `the plan could not be read: ${e.reason}`, agentUnavailable: null })
+      : (e as Exclude<E, BillingUnavailable>),
   );
 
 /** Records a sandbox job under an id fixed now, committed with the step; the next step starts it. */
@@ -3439,10 +4395,17 @@ const addJob = (c: Ctx, now: Unit, task: Task): Effect.Effect<StepResult, LoopEr
     // Never less than the sandbox's own allowance for a job: one the queue gives up on first is
     // cancelled while it still runs.
     const timeout = Math.max(ms((yield* QueueConfig).jobTimeout), (yield* Sandbox).waitsMs ?? 0);
+    // The heads the job is to judge, as the branches have them now, as the Rust's `fetch_layers`
+    // reads them: the PR's own read lags a push by seconds, and a sandbox that read the branch
+    // would find the job's head already moved. A fork's is the head the queue pinned.
+    const heads = isFork(now)
+      ? now.layers.map((pr) => pr.headRefOid)
+      : yield* branchHeads(c.repo, now.layers);
     const id = `${c.run.id}/${c.run.jobs}`;
     const job: SandboxJob = {
       id,
       repo: c.repo.toString(),
+      private: c.run.snap.private,
       trunk: c.trunk,
       trunkSha: c.run.snap.trunkSha,
       settings: c.run.settings,
@@ -3451,10 +4414,10 @@ const addJob = (c: Ctx, now: Unit, task: Task): Effect.Effect<StepResult, LoopEr
       number: now.number,
       base: now.base,
       stacked: now.stacked,
-      layers: now.layers.map((pr) => ({
+      layers: now.layers.map((pr, i) => ({
         number: pr.number,
         headRefName: pr.headRefName,
-        headRefOid: pr.headRefOid,
+        headRefOid: heads[i] ?? pr.headRefOid,
         isCrossRepository: pr.isCrossRepository,
       })),
       ...task,
@@ -3482,6 +4445,7 @@ const afterSandbox = (
   c: Ctx,
   result: JobResult,
   at: number,
+  judged: string,
 ): Effect.Effect<StepResult, LoopError, LoopEnv> =>
   Effect.gen(function* () {
     if (result.kind === "error") {
@@ -3496,15 +4460,22 @@ const afterSandbox = (
     }
     const event = result.event;
     const phase = c.job.phase;
+    if (phase.kind === "Fixing" || phase.kind === "Rechecking")
+      return yield* afterFix(c, phase, event, at);
     if (phase.kind !== "Rebasing") {
+      // A rerun asks GitHub, not the sandbox: no job of the run's answers it.
       return yield* new NotPorted({
-        feature:
-          phase.kind === "Fixing" || phase.kind === "Rerunning" || phase.kind === "Rechecking"
-            ? phaseFeature(phase.kind)
-            : "a sandbox result outside a rebase",
+        feature: "a sandbox result outside a rebase",
         where: "a sandbox result",
       });
     }
+    // Getting ready resolves it off the lane: GitHub may not show the conflict yet.
+    // The rebase is over, but for a start that found the branch pushed to: the next is new.
+    if (event.kind !== "HeadMoved") c.run = { ...c.run, rebaseSaid: false };
+    // Of the head the rebase read: a stack's run reads its branches as it begins, after the job
+    // was saved; a sandbox that does not say read the job's.
+    if (event.kind === "RebaseConflict")
+      yield* (yield* Prep).conflicted(c.p, c.run.unit.number, event.heads?.at(-1) ?? judged);
     c.run = { ...c.run, publishedAt: at };
     // What the rebase judged, before any publish: not the refs as they are now.
     if (event.kind === "RebaseFailed") c.run = { ...c.run, heads: event.heads };
@@ -3523,6 +4494,7 @@ const afterSandbox = (
       c.run = { ...c.run, heads };
       const prs = layers.map((l) => l.number);
       recordAll(c.p, prs, "published", event.head);
+      if (pushedSincePublish(c.run.unit, event, heads)) return yield* pushedAfterPublish(c);
       for (const n of prs) comment(c.p, n, `Rebased to ${event.head}. Waiting for checks.`);
     }
     return yield* step(c, Option.none(), event);
@@ -3647,8 +4619,8 @@ const awaitingChecks = (
       const [s, ns] = checks.verdict;
       if (s === "Failed") {
         failing = i;
-        // Flakes off: no rerun was refused, as none was asked for.
-        reruns = checks.reruns;
+        const layer = now.layers[i]?.number ?? now.number;
+        if (!(yield* Flakes.rerunRefused(c.p, layer, head))) reruns = checks.reruns;
         state = "Failed";
         names = [...ns];
         break;
@@ -3684,9 +4656,28 @@ const awaitingChecks = (
     // Getting ready reads a skipped check as a pass, which a recheck's is not.
     const rechecking = Option.exists(recheck, ([head]) => heads.includes(head));
     if (rechecking) reruns = [];
+    // The agent gave up on these very heads in a run that ended before its re-check was recorded:
+    // the re-check is owed, not another fix. A moved head answers for nothing.
+    const gave = Option.filter(
+      Lane.gaveUp(c.lane, now.number),
+      (g) => g.layer === failing && g.heads.join("\n") === heads.join("\n"),
+    );
+    if (state === "Failed" && Option.isSome(gave) && !c.job.rechecked) {
+      const head = heads[failing] ?? "";
+      c.job = {
+        ...c.job,
+        phase: { kind: "Rechecking", head, base, failed: gave.value.failed },
+        rechecked: true,
+      };
+      return save(c, { waiting: { kind: "none" } }, c.p.now);
+    }
     switch (state) {
       case "Passed":
-        // Flakes off: no rerun to report as passed.
+        for (const head of heads) {
+          const passed = yield* Flakes.reportPassed(c.p, prs, head);
+          if (Option.isNone(passed)) continue;
+          recordAll(c.p, passed.value.prs, "rerun-passed", passed.value.each);
+        }
         return yield* step(c, Option.some(now), { kind: "ChecksPassed" });
       case "Failed":
         if (!c.run.agent && reruns.length > 0) {
@@ -3822,7 +4813,13 @@ const merging = (c: Ctx, now: Unit, head: string): Effect.Effect<StepResult, Loo
     // Rust's `start_merge`: the intent is saved before GitHub is asked.
     c.lane = {
       ...c.lane,
-      merging: Option.some({ number: now.number, prs: unitPrs(now), top: top(now).number, head }),
+      merging: Option.some({
+        number: now.number,
+        prs: unitPrs(now),
+        top: top(now).number,
+        head,
+        ...(now.stacked ? { heads: c.run.heads } : {}),
+      }),
     };
     c.p.saveLane(c.trunk, c.lane);
     return save(c, { waiting: { kind: "mergeAsk" } }, c.p.now);
@@ -4131,13 +5128,6 @@ const step = (
     const t = Job.step(c.job, event);
     switch (t.kind) {
       case "Continue": {
-        const phase = t.job.phase.kind;
-        if (phase === "Fixing" || phase === "Rerunning" || phase === "Rechecking") {
-          return yield* new NotPorted({
-            feature: phaseFeature(phase),
-            where: `run_job, after ${event.kind}`,
-          });
-        }
         c.job = t.job;
         return save(c, { waiting: { kind: after > 0 ? "poll" : "none" } }, c.p.now + after);
       }
@@ -4256,9 +5246,14 @@ const finish = (
             discard: true,
           }),
         );
-        for (const n of prs) p.clearLabelHead(n, settings.label);
+        // Of the layers the read still lists: one another stack took is not of this one.
+        const ended = Option.match(now, {
+          onNone: () => prs,
+          onSome: (u) => u.layers.map((pr) => pr.number),
+        });
+        for (const n of ended) p.clearLabelHead(n, settings.label);
         lane = leaveLane(p, trunk, lane, number);
-        for (const n of prs) {
+        for (const n of ended) {
           exit(
             p,
             summaries,
@@ -4270,7 +5265,7 @@ const finish = (
             Option.none(),
           );
         }
-        yield* commentLeft(repo, p, settings.label, prs, prs);
+        yield* commentLeft(repo, p, settings.label, ended, ended);
         break;
       }
       case "left": {
@@ -4291,6 +5286,8 @@ const finish = (
         break;
     }
     p.saveLane(trunk, lane);
+    // A PR that leaves takes its flakes with it as its exit commits (`Pending`): a merge's layers
+    // still settling, with no exit yet, keep theirs for the comment each merges with once confirmed.
     p.deleteRun(trunk);
     // The trunk's count of failures outside the job goes with any outcome, as the Rust's. A
     // fork's spend does not: however its job ended, the next start counts on.
@@ -4321,7 +5318,10 @@ const keepCheckListings = (
     }
   });
 
-/** What MergeLoop cannot yet do, for a feature this port has yet to bring. */
+/**
+ * What MergeLoop cannot yet do, for a feature this port has yet to bring or this deployment
+ * switched off.
+ */
 const cannotYet = (feature: string): string => {
   switch (feature) {
     case "fixes":
@@ -4332,8 +5332,11 @@ const cannotYet = (feature: string): string => {
       return "run a PR's checks again on a new commit";
     case "sandbox":
       return "run a job here: this deployment has no sandbox for one";
+    // Switched off on this deployment, not missing: "cannot yet" until it is switched on.
+    case "sandbox switched off":
+      return "run a job on this PR: this deployment's sandbox is switched off. Queue it again once it is back on";
     case "review":
-      return "review a PR with its agent here";
+      return "review this PR with its agent: this deployment runs no agent review now. Queue it again once it does, or have a maintainer turn the review off for this repo";
     case "billing":
       return "check this workspace's plan here";
     default:
@@ -4443,6 +5446,9 @@ export const laneFailed = (
     // started again at the next poll, until its deadline. Nothing of the run ends, and nothing is
     // asked to stop: a second job under a new id could run beside the first.
     if (error._tag === "SandboxNotYet") {
+      // Remembered with the run: a start the sandbox may hold, to its deadline.
+      if (run.kind !== "resume" && run.waiting.kind === "sandbox" && run.waiting.notYet !== true)
+        p.saveRun(trunk, { ...run, waiting: { ...run.waiting, notYet: true } });
       p.arm(laneKey(trunk), p.now + poll);
       return true;
     }
@@ -4535,7 +5541,10 @@ export const laneFailed = (
       () => p.now,
     );
     p.noteFailing(trunk, number);
-    if (p.now - since < ms(JOB_ERRORS_FOR)) {
+    // A job whose start was "not yet" to its deadline has waited its whole time already: ejected
+    // now, not run again for another.
+    const waitedOut = error._tag === "JobFailed" && error.neverStarted === true;
+    if (p.now - since < ms(JOB_ERRORS_FOR) && !waitedOut) {
       p.deleteRun(trunk);
       p.arm(TICK, p.now + poll);
       return true;
@@ -4564,6 +5573,9 @@ export const wakeStep = (
       const last = yield* metaNumber(META.tickAt);
       p.arm(TICK, Math.max(p.now, last + ms(TICK_GAP)));
     }
+    // A job beside a lane that reported: the tick takes it.
+    const beside = yield* q.jobsUnder(PREP_KEY);
+    if (beside.some((j) => Option.isSome(j.result))) p.arm(TICK, p.now);
     for (const trunk of yield* q.runs) {
       const run = Option.getOrUndefined(yield* p.run(trunk)) as LaneRun | undefined;
       if (run?.kind !== "job") continue;

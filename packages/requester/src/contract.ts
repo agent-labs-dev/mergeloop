@@ -24,6 +24,16 @@ export type JobOf = Front.JobOf;
 /** The runner's states in which a job is not yet its: an acceptance it may still roll back. */
 export const ACCEPTING: ReadonlySet<string> = new Set(["Accepting", "Leased"]);
 
+/** What a job not started is refused as, the deployment's sandbox switched off: the PR is told so. */
+export const OFF = "sandbox switched off";
+
+/**
+ * Why no job starts: the deployment's sandbox is switched off. What is already running is still
+ * taken, stopped and settled; a job not yet started, or a stack's next layer, is not asked.
+ */
+export const SWITCHED_OFF =
+  "this deployment's sandbox is switched off, so no job starts: queue the PR again once it is back on";
+
 /** The runner could not be asked: transient. */
 export class RunnerUnavailable extends Schema.TaggedError<RunnerUnavailable>()(
   "RunnerUnavailable",
@@ -31,12 +41,21 @@ export class RunnerUnavailable extends Schema.TaggedError<RunnerUnavailable>()(
 ) {}
 
 /**
+ * A start the runner was sent whose answer never came: it may hold the job. Unknown, never a
+ * failure of the start: asked again under the same job, the start attaches to what it holds.
+ * Only a start fails with it.
+ */
+export class StartUnanswered extends Schema.TaggedError<StartUnanswered>()("StartUnanswered", {
+  reason: Schema.String,
+}) {}
+
+/**
  * The runner, as a requester asks it: the requester's front (`Front.make`), built once with the
  * requester's tag, which no call names. A job of another requester's cannot be reached through it:
  * it is told as a job never begun. A delivery the runner cannot read whole is
  * `JobRunner.DeliveryUnreadable`, never none.
  */
-export type RunnerPort = Front.Front<RunnerUnavailable>;
+export type RunnerPort = Front.Front<RunnerUnavailable | StartUnanswered>;
 
 /**
  * Whether `who` is a job of the requester `tag` in `place`: its tag, installation and repository.

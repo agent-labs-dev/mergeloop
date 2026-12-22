@@ -4,7 +4,15 @@
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
-import { deliveryKey, type Fact, Heard, type KeptFact } from "../src/Heard.ts";
+import * as Statement from "effect/sql/Statement";
+import {
+  deliveryKey,
+  type Fact,
+  Heard,
+  type KeptFact,
+  REPLIES_BACKOFF_MOST,
+  REPLIES_PACE_KEY,
+} from "../src/Heard.ts";
 import { RepoStore } from "../src/RepoStore.ts";
 import { exec, Stores, T0 } from "./support.ts";
 
@@ -264,6 +272,365 @@ describe("Heard", () => {
         .pipe(Effect.ignore);
       expect(yield* facts).toEqual([]);
       expect(yield* heard.applied("d-1")).toBe(false);
+    }).pipe(Effect.provide(Stores)),
+  );
+});
+
+describe("a person's word on a PR, kept for the agent's review", () => {
+  const approved = (pr: number, by: string, commit: string): Fact => ({
+    kind: "approved",
+    pr,
+    by,
+    commit,
+  });
+  const asked = (pr: number, by: string, commit: string, note: string): Fact => ({
+    kind: "changes_requested",
+    pr,
+    by,
+    commit,
+    note,
+  });
+  const thread = (pr: number, by: string): Fact => ({ kind: "thread", pr, by });
+  const said = (pr: number, by: string): Fact => ({ kind: "said", pr, by });
+  const ofKind = {
+    approved: (pr: number, by: string) => approved(pr, by, "c"),
+    changes_requested: (pr: number, by: string) => asked(pr, by, "c", "n"),
+    thread,
+    said,
+  } as const;
+  const replies = (pr: number) => Effect.flatMap(Heard, (h) => h.replies(pr));
+  const all = Effect.flatMap(Heard, (h) => h.all);
+  /** A review of PR `pr` here, in `status`: one that asks a human, unless told. */
+  const reviewed = (pr: number, status = "asks", head = "h") =>
+    exec(
+      "INSERT INTO reviews (number, head_sha, status, created_at, updated_at) VALUES (?, ?, ?, 0, 0)",
+      pr,
+      head,
+      status,
+    );
+
+  it.effect(
+    "keeps each kind, with who, the commit and the note, read by its PR apart from the queue's",
+    () =>
+      Effect.gen(function* () {
+        const heard = yield* Heard;
+        yield* reviewed(5);
+        yield* reviewed(6);
+        yield* heard.keep("d-1", [pushed(5, "a1")], T0);
+        yield* heard.keep("d-2", [approved(5, "ann", "c1")], T0 + 1);
+        yield* heard.keep("d-3", [asked(5, "bo", "c1", "rename it")], T0 + 2);
+        yield* heard.keep("d-4", [thread(5, "cy"), said(6, "di")], T0 + 3);
+        expect((yield* replies(5)).map((r) => [r.fact, r.delivery, r.heardAt])).toEqual([
+          [approved(5, "ann", "c1"), "d-2", T0 + 1],
+          [asked(5, "bo", "c1", "rename it"), "d-3", T0 + 2],
+          [thread(5, "cy"), "d-4", T0 + 3],
+        ]);
+        expect((yield* replies(6)).map((r) => r.fact)).toEqual([said(6, "di")]);
+        expect(yield* replies(7)).toEqual([]);
+        // The queue reads its own facts only; everything heard is there for a view.
+        expect((yield* facts).map((f) => f.fact)).toEqual([pushed(5, "a1")]);
+        expect((yield* all).map((f) => f.fact.kind)).toEqual([
+          "pushed",
+          "approved",
+          "changes_requested",
+          "thread",
+          "said",
+        ]);
+      }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect(
+    "keeps a reply in a thread only for a PR whose latest review asks, failed or sent back",
+    () =>
+      Effect.gen(function* () {
+        const heard = yield* Heard;
+        const states = ["pending", "running", "asks", "failed", "approved", "changes", "stale"];
+        for (const [i, status] of states.entries()) yield* reviewed(10 + i, status);
+        yield* heard.keep("d-1", [pushed(4, "h"), thread(4, "ann"), said(4, "ann")], T0);
+        for (const [i] of states.entries()) yield* heard.keep("", [thread(10 + i, "bo")], T0 + 1);
+        expect(yield* replies(4)).toEqual([]);
+        expect((yield* all).map((f) => f.fact)).toEqual([
+          pushed(4, "h"),
+          thread(12, "bo"),
+          thread(13, "bo"),
+          thread(15, "bo"),
+        ]);
+        expect(yield* heard.applied("d-1")).toBe(true);
+      }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect(
+    "keeps a review of the PR, or something said, only while the latest review asks or failed",
+    () =>
+      Effect.gen(function* () {
+        const heard = yield* Heard;
+        const states = ["pending", "running", "asks", "failed", "approved", "changes", "stale"];
+        for (const [i, status] of states.entries()) yield* reviewed(30 + i, status);
+        for (const [i] of states.entries())
+          yield* heard.keep(
+            "",
+            [said(30 + i, "bo"), approved(30 + i, "bo", "c"), asked(30 + i, "cy", "c", "n")],
+            T0,
+          );
+        expect((yield* all).map((f) => [f.fact.pr, f.fact.kind])).toEqual([
+          [32, "said"],
+          [32, "approved"],
+          [32, "changes_requested"],
+          [33, "said"],
+          [33, "approved"],
+          [33, "changes_requested"],
+        ]);
+      }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("reads the PR's latest review alone, whatever an earlier one was", () =>
+    Effect.gen(function* () {
+      const heard = yield* Heard;
+      // Asked once, answered since: nothing more to answer.
+      yield* reviewed(20, "asks", "h1");
+      yield* reviewed(20, "approved", "h2");
+      // Approved once, asking now.
+      yield* reviewed(21, "approved", "h1");
+      yield* reviewed(21, "asks", "h2");
+      yield* heard.keep("", [said(20, "ann"), said(21, "ann")], T0);
+      expect((yield* all).map((f) => f.fact)).toEqual([said(21, "ann")]);
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("keeps one of a kind per PR and person, the latest, and one person's kinds apart", () =>
+    Effect.gen(function* () {
+      const heard = yield* Heard;
+      yield* reviewed(5);
+      yield* heard.keep("d-1", [approved(5, "ann", "c1")], T0);
+      yield* heard.keep("d-2", [approved(5, "bo", "c1")], T0 + 1);
+      yield* heard.keep("d-3", [approved(5, "ann", "c2")], T0 + 2);
+      yield* heard.keep("d-4", [thread(5, "ann")], T0 + 3);
+      expect((yield* replies(5)).map((r) => r.fact)).toEqual([
+        approved(5, "bo", "c1"),
+        approved(5, "ann", "c2"),
+        thread(5, "ann"),
+      ]);
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("drops a reply once the review clears it, and not one heard again since", () =>
+    Effect.gen(function* () {
+      const heard = yield* Heard;
+      yield* reviewed(5);
+      yield* heard.keep("d-1", [thread(5, "ann"), said(5, "ann")], T0);
+      const read = yield* replies(5);
+      yield* heard.keep("d-2", [said(5, "ann")], T0 + 1);
+      expect(yield* heard.clear(read)).toBe(1);
+      expect((yield* replies(5)).map((r) => [r.fact, r.delivery])).toEqual([
+        [said(5, "ann"), "d-2"],
+      ]);
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  for (const kind of ["approved", "changes_requested", "thread", "said"] as const) {
+    it.effect(`keeps at most 50 of ${kind} on a PR, its oldest dropped, and no other PR's`, () =>
+      Effect.gen(function* () {
+        const heard = yield* Heard;
+        yield* reviewed(5);
+        yield* reviewed(6);
+        yield* heard.keep("", [ofKind[kind](6, "p0"), pushed(5, "h")], T0);
+        for (let i = 1; i <= 51; i++) yield* heard.keep("", [ofKind[kind](5, `p${i}`)], T0 + i);
+        const on5 = (yield* replies(5)).map((r) => r.fact);
+        expect(on5).toEqual(Array.from({ length: 50 }, (_, i) => ofKind[kind](5, `p${i + 2}`)));
+        expect((yield* replies(6)).map((r) => r.fact)).toEqual([ofKind[kind](6, "p0")]);
+        expect((yield* facts).map((f) => f.fact)).toEqual([pushed(5, "h")]);
+      }).pipe(Effect.provide(Stores)),
+    );
+
+    it.effect(`keeps at most 1,000 of ${kind} in all, the oldest dropped first`, () =>
+      Effect.gen(function* () {
+        const heard = yield* Heard;
+        yield* heard.keep("p", [pushed(1, "h")], T0);
+        for (let pr = 1; pr <= 21; pr++) {
+          yield* reviewed(pr);
+          const people = Array.from({ length: 50 }, (_, i) => ofKind[kind](pr, `p${i}`));
+          yield* heard.keep("", people, T0 + pr);
+        }
+        const kept = (yield* all).filter((f) => f.fact.kind === kind);
+        expect(kept.length).toBe(1000);
+        // The first PR's 50 went, every later PR's kept whole.
+        expect(new Set(kept.map((f) => f.fact.pr)).has(1)).toBe(false);
+        expect((yield* replies(2)).length).toBe(50);
+        expect((yield* facts).map((f) => f.fact)).toEqual([pushed(1, "h")]);
+      }).pipe(Effect.provide(Stores)),
+    );
+  }
+
+  /** The statements `self` makes, each as its text and its parameters. */
+  const recorded = <A, E, R>(self: Effect.Effect<A, E, R>) =>
+    Effect.gen(function* () {
+      const made: Array<readonly [string, ReadonlyArray<unknown>]> = [];
+      yield* Effect.provideService(self, Statement.CurrentTransformer, (st) =>
+        Effect.sync(() => {
+          const [text, params] = st.compile();
+          made.push([text.replace(/\s+/g, " ").trim(), params]);
+          return st;
+        }),
+      );
+      return made;
+    });
+
+  it.effect("keeps the queue's facts by the statements it made before replies were kept", () =>
+    Effect.gen(function* () {
+      const heard = yield* Heard;
+      yield* reviewed(5);
+      const made = yield* recorded(heard.keep("d-1", [pushed(5, "a")], T0));
+      expect(made.map(([text]) => text)).toEqual([
+        "INSERT INTO heard_deliveries (delivery, heard_at) VALUES (?, ?) ON CONFLICT (delivery) DO NOTHING",
+        "DELETE FROM heard_facts WHERE pr = ? AND kind = ? AND label = ?",
+        "INSERT INTO heard_facts (pr, kind, label, head, delivery, heard_at) VALUES (?, ?, ?, ?, ?, ?)",
+        "DELETE FROM heard_facts WHERE heard_at < ?",
+        "DELETE FROM heard_facts WHERE gen IN (SELECT gen FROM heard_facts WHERE kind = ? ORDER BY gen DESC LIMIT -1 OFFSET ?)",
+        "DELETE FROM heard_facts WHERE gen IN (SELECT gen FROM heard_facts WHERE kind = ? ORDER BY gen DESC LIMIT -1 OFFSET ?)",
+        "DELETE FROM heard_deliveries WHERE heard_at < ?",
+        "DELETE FROM heard_deliveries WHERE rowid IN (SELECT rowid FROM heard_deliveries ORDER BY heard_at DESC, rowid DESC LIMIT -1 OFFSET ?)",
+      ]);
+      expect(made.flatMap(([, params]) => params).filter((v) => typeof v === "string")).toEqual([
+        "d-1",
+        "pushed",
+        "",
+        "pushed",
+        "",
+        "a",
+        "d-1",
+        "pushed",
+        "labeled",
+      ]);
+      // A reply reads whether its PR is reviewed, and prunes its own kind alone of the replies'.
+      const replied = yield* recorded(heard.keep("d-2", [said(5, "ann")], T0));
+      expect(replied.filter(([text]) => text.includes("FROM reviews")).length).toBe(1);
+      expect(
+        replied.filter(([text]) => text.includes("WHERE kind = ?")).map(([, params]) => params[0]),
+      ).toEqual(["pushed", "labeled", "said"]);
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("names the PRs replied on, the earliest heard first, at most as many as asked", () =>
+    Effect.gen(function* () {
+      const heard = yield* Heard;
+      for (const pr of [6, 5, 7]) yield* reviewed(pr);
+      yield* heard.keep("d-1", [pushed(9, "h"), said(6, "ann")], T0);
+      yield* heard.keep("d-2", [thread(5, "ann"), thread(6, "bo")], T0 + 1);
+      yield* heard.keep("d-3", [thread(7, "ann")], T0 + 2);
+      expect(yield* heard.replied(10)).toEqual([6, 5, 7]);
+      expect(yield* heard.replied(2)).toEqual([6, 5]);
+      yield* heard.clear(yield* replies(6));
+      expect(yield* heard.replied(10)).toEqual([5, 7]);
+      for (const limit of [0, -1, 1.5])
+        expect((yield* Effect.exit(heard.replied(limit)))._tag, String(limit)).toBe("Failure");
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect(
+    "names them in an order: without the PRs held, those that overran after the rest, as given",
+    () =>
+      Effect.gen(function* () {
+        const heard = yield* Heard;
+        for (const pr of [4, 5, 6, 7]) yield* reviewed(pr);
+        for (const [i, pr] of [4, 5, 6, 7].entries())
+          yield* heard.keep(`d-${pr}`, [thread(pr, "ann")], T0 + i);
+        expect(yield* heard.replied(10, { held: [], overran: [] })).toEqual([4, 5, 6, 7]);
+        expect(yield* heard.replied(10, { held: [5], overran: [6, 4] })).toEqual([7, 6, 4]);
+        expect(yield* heard.replied(2, { held: [7], overran: [4] })).toEqual([5, 6]);
+        expect(yield* heard.stillReplied([4, 9, 6])).toEqual([4, 6]);
+        expect(yield* heard.stillReplied([])).toEqual([]);
+      }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("keeps the replies' pace, and reads one that is not a pace as none", () =>
+    Effect.gen(function* () {
+      const heard = yield* Heard;
+      const store = yield* RepoStore;
+      expect(yield* heard.pace).toBeUndefined();
+      const pace = { start: T0, spent: 9, hold: T0 + 1, backoff: [{ pr: 4, n: 2, until: T0 + 2 }] };
+      yield* heard.setPace(pace);
+      expect(yield* heard.pace).toEqual(pace);
+      expect(yield* store.meta(REPLIES_PACE_KEY)).toEqual(Option.some(JSON.stringify(pace)));
+      for (const text of [
+        "{",
+        "[]",
+        '{"start":-1,"spent":0,"hold":0,"backoff":[]}',
+        '{"start":1,"spent":0,"hold":0,"backoff":[{"pr":1}]}',
+      ]) {
+        yield* store.setMeta(REPLIES_PACE_KEY, text);
+        expect(yield* heard.pace, text).toBeUndefined();
+      }
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect(
+    "reads as no pace one whose back-off holds a PR twice, a PR none, a step not whole, or more PRs than replies can be kept for",
+    () =>
+      Effect.gen(function* () {
+        const heard = yield* Heard;
+        const store = yield* RepoStore;
+        const at = (backoff: ReadonlyArray<object>) =>
+          JSON.stringify({ start: T0, spent: 0, hold: 0, backoff });
+        const one = (pr: number, n: number) => ({ pr, n, until: T0 });
+        for (const text of [
+          at([one(4, 1), one(4, 2)]),
+          at([one(0, 1)]),
+          at([one(4, -1)]),
+          at([one(4, 1.5)]),
+          at(Array.from({ length: REPLIES_BACKOFF_MOST + 1 }, (_, i) => one(i + 1, 1))),
+        ]) {
+          yield* store.setMeta(REPLIES_PACE_KEY, text);
+          expect(yield* heard.pace, text.slice(0, 80)).toBeUndefined();
+        }
+        // As many PRs as replies can be kept for, each once: a pace.
+        yield* store.setMeta(
+          REPLIES_PACE_KEY,
+          at(Array.from({ length: REPLIES_BACKOFF_MOST }, (_, i) => one(i + 1, 1))),
+        );
+        expect((yield* heard.pace)?.backoff.length).toBe(REPLIES_BACKOFF_MOST);
+      }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("drops the replies heard a day ago or longer, and no queue fact", () =>
+    Effect.gen(function* () {
+      const heard = yield* Heard;
+      yield* reviewed(5);
+      yield* heard.keep(
+        "d-1",
+        [pushed(5, "a"), thread(5, "ann"), approved(5, "cy", "c"), asked(5, "di", "c", "n")],
+        T0,
+      );
+      yield* heard.keep("d-2", [said(5, "bo")], T0 + 1);
+      // Just short of a day: none dropped.
+      expect(yield* heard.expireReplies(T0 + DAY - 1)).toBe(0);
+      // A day on: the first replies, of every kind, not the later one, nor the push.
+      expect(yield* heard.expireReplies(T0 + DAY)).toBe(3);
+      expect((yield* replies(5)).map((r) => r.fact)).toEqual([said(5, "bo")]);
+      expect((yield* facts).map((f) => f.fact)).toEqual([pushed(5, "a")]);
+      for (const now of [-1, 1.5])
+        expect((yield* Effect.exit(heard.expireReplies(now)))._tag, String(now)).toBe("Failure");
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("reads the replies of a PR, and of no PR that is none", () =>
+    Effect.gen(function* () {
+      const heard = yield* Heard;
+      for (const pr of [0, -1, 1.5])
+        expect((yield* Effect.exit(heard.replies(pr as never)))._tag, String(pr)).toBe("Failure");
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("refuses a note past 16,000 bytes, keeping nothing of its delivery", () =>
+    Effect.gen(function* () {
+      const heard = yield* Heard;
+      yield* reviewed(5);
+      const exit = yield* Effect.exit(
+        heard.keep("d-1", [pushed(5, "a"), asked(5, "bo", "c", "x".repeat(16_001))], T0),
+      );
+      expect(exit._tag).toBe("Failure");
+      expect([yield* all, yield* heard.applied("d-1")]).toEqual([[], false]);
+      yield* heard.keep("d-2", [asked(5, "bo", "c", "x".repeat(16_000))], T0);
+      expect((yield* replies(5)).length).toBe(1);
     }).pipe(Effect.provide(Stores)),
   );
 });

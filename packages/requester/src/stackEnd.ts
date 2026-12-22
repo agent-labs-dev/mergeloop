@@ -33,6 +33,7 @@ import { FIRST, fromRequesterId } from "./request.ts";
 import { nextOf, validTitle } from "./result.ts";
 import { layerFailure } from "./stack.ts";
 import type { StackOutcome } from "./stackMachine.ts";
+import { stillQueued } from "./stillQueued.ts";
 
 type Created = Extract<StackOutcome, { readonly kind: "created" }>;
 type Failed = Extract<StackOutcome, { readonly kind: "failed" }>;
@@ -53,12 +54,16 @@ export const movesOf = (job: SandboxJob, o: Created): ReadonlyArray<BranchMove> 
 
 /**
  * A created run's result, its branches at its commits: the top's head, on the trunk's, or after a
- * fix or a re-check, the top's head as the fix and the restack left it.
+ * fix or a re-check, the top's head as the fix and the restack left it. With every layer's head as
+ * published, which the queue tests: a branch elsewhere after it was pushed to.
  */
 export const rebasedOf = (o: Created): JobResult => {
-  const head = o.progress.rebased.at(-1) as string;
+  const heads = o.progress.rebased;
+  const head = heads.at(-1) as string;
   return event(
-    o.fixed === null ? { kind: "Rebased", head, base: o.trunkSha } : { kind: "Fixed", head },
+    o.fixed === null
+      ? { kind: "Rebased", head, base: o.trunkSha, heads }
+      : { kind: "Fixed", head, heads },
   );
 };
 
@@ -84,13 +89,24 @@ export const failedOf = (job: SandboxJob, o: Failed): JobResult => {
   const pr = job.layers[o.index]?.number as number;
   // The runner held another request under the layer's name: not the PR's, run again.
   if (o.delivery === null)
-    return { kind: "error", reason: layerFailure(pr, o.reason), agentUnavailable: null };
+    return {
+      kind: "error",
+      reason: layerFailure(pr, o.reason),
+      agentUnavailable: null,
+      heads: o.heads,
+    };
   const variant = fromRequesterId(o.delivery.who.requesterId)?.variant ?? FIRST;
   const next = nextOf(o.delivery, variant, job.trunk);
   switch (next.kind) {
     case "result": {
       const r = next.result;
-      if (r.kind !== "event") return r;
+      if (r.kind !== "event") return { ...r, heads: o.heads };
+      // The stack's conflict is of the heads its run read as it began, not the job's.
+      if (r.event.kind === "RebaseConflict")
+        return event({ kind: "RebaseConflict", heads: o.heads });
+      // So is its fix's failure, or give-up: the heads the run read, not the job's.
+      if (r.event.kind === "FixFailed" || r.event.kind === "FixGaveUp")
+        return event({ ...r.event, heads: o.heads });
       if (r.event.kind === "RebaseFailed") {
         const why = layerFailure(pr, r.event.reason);
         // After a fix or a re-check, the restack's: nothing moved, the fix dropped with it.
@@ -106,21 +122,33 @@ export const failedOf = (job: SandboxJob, o: Failed): JobResult => {
           heads: o.heads,
         });
       }
+      // HeadMoved, which has none: the author's push is read afresh at the queue's next tick.
       return r;
     }
-    // Never: the run asks such a layer again as a merge (`stackRun.ts`), and ends on that.
+    // Only where no job starts: the run asks such a layer again as a merge otherwise
+    // (`stackRun.ts`), so no merge is said to follow.
     case "again":
-      return { kind: "error", reason: layerFailure(pr, next.why), agentUnavailable: null };
+      return {
+        kind: "error",
+        reason: layerFailure(pr, next.reason),
+        agentUnavailable: null,
+        heads: o.heads,
+      };
     // Never here: the ending sets a fix's title itself (`ending`).
     case "retitle":
-      return { kind: "error", reason: "a rebase proposed a title", agentUnavailable: null };
+      return {
+        kind: "error",
+        reason: "a rebase proposed a title",
+        agentUnavailable: null,
+        heads: o.heads,
+      };
   }
 };
 
 export interface EndDeps {
   readonly repo: RepoName;
   readonly repoNodeId: Effect.Effect<string, unknown>;
-  readonly github: Pick<GitHub["Service"], "branchSha">;
+  readonly github: Pick<GitHub["Service"], "branchSha" | "pullRequest" | "stackLayers">;
   readonly git: Pick<GitData["Service"], "updateBranches" | "setTitle">;
   readonly history: History;
   /** The queue's `jobFinished`. */
@@ -140,6 +168,9 @@ export const ending =
         return yield* deps.finished(id, failedOf(job, outcome));
       }
       if (outcome.progress.moved.length === 0) return yield* deps.finished(id, rebasedOf(outcome));
+      // Beside the lane, a stack no longer queued as asked has nothing of it moved, as the Rust's.
+      if (!(yield* stillQueued(deps.github, deps.repo, job)))
+        return yield* deps.finished(id, event({ kind: "HeadMoved" }));
       const moved = yield* Effect.result(
         deps.git.updateBranches(yield* deps.repoNodeId, movesOf(job, outcome)),
       );
@@ -162,6 +193,7 @@ export const ending =
           const pr = job.layers[read.index]?.number as number;
           const message = `#${pr} was pushed to while its stack was rebased`;
           yield* deps.history.record(pr, [{ kind: "head-moved", message }], `${id}:head-moved`);
+          // No heads: the author's push is read afresh at the queue's next tick.
           return yield* deps.finished(id, event({ kind: "HeadMoved" }));
         }
         case "unmoved": {
@@ -170,6 +202,7 @@ export const ending =
             kind: "error",
             reason: `publishing failed: ${why}`,
             agentUnavailable: null,
+            heads: outcome.heads,
           });
         }
       }
@@ -195,18 +228,22 @@ const retitled = (deps: EndDeps, id: string, job: SandboxJob, o: Failed, title: 
       return event({
         kind: "FixFailed",
         reason: `the agent proposed a title GitHub would not take: ${title}`,
+        heads: o.heads,
       });
     // The author pushed while the fix ran, or the branch is gone: their head is to be tested,
     // their title kept.
     const now = yield* deps.github
       .branchSha(deps.repo, layer.headRefName)
       .pipe(Effect.catchTag("GitHubNotFound", () => Effect.succeed(undefined)));
+    // No heads: the author's push is read afresh at the queue's next tick.
     if (now !== asked) return event({ kind: "HeadMoved" });
+    // Beside the lane, a stack no longer queued as asked keeps its title.
+    if (!(yield* stillQueued(deps.github, deps.repo, job))) return event({ kind: "HeadMoved" });
     yield* deps.git.setTitle(deps.repo, layer.number, title);
     yield* deps.history.record(
       layer.number,
       [{ kind: "retitled", message: title }],
       `${id}:retitled`,
     );
-    return event({ kind: "Retitled" });
+    return event({ kind: "Retitled", heads: o.heads });
   });

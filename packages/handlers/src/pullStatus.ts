@@ -40,7 +40,7 @@ import * as Data from "effect/Data";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
-import { holdView, repoLanes } from "./laneViews.ts";
+import { holdView, lanesRead } from "./laneViews.ts";
 import { QueueLanes } from "./queue.ts";
 import { Stripe } from "./Stripe.ts";
 
@@ -60,6 +60,11 @@ export interface QueueRead {
   readonly lanes: ReadonlyArray<Views.LaneView>;
   /** Each PR's last exit, of those that left. */
   readonly exits: ReadonlyArray<LastExit>;
+  /**
+   * The PRs in its lanes whose newest review's post is owed, not yet on GitHub: of a review that
+   * holds them, not of an approval.
+   */
+  readonly posting?: ReadonlyArray<number>;
 }
 
 /** `QueueRead` of `prs`, read inside the repository's object, over its stores. */
@@ -68,10 +73,11 @@ export const queueRead = (
   prs: ReadonlyArray<PrNumber>,
 ): Effect.Effect<QueueRead, StoreError, RepoStore | ReviewStore> =>
   Effect.gen(function* () {
-    const lanes = yield* repoLanes(repo);
+    const { lanes, posting } = yield* lanesRead(repo);
     const exits = yield* (yield* RepoStore).lastExits(prs);
     return {
       lanes,
+      posting,
       exits: exits.map((e) => ({ pr: e.pr, outcome: e.outcome, detail: e.detail, at: e.at })),
     };
   });

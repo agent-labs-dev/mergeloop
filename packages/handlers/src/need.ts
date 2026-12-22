@@ -15,6 +15,9 @@
 // call 409, as the Rust's; any other failure of the read, a GitHub limit or GitHub down, fails it
 // too, never read as no head.
 //
+// A PR held by its review while that review's post is owed (`QueueRead.posting`, from the read's
+// own reviews) waits: what the review asks is not on GitHub yet, whatever owed the post.
+//
 // A need the agent saw (`after`), or a wait, is read again every `POLL_MS` until `wait` seconds
 // pass, at most `MAX_WAIT` (50): then the answer is the need as it is, `wait` if it is the one the
 // agent saw. A merged PR or a repo whose queue does not run answers at once. While a PR waits on a
@@ -171,6 +174,7 @@ export const make = (d: NeedDeps) => {
         Option.fromNullishOr(got.enqueued),
         judged ? Option.flatten(head.value) : Option.none(),
         after,
+        got.read.posting,
       );
       return needView(status, decided, reader);
     });

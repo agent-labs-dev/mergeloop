@@ -2,7 +2,7 @@
 // refreshes, another tab's start, poll or sign-out, a client gone, and what a stored row says.
 // Each test is a proof the review of the first port gave (`settings.ts`'s "The routes that call a
 // provider"), turned around to say what must hold. `signIn.test.ts` runs them over the real ports;
-// `sweeps/fixtures.test.ts` over wrong ones, each of which must fail the tests it names.
+// `sweeps/fixturesProviders.test.ts` over wrong ones, each of which must fail the tests it names.
 import { describe, it } from "@effect/vitest";
 import {
   CHATGPT_DEVICE_LOGIN,

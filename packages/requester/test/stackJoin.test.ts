@@ -34,7 +34,13 @@ describe("a stack's rebase, through the queue's adapter", () => {
       expect(yield* told(w, 2, out(C2))).toBe("acked");
       expect(yield* told(w, 3, out(C3))).toBe("acked");
       expect(w.finished).toEqual([
-        [ID, { kind: "event", event: { kind: "Rebased", head: C3, base: TRUNK_SHA } }],
+        [
+          ID,
+          {
+            kind: "event",
+            event: { kind: "Rebased", head: C3, base: TRUNK_SHA, heads: [C1, C2, C3] },
+          },
+        ],
       ]);
       expect([w.refs.get("refs/heads/pr-1"), w.refs.get("refs/heads/pr-3")]).toEqual([C1, C3]);
     }),
@@ -51,7 +57,7 @@ describe("a stack's rebase, through the queue's adapter", () => {
         base: TRUNK_SHA,
         failures: [{ name: "ci", details: "1 failed" }],
       } as SandboxJob;
-      w.jobs.set(ID, { spec: fix, open: true });
+      w.jobs.set(ID, { spec: fix, open: true, startedAt: 0, deadline: Number.MAX_SAFE_INTEGER });
       expect(yield* w.adapter.sandbox.start(fix)).toBeUndefined();
       expect(w.runner.request(rid(1))).toMatchObject({ task: "fix", publishMode: "createOnly" });
       expect(yield* told(w, 1, out(FIXED))).toBe("acked");
@@ -70,7 +76,12 @@ describe("a stack's rebase, through the queue's adapter", () => {
       Effect.gen(function* () {
         const w = world();
         const recheck = { ...stack(), task: "recheck", layer: 1, head: H2 } as SandboxJob;
-        w.jobs.set(ID, { spec: recheck, open: true });
+        w.jobs.set(ID, {
+          spec: recheck,
+          open: true,
+          startedAt: 0,
+          deadline: Number.MAX_SAFE_INTEGER,
+        });
         expect(yield* w.adapter.sandbox.start(recheck)).toBeUndefined();
         expect(w.refs.get("refs/heads/pr-2")).toBe(H2);
         expect(w.starts()).toEqual([`start ${rid(3)}`]);
@@ -81,7 +92,7 @@ describe("a stack's rebase, through the queue's adapter", () => {
     Effect.gen(function* () {
       const w = world();
       const one = { ...stack(), layers: stack().layers.slice(0, 1) };
-      w.jobs.set(ID, { spec: one, open: true });
+      w.jobs.set(ID, { spec: one, open: true, startedAt: 0, deadline: Number.MAX_SAFE_INTEGER });
       yield* w.adapter.sandbox.start(one);
       expect(w.starts()).toEqual([`start ${rid(1)}`]);
       expect(w.records.get(ID)?.layers).toEqual([1]);
@@ -119,7 +130,12 @@ describe("a stack's rebase, through the queue's adapter", () => {
     Effect.gen(function* () {
       const w = world();
       yield* w.adapter.sandbox.start(stack());
-      w.jobs.set(ID, { spec: rebaseJob(), open: true });
+      w.jobs.set(ID, {
+        spec: rebaseJob(),
+        open: true,
+        startedAt: 0,
+        deadline: Number.MAX_SAFE_INTEGER,
+      });
       const d = w.runner.delivery(rid(1), out(C1), null, METERED);
       expect(yield* w.adapter.delivered(d)).toBe("ack");
       expect([w.spent.length, w.finished]).toEqual([1, []]);
@@ -137,6 +153,24 @@ describe("a stack's rebase, through the queue's adapter", () => {
       expect(w.finished).toEqual([]);
       expect([w.refs.get("refs/heads/pr-1"), w.refs.get("refs/heads/pr-3")]).toEqual([H1, H3]);
     }),
+  );
+
+  it.effect(
+    "a stop is taken once the layer in flight stopped: not while its cancel did not reach the runner, nor before",
+    () =>
+      Effect.gen(function* () {
+        const w = world();
+        yield* w.adapter.sandbox.start(stack());
+        yield* told(w, 1, out(C1));
+        const stop = Effect.suspend(() => w.adapter.sandbox.stop?.(ID) ?? Effect.succeed(true));
+        w.runner.cancelsLost = 1;
+        expect(yield* stop, "the cancel lost").toBe(false);
+        expect(w.records.get(ID)?.stop?.layer).toBe(2);
+        expect(yield* stop, "asked, not yet stopped").toBe(false);
+        w.runner.delivery(rid(2), out(C2), null, METERED);
+        expect(yield* stop, "stopped").toBe(true);
+        expect(w.records.get(ID)?.stop).toBeNull();
+      }),
   );
 
   it.effect("the sweep, through the adapter, cancels the run of a job the queue closed", () =>

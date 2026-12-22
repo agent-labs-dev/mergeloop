@@ -70,7 +70,8 @@ export const forwardedSandbox = (url: string, repoId?: number) =>
   Effect.map(Effect.context<HttpClient.HttpClient>(), (context) =>
     Sandbox.of({
       start: (job) =>
-        // Its answer as the test's sandbox gave it: a job's result at once, or none.
+        // Its answer as the test's sandbox gave it: a job's result at once, or none. The test's
+        // sandbox, where the run is asked, counts it.
         forward(url, { seam: "sandbox", method: "start", args: [job], repoId }).pipe(
           Effect.provide(context),
         ) as Effect.Effect<JobResult | undefined, SandboxError | SandboxNotYet | NotPorted>,
@@ -80,6 +81,8 @@ export const forwardedSandbox = (url: string, repoId?: number) =>
           Effect.ignore,
           Effect.provide(context),
         ),
+      // The test's sandbox counts the runs it is asked, and settles its own: nothing here.
+      ending: () => Effect.void,
     }),
   );
 

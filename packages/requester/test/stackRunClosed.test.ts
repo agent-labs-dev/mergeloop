@@ -8,7 +8,7 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
-import { FIRST } from "../src/request.ts";
+import { FIRST, runKeyOf } from "../src/request.ts";
 import { jobHash, restackRef } from "../src/stack.ts";
 import { asked, asking, begun, cancelled, halted, stopped } from "../src/stackMachine.ts";
 import { restackRefsOf } from "../src/stackRun.ts";
@@ -17,7 +17,8 @@ import { failure } from "./support.ts";
 
 const ref = (pr: number) => restackRef(ID, pr);
 type World = ReturnType<typeof world>;
-const close = (w: World) => w.jobs.set(ID, { spec: stack(), open: false });
+const close = (w: World) =>
+  w.jobs.set(ID, { spec: stack(), open: false, startedAt: 0, deadline: Number.MAX_SAFE_INTEGER });
 
 describe("a step for a job the queue has closed becomes the cancel", () => {
   it.effect("a sweep: its ref deleted and its layer stopped, never left running", () =>
@@ -42,8 +43,9 @@ describe("a step for a job the queue has closed becomes the cancel", () => {
     Effect.gen(function* () {
       const w = world();
       yield* w.run.begin(stack());
-      // Layer 1's step dies once its taking is written, before ref 1 is made.
-      w.killWhen((what) => what === "write v4");
+      // Layer 1's step dies once its taking is written, before ref 1 is made: after its asking,
+      // its ask recorded, and its ask answered.
+      w.killWhen((what) => what === "write v5");
       expect(Exit.isFailure(yield* Effect.exit(w.deliver(1, out(C1))))).toBe(true);
       close(w);
       yield* w.run.sweep(ID);
@@ -111,7 +113,7 @@ describe("a step for a job the queue has closed becomes the cancel", () => {
         w.records.delete(ID);
         w.jobs.delete(ID);
         expect(yield* w.deliver(1, out(C1))).toBe("acked");
-        expect(w.spent.map((s) => s.jobKey)).toEqual([ID]);
+        expect(w.spent.map((s) => s.jobKey)).toEqual([runKeyOf(ID, rid(1))]);
       }),
   );
 
@@ -185,6 +187,24 @@ describe("a stop, and the refs a run could make", () => {
       w.refusing.set(ref(1), 100);
       yield* w.run.cancel(ID);
       expect([w.refusing.get(ref(1)), w.records.get(ID)?.refs.gone]).toEqual([99, [ref(1)]]);
+    }),
+  );
+
+  it.effect("a stop is not yet confirmed while a delete GitHub refuses stays owed", () =>
+    Effect.gen(function* () {
+      const w = world();
+      yield* w.run.begin(stack());
+      yield* w.deliver(1, out(C1));
+      w.forget(2);
+      w.refusing.set(ref(1), 100);
+      const stopped = yield* w.run.stop(ID);
+      expect([stopped, w.records.get(ID)?.stop, w.records.get(ID)?.refs.gone]).toEqual([
+        false,
+        null,
+        [ref(1)],
+      ]);
+      w.refusing.delete(ref(1));
+      expect(yield* w.run.stop(ID)).toBe(true);
     }),
   );
 

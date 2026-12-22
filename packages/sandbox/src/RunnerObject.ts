@@ -47,8 +47,15 @@ export interface Storage {
   readonly putJob: (job: R.Job | undefined) => Effect.Effect<void>;
   /** In the order owed. */
   readonly owed: Effect.Effect<ReadonlyArray<Owed>>;
-  /** Records `commands` as owed at `at`, each with an id after every id used before. */
-  readonly owe: (commands: ReadonlyArray<Action>, at: number) => Effect.Effect<void>;
+  /**
+   * Records `commands` as owed at `at`, each with an id after every id used before, as tried
+   * `tries` times already (none: never tried, run at once).
+   */
+  readonly owe: (
+    commands: ReadonlyArray<Action>,
+    at: number,
+    tries?: number,
+  ) => Effect.Effect<void>;
   /** Picks the command to run: tried once more, and next at `at`. */
   readonly retry: (id: number, at: number) => Effect.Effect<void>;
   readonly strike: (id: number) => Effect.Effect<void>;
@@ -137,6 +144,8 @@ export const serve = (storage: Storage, alarm: Alarm, world: World, machine = MA
     let again = false;
     /** A command the drain picked is in flight: from the transaction that picks it to its answer. */
     let flying = false;
+    /** The owed command whose call is under way, if any: its send is in flight. */
+    let sending: number | undefined;
     let idle: Deferred.Deferred<void> | undefined;
     /** When the machine's alarm is due for `job`: as stored, or, for a record from before, now. */
     const tickOf = (job: R.Job, now: number) => job.tickAt ?? machine.nextAlarm(job, now);
@@ -222,7 +231,30 @@ export const serve = (storage: Storage, alarm: Alarm, world: World, machine = MA
             : { ...next.job, tickAt: machine.nextAlarm(next.job, now) };
         if (stored !== job) yield* storage.putJob(stored);
         const owed = next.effects.filter((c): c is Action => !isReply(c));
-        if (owed.length > 0) yield* storage.owe(owed, now + retryAfter(0));
+        // A start of a run that has one still to be sent is not owed again: that one is the run's
+        // start. One whose send is in flight is no such start: it is struck as it answers.
+        const held = owed.some((c) => c._tag === "StartContainer")
+          ? (yield* storage.owed).filter((o) => o.id !== sending)
+          : [];
+        const fresh = owed.filter(
+          (c) =>
+            c._tag !== "StartContainer" ||
+            !held.some(
+              (o) =>
+                o.command._tag === "StartContainer" &&
+                o.command.attempt === c.attempt &&
+                o.command.run === c.run,
+            ),
+        );
+        // One sent before is owed as its next paced retry, as one unanswered would be; never at
+        // once, and counted from the same number, with the run, through an eviction.
+        const paced = (c: Action) => c._tag === "StartContainer" && (c.sent ?? 0) > 0;
+        const first = fresh.filter((c) => !paced(c));
+        if (first.length > 0) yield* storage.owe(first, now + retryAfter(0));
+        for (const c of fresh.filter(paced)) {
+          const { sent, after } = c as { readonly sent: number; readonly after?: number };
+          yield* storage.owe([c], (after ?? now) + retryAfter(sent - 1), sent);
+        }
         return next.effects.filter(isReply).map((c) => c.reply);
       });
 
@@ -292,7 +324,15 @@ export const serve = (storage: Storage, alarm: Alarm, world: World, machine = MA
         }
         if (next === "done") continue;
         tried.add(next.id);
-        const answered = yield* Effect.exit(world.run(next.command, next.job, commit));
+        sending = next.id;
+        const answered = yield* Effect.exit(
+          Effect.ensuring(
+            world.run(next.command, next.job, commit),
+            Effect.sync(() => {
+              sending = undefined;
+            }),
+          ),
+        );
         flying = false;
         // Not answered: left owed, to be tried at its retry.
         if (answered._tag === "Failure") continue;

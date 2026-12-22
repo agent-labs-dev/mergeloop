@@ -28,6 +28,7 @@ const TABLES = [
   "merged_recently",
   "job_errors",
   "sticky_comments",
+  "stack_records",
 ];
 // `events` and `exits` are left out: the workspace's projection on D1 has tables of those names,
 // its own to write. The queue's are in the object's SQLite, which nothing outside it reaches.
@@ -39,6 +40,8 @@ const QUEUE_STORE_READS = new Set([
   "run",
   "runs",
   "job",
+  "jobsUnder",
+  "jobsOfPr",
   "outbox",
   "due",
   "nextWrite",
@@ -48,6 +51,8 @@ const QUEUE_STORE_READS = new Set([
   "stickyComment",
   "forkWait",
   "mergedRecently",
+  "stackRecord",
+  "unsettledStacks",
 ]);
 const REPO_STORE_WRITERS = [
   "saveLane",
@@ -140,6 +145,8 @@ describe("the queue's tables", () => {
       "      sql`DELETE\n FROM sticky_comments`",
       "      sql`delete from fork_waits`",
       '      sql`UPDATE "outbox" SET x = 1`',
+      "      sql`INSERT INTO stack_records VALUES ('x', 1, '{}', 0)`",
+      "      yield* q.writeStackRecord(id, 0, next);",
     ];
     for (const probe of probes) {
       expect(writersIn(`// a file of the RepoStore\n${probe}\n`), probe).toEqual([2]);
@@ -154,7 +161,7 @@ describe("the queue's tables", () => {
 });
 
 /** The review's tables, which the review gate writes through its store, beside the queue's. */
-const REVIEW_TABLES = ["reviews", "review_findings", "review_questions"];
+const REVIEW_TABLES = ["reviews", "review_findings", "review_questions", "review_attempts"];
 
 /** `ReviewStore`'s methods that read: every other one writes. */
 const REVIEW_STORE_READS = new Set([
@@ -165,6 +172,15 @@ const REVIEW_STORE_READS = new Set([
   "reviewsOf",
   "reviewsSince",
   "reviewsOfPrsSince",
+  "isAttemptAwaited",
+  "attemptHolds",
+  "attemptsAwaiting",
+  "deliveryDue",
+  "endsDue",
+  "postsDue",
+  "dueAt",
+  "workDueAt",
+  "waitingSince",
 ]);
 
 const reviewStoreWriters = () =>
@@ -223,6 +239,14 @@ describe("the review's tables", () => {
       "      sql`INSERT INTO\n        reviews (number) VALUES (1)`",
       "      sql`update review_findings set x = 1`",
       "      sql`DELETE FROM review_questions`",
+      "      sql`INSERT INTO review_attempts (review) VALUES (1)`",
+      "      yield* reviews.attemptAwaited(at, now);",
+      "      yield* reviews.attemptForgotten(at, claim);",
+      "      yield* reviews.attemptConcluded(at, now);",
+      "      yield* reviews.attemptDelivered(at, head, kept, end, now);",
+      "      yield* reviews.concludeReview(id, by, end, now);",
+      "      yield* reviews.postDone(id, claim, now);",
+      "      yield* reviews.postTried(id, end, now);",
     ];
     for (const probe of probes) {
       expect(reviewWritersIn(`// a file of the ReviewStore\n${probe}\n`), probe).toEqual([2]);

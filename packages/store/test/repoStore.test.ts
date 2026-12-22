@@ -51,6 +51,22 @@ describe("RepoStore", () => {
     }).pipe(Effect.provide(Stores)),
   );
 
+  it.effect("aKeyedEventKeepsTheTimeItWasFirstRecorded", () =>
+    Effect.gen(function* () {
+      const store = yield* RepoStore;
+      expect(yield* store.recordedAt("review:1:end:1")).toEqual(Option.none());
+      expect(yield* store.record(7, "review-approved", "first", T0, "review:1:end:1")).toBe(true);
+      // Recorded again under its key: nothing written, its time kept.
+      expect(yield* store.record(7, "review-approved", "again", T0 + 5, "review:1:end:1")).toBe(
+        false,
+      );
+      yield* store.record(7, "review-approved", "another end", T0 + 9, "review:1:end:2");
+      yield* store.record(7, "enqueued", "unkeyed", T0 + 9);
+      expect(yield* store.recordedAt("review:1:end:1")).toEqual(Option.some(T0));
+      expect(yield* store.recordedAt("review:1:end:2")).toEqual(Option.some(T0 + 9));
+    }).pipe(Effect.provide(Stores)),
+  );
+
   it.effect("aLabelHeadIsTheLatestLabeling", () =>
     Effect.gen(function* () {
       const store = yield* RepoStore;

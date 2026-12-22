@@ -25,6 +25,8 @@ const c = (number: PrNumber, overrides: Partial<L.Candidate> = {}): L.Candidate 
 });
 
 const held = (hold: Hold.Hold): L.EntryState => ({ kind: "held", hold });
+/** A review of `status` made for `main`, the lane's branch in these tests. */
+const ofMain = (status: ReviewStatus) => ({ status, trunk: Option.some("main") });
 const draft: Hold.Hold = { kind: "draft" };
 
 /** Rust's `lane.sync(..)` on a `let mut lane`, dropping the changes. */
@@ -45,6 +47,7 @@ const entry = (number: PrNumber, state: L.EntryState, layers: ReadonlyArray<PrNu
   layers,
   heads: [],
   recheck: Option.none(),
+  gaveUp: Option.none(),
   labeled: [],
 });
 
@@ -235,10 +238,13 @@ describe("lane", () => {
       const stacked = state.kind === "held" && state.hold.kind === "layer";
       const e = entry(stacked ? 8 : 9, state, stacked ? [7, 8] : []);
       const status = (n: PrNumber) =>
-        Option.fromNullishOr(statuses.find(([m]) => m === n)).pipe(Option.map(([, s]) => s));
-      expect(L.withReview(e, status).state, `${JSON.stringify(state)} with ${statuses}`).toEqual(
-        shown,
-      );
+        Option.fromNullishOr(statuses.find(([m]) => m === n)).pipe(
+          Option.map(([, s]) => ofMain(s)),
+        );
+      expect(
+        L.withReview(e, "main", status).state,
+        `${JSON.stringify(state)} with ${statuses}`,
+      ).toEqual(shown);
     }
   });
 
@@ -276,6 +282,7 @@ describe("lane", () => {
           layers: [],
           heads: [],
           recheck: Option.none(),
+          gaveUp: Option.none(),
           labeled: [],
         },
         {
@@ -303,6 +310,7 @@ describe("lane", () => {
           layers: [14, 15],
           heads: [],
           recheck: Option.some(["abc", ["ci", "lint"]]),
+          gaveUp: Option.none(),
           labeled: [15],
         },
         {
@@ -313,6 +321,7 @@ describe("lane", () => {
           layers: [],
           heads: ["pinned", "rebased"],
           recheck: Option.none(),
+          gaveUp: Option.none(),
           labeled: [],
         },
       ],
@@ -409,6 +418,9 @@ describe("lane", () => {
     // serde_json also reads a unit variant as a one-key object with `null`.
     expect(stateFromJson(`{"Waiting":null}`)).toEqual({ kind: "waiting" });
     expect(stateFromJson(`{"Active":null}`)).toEqual({ kind: "active" });
+    // A hold of a kind this code does not know, as an older one reads a newer's: waiting, held
+    // again by the next sync, never a failure.
+    expect(stateFromJson(`{"Held":{"kind":"not_yet_a_hold","x":1}}`)).toEqual({ kind: "waiting" });
     // A `Held` whose value is no `Hold` is `SavedHold::Text`, whatever its JSON: waiting.
     for (const legacy of [`"the PR is a draft"`, `null`, `3`, `[]`, `{"kind":"nope"}`, `{}`]) {
       expect(stateFromJson(`{"Held":${legacy}}`)).toEqual({ kind: "waiting" });
@@ -586,19 +598,19 @@ describe("lane", () => {
     expect(stageOf({ kind: "agent_unavailable", reason: "x" })).toEqual(Option.none());
     // A review-held entry's status runs only up to the first layer that holds.
     const asked: Array<PrNumber> = [];
-    L.withReview(entry(8, held({ kind: "layer", number: 7, hold: draft }), [7, 8]), (n) => {
+    L.withReview(entry(8, held({ kind: "layer", number: 7, hold: draft }), [7, 8]), "main", (n) => {
       asked.push(n);
       return Option.none();
     });
     expect(asked).toEqual([]);
-    L.withReview(entry(8, held({ kind: "reviewing" }), [7, 8]), (n) => {
+    L.withReview(entry(8, held({ kind: "reviewing" }), [7, 8]), "main", (n) => {
       asked.push(n);
-      return Option.some("approved");
+      return Option.some(ofMain("approved"));
     });
     expect(asked).toEqual([7, 8]);
-    L.withReview(entry(8, held({ kind: "reviewing" }), [7, 8]), (n) => {
+    L.withReview(entry(8, held({ kind: "reviewing" }), [7, 8]), "main", (n) => {
       asked.push(n);
-      return Option.some("asks");
+      return Option.some(ofMain("asks"));
     });
     expect(asked).toEqual([7, 8, 7]);
     const pr: L.PrSummary = {
@@ -623,5 +635,109 @@ describe("lane", () => {
     expect(L.statesEqual(held(draft), held({ kind: "draft" }))).toBe(true);
     expect(L.statesEqual(held(draft), held({ kind: "review_required" }))).toBe(false);
     expect(L.statesEqual({ kind: "waiting" }, { kind: "active" })).toBe(false);
+  });
+});
+
+describe("the agent's give-up on a PR's heads", () => {
+  it("is kept with its entry, and the re-check's record clears it", () => {
+    const gave = L.setGaveUp(lane([1]), 1, ["h1"], 0, ["ci"]);
+    expect(L.gaveUp(gave, 1)).toEqual(Option.some({ heads: ["h1"], layer: 0, failed: ["ci"] }));
+    expect(L.gaveUp(L.setRecheck(gave, 1, "h1-c", ["ci"]), 1)).toEqual(Option.none());
+  });
+});
+
+// A review is of a PR on the branch it merges into: a review made for another branch than the
+// lane's holds the entry as that, as the gate holds it, whichever hold the tick saved before.
+describe("a review made for another branch than the lane's, in the view", () => {
+  const RETARGETED: Hold.Hold = {
+    kind: "review_retargeted",
+    reviewed_for: "main",
+    trunk: "release",
+  };
+  const reviews =
+    (byPr: Record<number, readonly [ReviewStatus, string | undefined]>) => (n: PrNumber) =>
+      Option.map(Option.fromNullishOr(byPr[n]), ([status, trunk]) => ({
+        status,
+        trunk: Option.fromNullishOr(trunk),
+      }));
+
+  it("holds a stack's layer as that once the layer below approved", () => {
+    const e = entry(
+      10 as PrNumber,
+      held({ kind: "layer", number: 1 as PrNumber, hold: { kind: "reviewing" } }),
+      [1 as PrNumber, 2 as PrNumber],
+    );
+    for (const status of ["changes", "asks", "failed", "approved", "pending"] as const)
+      expect(
+        L.withReview(e, "release", reviews({ 1: ["approved", "release"], 2: [status, "main"] }))
+          .state,
+        status,
+      ).toEqual(held({ kind: "layer", number: 2 as PrNumber, hold: RETARGETED }));
+  });
+
+  it("holds a PR as that; stale, or its own branch's, or from before, by its status", () => {
+    const e = entry(9 as PrNumber, held({ kind: "reviewing" }));
+    expect(L.withReview(e, "release", reviews({ 9: ["changes", "main"] })).state).toEqual(
+      held(RETARGETED),
+    );
+    expect(L.withReview(e, "release", reviews({ 9: ["stale", "main"] })).state).toEqual(
+      held({ kind: "reviewing" }),
+    );
+    for (const trunk of ["release", undefined])
+      expect(L.withReview(e, "release", reviews({ 9: ["changes", trunk] })).state).toEqual(
+        held({ kind: "review_changes" }),
+      );
+  });
+});
+
+describe("a saved hold the gate alone lets go", () => {
+  for (const own of [
+    { kind: "review_unposted" },
+    { kind: "review_retargeted", reviewed_for: "main", trunk: "release" },
+  ] as const)
+    it(`stays as the tick saved it, whatever the newest review says: ${own.kind}`, () => {
+      for (const [state, layers] of [
+        [{ kind: "held", hold: own }, []],
+        [{ kind: "held", hold: { kind: "layer", number: 8, hold: own } }, [7, 8]],
+      ] as const) {
+        const e = entry(9 as PrNumber, state as L.EntryState, layers as ReadonlyArray<PrNumber>);
+        for (const status of ["changes", "asks", "failed", "approved", "pending"] as const)
+          expect(L.withReview(e, "main", () => Option.some(ofMain(status))).state, status).toEqual(
+            state,
+          );
+      }
+    });
+});
+
+describe("a pending merge's tested heads", () => {
+  const encode = Schema.encodeSync(L.PendingMerge);
+  const decode = Schema.decodeUnknownSync(L.PendingMerge);
+  const merge = {
+    number: 15 as PrNumber,
+    prs: [14 as PrNumber, 15 as PrNumber],
+    top: 15 as PrNumber,
+    head: "h15",
+  };
+
+  it("a stack's, with every layer's head, encodes and decodes as itself", () => {
+    const withHeads = { ...merge, heads: ["h14", "h15"] };
+    const json = JSON.stringify(encode(withHeads));
+    expect(json).toBe(`{"number":15,"prs":[14,15],"top":15,"head":"h15","heads":["h14","h15"]}`);
+    expect(decode(JSON.parse(json))).toEqual(withHeads);
+    const lane = { ...L.emptyLane, merging: Option.some(withHeads) };
+    expect(fromJson(toJson(lane))).toEqual(lane);
+  });
+
+  it("one stored without heads reads as it was, with none", () => {
+    const read = decode(JSON.parse(`{"number":15,"prs":[14,15],"top":15,"head":"h15"}`));
+    expect(read).toEqual(merge);
+    expect("heads" in read).toBe(false);
+  });
+
+  it("read by a schema that does not know the heads, loses only them", () => {
+    const { heads: _, ...fields } = L.PendingMerge.fields;
+    const before = Schema.decodeUnknownSync(Schema.Struct(fields));
+    const json = `{"number":15,"prs":[14,15],"top":15,"head":"h15","heads":["h14","h15"],"waited":"14@h14 15@h15"}`;
+    expect(before(JSON.parse(json))).toEqual({ ...merge, waited: "14@h14 15@h15" });
   });
 });

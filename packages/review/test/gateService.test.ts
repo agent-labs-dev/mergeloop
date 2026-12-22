@@ -189,10 +189,15 @@ const run = <A, E>(body: Effect.Effect<A, E, Store.ReviewStore>) =>
   });
 
 /** A finished review of PR `n` at `head`, approved. */
-const approvedAt = (n: number, head: string, diffId: Option.Option<string> = Option.none()) =>
+const approvedAt = (
+  n: number,
+  head: string,
+  diffId: Option.Option<string> = Option.none(),
+  trunk = "main",
+) =>
   Effect.gen(function* () {
     const store = yield* Store.ReviewStore;
-    yield* store.startReview(pr(n), head, diffId, Option.none(), NOW - 10_000);
+    yield* store.startReview(pr(n), head, trunk, diffId, Option.none(), NOW - 10_000);
     const c = Option.getOrThrow(yield* store.claimReview(600_000, NOW - 9_000));
     yield* store.finishReview(
       c.id,
@@ -275,7 +280,7 @@ describe("the review gate's hold", () => {
   it.effect("readsTheBottomLayerFromTheTrunkItIsGiven", () =>
     run(
       Effect.gen(function* () {
-        yield* approvedAt(1, "h1", Option.some("d1"));
+        yield* approvedAt(1, "h1", Option.some("d1"), "release");
         const g = yield* gateWith(fixed(on));
         const r = yield* ask(g, { diffIds: { "release..h2": "d1" } }, [[1, "h2"]], [layer(1)], {
           trunk: "release",
@@ -553,7 +558,7 @@ describe("what GitHub is shown, and when", () => {
     run(
       Effect.gen(function* () {
         const store = yield* Store.ReviewStore;
-        yield* store.startReview(pr(1), "h1", Option.none(), Option.none(), NOW - 10_000);
+        yield* store.startReview(pr(1), "h1", "main", Option.none(), Option.none(), NOW - 10_000);
         const c = Option.getOrThrow(yield* store.claimReview(600_000, NOW - 9_000));
         const finding = Schema.decodeUnknownSync(Review.Judged)({
           id: "f1",

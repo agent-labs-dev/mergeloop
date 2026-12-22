@@ -25,9 +25,7 @@ use mergepatrol_web::merge_requested;
 use tokio::task::JoinSet;
 
 use crate::github::GitHub;
-use crate::queue::{
-    Alive, Commits, Ctx, RESOLVER_MAX_TURNS, app_credentials, counted, job_spec, record,
-};
+use crate::queue::{Alive, Commits, Ctx, app_credentials, counted, job_spec, record};
 use crate::slots::Outdated;
 
 /// Reviews running at once, across workspaces. Each also takes one of the sandbox's job slots.
@@ -44,6 +42,19 @@ const RETRY_AFTER: Duration = Duration::from_secs(60);
 /// file and the code it needs around each within its turns, and past this many its turns or
 /// time run out before it answers, on every attempt: such a PR is split, or a person reviews it.
 const FILES_MAX: u64 = 150;
+/// Base turns for a review, plus turns per changed file in its scope. Reviews read the diff,
+/// repo instructions, callers, and tests, and write reproduction tests for findings, which
+/// outgrows the conflict resolver's 100-turn budget even on small PRs.
+pub(crate) const REVIEW_BASE_TURNS: u32 = 250;
+pub(crate) const REVIEW_TURNS_PER_FILE: u32 = 3;
+
+pub(crate) fn review_max_turns(files: u64) -> u32 {
+    REVIEW_BASE_TURNS.saturating_add(
+        u32::try_from(files)
+            .unwrap_or(u32::MAX)
+            .saturating_mul(REVIEW_TURNS_PER_FILE),
+    )
+}
 /// How many reviews in a row may send findings back to the author before the next asks a human
 /// about them instead: the author and the agent disagree, or the fix keeps missing.
 const ROUNDS: usize = 3;
@@ -524,8 +535,7 @@ impl Reviewing<'_> {
             &r.head_sha[..8]
         );
         let trunk = gh.branch_sha(&r.repo, &pr.base_ref_name).await?;
-        // Allow one turn for each file in the review's scope.
-        let max_turns = RESOLVER_MAX_TURNS.saturating_add(u32::try_from(files).unwrap_or(u32::MAX));
+        let max_turns = review_max_turns(files);
         let task = Task::Review {
             answered,
             sent_back,
@@ -1452,6 +1462,15 @@ mod tests {
         assert!(refused(&pr(1, true), 1).unwrap().contains("forks"));
         // Pushed on an approved head, it is what the agent reads that counts, not the PR's total.
         assert_eq!(refused(&pr(914, false), 3), None);
+    }
+
+    #[test]
+    fn review_turn_budget_scales_with_changed_files() {
+        assert_eq!(review_max_turns(0), 250);
+        assert_eq!(review_max_turns(6), 268);
+        assert_eq!(review_max_turns(11), 283);
+        assert_eq!(review_max_turns(FILES_MAX), 700);
+        assert_eq!(review_max_turns(u64::MAX), u32::MAX);
     }
 
     #[test]

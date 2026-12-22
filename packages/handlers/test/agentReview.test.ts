@@ -44,8 +44,10 @@ const review = (id: number, head: string, o: Partial<ReviewRecord> = {}): Review
   headSha: head,
   sinceHead: Option.none(),
   diffId: Option.none(),
+  trunk: Option.none(),
   status: "failed",
   claim: 1,
+  ends: 1,
   error: Option.some("the agent crashed"),
   refused: false,
   ranOut: Option.none(),
@@ -64,10 +66,10 @@ const review = (id: number, head: string, o: Partial<ReviewRecord> = {}): Review
 });
 
 /** GitHub as the world's, with #7 Ada's and its head as `HEAD`; `ghs_bot` an App's token. */
-const world = (reviews: Array<ReviewRecord>, o: AppOptions = {}) =>
+const world = (reviews: Array<ReviewRecord>, o: AppOptions = {}, base = "main") =>
   app({
     repo: new FakeGitHub({
-      pulls: [{ number: 7, head: "b", base: "main", title: "t", body: "", user: ADA }],
+      pulls: [{ number: 7, head: "b", base, title: "t", body: "", user: ADA }],
     }),
     reviews,
     github: (call) => {
@@ -542,6 +544,228 @@ describe("the review's view, each part a real value", () => {
         }),
       );
       expect(ids).toEqual(["both", "asked", "sent", "rest"]);
+    }),
+  );
+});
+
+describe("a retry of a review's given-up post", () => {
+  /** A review of #7's head that sent changes back, its post as `post` says. */
+  const sentBack = (o: Partial<ReviewRecord> = {}): ReviewRecord =>
+    review(1, HEAD, { status: "changes", error: Option.none(), ...o });
+  const givenUp = { postEnded: "given_up" } as const;
+  /** A retry of #7 in `a`, its repo's queue on, Bob signed in too, as `who` or the author. */
+  const retryAs = (a: ReturnType<typeof world>, who?: Record<string, string>) =>
+    a.run(
+      Effect.gen(function* () {
+        yield* seed;
+        yield* known(1, 501, "o/r");
+        yield* session("bob", { login: "bob" });
+        const res = yield* a.fetch(as("POST", RETRY, who));
+        return { status: res.status, text: res.text, retried: [...a.retried] };
+      }),
+    );
+  const POSTED = `post 501 #7 ${HEAD}`;
+  const RAN = `501 #7 ${HEAD}`;
+  const ranOut = Option.some(
+    Schema.decodeUnknownSync(Review.RanOut)({
+      limit: "turns",
+      budget: {
+        provider: "anthropic",
+        model: "claude-x",
+        effort: "high",
+        depth: "standard",
+        timeout_secs: 600,
+        max_turns: 40,
+      },
+    }),
+  );
+
+  it.effect(
+    "differs from the Rust on purpose: a review it cannot run again, its post given up, has its post owed again, nothing run",
+    () =>
+      Effect.gen(function* () {
+        const cannotRun: ReadonlyArray<readonly [string, Partial<ReviewRecord>]> = [
+          ["changes", { status: "changes", error: Option.none() }],
+          ["asks", { status: "asks", error: Option.none() }],
+          ["approved", { status: "approved", error: Option.none() }],
+          ["failed, refused", { status: "failed", refused: true }],
+          ["failed, ran out", { status: "failed", ranOut }],
+        ];
+        for (const [what, o] of cannotRun) {
+          const reviews = [review(1, HEAD, { ...o, ...givenUp })];
+          const before = reviews[0];
+          const r = yield* retryAs(world(reviews));
+          expect([r.status, r.retried], what).toEqual([200, [POSTED]]);
+          // Its post owed again, its round on, a retry spent: the review itself as it was.
+          const after = reviews[0];
+          expect(
+            [after?.postDue, after?.postEnded, after?.postRound, after?.attempts],
+            what,
+          ).toEqual([true, undefined, 1, 1]);
+          expect([after?.status, after?.findings, after?.error], what).toEqual([
+            before?.status,
+            before?.findings,
+            before?.error,
+          ]);
+        }
+      }),
+  );
+
+  // A review is of the PR on the branch it merges into: one made for another is no review to
+  // retry here, whoever asks, and no retry is spent. One from before the branch was kept is.
+  it.effect("a review made for another branch than the PR merges into: 400, nothing spent", () =>
+    Effect.gen(function* () {
+      for (const r of [review(1, HEAD), sentBack(givenUp)]) {
+        const reviews = [{ ...r, trunk: Option.some("release") }];
+        const before = JSON.stringify(reviews);
+        const out = yield* retryAs(world(reviews));
+        expect([out.status, out.text, out.retried]).toEqual([
+          400,
+          "Its review was made for `release`, not `main`, the branch the PR merges into now: push a new commit to have it reviewed for `main`.",
+          [],
+        ]);
+        expect(JSON.stringify(reviews)).toBe(before);
+      }
+      for (const trunk of [Option.some("main"), Option.none()]) {
+        const out = yield* retryAs(world([review(1, HEAD, { trunk })]));
+        expect([out.status, out.retried]).toEqual([200, [RAN]]);
+      }
+      // Asked of the branch it merges into: a review made for it runs again, its post too.
+      const onRelease = { trunk: Option.some("release") };
+      const ran = yield* retryAs(world([review(1, HEAD, onRelease)], {}, "release"));
+      expect([ran.status, ran.retried]).toEqual([200, [RAN]]);
+      const posted = yield* retryAs(world([sentBack({ ...givenUp, ...onRelease })], {}, "release"));
+      expect([posted.status, posted.retried]).toEqual([200, [`post ${RAN}`]]);
+    }),
+  );
+
+  it.effect("a failed review it can run again is run again, whatever its post", () =>
+    Effect.gen(function* () {
+      for (const post of [
+        { postEnded: "given_up" },
+        { postEnded: "dropped" },
+        { postDue: true },
+        {},
+      ] as const) {
+        const reviews = [review(1, HEAD, post)];
+        const r = yield* retryAs(world(reviews));
+        expect([r.status, r.retried], JSON.stringify(post)).toEqual([200, [RAN]]);
+        expect(reviews[0]?.status, JSON.stringify(post)).toBe("pending");
+      }
+    }),
+  );
+
+  it.effect(
+    "its post owed already, or dropped as its PR left the queue: 400 whoever asks, nothing written",
+    () =>
+      Effect.gen(function* () {
+        for (const [post, text] of [
+          [{ postDue: true }, "Its review's post is owed already: MergeLoop posts it on its own."],
+          [{ postEnded: "dropped" }, "Its review's post goes out once the PR is queued again."],
+        ] as const) {
+          const reviews = [sentBack(post)];
+          const before = JSON.stringify(reviews);
+          const r = yield* retryAs(world(reviews), { cookie: "mp_session=bob" });
+          expect([r.status, r.text, r.retried]).toEqual([400, text, []]);
+          expect(JSON.stringify(reviews)).toBe(before);
+        }
+      }),
+  );
+
+  it.effect("its post neither given up, owed nor dropped, or a person answered it: as before", () =>
+    Effect.gen(function* () {
+      for (const reviews of [
+        [sentBack()],
+        [sentBack({ ...givenUp, answeredBy: Option.some("mona") })],
+      ]) {
+        const r = yield* retryAs(world(reviews));
+        expect([r.status, r.text, r.retried]).toEqual([
+          400,
+          "The current review is not a failed review the agent can run again: read why with `get_agent_review`.",
+          [],
+        ]);
+      }
+    }),
+  );
+
+  /** Its author, another user, and an App's installation token. */
+  const CALLERS: ReadonlyArray<Record<string, string> | undefined> = [
+    undefined,
+    { cookie: "mp_session=bob" },
+    { authorization: "Bearer ghs_bot" },
+  ];
+
+  it.effect("the PR closed: 400 whoever asks, before its author is checked, nothing written", () =>
+    Effect.gen(function* () {
+      for (const who of CALLERS) {
+        const gh = new FakeGitHub({
+          pulls: [{ number: 7, head: "b", base: "main", title: "t", body: "", user: ADA }],
+        });
+        for (const p of gh.pulls) p.open = false;
+        const reviews = [sentBack(givenUp)];
+        const shut = yield* retryAs(world(reviews, { repo: gh }), who);
+        expect([shut.status, shut.text, shut.retried], JSON.stringify(who)).toEqual([
+          400,
+          "The PR is closed: reopen it and queue it, then retry posting its review.",
+          [],
+        ]);
+        expect([reviews[0]?.postEnded, reviews[0]?.attempts]).toEqual(["given_up", 0]);
+      }
+    }),
+  );
+
+  it.effect(
+    "an open PR in no lane, decided with the update after its author: another user or an App's token 403, its author 400, no retry spent",
+    () =>
+      Effect.gen(function* () {
+        for (const who of CALLERS.slice(1)) {
+          const reviews = [sentBack(givenUp)];
+          const r = yield* retryAs(world(reviews, { queued: [] }), who);
+          expect([r.status, r.retried], JSON.stringify(who)).toEqual([403, []]);
+          expect([reviews[0]?.postEnded, reviews[0]?.attempts]).toEqual(["given_up", 0]);
+        }
+        const reviews = [sentBack(givenUp)];
+        const out = yield* retryAs(world(reviews, { queued: [] }));
+        expect([out.status, out.text]).toEqual([
+          400,
+          "The PR is not in the queue: queue it again, then retry posting its review.",
+        ]);
+        expect([reviews[0]?.postEnded, reviews[0]?.attempts]).toEqual(["given_up", 0]);
+      }),
+  );
+
+  it.effect(
+    "only its author, a person: another user, or an App's token, 403, nothing written",
+    () =>
+      Effect.gen(function* () {
+        for (const who of [
+          { cookie: "mp_session=bob" },
+          { authorization: "Bearer ghs_bot" },
+        ] as ReadonlyArray<Record<string, string>>) {
+          const reviews = [sentBack(givenUp)];
+          const r = yield* retryAs(world(reviews), who);
+          expect([r.status, r.retried], JSON.stringify(who)).toEqual([403, []]);
+          expect(reviews[0]?.postEnded).toBe("given_up");
+        }
+      }),
+  );
+
+  it.effect("its author's retries, which runs and posts share, spent: 409", () =>
+    Effect.gen(function* () {
+      const reviews = [sentBack({ ...givenUp, attempts: AUTHOR_REVIEW_RETRIES })];
+      const r = yield* retryAs(world(reviews));
+      expect([r.status, r.text]).toEqual([409, "The review retry limit has been reached."]);
+      expect(reviews[0]?.postEnded).toBe("given_up");
+    }),
+  );
+
+  it.effect("the review changed as it was retried: 400, saying to read it again", () =>
+    Effect.gen(function* () {
+      const r = yield* retryAs(world([sentBack(givenUp)], { postRetried: "changed" }));
+      expect([r.status, r.text]).toEqual([
+        400,
+        "Its review changed meanwhile: read it with `get_agent_review`, then retry if it still needs one.",
+      ]);
     }),
   );
 });

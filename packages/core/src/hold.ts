@@ -49,6 +49,13 @@ export type Hold =
   | { readonly kind: "review_asks" }
   /** The agent's review failed: its author may retry it, or a human reviews the PR instead. */
   | { readonly kind: "review_failed" }
+  /** Its review's post was given up: its author can post it again, or push. */
+  | { readonly kind: "review_unposted" }
+  /**
+   * Its review at this head was made for `reviewed_for`, the branch it merged into then, not
+   * `trunk`, the one it merges into now: a push has it reviewed for `trunk`.
+   */
+  | { readonly kind: "review_retargeted"; readonly reviewed_for: string; readonly trunk: string }
   /**
    * The agent sent findings back to the author, or a human answering its review asked for
    * changes: it waits for a push, or for the author to resolve the review's threads.
@@ -59,13 +66,30 @@ export type Hold =
    * or the repo asks.
    */
   | { readonly kind: "unresolved_threads"; readonly count: number }
+  /**
+   * PR `number` of it is in `trunk`'s queue: it keeps its place until that queue lets the PR go.
+   * The queue's own move, not the Rust's: no comment says it. `over` is the hold of its own it had
+   * when it began to wait, which its author was told of: told its end, or another hold, once.
+   */
+  | {
+      readonly kind: "other_queue";
+      readonly trunk: string;
+      readonly number: PrNumber;
+      readonly over?: Hold;
+    }
   /** A layer of the stack is not ready. */
   | { readonly kind: "layer"; readonly number: PrNumber; readonly hold: Hold };
 
 /** The JSON form: as `Hold`, except that `prep_checks` may lack `waiting` (serde's `default`). */
 export type HoldEncoded =
-  | Exclude<Hold, { readonly kind: "prep_checks" | "layer" }>
+  | Exclude<Hold, { readonly kind: "prep_checks" | "layer" | "other_queue" }>
   | { readonly kind: "prep_checks"; readonly waiting?: ReadonlyArray<string> }
+  | {
+      readonly kind: "other_queue";
+      readonly trunk: string;
+      readonly number: number;
+      readonly over?: HoldEncoded;
+    }
   | { readonly kind: "layer"; readonly number: number; readonly hold: HoldEncoded };
 
 const unit = <const K extends string>(kind: K) => Schema.Struct({ kind: Schema.Literal(kind) });
@@ -93,8 +117,20 @@ export const Hold: Schema.Codec<Hold, HoldEncoded> = Schema.Union([
   unit("reviewing"),
   unit("review_asks"),
   unit("review_failed"),
+  unit("review_unposted"),
+  Schema.Struct({
+    kind: Schema.Literal("review_retargeted"),
+    reviewed_for: Schema.String,
+    trunk: Schema.String,
+  }),
   unit("review_changes"),
   Schema.Struct({ kind: Schema.Literal("unresolved_threads"), count: U32 }),
+  Schema.Struct({
+    kind: Schema.Literal("other_queue"),
+    trunk: Schema.String,
+    number: PrNumber,
+    over: Schema.optionalKey(Schema.suspend((): Schema.Codec<Hold, HoldEncoded> => Hold)),
+  }),
   Schema.Struct({
     kind: Schema.Literal("layer"),
     number: PrNumber,
@@ -116,6 +152,8 @@ export const ofReview = (hold: Hold): boolean => {
     case "reviewing":
     case "review_asks":
     case "review_failed":
+    case "review_unposted":
+    case "review_retargeted":
     case "review_changes":
     case "unresolved_threads":
       return true;
@@ -131,6 +169,7 @@ export const ofReview = (hold: Hold): boolean => {
     case "no_queue":
     case "no_subscription":
     case "fair_use_limit":
+    case "other_queue":
       return false;
     case "layer":
       throw new Error("innermost is no layer");
@@ -150,10 +189,10 @@ export const ofPrep = (hold: Hold): boolean => {
  */
 export const ofReviews = (
   stacked: boolean,
-  layers: Iterable<readonly [PrNumber, ReviewStatus.ReviewStatus]>,
+  layers: Iterable<readonly [PrNumber, ReviewStatus.Standing]>,
 ): Option.Option<Hold> => {
-  for (const [number, status] of layers) {
-    const hold = ReviewStatus.hold(status);
+  for (const [number, review] of layers) {
+    const hold = ReviewStatus.holdOf(review);
     if (Option.isSome(hold)) {
       return Option.some(stacked ? { kind: "layer", number, hold: hold.value } : hold.value);
     }
@@ -202,12 +241,18 @@ export const display = (hold: Hold): string => {
       return "the agent's review asks a human, in its threads on GitHub, about what it was not sure of";
     case "review_failed":
       return "the agent's review failed, and `get_agent_review` says why: unless it `refused` the PR or `ran_out` of its time or turns, its author can retry it with `retry_agent_review`, or a human reviews the PR on GitHub instead, approving it or requesting changes";
+    case "review_unposted":
+      return "MergeLoop's review of this PR's head could not be posted in full: its author can post it again with `retry_agent_review`, or push, and it is reviewed again";
+    case "review_retargeted":
+      return `its review was for \`${hold.reviewed_for}\`, not \`${hold.trunk}\`: push a new commit to have it reviewed for \`${hold.trunk}\``;
     case "review_changes":
       return "its review sent changes back to the author: it goes on once they resolve each comment, or push and it is reviewed again";
     case "unresolved_threads":
       return hold.count === 1
         ? "1 review comment is unresolved: resolve it to go on"
         : `${hold.count} review comments are unresolved: resolve them to go on`;
+    case "other_queue":
+      return `#${hold.number} is in \`${hold.trunk}\`'s queue: it waits there, and keeps its place here until that queue lets it go`;
     case "layer":
       return `#${hold.number} is not ready: ${display(hold.hold)}`;
   }

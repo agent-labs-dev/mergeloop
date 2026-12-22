@@ -3,6 +3,7 @@ import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import { MAX_ROW_BYTES } from "../src/internal.ts";
+import { QueueStore } from "../src/QueueStore.ts";
 import { ReadCache } from "../src/ReadCache.ts";
 import { RepoStore } from "../src/RepoStore.ts";
 import { QUESTION_CAPS, QUESTIONS_MAX, type ReviewDone, ReviewStore } from "../src/ReviewStore.ts";
@@ -42,6 +43,32 @@ const done = (summary: string): ReviewDone => ({
 });
 
 describe("a write's size", () => {
+  it.effect("countsAStacksRecordWhole: one byte past the bound is refused, the row as it was", () =>
+    Effect.gen(function* () {
+      const q = yield* QueueStore;
+      yield* q.writeStackRecord("j", 0, { version: 1, settled: false, record: "first" });
+      let version = 1;
+      // The record is JSON: a string of n - 2 characters is n bytes.
+      yield* boundary("stack_records", (n) =>
+        Effect.tap(
+          q.writeStackRecord("j", version, {
+            version: version + 1,
+            settled: false,
+            record: text(n - 2),
+          }),
+          (wrote) =>
+            Effect.sync(() => {
+              if (wrote) version += 1;
+            }),
+        ),
+      );
+      // The refusals wrote nothing; the write that fit did.
+      expect(version).toBe(2);
+      const now = Option.getOrThrow(yield* q.stackRecord("j")) as string;
+      expect(now.length).toBeGreaterThan(MiB);
+    }).pipe(Effect.provide(Stores)),
+  );
+
   it.effect("countsTheValuesKeyWhenSavingAGithubValue", () =>
     Effect.gen(function* () {
       const cache = yield* ReadCache;
@@ -58,7 +85,7 @@ describe("a write's size", () => {
   it.effect("countsTheRowsTextWhenARunIsRetried", () =>
     Effect.gen(function* () {
       const reviews = yield* ReviewStore;
-      const r = yield* reviews.startReview(7, "a", Option.none(), Option.none(), T0);
+      const r = yield* reviews.startReview(7, "a", "main", Option.none(), Option.none(), T0);
       const { claim } = Option.getOrThrow(yield* reviews.claimReview(0, T0));
       yield* exec(
         "UPDATE reviews SET summary = ?, note = ? WHERE id = ?",
@@ -76,13 +103,29 @@ describe("a write's size", () => {
   it.effect("countsWhoAnsweredWhenARunFinishes", () =>
     Effect.gen(function* () {
       const reviews = yield* ReviewStore;
-      const r = yield* reviews.startReview(7, "a", Option.none(), Option.none(), T0);
+      const r = yield* reviews.startReview(7, "a", "main", Option.none(), Option.none(), T0);
       const { claim } = Option.getOrThrow(yield* reviews.claimReview(0, T0));
       yield* exec("UPDATE reviews SET answered_by = ? WHERE id = ?", text(2 * MiB), r.id);
       const kept = yield* boundary("reviews", (n) =>
         reviews.finishReview(r.id, claim, done(text(n)), T0),
       );
       expect(kept).toBeGreaterThan(2 * MiB);
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("countsAPrepMarksHeadAndWhy", () =>
+    Effect.gen(function* () {
+      const q = yield* QueueStore;
+      const kept = yield* boundary("prep_marks", (n) =>
+        q.setPrepMark({
+          pr: 1,
+          kind: "unavailable",
+          head: text(MiB),
+          at: T0,
+          why: Option.some(text(n)),
+        }),
+      );
+      expect(kept).toBeGreaterThan(MiB);
     }).pipe(Effect.provide(Stores)),
   );
 
@@ -97,7 +140,9 @@ describe("a write's size", () => {
   it.effect("countsTheKeptAnswerWhenAQuestionFails", () =>
     Effect.gen(function* () {
       const reviews = yield* ReviewStore;
-      const r = yield* reviews.startReview(7, "a", Option.none(), Option.none(), T0);
+      const r = yield* reviews.startReview(7, "a", "main", Option.none(), Option.none(), T0);
+      // A review that takes questions: one asking a human.
+      yield* exec("UPDATE reviews SET status = 'asks' WHERE id = ?", r.id);
       const q = yield* reviews.addQuestion(r.id, "f1", "why?", "mona", T0);
       yield* reviews.answerQuestion(r.id, 0, q.id, { answer: "because" }, T0);
       // The row holds both now: within the caps, never near the limit.
@@ -115,7 +160,9 @@ describe("a review's questions", () => {
   it.effect("refuseEachPartPastItsCap", () =>
     Effect.gen(function* () {
       const reviews = yield* ReviewStore;
-      const r = yield* reviews.startReview(7, "a", Option.none(), Option.none(), T0);
+      const r = yield* reviews.startReview(7, "a", "main", Option.none(), Option.none(), T0);
+      // A review that takes questions: one asking a human.
+      yield* exec("UPDATE reviews SET status = 'asks' WHERE id = ?", r.id);
       const add = (finding: string, question: string, by: string) =>
         reviews.addQuestion(r.id, finding, question, by, T0);
       // Each at its cap is taken; one byte more is refused before anything is written.
@@ -149,7 +196,9 @@ describe("a review's questions", () => {
   it.effect("atEveryCapReadBackAsOneValueWithinTheLimit", () =>
     Effect.gen(function* () {
       const reviews = yield* ReviewStore;
-      const r = yield* reviews.startReview(7, "a", Option.none(), Option.none(), T0);
+      const r = yield* reviews.startReview(7, "a", "main", Option.none(), Option.none(), T0);
+      // A review that takes questions: one asking a human.
+      yield* exec("UPDATE reviews SET status = 'asks' WHERE id = ?", r.id);
       // Control characters: JSON writes each as 6 bytes, the most any byte becomes.
       const worst = (n: number) => "\u0001".repeat(n);
       for (let i = 0; i < QUESTIONS_MAX; i++) {

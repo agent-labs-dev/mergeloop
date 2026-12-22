@@ -116,7 +116,62 @@ export interface StackRecord {
   readonly stop: Stop | null;
   readonly refs: { readonly owed: ReadonlyArray<OwedRef>; readonly gone: ReadonlyArray<string> };
   readonly outcome: StackOutcome | null;
+  /**
+   * Each layer's request asked of the runner whose count may stand and whose run may not be held,
+   * by its requester id, as one PR's job row keeps its ask (`asked`): recorded once it is counted,
+   * forgotten once its count was taken back, once its delivery is taken, or once the run is over
+   * and the runner holds it, or not. Only a public repo's: a private one counts nothing. None: a
+   * record from before it was kept.
+   */
+  readonly asks?: ReadonlyArray<string>;
+  /** The alarm's sweeps of it: how many, when the last began, its job then. None: unseen. */
+  readonly swept?: Swept;
+  /** Given up by the sweep, after `SWEEPS_MAX` sweeps with its job closed: settled, whatever it owes. */
+  readonly givenUp?: true;
 }
+
+export interface Swept {
+  /** Sweeps in a row of its job as it is now, open or closed: 0, seen and not yet swept. */
+  readonly count: number;
+  readonly at: number;
+  /** Its job closed at the last sweep: `count` is of sweeps with it closed. */
+  readonly closed?: true;
+}
+
+/** First seen by a sweep at `at`: none made yet. */
+export const seenAt = (r: StackRecord, at: number): StackRecord =>
+  next(r, { swept: { count: 0, at } });
+
+/**
+ * A sweep begun at `at`, its job `closed` or open: one more of the same; the first with its job
+ * closed counts from 1, as the bound counts only those.
+ */
+export const sweptAt = (r: StackRecord, at: number, closed: boolean): StackRecord => {
+  const same = r.swept !== undefined && (r.swept.closed === true) === closed;
+  const count = same ? (r.swept?.count ?? 0) + 1 : 1;
+  return next(r, { swept: closed ? { count, at, closed: true } : { count, at } });
+};
+
+/**
+ * A sweep that met GitHub's rate limit is no sweep: its count and its time as they were `before`
+ * it, so it neither counts toward the bound nor moves the run's next sweep out.
+ */
+export const unswept = (r: StackRecord, before: Swept): StackRecord => next(r, { swept: before });
+
+/** Given up by the sweep: nothing more is asked of it. */
+export const givenUp = (r: StackRecord): StackRecord => next(r, { givenUp: true });
+
+/** The ask of `requesterId` recorded, once it is counted: once only. */
+export const askRecorded = (r: StackRecord, requesterId: string): StackRecord | undefined =>
+  (r.asks ?? []).includes(requesterId)
+    ? undefined
+    : next(r, { asks: [...(r.asks ?? []), requesterId] });
+
+/** The ask of `requesterId` forgotten: its count taken back, or its run held. */
+export const askSettled = (r: StackRecord, requesterId: string): StackRecord | undefined =>
+  (r.asks ?? []).includes(requesterId)
+    ? next(r, { asks: (r.asks ?? []).filter((a) => a !== requesterId) })
+    : undefined;
 
 export const begun = (
   layers: ReadonlyArray<number>,
@@ -323,6 +378,25 @@ export const finished = (r: StackRecord): StackRecord | undefined =>
     : undefined;
 
 /**
+ * The run's next layer, at `index`, cannot be asked: the runner may start none now. The run ends
+ * there, failed, saying why, nothing made for that layer; what it noted before goes.
+ */
+export const refusedAt = (
+  r: StackRecord,
+  index: number,
+  reason: string,
+): StackRecord | undefined =>
+  r.phase === "running"
+    ? next(r, {
+        phase: "ending",
+        // A ref noted but not yet recorded as made may exist all the same, its step having died
+        // after GitHub made it: every ref noted is asked to go, one never made being gone already.
+        refs: allGone(r),
+        outcome: { kind: "failed", index, heads: r.heads, delivery: null, reason, fixed: r.fixed },
+      })
+    : undefined;
+
+/**
  * The layer in flight, `layer`, cannot be had: the runner holds another request under its name,
  * ours from an earlier asking, or refuses its request for good. Its job is owed a stop (one never
  * taken is confirmed at once); the run ends, failed, saying why.
@@ -345,10 +419,18 @@ export const stopped = (r: StackRecord, layer: number, reason: string): StackRec
       })
     : undefined;
 
+/**
+ * The outcome as a settled run keeps it: a failed run's delivery, which only its telling reads
+ * (`stackEnd.ts`, `failedOf` and `proposedTitle`), dropped; nothing reads a settled record's
+ * outcome after.
+ */
+const spent = (o: StackOutcome | null): StackOutcome | null =>
+  o?.kind === "failed" && o.delivery !== null ? { ...o, delivery: null } : o;
+
 /** The queue told of the outcome, and the telling returned: once any stop owed is confirmed. */
 export const told = (r: StackRecord): StackRecord | undefined =>
   r.phase === "ending" && r.stop === null
-    ? next(r, { phase: "done", refs: allGone(r) })
+    ? next(r, { phase: "done", refs: allGone(r), outcome: spent(r.outcome) })
     : undefined;
 
 /** The queue no longer waits: the layer in flight owed a stop, every ref owed gone. */
@@ -356,6 +438,8 @@ export const cancelled = (r: StackRecord): StackRecord | undefined =>
   r.phase === "running" || r.phase === "ending"
     ? next(r, {
         phase: "cancelled",
+        // Never told now: its delivery is read no more.
+        outcome: spent(r.outcome),
         inFlight: null,
         stop:
           r.inFlight === null ? r.stop : { layer: r.inFlight.layer, variant: r.inFlight.variant },
@@ -383,6 +467,8 @@ export interface Owed {
     | { readonly kind: "next" }
     | { readonly kind: "tell"; readonly outcome: StackOutcome }
     | { readonly kind: "wait" };
+  /** The asks to settle with the runner and the plan, once the run is over. */
+  readonly asks: ReadonlyArray<string>;
 }
 
 export const owed = (r: StackRecord): Owed => {
@@ -399,15 +485,23 @@ export const owed = (r: StackRecord): Owed => {
         : r.phase === "ending" && r.outcome !== null
           ? { kind: "tell", outcome: r.outcome }
           : { kind: "wait" };
-  return { make, gone: r.refs.gone, action };
+  const over = r.phase === "done" || r.phase === "cancelled";
+  return { make, gone: r.refs.gone, action, asks: over ? (r.asks ?? []) : [] };
 };
 
-/** Whether the run owes nothing more: done or cancelled, no stop owed, no ref owed. */
-export const settled = (r: StackRecord): boolean =>
+/**
+ * Whether the run is over: done or cancelled, its runner's stop confirmed, no ref owed. What a
+ * stop of it waits for: a count still owed back never holds one.
+ */
+export const runOver = (r: StackRecord): boolean =>
   (r.phase === "done" || r.phase === "cancelled") &&
   r.stop === null &&
   r.refs.owed.length === 0 &&
   r.refs.gone.length === 0;
+
+/** Whether the run owes nothing more: over, and no count owed back; or given up. */
+export const settled = (r: StackRecord): boolean =>
+  r.givenUp === true || (runOver(r) && (r.asks ?? []).length === 0);
 
 /** The variant a stack's rebase of a layer is first asked as; a merge's retry is `again`'s. */
 export const LAYER_VARIANT: Variant = FIRST;

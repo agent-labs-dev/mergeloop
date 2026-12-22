@@ -24,6 +24,7 @@ import {
   REVIEW_BASE_TURNS,
   REVIEW_TAG,
   REVIEW_TIME_SECS,
+  REVIEW_TURNS_PER_FILE,
   type ReviewAsk,
   reviewDeliveryOf,
   reviewEnded,
@@ -232,10 +233,13 @@ describe("a review's request, as the Rust's Reviewing::run fills its spec", () =
     expect(r).toMatchObject({ base: "feature-1", trunkSha: "c".repeat(40) });
   });
 
-  it("aReviewEnforcesTheTurnLimitFromTheOrchestrator: its base turns and one per file", () => {
+  it("aReviewEnforcesTheTurnLimitFromTheOrchestrator: its base turns and three per file", () => {
     const r = made(reviewRequest(ask({ files: 9 })));
-    expect(r.task === "review" && r.params.max_turns).toBe(REVIEW_BASE_TURNS + 9);
-    expect(REVIEW_BASE_TURNS).toBe(100);
+    expect(r.task === "review" && r.params.max_turns).toBe(
+      REVIEW_BASE_TURNS + 9 * REVIEW_TURNS_PER_FILE,
+    );
+    expect(REVIEW_BASE_TURNS).toBe(250);
+    expect(REVIEW_TURNS_PER_FILE).toBe(3);
     expect(REVIEW_TIME_SECS).toBe(15 * 60);
   });
 
@@ -591,7 +595,7 @@ describe("a delivered review attempt, as the Rust's run_job read the job's end",
     effort: "medium",
     depth: "deep",
     timeout_secs: REVIEW_TIME_SECS,
-    max_turns: REVIEW_BASE_TURNS + 9,
+    max_turns: REVIEW_BASE_TURNS + 9 * REVIEW_TURNS_PER_FILE,
   };
   const out = { summary: "s", findings: [] };
 
@@ -767,12 +771,15 @@ describe("the review's requester and the queue's", () => {
         place: PLACE,
         repo: Option.getOrThrow(RepoName.parse("o/r")),
         repoNodeId: Effect.succeed("R"),
+        runs: { counted: () => Effect.void, takenBack: () => Effect.void },
         lock: memoryJobLock(),
         runner,
         github: {
           behind: nothing,
           branchRules: nothing,
           branchSha: nothing,
+          pullRequest: nothing,
+          stackLayers: nothing,
           commitTree: nothing,
           commit: nothing,
         },
@@ -789,6 +796,7 @@ describe("the review's requester and the queue's", () => {
         hasKey: nothing,
         job: nothing,
         finished: nothing,
+        asked: () => Effect.void,
         extended: nothing,
         history: { record: nothing, spent: nothing },
       });

@@ -17,7 +17,11 @@ import { reviewGate } from "../src/index.ts";
 /** No job starts in these steps; a run that ends asks none to stop. */
 const noJobs = Layer.succeed(
   Sandbox,
-  Sandbox.of({ start: () => Effect.die("no job starts here"), cancel: () => Effect.void }),
+  Sandbox.of({
+    start: () => Effect.die("no job starts here"),
+    cancel: () => Effect.void,
+    ending: () => Effect.void,
+  }),
 );
 
 const REPO = Option.getOrThrow(RepoName.parse("o/r"));
@@ -69,7 +73,7 @@ const finished = (
 ) =>
   Effect.gen(function* () {
     const store = yield* Store.ReviewStore;
-    yield* store.startReview(pr(1), head, diffId, Option.none(), at);
+    yield* store.startReview(pr(1), head, "main", diffId, Option.none(), at);
     const c = Option.getOrThrow(yield* store.claimReview(600_000, at + 1));
     yield* store.finishReview(
       c.id,

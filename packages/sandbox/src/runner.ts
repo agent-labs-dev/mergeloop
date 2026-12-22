@@ -125,6 +125,18 @@ interface Box {
   readonly ending?: Result | PrepareReport | PublishReport;
   /** Executions of its start sent and not yet answered: while any is, it may still come up. */
   readonly starts: number;
+  /**
+   * Executions of its start sent in all, answered or not: what paces a start issued again on the
+   * platform's later word that it never ran. `starts` cannot, as it falls back as starts answer.
+   */
+  readonly sent?: number;
+  /**
+   * Its start's latest send not yet answered as started or not: the platform's later word that it
+   * never ran is then about that send, and waits for its answer (`refusedAt`).
+   */
+  readonly sending?: boolean;
+  /** When the platform said, during the latest send, that its start never ran. */
+  readonly refusedAt?: number;
   /** The check count when the run, and any start of it in flight, was destroyed, if it was. */
   readonly destroyedAt?: number;
 }
@@ -239,6 +251,13 @@ export type Command =
       readonly _tag: "StartContainer";
       readonly container: Container;
       readonly inactivityTimeoutMs: number;
+      /**
+       * Its run's start was sent this many times before: owed as that start's next paced retry,
+       * never at once. None: a first start.
+       */
+      readonly sent?: number;
+      /** When the refusal it answers was heard: its pacing counts from then. None: now. */
+      readonly after?: number;
     } & OfRun)
   /** Stops the run; issued with check `check`, and wanted only until a later check is. */
   | ({ readonly _tag: "StopContainer"; readonly check: number } & OfRun)
@@ -292,6 +311,11 @@ export type Event =
    * them started it; the run, and any start of it in flight, was destroyed.
    */
   | ({ readonly _tag: "StartSent" | "ContainerStarted" | "RunsDestroyed" } & OfRun)
+  /**
+   * The platform reported, after a start of the run answered, that the container never ran: its
+   * start is issued again while the run boots, bounded by its boot deadline as every start is.
+   */
+  | ({ readonly _tag: "StartRefused" } & OfRun)
   /** The job's files at done, as checked: its output, or why they were refused. */
   | ({ readonly _tag: "Done"; readonly result: Result } & OfRun)
   | ({ readonly _tag: "Prepared"; readonly report: PrepareReport } & OfRun)
@@ -342,6 +366,7 @@ const box = (
     "StartSent",
     "ContainerStarted",
     "NotStarted",
+    "StartRefused",
     fetched,
     "ContainerStatus",
     "Alarm",
@@ -572,7 +597,8 @@ const LIMIT: Record<BoxTag, number | null> = {
   Running: null,
   Publishing: PUBLISH_MS,
 };
-const CONTAINER: Record<BoxTag, Container> = {
+/** The container each phase of the box runs. */
+export const CONTAINER: Record<BoxTag, Container> = {
   Preparing: "publisher",
   Running: "jobbox",
   Publishing: "publisher",
@@ -827,7 +853,18 @@ const transition = (job: Job | undefined, e: Event, now: number): Out => {
   // A send the shell records is counted whatever the time: the send is made. Then the deadline.
   if (e._tag === "StartSent") {
     const b = boxOf(job.phase) as Box & { readonly _tag: BoxTag };
-    const counted = { ...job, phase: { ...b, starts: b.starts + 1 } };
+    // A send supersedes a refusal heard before it: it is that refusal's start, or a retry owed
+    // already, which stands.
+    const counted = {
+      ...job,
+      phase: {
+        ...b,
+        starts: b.starts + 1,
+        sent: (b.sent ?? 0) + 1,
+        sending: true,
+        refusedAt: undefined,
+      },
+    };
     return overdue(counted, now) ?? out(counted);
   }
   const late = overdue(job, now);
@@ -891,16 +928,35 @@ const transition = (job: Job | undefined, e: Event, now: number): Out => {
     case "Running":
     case "Publishing": {
       const at = (b: Partial<Box>) => out({ ...job, phase: { ...p, ...b } });
-      const answered = { ...p, starts: Math.max(0, p.starts - 1) };
+      const answered = {
+        ...p,
+        starts: Math.max(0, p.starts - 1),
+        sending: false,
+        refusedAt: undefined,
+      };
+      /** The run's start issued again, paced from `at`, as its next retry would be. */
+      const again = (at: number): Command => ({
+        _tag: "StartContainer",
+        attempt: job.attempt,
+        run: p.run,
+        container: CONTAINER[p._tag],
+        inactivityTimeoutMs: JOB_CEILING_MS,
+        sent: Math.max(1, p.sent ?? 0),
+        after: at,
+      });
       // Up when it answered: a check asked before then proves nothing of it. While it boots, none
-      // is believed at all.
-      if (e._tag === "ContainerStarted")
-        return out({
-          ...job,
-          phase:
-            p.fetched || p.ending !== undefined ? { ...answered, aliveAt: job.checks } : answered,
-        });
+      // is believed at all. Refused meanwhile, while it still boots: started again, paced.
+      if (e._tag === "ContainerStarted") {
+        if (p.fetched || p.ending !== undefined)
+          return out({ ...job, phase: { ...answered, aliveAt: job.checks } });
+        const refused = p.refusedAt;
+        return out({ ...job, phase: answered }, ...(refused === undefined ? [] : [again(refused)]));
+      }
       if (e._tag === "Cancel") return finish(job, fail("Cancelled"), now, p);
+      // Taken only while it boots: its spec not fetched, its run not ending. During a send, it is
+      // that send's: kept with the run until the send is answered. Else the start is issued again.
+      if (e._tag === "StartRefused")
+        return p.sending === true ? at({ refusedAt: p.refusedAt ?? now }) : out(job, again(now));
       if (e._tag === "NotStarted")
         return p.fetched || p.ending !== undefined
           ? out({ ...job, phase: answered })

@@ -14,6 +14,13 @@
 // - A stale review of the head the lane sees (the worker read GitHub before it caught up) runs
 //   again; so does a review of a head the PR left.
 // - A repo that requires its threads resolved is held while any is open, after the review.
+// - A review whose post was given up, and whose author's retry would owe it again, holds the unit
+//   as that (`review_unposted`), not as its status: `ReviewStatus.holdOf`, as every view reads it.
+// - A review is of a PR on the branch it merges into, the lane's (`trunk`), whichever layer it is.
+//   One of the head made for another branch holds the unit as that (`review_retargeted`), nothing
+//   of it started, approved, owed again or changed: a push has the PR reviewed for this one, and
+//   back on that branch at the same head, it answers again. A review approved for another branch
+//   is never gone on from. One from before the branch was kept answers for any.
 //
 // It writes nothing itself: its rows and its events, word for word, go to the step that asked
 // (`step`), which commits them together or not at all. What each write will do is decided from
@@ -29,10 +36,10 @@ import {
   type PrNumber,
   type RepoName,
   type ReviewSettings,
-  type ReviewStatus,
+  ReviewStatus,
 } from "@mergeloop/core";
 import { GitHub, type GitHubError, type GitHubRateLimited } from "@mergeloop/github";
-import { type ReviewRecord, ReviewStore, type StoreError } from "@mergeloop/store";
+import { MAX_POST_ROUNDS, type ReviewRecord, ReviewStore, type StoreError } from "@mergeloop/store";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 
@@ -53,9 +60,9 @@ export interface Step {
   readonly writeRows: (pr: PrNumber, write: Effect.Effect<void, StoreError>) => void;
 }
 
-/** What one layer's decision came to: its status, and what it writes, not yet written. */
+/** What one layer's decision came to: its review as its hold reads it, and what it writes, not yet written. */
 interface Decided {
-  readonly status: ReviewStatus.ReviewStatus;
+  readonly review: ReviewStatus.Standing;
   readonly started: boolean;
   readonly rows: ReadonlyArray<Effect.Effect<void, StoreError>>;
   readonly events: ReadonlyArray<readonly [string, string]>;
@@ -67,6 +74,8 @@ interface LayerAsk {
   readonly head: string;
   /** Where its changes start: the trunk, or the head of the layer below. */
   readonly base: string;
+  /** The branch the lane merges into, whichever layer it is: what its review is made for. */
+  readonly trunk: string;
   readonly unresolved: number;
 }
 
@@ -142,13 +151,13 @@ export const reviewHold = (
       for (const [number] of input.heads) input.step.decide(number, `review:${number}:off`);
       return { hold: Option.none(), started: false };
     }
-    const statuses: Array<readonly [PrNumber, ReviewStatus.ReviewStatus]> = [];
+    const reviews: Array<readonly [PrNumber, ReviewStatus.Standing]> = [];
     let unresolvedHold = Option.none<Hold.Hold>();
     let started = false;
     for (const [i, [number, head, unresolved]] of input.heads.entries()) {
       // A layer's own changes start at the layer below.
       const base = i === 0 ? input.trunk : (input.heads[i - 1]?.[1] ?? input.trunk);
-      const ask: LayerAsk = { number, head, base, unresolved };
+      const ask: LayerAsk = { number, head, base, trunk: input.trunk, unresolved };
       const reads = new Reads(ask);
       const decided = yield* decide(input, ask, reads);
       // The same decision, made of the same inputs, stands: nothing of it is written again. Any
@@ -158,14 +167,14 @@ export const reviewHold = (
         for (const [kind, message] of decided.events) input.step.record(number, kind, message);
         started ||= decided.started;
       }
-      statuses.push([number, decided.status]);
+      reviews.push([number, decided.review]);
       if (input.review.require_resolved && unresolved > 0 && Option.isNone(unresolvedHold)) {
         const hold: Hold.Hold = { kind: "unresolved_threads", count: unresolved };
         unresolvedHold = Option.some(input.stacked ? { kind: "layer", number, hold } : hold);
       }
     }
     return {
-      hold: Option.orElse(Hold.ofReviews(input.stacked, statuses), () => unresolvedHold),
+      hold: Option.orElse(Hold.ofReviews(input.stacked, reviews), () => unresolvedHold),
       started,
     };
   });
@@ -183,30 +192,39 @@ const decide = (
     const store = yield* ReviewStore;
     const gh = yield* GitHub;
     const { now } = input;
-    const { number, head, base, unresolved } = ask;
+    const { number, head, base, trunk, unresolved } = ask;
     const latest = yield* reads.read("latest", store.latestReview(number));
     if (Option.isSome(latest) && latest.value.headSha === head && latest.value.status !== "stale") {
       const r = latest.value;
+      const own = ReviewStatus.onBranch(r, trunk);
+      if (own.retargeted !== undefined) return retargeted(own);
       // `approveResolved` approves a review of changes no human answered, as `resolved` asks.
       if (
         resolved(r, unresolved) &&
         (yield* reads.read("noneOpenNow", noneOpenNow(input.repo, number)))
       ) {
         return {
-          status: "approved",
+          review: ReviewStatus.standing("approved"),
           started: false,
           rows: [Effect.asVoid(store.approveResolved(r.id, now))],
           events: [["review-resolved", "the author resolved every comment"]],
         };
       }
-      return { status: r.status, started: false, rows: [], events: [] };
+      return { review: r, started: false, rows: reowed(store, r, now), events: [] };
     }
     const reviews = yield* reads.read("reviews", store.reviewsOf(number, Number.MAX_SAFE_INTEGER));
     const atHead = reviews.find((r) => r.headSha === head);
     // A head with a review of its own keeps it, as `startReview` would: a stale one runs
     // again, any other stands, and nothing is read, written or told for it.
     if (atHead !== undefined && atHead.status !== "stale") {
-      return { status: atHead.status, started: false, rows: [], events: [] };
+      const own = ReviewStatus.onBranch(atHead, trunk);
+      if (own.retargeted !== undefined) return retargeted(own);
+      return {
+        review: atHead,
+        started: false,
+        rows: reowed(store, atHead, now),
+        events: [],
+      };
     }
     const diffId = yield* reads.read(
       "diffId",
@@ -214,13 +232,13 @@ const decide = (
         .diffId(input.repo, base, head)
         .pipe(orElse("could not read the PR's diff", number, Option.none<string>())),
     );
-    const todo = yield* unreviewed(input.repo, number, reviews, base, head, diffId, reads);
+    const todo = yield* unreviewed(input.repo, number, reviews, base, trunk, head, diffId, reads);
     // `carryReview` copies an approved review to a head that has none.
     if (todo.kind === "nothing" && atHead === undefined) {
       return {
-        status: "approved",
+        review: ReviewStatus.standing("approved"),
         started: false,
-        rows: [Effect.asVoid(store.carryReview(number, todo.approved, head, now))],
+        rows: [Effect.asVoid(store.carryReview(number, todo.approved, head, trunk, now))],
         events: [["review-carried", "its changes are those of the head it approved"]],
       };
     }
@@ -236,12 +254,35 @@ const decide = (
         : [];
     // `startReview` makes a pending review, or waits a stale one's again.
     return {
-      status: "pending",
+      review: ReviewStatus.standing("pending"),
       started: true,
-      rows: [Effect.asVoid(store.startReview(number, head, diffId, since, now))],
+      rows: [Effect.asVoid(store.startReview(number, head, trunk, diffId, since, now))],
       events,
     };
   });
+
+/** A review of the head made for another branch: it holds as that, and nothing is written. */
+const retargeted = (review: ReviewStatus.Standing): Decided => ({
+  review,
+  started: false,
+  rows: [],
+  events: [],
+});
+
+/**
+ * A concluded review the gate stands on, whose post was dropped as its PR left the queue: the PR
+ * is back on its head, so the same post is owed again, in the tick's own commit. None otherwise.
+ */
+const reowed = (
+  store: ReviewStore["Service"],
+  r: ReviewRecord,
+  now: number,
+): ReadonlyArray<Effect.Effect<void, StoreError>> =>
+  // Below the cap, here as in the store: a row past it, should the cap ever be lowered, writes
+  // nothing on each tick, and holds no merge asked of it.
+  r.postEnded === "dropped" && (r.postRound ?? 0) < MAX_POST_ROUNDS
+    ? [Effect.asVoid(store.reowePost(r.id, now))]
+    : [];
 
 /**
  * Whether the author resolved what the agent's review sent back to them alone: each finding had
@@ -267,13 +308,15 @@ const noneOpenNow = (repo: RepoName, number: PrNumber) =>
 
 /**
  * What of PR `number`'s new `head` the agent has yet to review, from its newest finished review
- * of `reviews`, newest first, once that approved. The Rust's `unreviewed`.
+ * of `reviews`, newest first, once that approved: the Rust's `unreviewed`, kept to the lane's
+ * branch (`trunk`).
  */
 const unreviewed = (
   repo: RepoName,
   number: PrNumber,
   reviews: ReadonlyArray<ReviewRecord>,
   base: string,
+  trunk: string,
   head: string,
   diffId: Option.Option<string>,
   reads: Reads,
@@ -281,7 +324,11 @@ const unreviewed = (
   Effect.gen(function* () {
     // A review that has yet to finish is of a head the PR left.
     const finished = reviews.find(
-      (r) => r.status !== "pending" && r.status !== "running" && r.status !== "stale",
+      (r) =>
+        r.status !== "pending" &&
+        r.status !== "running" &&
+        r.status !== "stale" &&
+        ReviewStatus.answersFor(r, trunk),
     );
     if (finished === undefined || finished.status !== "approved") return { kind: "all" };
     const id = finished.diffId;

@@ -42,6 +42,7 @@ import {
   objectNeed,
   objectRead,
   objectRetryForAuthor,
+  objectRetryPostForAuthor,
   objectReview,
 } from "../../src/RepoQueue.ts";
 import { QueueUnavailable, RepoQueues } from "../../src/RepoQueues.ts";
@@ -233,6 +234,7 @@ export const makeWorld = async (options: Options = {}) => {
       wake: () => Effect.die("unused"),
       status: () => Effect.die("unused"),
       probe: Effect.die("unused"),
+      notice: () => Effect.die("unused"),
       start: () => Effect.die("unused"),
       startCursor: Effect.die("unused"),
       setStartCursor: () => Effect.die("unused"),
@@ -310,11 +312,20 @@ export const makeWorld = async (options: Options = {}) => {
               Effect.orDie,
             );
       },
-      retryForAuthor: (repoId, pr, head, max) => {
+      retryForAuthor: (repoId, pr, head, trunk, max) => {
         const obj = objects.get(`repo:${repoId}`);
         return obj === undefined
           ? Effect.succeed(false)
-          : objectRetryForAuthor(repoId, pr, head, max).pipe(
+          : objectRetryForAuthor(repoId, pr, head, trunk, max).pipe(
+              Effect.provide(obj.context),
+              Effect.orDie,
+            );
+      },
+      retryPostForAuthor: (repoId, pr, head, trunk, max) => {
+        const obj = objects.get(`repo:${repoId}`);
+        return obj === undefined
+          ? Effect.succeed("not queued" as const)
+          : objectRetryPostForAuthor(repoId, pr, head, trunk, max).pipe(
               Effect.provide(obj.context),
               Effect.orDie,
             );

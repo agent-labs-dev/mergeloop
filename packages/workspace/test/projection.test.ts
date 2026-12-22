@@ -362,25 +362,30 @@ describe("Projection", () => {
     }).pipe(Effect.provide(Services)),
   );
 
-  it.effect("aBatchOfThousandsStaysWithinEveryLimit", () =>
-    Effect.gen(function* () {
-      const p = yield* Projection;
-      yield* repo(1, 1, "o/a");
-      const before = seen.statements;
-      const big = "x".repeat(2_000);
-      const rows = Array.from({ length: 3_000 }, (_, i) =>
-        exit(1, i + 1, i + 1, "merged", {
-          summary: summary({ title: big }),
-          enqueuedAt: T0 - 1000,
-          steps: { waiting: 1, checks: 2 },
-          at: T0,
-        }),
-      );
-      yield* p.apply(rows);
-      expect(yield* count("exits")).toBe(3_000);
-      expect(yield* count("exit_steps")).toBe(6_000);
-      expect(seen.statements - before).toBeLessThan(20);
-    }).pipe(Effect.provide(Services)),
+  it.effect(
+    "aBatchOfThousandsStaysWithinEveryLimit",
+    () =>
+      Effect.gen(function* () {
+        const p = yield* Projection;
+        yield* repo(1, 1, "o/a");
+        const before = seen.statements;
+        const big = "x".repeat(2_000);
+        const rows = Array.from({ length: 3_000 }, (_, i) =>
+          exit(1, i + 1, i + 1, "merged", {
+            summary: summary({ title: big }),
+            enqueuedAt: T0 - 1000,
+            steps: { waiting: 1, checks: 2 },
+            at: T0,
+          }),
+        );
+        yield* p.apply(rows);
+        expect(yield* count("exits")).toBe(3_000);
+        expect(yield* count("exit_steps")).toBe(6_000);
+        expect(seen.statements - before).toBeLessThan(20);
+      }).pipe(Effect.provide(Services)),
+    // Some 6 MB through the batch's lists: 0.2 s on a laptop, 0.9 to 5.5 s on CI's shared runners
+    // beside the package's other files, past the default 5 s there at its slowest.
+    20_000,
   );
 
   it.effect("aBatchTheDatabaseRefusesWritesNothing", () =>

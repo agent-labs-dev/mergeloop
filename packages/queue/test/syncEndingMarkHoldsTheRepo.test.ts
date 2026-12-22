@@ -14,7 +14,7 @@ import { Run } from "./support/Run.ts";
 const MIN = 60_000;
 
 it.effect("aMarkedEndingHoldsTheTickAndEveryLaneStepUntilItIsFinished", () => {
-  const run = Run.new(
+  const run = Run.onTheLane(
     new Fake((s) => {
       s.required = ["ci"];
       s.addPr(1);

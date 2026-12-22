@@ -10,7 +10,7 @@ import { Run } from "./support/Run.ts";
 // The running job's next sync sees a snapshot from before those writes. It must keep
 // the ending for a later read, since its sync cannot repeat the label writes.
 it.effect("aLaggingLaneReadPreservesACompletedEnding", () => {
-  const run = Run.new(
+  const run = Run.onTheLane(
     new Fake((s) => {
       s.required = ["ci"];
       s.addPr(1);

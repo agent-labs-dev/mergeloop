@@ -13,8 +13,9 @@
 //   them, before it commits, as the Rust writes them before it saves.
 // - An alarm makes at most `QueueConfig.writeBudget` writes, shared by all its deliveries, and a
 //   step that fails does not end it: the alarm fails at its end, with the first failure.
-// - An alarm does at most `QueueConfig.stepBudget` steps and about `callBudget` GitHub calls, a
-//   Worker invocation's subrequests being about 1,000; the rest stays due, for the next alarm.
+// - An alarm does at most `QueueConfig.stepBudget` steps and about `callBudget` GitHub calls,
+//   bounded well under an invocation's 10,000 subrequests on Workers Paid
+//   (`GITHUB_REQUESTS_PER_ALARM` in the server); the rest stays due, for the next alarm.
 import { type PrNumber, RepoConfig, type RepoName } from "@mergeloop/core";
 import { GitHub, type GitHubError } from "@mergeloop/github";
 import { QueueStore, RepoStore, type StoreError } from "@mergeloop/store";
@@ -43,6 +44,7 @@ import {
 } from "./Loop.ts";
 import { labelChangedKey } from "./Meta.ts";
 import { type Budget, deliver } from "./Outbox.ts";
+import { stoppingOf } from "./Prep.ts";
 import type { JobResult, SandboxError } from "./Sandbox.ts";
 import { QueueConfig } from "./Seams.ts";
 import { Pending } from "./Step.ts";
@@ -75,12 +77,17 @@ const WAKE_RETRY = 15_000;
 
 /**
  * Several failures of one alarm, as one: the first the queue could not record, if any, else the
- * first. The alarm counts as having run only if every failure in it was recorded, so no fold of
- * them may hide an unrecorded one behind another (`runDue` over its wakeups, a tick over its
- * trunks and its delivery).
+ * first the tick met the queue's own defect with (`QueueFailed`), which the alarm counts as
+ * failing, else the first. The alarm counts as having run only if every failure in it was
+ * recorded, so no fold of them may hide an unrecorded one behind another (`runDue` over its
+ * wakeups, a tick over its trunks and its delivery).
  */
 export const oneFailure = (failures: ReadonlyArray<StepFailed>): StepFailed | undefined =>
-  failures.find((f) => !f.recorded) ?? failures[0];
+  failures.find((f) => !f.recorded) ??
+  failures.find(
+    (f) => f.failure?._tag === "QueueFailed" && (f.key === TICK || f.key.startsWith(`${TICK}:`)),
+  ) ??
+  failures[0];
 
 /** What a step ran for, and what it did. */
 export interface StepReport {
@@ -99,6 +106,11 @@ export class StepFailed extends Schema.TaggedError<StepFailed>()("StepFailed", {
   key: Schema.String,
   error: Schema.Defect(),
   recorded: Schema.Boolean,
+  /**
+   * On an alarm's one failure (`runDue`): the wakeups whose steps ran in it, clean or failed, the
+   * tick's parts as the tick. So the one failure reported hides no step that ran beside it.
+   */
+  ran: Schema.optionalKey(Schema.Array(Schema.String)),
 }) {
   /** The failure itself, as the step raised it. */
   get failure(): LoopError | GitHubError | SandboxError | StoreError {
@@ -167,10 +179,35 @@ export class Queue extends Context.Service<
     readonly jobFinished: (id: string, result: JobResult) => Effect.Effect<void, StoreError>;
     /**
      * The sandbox runs job `id` again (a merge, after a rebase that ran out of time): the job may
-     * take `ms` more from now before its lane takes it for lost. Never shortens its deadline; a
-     * job never recorded, or finished, is no matter.
+     * take until `until`, in unix milliseconds, before its lane takes it for lost. Never shortens
+     * its deadline; a job never recorded, or finished, is no matter.
      */
-    readonly jobExtended: (id: string, ms: number) => Effect.Effect<void, StoreError>;
+    readonly jobExtended: (id: string, until: number) => Effect.Effect<void, StoreError>;
+    /**
+     * What a sandbox job told of PR `pr`, recorded on its history once for `key`: each event under
+     * its place in the list, in one transaction, so a delivery taken again records none twice.
+     * Nothing else changes; no call to GitHub.
+     */
+    readonly jobEvents: (
+      pr: PrNumber,
+      events: ReadonlyArray<{ readonly kind: string; readonly message: string }>,
+      key: string,
+    ) => Effect.Effect<void, StoreError>;
+    /**
+     * Sandbox job `id`'s sandbox is about to be asked `asked`, a requester's id, or nothing was
+     * sent after all (none): recorded before the ask is sent, so a start replayed after its answer
+     * was lost knows the sandbox may hold it, and as which request. A job finished is no matter.
+     */
+    readonly jobAsked: (id: string, asked: string | undefined) => Effect.Effect<void, StoreError>;
+    /**
+     * Job `id`'s stack run writes its record, only over `version` (0: none yet): whether it did.
+     * The run's own; the queue keeps it beside the job's row.
+     */
+    readonly stackRecordWritten: (
+      id: string,
+      version: number,
+      next: { readonly version: number; readonly settled: boolean; readonly record: unknown },
+    ) => Effect.Effect<boolean, StoreError>;
     /** How many GitHub calls the steps made: what the alarm's budget counts. */
     readonly calls: Effect.Effect<number>;
   }
@@ -357,7 +394,13 @@ export class Queue extends Context.Service<
               reports.push(report.success.value);
             }
             const answer = oneFailure(failures);
-            if (answer !== undefined) return yield* answer;
+            if (answer !== undefined)
+              return yield* new StepFailed({
+                key: answer.key,
+                error: answer.error,
+                recorded: answer.recorded,
+                ran: [...reports.map((r) => r.key), ...failed],
+              });
             return reports;
           }),
           nextAlarm: Effect.gen(function* () {
@@ -454,12 +497,29 @@ export class Queue extends Context.Service<
                 }),
               );
             }),
-          jobExtended: (id, ms) =>
-            Effect.flatMap(Clock.currentTimeMillis, (now) =>
-              // The lane's alarm at the old deadline finds the job not yet due, and is set again
-              // at the new one.
-              store.transaction(Effect.asVoid(q.extendJob(id, now + ms))),
+          // The lane's alarm at the old deadline finds the job not yet due, and is set again at the
+          // new one. A job beside the lane asked to stop has given way to its stop's row, which
+          // holds its PR while the run may go on: the run's more time is the row's.
+          jobExtended: (id, until) =>
+            store.transaction(
+              Effect.gen(function* () {
+                if (!(yield* q.extendJob(id, until))) yield* q.extendJob(stoppingOf(id), until);
+              }),
             ),
+          jobEvents: (pr, events, key) =>
+            Effect.gen(function* () {
+              const now = yield* Clock.currentTimeMillis;
+              yield* store.transaction(
+                Effect.forEach(
+                  events,
+                  (e, i) => store.record(pr, e.kind, e.message, now, `${key}#${i}`),
+                  { discard: true },
+                ),
+              );
+            }),
+          jobAsked: (id, asked) => Effect.asVoid(store.transaction(q.markAsked(id, asked))),
+          stackRecordWritten: (id, version, next) =>
+            store.transaction(q.writeStackRecord(id, version, next)),
           calls: Effect.sync(() => calls),
         });
       }),

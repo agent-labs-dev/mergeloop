@@ -181,6 +181,7 @@ export {
   AgentReviewLive,
   AUTHOR_REVIEW_RETRIES,
   type ReviewRead,
+  repliesHeld,
   reviewRead,
   reviewView,
 } from "./agentReview.ts";
@@ -230,11 +231,20 @@ export {
 } from "./Limiter.ts";
 export { laneView, repoLanes, STEP_EVENTS } from "./laneViews.ts";
 export {
+  answerOf,
   CredentialsFailed,
+  digestOf,
+  FALLBACK_MIN_SECS,
   FRESH_FOR_SECS,
+  fromAnswer,
+  type LoginGrant,
   type ModelCredential,
   ModelCredentials,
+  RENEWAL_BACKOFF_SECS,
+  type RenewalAnswer,
+  RenewalFailed,
   Renewals,
+  WRITE_RETRIES,
 } from "./ModelCredentials.ts";
 export { Callers, Middlewares, mounted } from "./Mount.ts";
 export { EVENTS_READ, MAX_WAIT, NeedLive, type NeedRead, POLL_MS } from "./need.ts";
@@ -280,6 +290,8 @@ export {
   ModelProviders,
   type Polled,
   ProviderFailed,
+  REFRESH_REFUSALS,
+  RefreshRefused,
   StoredLogin,
 } from "./Providers.ts";
 export {
@@ -298,6 +310,7 @@ export {
   HISTORY_PAGE,
   LANES_AT_ONCE,
   llmStats,
+  type PostRetry,
   QueueLanes,
   QueueLanesFailed,
   QueueLive,

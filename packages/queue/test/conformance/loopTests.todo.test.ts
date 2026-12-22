@@ -4,90 +4,25 @@
 import { describe } from "@effect/vitest";
 import { todo } from "../support/conformance.ts";
 
+// Not declared here: the Rust's tests of its in-process job slots and its local git cache. Each
+// job runs in its own container, under a lease the runner takes as it accepts the job, and reads
+// the PR's head then (`packages/sandbox`): `onlyTheSandboxTakesAJobSlot`,
+// `aJobWhosePrMovedWhileItWaitedForASlotNeverStarts` and `aPushToldDropsAJobWaitingForASlot` are
+// held there. `aMergedPrLeavesNoRefsInTheCache` has no local clone to hold refs.
+//
+// Nor the Rust's tests of the review as the queue's first gate: they run over this run with the
+// real gate, which the review package holds, in its `loopReviews.test.ts`.
+
 describe("loop_tests", () => {
   todo("aSuspectOfAFailedBatchIsRebased", "batches");
   todo("aMergeClosesTheIssuesThePrsCommitsClose", "batches");
   // Its first half, a single PR, is ported in `loopTests.test.ts` under the Rust test's name.
   todo("aBatchMergesWithAMethodTheTrunksRulesetAllows", "batches");
   todo("aBatchWhoseMergeMethodWasTurnedOffMergesWithOneStillAllowed", "batches");
-  todo("aPrWhoseChecksRunWaitsOffTheLaneAndHoldsUpNoOther", "prep");
-  todo("theReviewWaitsForGreenChecks", "prep");
-  todo("aFailedCheckIsFixedOffTheLaneWhileFixesAreLeft", "prep");
-  todo("aPrTheLaneIsRunningGetsNoJobOffIt", "prep");
-  todo("aCheckFixWaitsForTheJobThatHoldsItsPr", "prep");
-  todo("aJobAbortedBeforeItFirstRunsLetsGoOfItsPr", "prep");
-  todo("aQueueThatStartsOverForgetsTheJobsItStopped", "prep");
-  todo("anEntrySaysWhatFixesItHasUsedOfItsBudget", "prep");
-  todo("aConflictIsRebasedOffTheLane", "prep");
-  todo("aConflictTheLaneFindsGoesBackOffItAndTheNextPrGoesOn", "prep");
-  todo("aConflictPrepCouldNotSettleIsTheLanesToEject", "prep");
-  todo("aFailureTheLaneFindsGoesBackOffItAndTheNextPrGoesOn", "prep");
-  todo("aFailureInTheLaneWithNoFixesLeftEjects", "prep");
-  todo("aStacksFailureGoesBackOffTheLaneOnTheLayerThatFailed", "prep");
-  todo("whatGettingReadyCannotSettleGoesToTheLane", "prep");
-  todo("aRecheckCutShortStaysInTheLane", "prep");
-  todo("aPrRetitledOffTheLaneGetsOneGuardedRecheckInTheLane", "prep");
-  todo("aRequiredCheckNoWorkflowRunsIsTheLanesToEject", "prep");
-  todo("aStackWaitsOffTheLaneForEveryLayersChecks", "prep");
-  todo("aStackIsFixedOffTheLaneOnTheLayerThatFailed", "prep");
-  todo("theLowestFailedLayerOfAStackIsFixedFirst", "prep");
-  todo("aStacksLayersShareOneFixBudget", "prep");
-  todo("aConflictOnAnyLayerRebasesTheStackOffTheLane", "prep");
-  todo("aConflictTheLaneFindsInAStackGoesBackOffIt", "prep");
-  todo("aReviewFixOnALayerHoldsTheWholeStack", "prep");
-  todo("aGreenStackGoesOnFromGettingReadyAndMergesAtOnce", "prep");
-  todo("aJobBesideTheLaneGoesByTheRefsNotTheLaggingPr", "prep");
-  todo("aForkPrSkipsGettingReady", "prep");
-  todo("aConflictTheAgentResolvedNeedsAReviewAndACleanRebaseKeepsItsApproval", "reviews");
-  todo("aLayerRestackedOntoAFixBelowKeepsItsApproval", "reviews");
-  todo("anAuthorsRebaseKeepsTheApprovalAndWhatTheyPushOnItIsReviewedAlone", "reviews");
-  todo("aPushOnAnApprovedHeadTooLargeForADiffIdIsReviewedAlone", "reviews");
-  todo("anAuthorsPushThatRewritesApprovedCommitsIsReviewedWhole", "reviews");
-  todo("aPushIsComparedToTheNewestFinishedReviewOnlyOnceItApproved", "reviews");
-  todo("theAgentsFixNeedsAReviewOfItselfBeforeThePrMerges", "reviews");
-  todo("withTheReviewOnAPrKeepsItsPlaceUntilTheAgentOrAHumanApproves", "reviews");
-  todo("aFailedReviewHoldsThePrAsFailedAndSaysSo", "reviews");
-  todo("aPrGoesOnOnceItsAuthorResolvesEveryCommentWithNoHuman", "reviews");
-  todo("aReadFromBeforeTheReviewsThreadsNeverLetsThePrOn", "reviews");
-  todo("mergeloopApprovesTheHeadItsReviewApprovedOnce", "reviews");
-  todo("mergeloopApprovesAgainOnceGithubDismissesItsApprovalOnAPush", "reviews");
-  todo("mergeloopNeverApprovesAPrItOpenedOrDidNotReview", "reviews");
-  todo("anUnresolvedThreadHoldsAnApprovedPrUntilItIsResolved", "reviews");
-  todo("anAuthorPushDuringItsChecksWaitsForAReviewBeforeTheMerge", "reviews");
-  todo("withTheReviewOffNothingWaitsForIt", "reviews");
-  todo("onlyTheSandboxTakesAJobSlot", "job slots");
   todo("aTickKeepsWhatTheStatusTellsBeforeAPrIsQueued", "repo status");
   todo("aBatchWhoseChecksNeverFinishCountsAsFailed", "batches");
   todo("aBatchWhoseRequiredCheckNeverReportsFailsOnceCiIsDone", "batches");
   todo("aBatchWhoseChecksStartAgainAsItsMergeIsAskedForWaitsForThem", "batches");
-  todo("aFailedJobRunsAgainOnceAndAFlakyOneMergesWithNoFix", "reruns");
-  todo("aMergeRetriedAfterALabelErrorKeepsTheFlakyJobsInItsComment", "reruns");
-  todo("aMergeRetriedAfterALaneSaveErrorKeepsTheFlakyJobsInItsComment", "reruns");
-  todo("aJobThatPassesAfterALostRunnerReportsAnInfrastructureFailure", "reruns");
-  todo("aJobThatFailsAgainReportsNoFlake", "reruns");
-  todo("aJobThatFailsAgainIsFixedAndTheFixRunsAgainOnItsOwnHead", "reruns");
-  todo("withNoFixesAFailedJobRunsAgainBeforeThePrIsEjected", "reruns");
-  todo("aRerunGithubRefusesGoesOnToTheFix", "reruns");
-  todo("aFailedJobRunsAgainOffTheLaneBeforeAFix", "prep");
-  todo("withNoFixesLeftAFailedJobStillRunsAgainOffTheLane", "prep");
-  todo("aRerunGithubRefusedOffTheLaneIsNotAskedAgainOnThatHead", "prep");
-  todo("aFailedRequiredCheckIsFixedThenMerged", "fixes");
-  todo("eachStepOfAJobHasAnEventThatBeginsIt", "fixes");
-  todo("fixesThatDoNotMendTheChecksEjectAfterTheAttempts", "fixes");
-  todo("fixesAPrUsedBeforeThisJobCountAgainstItsBudget", "fixes");
-  todo("theConfigFileSetsTheFixAttempts", "fixes");
-  todo("aFixThatFailsEjectsWithItsReason", "fixes");
-  todo("aCheckTheAgentGivesUpOnRunsAgainAndAFlakyOneMerges", "fixes");
-  todo("aTitleTheAgentChangesRunsTheChecksAgainAndMerges", "fixes");
-  todo("aTitleThatStillFailsEjectsWithNoSecondFix", "fixes");
-  todo("aRecheckCiSkipsDoesNotPass", "fixes");
-  todo("aRecheckWaitsOutTheGraceWithNoRequiredChecks", "fixes");
-  todo("aRecheckWhoseCheckIsSkippedDoesNotPass", "fixes");
-  todo("aRecheckHoldsAcrossARestart", "fixes");
-  todo("aCheckThatFailsAgainAfterTheAgentGaveUpEjectsWithNoSecondFix", "fixes");
-  todo("aMergedPrLeavesNoRefsInTheCache", "git cache");
-  todo("aPrSaysItJoinedTheQueueWhileItsReviewRuns", "reviews");
-  todo("gettingReadySaysSoOnceHoweverManyStepsItTakes", "prep");
   todo("aBatchPrRunsItsChecksWithTheLabelsItsPrsCarry", "batches");
   todo("greenPrsAreTestedTogetherAndMergedWithoutARebase", "batches");
   todo("aFailedBatchIsBisectedToThePrThatBrokeIt", "batches");
@@ -106,16 +41,8 @@ describe("loop_tests", () => {
   todo("aBatchWhoseTrunkMovedDuringARestartIsBuiltAgain", "batches");
   todo("aGreenStackIsTestedInABatchAndMergedAtOnce", "batches");
   todo("aStackThatBreaksABatchIsOneSuspectAndIsEjectedWhole", "batches");
-  todo("aFailedCheckOnALayerIsFixedThereAndTheLayersAboveGoOntoTheFix", "fixes");
   todo("aBatchWithAStackPicksUpWhereItWasAfterARestart", "batches");
   todo("aForkPrIsNeverTestedInABatch", "batches");
   todo("prsIntoAnotherBranchAreTestedTogether", "batches");
   todo("whileAPrWaitsForChecksTheOtherLanesSyncButNotOneARestartCutShort", "batches");
-  todo("aStackStartsEveryLayerReviewBeforeReportingTheFirstHold", "reviews");
-  todo("aJobWhosePrMovedWhileItWaitedForASlotNeverStarts", "job slots");
-  todo("aPushToldDropsAJobWaitingForASlot", "job slots");
-  todo("aPushToldStopsARunningJobAndFreesItsSlot", "job slots");
-  todo("aWebhookForAHeadGithubDoesNotShowLeavesTheJobRunning", "job slots");
-  todo("aTickThatSeesAPushedHeadStopsTheJobOnTheOldOne", "job slots");
-  todo("aWebhookBeforeGithubShowsThePushStopsTheJobOnALaterTick", "job slots");
 });

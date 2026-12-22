@@ -155,6 +155,7 @@ const play = (path: Path, turn: number) => {
       }),
     queued: () => Effect.void,
     jobStarted: (isPrivate) => Effect.sync(() => void calls.push(["start", isPrivate])),
+    jobRefused: () => Effect.void,
     jobEnded: () => Effect.void,
   };
   const seen = new Map<string, number>();

@@ -29,8 +29,9 @@ export const ROUNDS = 3;
 /** How long a review's run may take, in seconds: the Rust's `RESOLVER_TIMEOUT`. Owner's to set. */
 export const REVIEW_TIME_SECS = 15 * 60;
 
-/** The turns a review's run gets besides one per file: the Rust's `RESOLVER_MAX_TURNS`. */
-export const REVIEW_BASE_TURNS = 100;
+/** Base turns for a review, plus turns per changed file: the Rust's `REVIEW_BASE_TURNS` and `REVIEW_TURNS_PER_FILE`. */
+export const REVIEW_BASE_TURNS = 250;
+export const REVIEW_TURNS_PER_FILE = 3;
 
 /** Why the agent does not review a PR, of whose files it reads `changed`, if it does not. */
 export const refused = (fork: boolean, changed: number): Option.Option<string> => {
@@ -55,7 +56,7 @@ export const budgetOf = (
 ): Review.Budget => ({
   ...agent,
   timeout_secs: REVIEW_TIME_SECS,
-  max_turns: REVIEW_BASE_TURNS + files,
+  max_turns: REVIEW_BASE_TURNS + files * REVIEW_TURNS_PER_FILE,
 });
 
 /**
@@ -221,6 +222,35 @@ export const askees = (o: {
   });
 };
 
+/**
+ * A review given up on, as its line says it: whether its run had finished, what held it (GitHub's
+ * rate limits, or GitHub not read), for how many hours, and the last failure where there is one;
+ * where its own reason for not running is known (`reason`, trimmed; empty is none), that first,
+ * ending in a stop of its own or a full stop. What is known, and no more.
+ */
+export const heldLine = (o: {
+  readonly ran: boolean;
+  readonly by: "limits" | "budget" | "reads";
+  readonly hours: number;
+  readonly last?: string;
+  readonly reason?: string;
+}): string => {
+  const reason = o.reason?.trim() || undefined;
+  return `${reason === undefined ? "" : `${/[.!?…]$/.test(reason) ? reason : `${reason}.`} `}${
+    o.ran
+      ? "The run finished, but its review could not be concluded"
+      : reason === undefined
+        ? "The automatic review could not start"
+        : "Its review could not be concluded"
+  }: ${
+    o.by === "limits"
+      ? `GitHub's rate limits held it for ${o.hours} hours.`
+      : o.by === "budget"
+        ? `MergeLoop's own request budget for one wake held it for ${o.hours} hours.`
+        : `GitHub could not be read for ${o.hours} hours.`
+  }${o.last === undefined ? "" : ` The last failure: ${o.last}`}`;
+};
+
 /** How the review ended, as the PR's activity says it: its kind, and its message. */
 export const ended = (
   done: Pick<Judgement, "error" | "findings">,
@@ -248,6 +278,23 @@ export interface Thread {
   /** Its first comment, which holds the finding's mark. */
   readonly body: string;
 }
+
+/**
+ * A review as its post plans it. One a person answered as approved is settled by that answer: it
+ * posts as an approval with nothing found, whatever its findings still say was asked or sent back,
+ * and whether or not the agent could review the PR. The Rust posts nothing for an answer.
+ */
+export const asPosted = <
+  R extends Pick<Judgement, "error" | "findings"> & {
+    readonly status: string;
+    readonly answeredBy: Option.Option<string>;
+  },
+>(
+  r: R,
+): R =>
+  Option.isSome(r.answeredBy) && r.status === "approved"
+    ? { ...r, findings: [], error: Option.none() }
+    : r;
 
 /** The findings that hold the PR, each in a thread: sent back, or asked of a human. */
 export const held = (findings: ReadonlyArray<Review.Judged>): Array<Review.Judged> =>

@@ -28,6 +28,7 @@ it.effect("resumeMergeLandedAfterRefusalDoesNotStartPublicJobOnNextPr", () => {
       Effect.sync(() => {
         started.push([isPrivate, id]);
       }),
+    jobRefused: () => Effect.void,
     jobEnded: () => Effect.void,
   };
   let snapshots = 0;

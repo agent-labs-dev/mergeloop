@@ -20,54 +20,6 @@ const ticks = (run: Run, n: number) =>
     }
   });
 
-/**
- * The steps not yet ported here, each with how a PR comes to it and what its comment says. A
- * recheck follows only a fix its agent gave up on, so none comes before fixes do.
- */
-const STEPS: ReadonlyArray<[string, (s: State) => void, string]> = [
-  ["Fixes", (s) => s.checks.set("ci", "Failed"), "fix a PR's failed checks with its agent"],
-  [
-    "Reruns",
-    (s) => {
-      s.checks.set("ci", "Failed");
-      s.actions = true;
-    },
-    "run a PR's failed jobs again",
-  ],
-];
-
-describe("a step not yet ported", () => {
-  for (const [step, setup, cannot] of STEPS) {
-    it.effect(`ejectsOnceAt${step}`, () => {
-      const run = Run.new(
-        new Fake((s) => {
-          s.addPr(1);
-          s.required = ["ci"];
-          setup(s);
-        }),
-      );
-      return against(
-        run,
-        Effect.gen(function* () {
-          yield* ticks(run, 5);
-          const said = `Ejected: MergeLoop cannot yet ${cannot}.`;
-          const kinds = yield* run.kinds(1);
-          expect(kinds.filter((k) => k === "ejected" || k === "enqueued")).toEqual([
-            "enqueued",
-            "ejected",
-          ]);
-          expect(kinds.at(-1)).toBe("ejected");
-          expect(yield* run.messages(1, "ejected")).toEqual([said]);
-          expect(run.commentsOn(1).at(-1)?.startsWith(said)).toBe(true);
-          expect(run.labels(1)).toEqual([FAILED]);
-          expect(run.rebase.rebases).toBeLessThanOrEqual(1);
-          expect(run.merged()).toEqual([]);
-        }),
-      );
-    });
-  }
-});
-
 // A deployment with no sandbox: a job's start is refused as not ported, once, and the unit leaves
 // saying so. A start the sandbox refuses for now (down, at capacity, a timeout) is transient: the
 // job runs again, as on any failure outside the PR, until `JOB_ERRORS_FOR` ejects it.
@@ -155,7 +107,8 @@ describe("a gate this deployment cannot check", () => {
       run,
       Effect.gen(function* () {
         yield* ticks(run, 5);
-        const said = "Ejected: MergeLoop cannot yet review a PR with its agent here.";
+        const said =
+          "Ejected: MergeLoop cannot yet review this PR with its agent: this deployment runs no agent review now. Queue it again once it does, or have a maintainer turn the review off for this repo.";
         expect(yield* run.messages(1, "ejected")).toEqual([said]);
         expect(run.commentsOn(1).filter((c) => c.startsWith(said))).toHaveLength(1);
         expect(run.labels(1)).toEqual([FAILED]);
@@ -236,7 +189,7 @@ describe("a gate this deployment cannot check", () => {
       it.effect(
         `${what}WaitingBehindAJobRefusedFromAsk${from}OnceQueued${labelRefused ? "ItsLabelRefusedOnce" : ""}IsToldOnceOnEachLayer`,
         () => {
-          const run = Run.new(
+          const run = Run.onTheLane(
             new Fake((s) => {
               ready(s);
               s.checksOn.set("pr-1-v0", new Map([["ci", "Pending"]]));
@@ -272,7 +225,7 @@ describe("a gate this deployment cannot check", () => {
                 const at = said.findIndex((c) => c.startsWith("Ejected"));
                 expect(said.slice(at)).toHaveLength(1);
                 expect(said[at]).toMatch(
-                  /^Ejected: MergeLoop cannot yet review a PR with its agent here\./,
+                  /^Ejected: MergeLoop cannot yet review this PR with its agent: /,
                 );
                 expect(run.labels(n)).toEqual([FAILED]);
               }
@@ -293,6 +246,7 @@ describe("a gate this deployment cannot check", () => {
           counted.push(authors);
         }),
       jobStarted: () => Effect.void,
+      jobRefused: () => Effect.void,
       jobEnded: () => Effect.void,
     };
     return against(

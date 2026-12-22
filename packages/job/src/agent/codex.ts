@@ -20,7 +20,7 @@ export interface Config {
   readonly model: string;
   readonly effort: string;
   readonly timeoutMs: number;
-  /** Codex has no turn limit, so the agent's messages, commands and edits are counted. */
+  /** Codex has no turn limit, so tool actions (commands, edits, tool calls) are counted against `maxTurns`; `agent_message` is excluded so commentary and final answers do not burn it. */
   readonly maxTurns: number;
   /** On a ChatGPT plan, which bills no tokens: its runs have no cost. */
   readonly onPlan: boolean;
@@ -134,6 +134,8 @@ export const REFUSED = [
 /** What a `codex exec --json` run has said so far. */
 export const run = () => {
   let turns = 0;
+  /** Tool actions taken (commands, edits, tool calls), checked against `maxTurns`. */
+  let actions = 0;
   /** An item the agent started, or finished: work, which a refusal after it does not undo. */
   let worked = false;
   /** The agent's last message: its answer, once the run is over. */
@@ -175,12 +177,14 @@ export const run = () => {
         if (kind === undefined || !acting) return undefined;
         worked = true;
         const item = field(event, "item");
+        turns++;
         if (kind === "agent_message") {
           const text = field(item, "text");
           lastMessage = typeof text === "string" ? text : "";
+        } else {
+          actions++;
+          if (actions > maxTurns) return `Codex went over ${maxTurns} turns`;
         }
-        turns++;
-        if (turns > maxTurns) return `Codex went over ${maxTurns} turns`;
       } else if (type === "turn.completed") {
         completed = true;
         // `codex exec` runs one turn.

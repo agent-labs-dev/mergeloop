@@ -20,30 +20,37 @@
 //   came, and the request that follows it passes the gate again, as any other.
 // - What an external row's upstream answers is read within the job's budget of response bytes: a
 //   pool for the job, filled a lease at a time from the runner and spent byte by byte, whatever the
-//   response. Responses short of bytes at once wait on the one lease being asked for. A chunk is
-//   split at the bytes granted, which go out before the next lease is asked for. Past the budget,
-//   the body is cut. An eviction loses at most one lease's unspent bytes.
+//   response. Each response that finds the pool empty asks for a lease itself, with its own call,
+//   and never waits on another's: one response's end cannot end another's. An answer of no more
+//   looks at the pool again, where another's lease may have landed, before the body is cut. A
+//   chunk is split at the bytes granted, which go out before the next lease is asked for. Past the
+//   budget, the body is cut. An eviction loses the pool's unspent bytes: at most one lease for each
+//   response that asked at once.
 // - The response goes back as upstream's bytes, not encoded again, with its declared length.
+// - Each request's own call (`C`: what its caller needs to act for that request, such as its
+//   services) goes to every dependency that request reaches, and its signal to `fetch`. A lease of
+//   response bytes is asked for with the call of the response that asks.
 import { type Budgets, RESPONSE_LEASE } from "./budgets.ts";
 import type * as Custody from "./custody.ts";
 import { type Decision, type Denial, decide, type Reason } from "./decide.ts";
 import type { Credential } from "./rows.ts";
 
-export interface Deps {
+export interface Deps<C = void> {
   /**
    * The runner's answer to one request, in one transaction of its record: the custody step, with
    * the job's budget of requests checked and spent for a request to an external host. Nothing is
    * awaited between this answer and the fetch.
    */
-  readonly grant: (decision: Decision, external: boolean) => Promise<Custody.Grant>;
-  readonly budgets: Budgets;
+  readonly grant: (decision: Decision, external: boolean, call: C) => Promise<Custody.Grant>;
+  readonly budgets: Budgets<C>;
   /**
    * Sends the request upstream. `body` and `length` are both null for a request with no body
    * (GET, HEAD); otherwise `length` is the body's declared length, or null for a chunked one.
    *
    * Its answer is upstream's as sent: its body the bytes upstream sent, not decoded, and its
    * headers upstream's, so `content-encoding` and `content-length` describe those bytes. In a
-   * Worker, a `fetch` that leaves the body encoded (`encodeResponseBody: "manual"`).
+   * Worker, a `fetch` that leaves the body encoded (`encodeResponseBody: "manual"`). `signal` is
+   * the container's request's: it aborts when the container hangs up.
    */
   readonly fetch: (
     url: string,
@@ -53,7 +60,9 @@ export interface Deps {
       readonly body: ReadableStream<Uint8Array> | null;
       readonly length: number | null;
       readonly redirect: "manual";
+      readonly signal: AbortSignal;
     },
+    call: C,
   ) => Promise<Response>;
   /** The bytes a lease of response bytes holds: `RESPONSE_LEASE`, but in a test. */
   readonly lease?: number;
@@ -92,7 +101,7 @@ const denialOf = (url: string, host: string, reason: Reason): Denial => {
 };
 
 /** A sender for one run: what it keeps across requests is the pool of response bytes. */
-export const sender = (deps: Deps) => {
+export const sender = <C = void>(deps: Deps<C>) => {
   const lease = deps.lease ?? RESPONSE_LEASE;
   /** Response bytes leased from the runner and not yet spent. */
   let pool = 0;
@@ -106,23 +115,17 @@ export const sender = (deps: Deps) => {
   const closed = new Set<Credential>();
   let overBudget = false;
 
-  /** The one lease being asked for, which every response short of bytes waits on. */
-  let refilling: Promise<boolean> | undefined;
-  const refill = () =>
-    (refilling ??= deps.budgets
-      .responseBytes(lease)
-      .then((ok) => {
-        if (ok) pool += lease;
-        return ok;
-      })
-      .finally(() => {
-        refilling = undefined;
-      }));
-  /** Bytes of the pool to spend now, at most `n`, waiting on a lease when it is empty. */
-  const take = async (n: number) => {
-    while (pool === 0)
-      if (!(await refill()))
+  /**
+   * Bytes of the pool to spend now, at most `n`. Empty, the pool is filled by a lease this response
+   * asks for with its own call; a lease the runner granted whose answer is lost with its request
+   * is lost to the run's budget, which only ever shrinks.
+   */
+  const take = async (n: number, call: C) => {
+    while (pool === 0) {
+      if (await deps.budgets.responseBytes(lease, call)) pool += lease;
+      else if (pool === 0)
         throw new Error("mergeloop gate: the job's budget of response bytes is spent");
+    }
     const got = Math.min(pool, n);
     pool -= got;
     return got;
@@ -133,7 +136,7 @@ export const sender = (deps: Deps) => {
    * delivered before the next lease is asked for. A stream pulls only with its queue empty, so a
    * cut finds every granted byte already read.
    */
-  const metered = (body: ReadableStream<Uint8Array>, length: number | undefined) => {
+  const metered = (body: ReadableStream<Uint8Array>, length: number | undefined, call: C) => {
     const reader = body.getReader();
     let rest: Uint8Array = new Uint8Array(0);
     const source = {
@@ -145,7 +148,7 @@ export const sender = (deps: Deps) => {
           if (next.done) return out.close();
           rest = next.value;
         }
-        const n = await take(rest.length).catch(async (e: unknown) => {
+        const n = await take(rest.length, call).catch(async (e: unknown) => {
           await reader.cancel().catch(() => {});
           throw e;
         });
@@ -157,9 +160,14 @@ export const sender = (deps: Deps) => {
     return new ReadableStream<Uint8Array>(source);
   };
 
-  const refuse = async (req: Request, denial: Denial, recorded = true): Promise<Response> => {
+  const refuse = async (
+    req: Request,
+    call: C,
+    denial: Denial,
+    recorded = true,
+  ): Promise<Response> => {
     await req.body?.cancel().catch(() => {});
-    if (!deniedSpent && recorded && !(await deps.budgets.denied(denial))) deniedSpent = true;
+    if (!deniedSpent && recorded && !(await deps.budgets.denied(denial, call))) deniedSpent = true;
     if (deniedSpent) return new Response("mergeloop gate: refused (denials)", { status: 429 });
     return new Response(
       `mergeloop gate: refused (${denial.reason}): ${denial.host}${denial.path}`,
@@ -167,7 +175,7 @@ export const sender = (deps: Deps) => {
     );
   };
 
-  return async (props: unknown, req: Request): Promise<Response> => {
+  return async (props: unknown, req: Request, call: C): Promise<Response> => {
     const decision = decide(props, {
       method: req.method,
       url: req.url,
@@ -177,37 +185,42 @@ export const sender = (deps: Deps) => {
       await req.body?.cancel().catch(() => {});
       return new Response(null, { status: 404 });
     }
-    if (decision._tag === "Deny" && deniedSpent) return refuse(req, decision.denial, false);
+    if (decision._tag === "Deny" && deniedSpent) return refuse(req, call, decision.denial, false);
     const external = decision._tag === "Allow" && decision.url.startsWith("https://");
     if (decision._tag === "Allow" && deniedSpent) {
       const host = new URL(decision.url).host;
       if (decision.credential !== null && closed.has(decision.credential))
-        return refuse(req, denialOf(decision.url, host, "window"));
-      if (external && overBudget) return refuse(req, denialOf(decision.url, host, "budget"));
+        return refuse(req, call, denialOf(decision.url, host, "window"));
+      if (external && overBudget) return refuse(req, call, denialOf(decision.url, host, "budget"));
     }
-    const grant = await deps.grant(decision, external);
-    if (decision._tag === "Deny") return refuse(req, decision.denial);
+    const grant = await deps.grant(decision, external, call);
+    if (decision._tag === "Deny") return refuse(req, call, decision.denial);
     const host = new URL(decision.url).host;
     if (grant._tag === "Refused") {
       if (decision.credential !== null) closed.add(decision.credential);
-      return refuse(req, denialOf(decision.url, host, "window"));
+      return refuse(req, call, denialOf(decision.url, host, "window"));
     }
     if (grant._tag === "OverBudget") {
       overBudget = true;
-      return refuse(req, denialOf(decision.url, host, "budget"));
+      return refuse(req, call, denialOf(decision.url, host, "budget"));
     }
     const headers = [...decision.headers];
     if (grant._tag === "Inject")
       headers.push(["authorization", authorization(decision.row, grant.token)]);
     const bodyless = decision.method === "GET" || decision.method === "HEAD";
-    const answer = await deps.fetch(decision.url, {
-      method: decision.method,
-      headers,
-      // A GET or HEAD has no body: `decide` refused one that said it had.
-      body: req.body,
-      length: bodyless ? null : decision.length,
-      redirect: "manual",
-    });
+    const answer = await deps.fetch(
+      decision.url,
+      {
+        method: decision.method,
+        headers,
+        // A GET or HEAD has no body: `decide` refused one that said it had.
+        body: req.body,
+        length: bodyless ? null : decision.length,
+        redirect: "manual",
+        signal: req.signal,
+      },
+      call,
+    );
     const init: ResponseInit & WorkerdResponseInit = {
       status: answer.status,
       statusText: answer.statusText,
@@ -217,7 +230,7 @@ export const sender = (deps: Deps) => {
     const body =
       answer.body === null || !external
         ? answer.body
-        : metered(answer.body, lengthOf(answer.headers));
+        : metered(answer.body, lengthOf(answer.headers), call);
     return new Response(body, init);
   };
 };

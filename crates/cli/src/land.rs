@@ -178,7 +178,14 @@ async fn once_allowed(client: &Client, tool: &str, args: Value) -> Result<Value>
                 tokio::time::sleep(Duration::from_secs(2 * u64::from(failed))).await;
                 continue;
             }
-            return Err(e);
+            return Err(if failed > 0 {
+                e.context(format!(
+                    "{tool} failed {} times in a row, so the command gave up; it is safe to run again",
+                    failed + 1
+                ))
+            } else {
+                e
+            });
         };
         eprintln!(
             "mergeloop: {}; waiting {}s",

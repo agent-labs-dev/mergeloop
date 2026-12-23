@@ -131,6 +131,25 @@ async fn a_server_error_inside_the_wait_is_said_and_asked_again() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_server_that_keeps_failing_ends_the_wait_saying_which_call_and_how_often() {
+    let fake = fake::Server::start().await;
+    let home = tempfile::tempdir().unwrap();
+    for _ in 0..5 {
+        fake.refuse("next_need", "", 500, "internal error");
+    }
+
+    let out = mergeloop(&fake, home.path(), None, &["o/r#5"]).await;
+
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("next_need failed 5 times in a row"),
+        "{stderr}"
+    );
+    assert_eq!(fake.tools(), ["next_need"; 5]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_rate_limit_used_up_while_the_server_checks_the_token_is_waited_out_too() {
     let fake = fake::Server::start().await;
     let home = tempfile::tempdir().unwrap();

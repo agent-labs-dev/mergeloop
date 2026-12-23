@@ -1446,7 +1446,9 @@ impl SyncWhileRunning {
 
     /// Awaits `work`, a job's step in the sandbox that can take an hour, and syncs the lanes
     /// every poll meanwhile: a PR labeled while a rebase or an agent runs shows its place in the
-    /// queue then, not once the step is over.
+    /// queue then, not once the step is over. `work` runs on beside each sync, never paused: it may
+    /// hold the repo's cache lock (`Caches`), which the sync waits for when it takes a PR out of the
+    /// queue (`forget_refs`), so a paused `work` would hold up the sync, and the sync the job, for good.
     async fn during<T>(
         &mut self,
         ctx: &Ctx,
@@ -1459,7 +1461,20 @@ impl SyncWhileRunning {
         loop {
             tokio::select! {
                 out = &mut work => return out,
-                () = tokio::time::sleep(ctx.config.poll) => self.poll(ctx, gh, key, lane).await,
+                () = tokio::time::sleep(ctx.config.poll) => {}
+            }
+            // A sync is not dropped half way either: `work` may end first, and returns after it.
+            let mut done = None;
+            let sync = self.poll(ctx, gh, key, lane);
+            tokio::pin!(sync);
+            loop {
+                tokio::select! {
+                    out = &mut work, if done.is_none() => done = Some(out),
+                    () = &mut sync => break,
+                }
+            }
+            if let Some(out) = done {
+                return out;
             }
         }
     }

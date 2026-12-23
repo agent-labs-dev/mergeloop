@@ -1,5 +1,11 @@
 [
   {
+    "slug": "queue-keeps-moving-when-a-pr-leaves",
+    "title": "The queue keeps moving when a PR leaves it during a rebase or fix",
+    "date": "2026-12-23",
+    "kind": "fixed"
+  },
+  {
     "slug": "reviews-get-more-turns",
     "title": "Reviews get a turn budget sized for reviewing",
     "date": "2026-12-21",

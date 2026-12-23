@@ -714,6 +714,7 @@ impl Job<'_> {
             git: &self.git,
             dir: self.dir,
             head: &self.spec.head_sha,
+            worktrees: tokio::sync::Mutex::new(()),
         }
     }
 }
@@ -1174,6 +1175,10 @@ struct Bench<'a> {
     git: &'a Git,
     dir: &'a Path,
     head: &'a str,
+    /// `git worktree add` and `remove` read every worktree's metadata, so one that runs while
+    /// another is mid-creation fails on the half-written entry. Panels sit at once, so the
+    /// worktree changes take turns.
+    worktrees: tokio::sync::Mutex<()>,
 }
 
 impl Bench<'_> {
@@ -1188,12 +1193,15 @@ impl Bench<'_> {
         let mut trees = Vec::new();
         for seat in 1..=seats {
             let tree = self.dir.with_extension(format!("{label}-seat{seat}"));
+            let turn = self.worktrees.lock().await;
             self.git.add_worktree(self.dir, &tree, self.head).await?;
+            drop(turn);
             trees.push((seat, tree));
         }
         let runs = trees.iter().map(|(seat, tree)| run(*seat, tree.clone()));
         let ran = futures_util::future::join_all(runs).await;
         for (_, tree) in &trees {
+            let _turn = self.worktrees.lock().await;
             self.git.remove_worktree(self.dir, tree).await?;
         }
         Ok(ran)

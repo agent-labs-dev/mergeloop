@@ -1217,7 +1217,7 @@ fn review_body(mention: &str, repo: &RepoName, number: PrNumber, done: &ReviewDo
         let next = match done.ran_out.is_some() {
             true => "A retry on the same budget fails the same way, so a human reviews it instead",
             false => {
-                "Its author can retry the review with `mergeloop call retry_agent_review`, or a human reviews it instead"
+                "Its author can retry the review with `mergeloop call retry_agent_review`, signed in as themselves (`mergeloop login`, or `MERGELOOP_TOKEN=$(gh auth token)`), or a human reviews it instead"
             }
         };
         body.push_str(&format!(

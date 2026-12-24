@@ -126,10 +126,11 @@ describe("a question's take, as the store keeps it", () => {
       expect((yield* Effect.flip(store.questionsToday(T0, -1, "q1"))).message).toContain(
         "must be an integer",
       );
-      yield* store.claimQuestion(0, T0 + 30);
-      // Approved since: its claim is no question's.
+      // Taken again once its wait is out, then approved: its claim is no question's.
+      const [taken] = Option.getOrThrow(yield* store.claimQuestion(LEASE, T0 + 20 + 60_000));
+      expect(taken.claim).toBe(r.claim + 1);
       yield* exec("UPDATE reviews SET status = 'approved' WHERE id = ?", id);
-      expect(yield* store.releaseQuestion(id, r.claim + 1, 60_000, T0 + 40)).toBe(false);
+      expect(yield* store.releaseQuestion(id, r.claim + 1, 60_000, T0 + 90_000)).toBe(false);
     }).pipe(Effect.provide(Stores)),
   );
 

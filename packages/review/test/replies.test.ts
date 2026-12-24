@@ -124,8 +124,6 @@ const world = (o: {
   perPr?: boolean;
   /** What the PR's own read fails with, if it fails. */
   pullFails?: Error;
-  /** Whether the agent answers questions: off unless given. */
-  agentAnswers?: boolean;
   /** What the store answers a question asked: kept unless given. */
   asked?: unknown;
   /** The branch the PR merges into now: `main` unless given. */
@@ -177,7 +175,6 @@ const world = (o: {
   const settledBefore: Array<number> = [];
   const cleared: Array<ReadonlyArray<KeptReply>> = [];
   const d: RepliesDeps = {
-    agentAnswers: o.agentAnswers ?? false,
     replied: (limit, order) =>
       Effect.sync(() => {
         seen.push(`replied ${limit}`);
@@ -438,21 +435,24 @@ describe("a thread of an asked finding, as GitHub has it now", () => {
     }),
   );
 
-  it.effect("a reply that asks the App, or carries MergeLoop's reply mark, answers nothing", () =>
-    Effect.gen(function* () {
-      for (const body of [
-        "@MergeLoop is this right?",
-        "why, @mergeloop?",
-        `done ${Review.REPLY_MARKS[0]}`,
-        `done ${Review.REPLY_MARKS[1]}`,
-      ]) {
-        const w = world({
-          review: ONE_ASK,
-          threads: [thread("f1", { reply: { login: "bo", body } })],
-        });
-        expect(yield* w.run, body).toEqual([{ kind: "unanswered", pr: PR }]);
-      }
-    }),
+  it.effect(
+    "a reply that asks the App is the agent's question, and one with MergeLoop's reply mark nothing: neither answers",
+    () =>
+      Effect.gen(function* () {
+        for (const [body, out] of [
+          ["@MergeLoop is this right?", { kind: "asked", pr: PR, questions: 1 }],
+          ["why, @mergeloop?", { kind: "asked", pr: PR, questions: 1 }],
+          [`done ${Review.REPLY_MARKS[0]}`, { kind: "unanswered", pr: PR }],
+          [`done ${Review.REPLY_MARKS[1]}`, { kind: "unanswered", pr: PR }],
+        ] as const) {
+          const w = world({
+            review: ONE_ASK,
+            threads: [thread("f1", { reply: { login: "bo", body } })],
+          });
+          expect(yield* w.run, body).toEqual([out]);
+          expect(w.answers, body).toEqual([]);
+        }
+      }),
   );
 
   it.effect("a reply of no one named, or resolved by no one named, answers nothing", () =>
@@ -938,7 +938,7 @@ describe("a reply that does not answer the review: the PR told how, once for the
       expect(yield* w.run).toEqual([{ kind: "nudged", pr: PR }]);
       expect(w.answers).toEqual([]);
       expect(w.comments).toEqual([
-        `@bo, MergeLoop's review still holds this PR: it asks a human about 1 thing. Your review is of \`ccccccc\`, but the agent reviewed \`bbbbbbb\`, so it doesn't answer it. Answer each ask in its thread: resolve it if it's fine as it is, or reply with the change it needs. Approving the PR answers them all as fine, and requesting changes sends them all to the author. The PR keeps its place in the queue meanwhile.`,
+        `@bo, MergeLoop's review still holds this PR: it asks a human about 1 thing. Your review is of \`ccccccc\`, but the agent reviewed \`bbbbbbb\`, so it doesn't answer it. Answer each ask in its thread: resolve it if it's fine as it is, or reply with the change it needs. Reply there with @mergeloop to ask the agent about it first. Approving the PR answers them all as fine, and requesting changes sends them all to the author. The PR keeps its place in the queue meanwhile.`,
       ]);
       // A commit that is not one is never shown.
       const odd = world({ review: ONE_ASK, replies: [approval("bo", "`<b>x</b>")] });
@@ -1802,7 +1802,6 @@ describe("the replies' pace, kept with the repo", () => {
         { discard: true },
       );
     const d: RepliesDeps = {
-      agentAnswers: false,
       replied: (limit, order) =>
         Effect.sync(() => {
           const later = (p: PrNumber) => order?.overran.indexOf(p) ?? -1;
@@ -2522,12 +2521,26 @@ describe("the replies' pace, kept with the repo", () => {
   );
 });
 
+/**
+ * What a review that sent something back reads of a PR whose thread asks the agent: who replied,
+ * whether they may write, the PR and whether it is told to merge, its threads once, then the store.
+ */
+const SENT_BACK_READS: ReadonlyArray<string> = [
+  "replied 10",
+  "replies 7",
+  "canWrite bo",
+  "pull 7",
+  "told",
+  "threads 7",
+  "askQuestion",
+];
+
 describe("a question for the agent, in a thread", () => {
   /** A review that sent finding `s1` back, in its thread. */
   const SENT_BACK = record([judged("s1", { asked: false, sentBack: true })], "changes");
   const mentioning = (body: string, login = "bo") => [thread("s1", { reply: { login, body } })];
   const on = (o: Parameters<typeof world>[0]) =>
-    world({ review: SENT_BACK, replies: [kept("bo")], agentAnswers: true, ...o });
+    world({ review: SENT_BACK, replies: [kept("bo")], ...o });
 
   it.effect("is a writer's mention of the App in an open thread of a finding sent back", () =>
     Effect.gen(function* () {
@@ -2546,27 +2559,20 @@ describe("a question for the agent, in a thread", () => {
       const w = world({
         review: ONE_ASK,
         replies: [kept("bo")],
-        agentAnswers: true,
         threads: [thread("f1", { reply: { login: "bo", body: "@mergeloop which caller?" } })],
       });
       expect(yield* w.run).toEqual([{ kind: "asked", pr: PR, questions: 1 }]);
     }),
   );
 
-  it.effect("with the agent not answering questions, reads nothing more than before", () =>
-    Effect.gen(function* () {
-      const off = on({ agentAnswers: false, threads: mentioning("@mergeloop why?") });
-      expect(yield* off.run).toEqual([{ kind: "dropped", pr: PR, why: "asks no one" }]);
-      expect(off.seen).toEqual(["replied 10", "replies 7"]);
-      // A review that asks: its threads read as before, no question kept.
-      const asks = world({
-        review: ONE_ASK,
-        replies: [kept("bo")],
-        threads: [thread("f1", { reply: { login: "bo", body: "@mergeloop which caller?" } })],
-      });
-      expect(yield* asks.run).toEqual([{ kind: "unanswered", pr: PR }]);
-      expect(asks.seen).not.toContain("askQuestion");
-    }),
+  it.effect(
+    "reads a review that sent something back once: its threads, who may write, the store",
+    () =>
+      Effect.gen(function* () {
+        const w = on({ threads: mentioning("@mergeloop why?") });
+        expect(yield* w.run).toEqual([{ kind: "asked", pr: PR, questions: 1 }]);
+        expect(w.seen).toEqual(SENT_BACK_READS);
+      }),
   );
 
   it.effect("reads no thread of a review that sends nothing back, or no longer asks", () =>
@@ -2719,7 +2725,6 @@ describe("a question for the agent, in a thread", () => {
       const w = world({
         review: record([judged("f1"), judged("f2")]),
         replies: [kept("bo")],
-        agentAnswers: true,
         threads: [thread("f1", { resolvedBy: "bo" }), thread("f2", { resolvedBy: "bo" })],
       });
       expect(yield* w.run).toEqual([{ kind: "answered", pr: PR, status: "approved" }]);
@@ -2732,7 +2737,6 @@ describe("a question for the agent, in a thread", () => {
       const w = world({
         review: record([judged("f1"), judged("s1", { asked: false, sentBack: true })]),
         replies: [kept("bo")],
-        agentAnswers: true,
         threads: [
           thread("f1", { resolvedBy: "bo" }),
           thread("s1", { reply: { login: "bo", body: "@mergeloop is this capped upstream?" } }),
@@ -2742,21 +2746,6 @@ describe("a question for the agent, in a thread", () => {
       expect(w.askedQuestions).toEqual(["s1 bo: @mergeloop is this capped upstream?"]);
       // Settled first: the question is kept on the review as it now stands.
       expect(w.settledBefore).toEqual([1]);
-    }),
-  );
-
-  it.effect("keeps none settling to changes with the agent not answering questions", () =>
-    Effect.gen(function* () {
-      const w = world({
-        review: record([judged("f1"), judged("s1", { asked: false, sentBack: true })]),
-        replies: [kept("bo")],
-        threads: [
-          thread("f1", { resolvedBy: "bo" }),
-          thread("s1", { reply: { login: "bo", body: "@mergeloop why?" } }),
-        ],
-      });
-      expect(yield* w.run).toEqual([{ kind: "answered", pr: PR, status: "changes" }]);
-      expect(w.seen).not.toContain("askQuestion");
     }),
   );
 

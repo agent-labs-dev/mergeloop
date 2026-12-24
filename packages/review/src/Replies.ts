@@ -6,7 +6,7 @@
 // - Only a review that waits on a human (`asks`, `failed`) is answered or its PR told how, and
 //   only while the PR is told to merge, into the branch the review was made for (or any, for one
 //   from before the branch was kept). Every other is taken and dropped.
-// - Where the agent answers questions (`agentAnswers`), a person who may write asks it one by
+// - A person who may write asks the agent a question by
 //   mentioning the App in the last reply of an open thread of a finding the review still holds,
 //   asked or sent back, that no person answered: in a review that asks, or that sent something
 //   back. The question is kept (`askQuestion`) unless it is the same one by the same person, or a
@@ -74,7 +74,6 @@ import {
   released,
   soonest,
 } from "./Pace.ts";
-import { askTheAgent } from "./ReviewBody.ts";
 import { limitOf, type PullNow, RETRY_AFTER_MS, said, type Told } from "./Worker.ts";
 
 /** The most PRs whose replies one pass takes. */
@@ -134,8 +133,6 @@ export interface RepliesDeps {
     ReviewStore["Service"],
     "latestReview" | "answerReview" | "nudgeReview" | "releaseNudge" | "askQuestion"
   >;
-  /** Whether the agent answers questions: off, a mention is no question. */
-  readonly agentAnswers: boolean;
   /** The PR now, its author's login, and the reviews that stand on it. */
   readonly pull: (pr: PrNumber) => Effect.Effect<PrRead, unknown>;
   /**
@@ -367,7 +364,7 @@ export const nudgeText = (
   const answer =
     asks === 0
       ? "Approve the PR, or request changes"
-      : `Answer each ask in its thread: resolve it if it's fine as it is, or reply with the change it needs.${askTheAgent(`Reply there with ${mention} to ask the agent about it first.`)} Approving the PR answers them all as fine, and requesting changes sends them all to the author`;
+      : `Answer each ask in its thread: resolve it if it's fine as it is, or reply with the change it needs. Reply there with ${mention} to ask the agent about it first. Approving the PR answers them all as fine, and requesting changes sends them all to the author`;
   const how =
     missed.kind === "said"
       ? `Comments here don't answer it. ${answer}.`
@@ -415,11 +412,10 @@ export const replies = (d: RepliesDeps) => {
       const latest = yield* d.store.latestReview(pr);
       if (Option.isNone(latest)) return dropped("no review");
       const review = latest.value;
-      // Only a review that waits on a human is answered or nudged; threads answer only asks. Where
-      // the agent answers questions, a review that sent something back is asked about in them.
+      // Only a review that waits on a human is answered or nudged; threads answer only asks. A
+      // review that sent something back is asked about in them.
       const waits = review.status === "asks" || review.status === "failed";
-      const asking =
-        d.agentAnswers && review.status === "changes" && review.findings.some((f) => f.sent_back);
+      const asking = review.status === "changes" && review.findings.some((f) => f.sent_back);
       if (!waits && !asking) return dropped("asks no one");
       // A reply heard before the review came to ask answers nothing of it: the person never saw it.
       const asked = yield* d.askedAt(review);
@@ -522,9 +518,7 @@ export const replies = (d: RepliesDeps) => {
           const settled = everyAskAnswered(review, answers)
             ? yield* settle(answered(review, answers, last))
             : undefined;
-          const questions = d.agentAnswers
-            ? yield* ask(review, threadQuestions(review, threadsNow, mention), now)
-            : 0;
+          const questions = yield* ask(review, threadQuestions(review, threadsNow, mention), now);
           if (settled !== undefined) return settled;
           threads =
             questions > 0

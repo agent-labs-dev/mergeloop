@@ -37,6 +37,7 @@ it.effect("a bot's GraphQL slug is not the same-named human collaborator's answe
       number: PR,
       trunk: Option.none(),
       status: "asks",
+      answers: new Map(),
       findings: [
         {
           finding: finding("f1", title, "src/a.ts", 10, true),
@@ -77,7 +78,6 @@ it.effect("a bot's GraphQL slug is not the same-named human collaborator's answe
             releaseNudge: () => Effect.void,
             askQuestion: () => Effect.die("no question here"),
           },
-          agentAnswers: false,
           pull: () =>
             Effect.succeed({
               now: { trunk: "main" } as never,

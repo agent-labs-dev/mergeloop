@@ -19,7 +19,6 @@ import { REVIEW_MARKS } from "./Pass.ts";
 import { type QuestionDeps, questionTake } from "./Questions.ts";
 import { type ReadsOf, reads } from "./Reads.ts";
 import { type RepliesDeps, replies } from "./Replies.ts";
-import { AGENT_ANSWERS } from "./ReviewBody.ts";
 import { type PostSends, sendDue, sending } from "./Sending.ts";
 import type { PassAnswer } from "./Wake.ts";
 import { answerSettle, concluded, failed, postPass, settle } from "./Wiring.ts";
@@ -52,8 +51,6 @@ export interface RunOf extends ReadsOf {
   readonly start: WorkerDeps["start"];
   /** An answer's run's start, as the server's port answers it. */
   readonly answer: QuestionDeps["start"];
-  /** Whether the agent answers questions: `AGENT_ANSWERS` unless given. */
-  readonly agentAnswers?: boolean;
 }
 
 /** How the App is called into a thread: `@` and its slug, from its bot's login. */
@@ -85,7 +82,6 @@ export const repliesOf = (i: RunOf) => {
     threads: (n) => i.reviewing.threadsMarked(i.repo, n, Review.FINDING_MARKS),
     canWrite: (login) => i.reviewing.canWrite(i.repo, login),
     mention: Effect.map(i.botLogin, mentionOf),
-    agentAnswers: i.agentAnswers ?? AGENT_ANSWERS,
     comment: (n, body) => i.reviewing.comment(i.repo, n, body),
     askedAt: (r) => i.repoStore.recordedAt(endKey(r.id, r.ends)),
   });

@@ -65,7 +65,6 @@ const thread = (finding: string, reply: string, resolvedBy?: string): ReviewThre
 /** The step over the real store, its GitHub reads `threads`, each a writer's. */
 const step = (store: RepliesDeps["store"], threads: RepliesDeps["threads"]) =>
   replies({
-    agentAnswers: true,
     replied: () => Effect.succeed([PR]),
     stillReplied: () => Effect.succeed([]),
     pace: Effect.succeed(undefined),

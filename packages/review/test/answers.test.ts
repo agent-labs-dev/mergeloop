@@ -406,13 +406,15 @@ describe("an answer's reply", () => {
       const failing: AnswerSends["settle"] = () =>
         Effect.fail(new Store.StoreError({ message: "the store went away" }));
       // The reply sent and its thread resolved, the store failing before it settled.
-      const first = yield* sendAt(gh, T0 + 30, failing);
+      // Tried ten minutes after it was owed: tried again a minute on, never as a post is.
+      const at = T0 + 20 + 600_000;
+      const first = yield* sendAt(gh, at, failing);
       expect(first).toMatchObject([
-        { kind: "failed", review: id, question: "q1", next: T0 + 30 + POST_RETRY_MS },
+        { kind: "failed", review: id, question: "q1", next: at + POST_RETRY_MS },
       ]);
       // The thread opened again meanwhile: resolved again, the reply never sent twice.
       gh.state.thread = { ...gh.state.thread, resolved: false };
-      expect(yield* sendAt(gh, T0 + 40, answerSettle(store, repo))).toEqual([
+      expect(yield* sendAt(gh, at + 10, answerSettle(store, repo))).toEqual([
         { kind: "answer sent", review: id, question: "q1", withdrew: true },
       ]);
       expect(gh.calls.filter((c) => c.startsWith("reply"))).toEqual(["reply 11"]);

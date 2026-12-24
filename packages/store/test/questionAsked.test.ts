@@ -246,6 +246,11 @@ describe("a question asked", () => {
         kind: "over",
         limit: "day",
       });
+      // The next day, a run begun the day before counts as its question, still unanswered.
+      expect(yield* store.askQuestion(id, "f3", "@ml three?", "ann", now + DAY, limits)).toEqual({
+        kind: "over",
+        limit: "day",
+      });
     }).pipe(Effect.provide(Stores)),
   );
 

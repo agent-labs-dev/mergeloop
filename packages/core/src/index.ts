@@ -22,3 +22,4 @@ export * as Steps from "./steps.ts";
 export * as Str from "./str.ts";
 export { keepable } from "./text.ts";
 export * as Trailers from "./trailers.ts";
+export * as Verdict from "./verdict.ts";

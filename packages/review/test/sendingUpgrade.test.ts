@@ -20,6 +20,7 @@ const {
   "17_review_post_begun": _17,
   "18_review_post_reowe": _18,
   "19_review_trunk": _19,
+  "20_review_question_replies": _20,
   ...before
 } = Store.Migrations.migrations;
 const stores = Layer.mergeAll(Store.ReviewStore.layer, Store.RepoStore.layer).pipe(

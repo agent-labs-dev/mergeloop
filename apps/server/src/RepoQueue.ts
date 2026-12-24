@@ -519,7 +519,7 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
               // A delivery made due, or put back to try again, arms the alarm in its own transaction,
               // before the runner's ack.
               store: reviewDeliveriesOver(
-                reviewDeliveriesOf(Context.get(context, Store.ReviewStore), {
+                reviewDeliveriesOf(Context.get(context, Store.ReviewStore), store.record, {
                   also: inActivation(armForReviews),
                   inOne: (self) => inActivation(store.transaction(self)),
                 }),

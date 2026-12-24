@@ -25,6 +25,14 @@ export const postKey = (review: number, end: number, round = 0) =>
 export const postRetryKey = (review: number, end: number, round: number) =>
   `review-post-retry:${review}:end:${end}:round:${round}`;
 
+/** The key of the line an answer to question `question` of review `review` says on withdrawing. */
+export const withdrewKey = (review: number, question: string) =>
+  `review-withdrew:${review}:${question}`;
+
+/** The key of the line said once an answer's reply is sent, dropped or given up. */
+export const answerKey = (review: number, question: string) =>
+  `review-answer:${review}:${question}`;
+
 /** What review `r`'s next end says, `[kind, message]`, under that end's key (`r.ends + 1`). */
 export const endSaid = (r: ReviewRecord, [kind, message]: readonly [string, string]): EndSaid => ({
   pr: r.number,

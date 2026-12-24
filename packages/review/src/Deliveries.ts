@@ -9,12 +9,23 @@
 // limit it reached, a failure past its attempts) is the conclusion's to judge, post and say,
 // handed on with the delivery kept on the attempt's row (`keptOf`, read back by `keptEnd`). One
 // transaction concludes the attempt and does that to the review, before the requester acks it.
-import { Review } from "@mergeloop/core";
-import type { DeliveryEnd, DeliveryTaken, ReviewStore } from "@mergeloop/store";
+//
+// An answer to a question is taken whole in its one transaction (`answerDelivered`): its answer
+// kept, the finding withdrawn where its verdict says so, with the line that says it, and its reply
+// owed, which the posts send. The verdict is read from the agent's whole text.
+import { type PrNumber, Review, Verdict } from "@mergeloop/core";
+import type {
+  AnswerDelivered,
+  AnswerTaken,
+  DeliveryEnd,
+  DeliveryTaken,
+  ReviewStore,
+} from "@mergeloop/store";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import { withdrewKey } from "./Keys.ts";
 import { ATTEMPTS, RETRY_AFTER_MS } from "./Worker.ts";
 
 /** What a delivered review attempt came to, as the review's requester reads it. */
@@ -82,9 +93,29 @@ export const endOf = (d: DeliveredEnd): DeliveryEnd => {
   }
 };
 
+/** What a delivered answer ended in, as the review's requester reads it. */
+export type AnswerEnd =
+  | { readonly kind: "answered"; readonly text: string }
+  | { readonly kind: "unavailable"; readonly why: string }
+  | { readonly kind: "failed"; readonly why: string };
+
+/** An answer's end as the store takes it: its verdict read from the whole text. */
+export const answerDeliveredOf = (ended: AnswerEnd): AnswerDelivered =>
+  ended.kind === "answered"
+    ? { kind: "answered", text: ended.text, withdraws: Verdict.withdraws(ended.text) }
+    : { kind: "failed", why: ended.why };
+
 /** The review's deliveries, as the review's requester hands them over. */
 export const reviewDeliveriesOf = (
-  store: Pick<ReviewStore["Service"], "attemptDelivered">,
+  store: Pick<ReviewStore["Service"], "attemptDelivered" | "answerDelivered">,
+  /** The PR's activity, written in the delivery's own transaction. */
+  record: (
+    pr: PrNumber,
+    kind: string,
+    message: string,
+    now: number,
+    key: string,
+  ) => Effect.Effect<unknown, unknown>,
   /**
    * What a delivery that makes work due also does (`also`), in one transaction with it (`inOne`):
    * taken as due, or its review put back to try again. The server arms the alarm that takes it
@@ -118,6 +149,49 @@ export const reviewDeliveriesOf = (
         yield* Effect.logInfo(
           "a review's delivery concluded its attempt and changed nothing of the review: it no longer waits on that run",
         ).pipe(Effect.annotateLogs({ review: named.review, attempt: named.attempt }));
+      return "concluded" as const;
+    }),
+  /**
+   * Question `question` of review `review`, its attempt `attempt`, delivered: taken whole, its
+   * attempt concluded, its reply owed, which arms the alarm. Not awaited
+   * where the store records no such attempt: then nothing is written.
+   */
+  answered: (
+    named: {
+      readonly pr: number;
+      readonly review: number;
+      readonly question: string;
+      readonly attempt: number;
+    },
+    ended: AnswerEnd,
+  ): Effect.Effect<"concluded" | "not awaited", unknown> =>
+    Effect.gen(function* () {
+      const now = yield* Clock.currentTimeMillis;
+      const at = {
+        review: named.review,
+        kind: "answer",
+        question: named.question,
+        attempt: named.attempt,
+      } as const;
+      const taken: AnswerTaken = yield* due.inOne(
+        Effect.tap(store.answerDelivered(at, answerDeliveredOf(ended), now), (t) =>
+          t.kind === "withdrew"
+            ? Effect.andThen(
+                record(
+                  named.pr as PrNumber,
+                  "review-withdrew",
+                  `withdrew ${t.finding} on the author's reply`,
+                  now,
+                  withdrewKey(named.review, named.question),
+                ),
+                due.also,
+              )
+            : t.kind === "answered"
+              ? due.also
+              : Effect.void,
+        ),
+      );
+      if (taken.kind === "not awaited") return "not awaited" as const;
       return "concluded" as const;
     }),
 });

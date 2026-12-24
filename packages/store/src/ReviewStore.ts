@@ -20,6 +20,7 @@ import { paceOf, REPLIES_PACE_KEY, REPLY_KINDS, repliesDueAt } from "./Heard.ts"
 import {
   bit,
   capped as cappedText,
+  clipUtf8,
   DAY_MS,
   decodeJson,
   encodeJson,
@@ -138,6 +139,42 @@ export interface ReviewAnswers {
 
 /** The agent's answer to a question, or why it has none: Rust's `Result<String, String>`. */
 export type QuestionAnswer = { readonly answer: string } | { readonly error: string };
+
+/**
+ * A delivered answer to a question, as its delivery is taken: the agent's text and whether its
+ * verdict withdraws the finding (read from the whole text, before the store keeps it bounded), or
+ * why there is none.
+ */
+export type AnswerDelivered =
+  | {
+      readonly kind: "answered";
+      readonly text: string;
+      readonly withdraws: Option.Option<Review.Outcome>;
+    }
+  | { readonly kind: "failed"; readonly why: string };
+
+/**
+ * What the store made of a delivered answer: no such attempt awaited; that attempt concluded
+ * already; its question no longer open; its answer kept, the review no longer the PR's latest or
+ * no longer asking or sending back (nothing else done); answered, its reply owed; or answered,
+ * the finding withdrawn, its reply owed.
+ */
+export type AnswerTaken =
+  | { readonly kind: "not awaited" | "replayed" | "unchanged" | "superseded" | "answered" }
+  /** The finding `finding` withdrawn on it. */
+  | { readonly kind: "withdrew"; readonly finding: string };
+
+/** A reply an answer owes in its finding's thread. */
+export interface QuestionReplyDue {
+  readonly review: number;
+  readonly question: string;
+  /** This question's answer withdrew the finding: the reply resolves its thread. */
+  readonly withdrew: boolean;
+  /** Since when it is owed: its answer's delivery. */
+  readonly owedAt: number;
+  /** When it was last tried and left owed; absent where it never was. */
+  readonly triedAt?: number;
+}
 
 type Row = {
   id: number;
@@ -736,6 +773,44 @@ export class ReviewStore extends Context.Service<
       now: number,
     ) => Effect.Effect<boolean, StoreError>;
     /**
+     * A delivery of answer attempt `at`, taken in one transaction, matched by its attempt's record
+     * alone, never by the review's claim: only where `at` is awaited, which it concludes. Where its
+     * question is still open, its answer or why it has
+     * none is kept, bounded to the question's caps, and the review's claim given back. Only where
+     * the review still asks or sends something back and is the PR's latest does the answer act:
+     * its reply is owed, and, its finding sent back and its verdict withdrawing it, the finding is
+     * withdrawn as `withdrawFinding` withdraws it.
+     */
+    readonly answerDelivered: (
+      at: Extract<ReviewAttempt, { readonly kind: "answer" }>,
+      ended: AnswerDelivered,
+      now: number,
+    ) => Effect.Effect<AnswerTaken, StoreError>;
+    /**
+     * In one read, what the posts step sends: the posts owed, as `postsDue` lists them, and the
+     * replies answers owe, oldest first.
+     */
+    readonly owedDue: Effect.Effect<
+      {
+        readonly posts: ReadonlyArray<PostDue>;
+        readonly replies: ReadonlyArray<QuestionReplyDue>;
+      },
+      StoreError
+    >;
+    /** Question `question`'s reply tried at `now` and left owed. Whether it was owed. */
+    readonly questionReplyTried: (
+      review: number,
+      question: string,
+      now: number,
+    ) => Effect.Effect<boolean, StoreError>;
+    /** Question `question`'s reply sent, dropped or given up: no longer owed. Whether it was. */
+    readonly questionReplyDone: (
+      review: number,
+      question: string,
+    ) => Effect.Effect<boolean, StoreError>;
+    /** How many answer runs the repo's questions began at `since` or later. */
+    readonly questionRunsSince: (since: number) => Effect.Effect<number, StoreError>;
+    /**
      * The agent withdrew a finding it sent back to the author. A review that held the PR for the
      * author alone, and now holds it for nothing, approves it. The status after, or `None` if the
      * finding was not sent back.
@@ -915,6 +990,31 @@ export class ReviewStore extends Context.Service<
 
       /** `UPDATE … RETURNING id` ran on one row. */
       const one = (rows: ReadonlyArray<unknown>) => rows.length === 1;
+
+      /**
+       * Review `id`'s finding `finding`, sent back, withdrawn as `outcome`: only the agent's own
+       * hold lifts, a human's request for changes standing. The status after, or `None` where the
+       * finding was not sent back.
+       */
+      const withdrawing = (id: number, finding: string, outcome: Review.Outcome, now: number) =>
+        editFindings(
+          id,
+          now,
+          (findings, status, answered) => {
+            const i = findings.findIndex((f) => f.finding.id === finding && f.sent_back);
+            const f = findings[i];
+            if (f === undefined) return Option.none();
+            const next = findings.map((g, j) =>
+              j === i ? Review.settle({ ...f, sent_back: false, withdrawn: true }, outcome) : g,
+            );
+            const after =
+              status === "changes" && !answered ? Review.reviewStatus(next, false) : status;
+            return Option.some([next, after] as const);
+          },
+          // Approved with nothing seen of GitHub: a dropped post still goes out, to clear what the
+          // PR shows; one given up no longer holds it.
+          "given up",
+        );
 
       /** The statuses a review ends in, the only ones that owe a post. */
       const ENDS: ReadonlyArray<ReviewStatus.ReviewStatus> = [
@@ -1184,6 +1284,9 @@ export class ReviewStore extends Context.Service<
                   ${reviewsDue(stale)}
                   UNION ALL
                   SELECT coalesce(post_tried_at + ${postRetry}, 0) FROM reviews WHERE post_due = 1
+                  UNION ALL
+                  SELECT coalesce(reply_tried_at + ${postRetry}, 0) FROM review_questions
+                    WHERE reply_due = 1
                 )) AS at,
                 (SELECT json_group_array(DISTINCT pr) FROM heard_facts
                   WHERE kind IN ${sql.in(REPLY_KINDS)}) AS prs,
@@ -1749,8 +1852,8 @@ export class ReviewStore extends Context.Service<
                   asked_by: by,
                 });
                 yield* sql`INSERT INTO review_questions
-                    (review, position, id, finding, question, asked_by)
-                  VALUES (${id}, ${position}, ${q.id}, ${finding}, ${text}, ${by})`;
+                    (review, position, id, finding, question, asked_by, asked_at)
+                  VALUES (${id}, ${position}, ${q.id}, ${finding}, ${text}, ${by}, ${now})`;
                 // A worker answering an earlier question keeps it: it takes this one once done.
                 yield* sql`UPDATE reviews SET updated_at = ${now} WHERE id = ${id}`;
                 return q;
@@ -1816,25 +1919,129 @@ export class ReviewStore extends Context.Service<
           }).pipe(wrap("answer a question")),
 
         withdrawFinding: (id, finding, outcome, now) =>
-          editFindings(
-            id,
-            now,
-            (findings, status, answered) => {
-              const i = findings.findIndex((f) => f.finding.id === finding && f.sent_back);
-              const f = findings[i];
-              if (f === undefined) return Option.none();
-              const next = findings.map((g, j) =>
-                j === i ? Review.settle({ ...f, sent_back: false, withdrawn: true }, outcome) : g,
-              );
-              // Only the agent's own hold lifts: a human's request for changes stands.
-              const after =
-                status === "changes" && !answered ? Review.reviewStatus(next, false) : status;
-              return Option.some([next, after] as const);
-            },
-            // Approved with nothing seen of GitHub: a dropped post still goes out, to clear what
-            // the PR shows; one given up no longer holds it.
-            "given up",
-          ).pipe(wrap("withdraw a finding")),
+          withdrawing(id, finding, outcome, now).pipe(wrap("withdraw a finding")),
+
+        answerDelivered: (at, ended, now) =>
+          Effect.gen(function* () {
+            yield* attemptArgs(at, { now });
+            return yield* sql.withTransaction(
+              Effect.gen(function* () {
+                const [row] = yield* sql<{ concluded_at: number | null }>`SELECT concluded_at
+                  FROM review_attempts WHERE ${attemptWhere(at)}`;
+                if (row === undefined) return { kind: "not awaited" } as const;
+                if (row.concluded_at !== null) return { kind: "replayed" } as const;
+                yield* sql`UPDATE review_attempts SET concluded_at = max(${now}, awaited_at)
+                  WHERE ${attemptWhere(at)}`;
+                // The first question by that id, as `answerQuestion` reads it, while it is open.
+                const question = sql`review = ${at.review} AND position = (SELECT min(position)
+                  FROM review_questions WHERE review = ${at.review} AND id = ${at.question})`;
+                const [open] = yield* sql<{ finding: string; acts: number }>`SELECT q.finding,
+                    (r.status IN ('asks', 'changes')
+                      AND r.id = (SELECT max(id) FROM reviews WHERE number = r.number)) AS acts
+                  FROM review_questions q JOIN reviews r ON r.id = q.review
+                  WHERE ${question} AND q.answer IS NULL AND q.error IS NULL`;
+                if (open === undefined) return { kind: "unchanged" } as const;
+                // Bounded to its caps: a text from outside is kept, never refused.
+                const answer =
+                  ended.kind === "answered" ? clipUtf8(ended.text, QUESTION_CAPS.answer) : null;
+                const error =
+                  ended.kind === "failed" ? clipUtf8(ended.why, QUESTION_CAPS.error) : null;
+                yield* sql`UPDATE review_questions SET answer = ${answer}, error = ${error}
+                  WHERE ${question}`;
+                yield* sql`UPDATE reviews SET claimed_at = NULL, updated_at = ${now}
+                  WHERE id = ${at.review}`;
+                if (open.acts !== 1) return { kind: "superseded" } as const;
+                const withdrew =
+                  ended.kind === "answered" && Option.isSome(ended.withdraws)
+                    ? Option.isSome(
+                        yield* withdrawing(at.review, open.finding, ended.withdraws.value, now),
+                      )
+                    : false;
+                yield* sql`UPDATE review_questions SET reply_due = 1, reply_owed_at = ${now},
+                    reply_tried_at = NULL, reply_withdrew = ${bit(withdrew)}
+                  WHERE ${question}`;
+                return withdrew
+                  ? ({ kind: "withdrew", finding: open.finding } as const)
+                  : ({ kind: "answered" } as const);
+              }),
+            );
+          }).pipe(wrap("take an answer's delivery")),
+
+        owedDue: sql<{
+          what: "post" | "reply";
+          review: number;
+          ends: number;
+          tried_at: number | null;
+          post_begun: number | null;
+          post_round: number;
+          owed_at: number | null;
+          question: string | null;
+          withdrew: number;
+        }>`SELECT what, review, ends, tried_at, post_begun, post_round, owed_at, question, withdrew
+          FROM (
+            SELECT 'post' AS what, id AS review, ends, post_tried_at AS tried_at, post_begun,
+                post_round, post_owed_at AS owed_at, NULL AS question, 0 AS withdrew, id AS ord
+              FROM reviews WHERE post_due = 1
+            UNION ALL
+            SELECT 'reply', review, 0, reply_tried_at, NULL, 0, reply_owed_at, id, reply_withdrew,
+                seq
+              FROM review_questions WHERE reply_due = 1
+          ) ORDER BY what, ord`.pipe(
+          Effect.map((rows) => ({
+            posts: rows
+              .filter((row) => row.what === "post")
+              .map(
+                (row): PostDue => ({
+                  review: row.review,
+                  end: row.ends,
+                  ...(row.tried_at === null ? {} : { triedAt: row.tried_at }),
+                  ...(row.post_begun === row.ends ? { begun: true as const } : {}),
+                  ...(row.post_round === 0 ? {} : { round: row.post_round }),
+                  ...(row.owed_at === null ? {} : { owedAt: row.owed_at }),
+                }),
+              ),
+            replies: rows.flatMap(
+              (row): Array<QuestionReplyDue> =>
+                // A post's row has no question.
+                row.question !== null && row.owed_at !== null
+                  ? [
+                      {
+                        review: row.review,
+                        question: row.question,
+                        withdrew: row.withdrew === 1,
+                        owedAt: row.owed_at,
+                        ...(row.tried_at === null ? {} : { triedAt: row.tried_at }),
+                      },
+                    ]
+                  : [],
+            ),
+          })),
+          wrap("list the posts and replies owed"),
+        ),
+
+        questionReplyTried: (review, question, now) =>
+          Effect.andThen(
+            naturals({ review, now }),
+            sql`UPDATE review_questions SET reply_tried_at = ${now}
+              WHERE review = ${review} AND id = ${question} AND reply_due = 1 RETURNING seq`,
+          ).pipe(Effect.map(one), wrap("keep an answer's reply tried")),
+
+        questionReplyDone: (review, question) =>
+          Effect.andThen(
+            naturals({ review }),
+            sql`UPDATE review_questions SET reply_due = 0
+              WHERE review = ${review} AND id = ${question} AND reply_due = 1 RETURNING seq`,
+          ).pipe(Effect.map(one), wrap("settle an answer's reply")),
+
+        questionRunsSince: (since) =>
+          Effect.andThen(
+            naturals({ since }),
+            sql<{ n: number }>`SELECT count(*) AS n FROM review_attempts
+              WHERE kind = 'answer' AND awaited_at >= ${since}`,
+          ).pipe(
+            Effect.map(([row]) => row?.n ?? 0),
+            wrap("count the answer runs"),
+          ),
 
         settleFindings: (id, outcomes, now) =>
           settle(id, outcomes, now).pipe(wrap("settle findings")),

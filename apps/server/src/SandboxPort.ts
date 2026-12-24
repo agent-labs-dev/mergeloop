@@ -386,10 +386,10 @@ export const noReviewWorker: PortDeps["reviews"] = {
 };
 
 /**
- * The review worker's take of its deliveries, as the review's consumer hands them over: a review's
- * by its attempt's record (`reviewDeliveriesOf`), what it brought kept on that record (its end, its
- * spend and its events, for the conclusion and billing). An answer's is not taken yet: nothing
- * starts one, so none is delivered, and one would be left unacked for the runner to tell again.
+ * The review worker's take of its deliveries, as the review's consumer hands them over, each by
+ * its attempt's record (`reviewDeliveriesOf`): a review's keeps what it brought on that record
+ * (its end, its spend and its events, for the conclusion and billing); an answer's concludes its
+ * attempt, and its answer is taken.
  */
 export const reviewDeliveriesOver = (
   deliveries: ReturnType<typeof reviewDeliveriesOf>,
@@ -401,7 +401,7 @@ export const reviewDeliveriesOver = (
       d.request.expectedHead,
       keptOf(ended, d.request.trunk, d.metered, d.ran?.events ?? []),
     ),
-  answered: noReviewWorker.store.answered,
+  answered: (named, ended) => deliveries.answered(named, ended),
 });
 
 /**

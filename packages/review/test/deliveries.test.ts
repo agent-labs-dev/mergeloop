@@ -33,6 +33,9 @@ const RAN_OUT: Review.RanOut = {
   },
 };
 
+/** No line kept: these deliveries are of reviews, which say none of their own. */
+const noLine = () => Effect.void;
+
 describe("a delivery kept on its attempt's row", () => {
   it("reads back as it was written, a finding's absent fields absent, and none for another text", () => {
     const finding = Schema.decodeUnknownSync(Review.Finding)({
@@ -85,7 +88,7 @@ describe("what a review's delivery comes to", () => {
   it.effect("concluded, it says so; one that changed nothing of its review is logged once", () =>
     Effect.gen(function* () {
       const store = yield* Store.ReviewStore;
-      const deliveries = reviewDeliveriesOf(store);
+      const deliveries = reviewDeliveriesOf(store, noLine);
       const r = yield* store.startReview(
         7 as PrNumber,
         HEAD,
@@ -134,7 +137,7 @@ describe("what a review's delivery comes to", () => {
           yield* Effect.gen(function* () {
             const store = yield* Store.ReviewStore;
             const calls: Array<string> = [];
-            const deliveries = reviewDeliveriesOf(store, {
+            const deliveries = reviewDeliveriesOf(store, noLine, {
               also: Effect.sync(() => void calls.push("also")),
               inOne: (self) =>
                 Effect.andThen(
@@ -177,7 +180,7 @@ describe("what a review's delivery comes to", () => {
       yield* store.attemptAwaited({ review: r.id, kind: "review", attempt: c.claim }, 0);
       const d: DeliveredEnd = { kind: "reviewed", output: { summary: "s", findings: [] } };
       expect(
-        yield* reviewDeliveriesOf(store).reviewed(
+        yield* reviewDeliveriesOf(store, noLine).reviewed(
           { review: r.id, attempt: c.claim },
           d,
           HEAD,
@@ -191,7 +194,7 @@ describe("what a review's delivery comes to", () => {
   it.effect("taken, it does to the review what its end comes to, and logs nothing", () =>
     Effect.gen(function* () {
       const store = yield* Store.ReviewStore;
-      const deliveries = reviewDeliveriesOf(store);
+      const deliveries = reviewDeliveriesOf(store, noLine);
       const logs: Array<string> = [];
       const logged = Logger.layer([Logger.make((l) => void logs.push(Logger.formatLogFmt.log(l)))]);
       const r = yield* store.startReview(

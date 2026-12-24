@@ -82,6 +82,24 @@ export const postDoneSaying =
     );
 
 /**
+ * Question `question`'s reply settled (`questionReplyDone`): sent, dropped or given up, and, in the
+ * same commit, `said`, if any, recorded on the PR's activity. Whether it was owed.
+ */
+export const questionReplyDoneSaying =
+  (
+    reviews: Pick<ReviewStore["Service"], "questionReplyDone">,
+    repo: Pick<RepoStore["Service"], "transaction" | "record">,
+  ) =>
+  (review: number, question: string, now: number, said: EndSaid | undefined) =>
+    repo.transaction(
+      Effect.gen(function* () {
+        if (!(yield* reviews.questionReplyDone(review, question))) return false;
+        if (said !== undefined) yield* repo.record(said.pr, said.kind, said.message, now, said.key);
+        return true;
+      }),
+    );
+
+/**
  * Review `id`'s given-up post owed again as its author asked (`reowePostForAuthor`) and, in the
  * same commit, `said` of the round it was owed again for, recorded where it was: the PR's activity
  * saying why the post goes out late. Its key is `said`'s, its own prefix, never a post line's.

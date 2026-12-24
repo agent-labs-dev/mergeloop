@@ -1074,7 +1074,7 @@ describe("a runner's notice, read over the port", () => {
         const head = "a".repeat(40);
         const reviews = {
           ...reviewAttemptsOf(store),
-          store: reviewDeliveriesOver(reviewDeliveriesOf(store)),
+          store: reviewDeliveriesOver(reviewDeliveriesOf(store, () => Effect.void)),
         };
         /** A review of `pr`, claimed and its attempt recorded; its delivery, ending as `ending`. */
         const sent = (pr: number, ending: Parameters<typeof delivered>[1], recorded = true) =>
@@ -1163,7 +1163,8 @@ describe("a runner's notice, read over the port", () => {
         expect(Option.getOrThrow(yield* store.review(found.id)).status).toBe("running");
         const kept = JSON.parse(Option.getOrThrow(yield* store.deliveryDue(found.id)).delivery);
         expect(kept).toMatchObject({ ended: { kind: "reviewed" }, metered, events });
-        // An answer's delivery is not taken yet: its take fails, nothing acked, nothing written.
+        // An answer's delivery is taken by its attempt's record: none awaited by that name, it is
+        // acked and dropped, nothing written of the review's own attempt.
         const asked = yield* sent(4, output());
         const answerId = `a/4/${asked.id}/q1/1`;
         const answer = {
@@ -1173,8 +1174,8 @@ describe("a runner's notice, read over the port", () => {
         };
         const a = over({ _tag: "Delivered", delivered: answer }, true, "", reviews);
         const notice = Sender.encode({ who: answer.who, attempt: 1 });
-        expect(Exit.isFailure(yield* Effect.exit(a.notice(notice)))).toBe(true);
-        expect(a.asked).toEqual(["result 1"]);
+        expect(yield* a.notice(notice)).toBe("acked");
+        expect(a.asked).toEqual(["result 1", "ack 1"]);
         expect((yield* rows(asked.id)).map((r) => r.concluded_at)).toEqual([null]);
         // No such attempt recorded: acked and dropped in one log line, nothing written.
         const none = yield* sent(3, failure("HeadMoved"), false);

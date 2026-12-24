@@ -6,7 +6,7 @@ import { generateKeyPairSync } from "node:crypto";
 import * as Cloudflare from "@alchemy.run/cloudflare";
 import * as SqliteClient from "@effect/sql-sqlite-node/SqliteClient";
 import { describe, expect, it } from "@effect/vitest";
-import { Lane, type PrNumber, RepoConfig, RepoName } from "@mergeloop/core";
+import { Lane, type PrNumber, RepoConfig, RepoName, Review } from "@mergeloop/core";
 import { RUST_DEFAULTS } from "@mergeloop/handlers";
 import {
   keptOf,
@@ -368,6 +368,20 @@ const alarmAt = (obj: Obj, store: Store.RepoStore["Service"], at: number) =>
     fixture.afterRan = undefined;
   });
 
+/** A finding sent back to the author, in a thread. */
+const sentBack = Schema.decodeUnknownSync(Review.Judged)({
+  id: "f1",
+  kind: "other",
+  title: "Retry has no cap",
+  confidence: 90,
+  lean: "change",
+  finding: "f",
+  sent_back: true,
+  asked: false,
+  threaded: true,
+  bar: 50,
+});
+
 describe("the review's switch, with the sandbox's and the runners", () => {
   for (const [sandbox, review, runners, on] of [
     [undefined, undefined, true, false],
@@ -480,7 +494,7 @@ describe("what an alarm with no review work does more with the switch on", () =>
           "SELECT pr FROM heard_facts": 1,
           "SELECT value FROM meta": 3,
           "SELECT d.review, d.attempt, d.delivery,": 1,
-          "SELECT id, ends, post_tried_at,": 1,
+          "SELECT what, review, ends,": 1,
           "UPDATE reviews SET status": 1,
           "SELECT min(at) AS at": 1,
         });
@@ -920,6 +934,78 @@ describe("arming the alarm for review work that appears outside it", () => {
                 ),
               ).toBe("concluded");
               expect(yield* store.endsDue(NOW)).toHaveLength(1);
+              expect(fixture.alarm, JSON.stringify(env)).toBe(armed);
+            }),
+          );
+      }),
+  );
+
+  it.effect(
+    "an answer's delivery owes its reply and arms it in its own transaction; one not awaited does not",
+    () =>
+      Effect.gen(function* () {
+        for (const [env, armed] of [
+          [ON, NOW + ALARM_FLOOR_MS],
+          [OFF, NOW + 3_600_000],
+        ] as const)
+          yield* objectWith(env, (obj, stores) =>
+            Effect.gen(function* () {
+              const store = Context.get(stores, Store.ReviewStore);
+              fixture.deliveries = undefined;
+              yield* Effect.ignore(obj.notice("{}"));
+              yield* TestClock.setTime(NOW);
+              // A review that sent a finding back, its post gone out; a question about it taken.
+              const r = yield* store.startReview(
+                7 as PrNumber,
+                HEAD,
+                "main",
+                Option.none(),
+                Option.none(),
+                0,
+              );
+              const c = Option.getOrThrow(yield* store.claimReview(LEASE_MS, NOW - 30));
+              const done = {
+                status: "changes" as const,
+                error: Option.none(),
+                refused: false,
+                ranOut: Option.none(),
+                summary: "s",
+                findings: [sentBack],
+                asked: [],
+              };
+              yield* store.concludeReview(
+                r.id,
+                { kind: "claim", claim: c.claim },
+                { kind: "done", done, settles: [] },
+                NOW - 25,
+              );
+              yield* store.postDone(r.id, 1, NOW - 20);
+              const q = yield* store.addQuestion(r.id, "f1", "why?", "ann", NOW - 15);
+              const [taken] = Option.getOrThrow(yield* store.claimQuestion(LEASE_MS, NOW - 10));
+              const named = { pr: 7, review: r.id, question: q.id, attempt: taken.claim };
+              yield* store.attemptAwaited({ ...named, kind: "answer" }, NOW - 5);
+              const deliveries = fixture.deliveries as ReturnType<typeof reviewDeliveriesOf>;
+              fixture.alarm = NOW + 3_600_000;
+              const ended = {
+                kind: "answered",
+                text: "It is capped upstream.\nVERDICT: withdrawn",
+              } as const;
+              expect(
+                yield* deliveries.answered({ ...named, attempt: named.attempt + 9 }, ended),
+              ).toBe("not awaited");
+              expect(fixture.alarm).toBe(NOW + 3_600_000);
+              expect(yield* deliveries.answered(named, ended)).toBe("concluded");
+              expect((yield* store.owedDue).replies).toMatchObject([
+                { review: r.id, withdrew: true },
+              ]);
+              // Its line on the PR's activity, in the delivery's own transaction.
+              const said = yield* Context.get(stores, Store.RepoStore).events(
+                Option.some(7 as PrNumber),
+                10,
+              );
+              expect(said.map((e) => `${e.kind}: ${e.message}`)).toContain(
+                "review-withdrew: withdrew f1 on the author's reply",
+              );
               expect(fixture.alarm, JSON.stringify(env)).toBe(armed);
             }),
           );

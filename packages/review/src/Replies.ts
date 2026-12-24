@@ -279,8 +279,8 @@ export interface ThreadQuestion {
 
 /**
  * The questions the review's threads put to the agent, as GitHub has them now: each open thread's
- * last reply that mentions the App, on a finding the review takes a question about. Who asked, and whether
- * they may, is the caller's to check: a reply that is not a person's has no one's name,
+ * last reply that mentions the App, on a finding the review takes a question about. Who asked,
+ * and whether they may, is the caller's to check: a reply that is not a person's has no one's name,
  * MergeLoop's own or any App's, and no one of no name may.
  */
 export const threadQuestions = (
@@ -559,7 +559,8 @@ export const replies = (d: RepliesDeps) => {
 
   /**
    * Each of `questions` put to the agent by someone who may write, kept unless a repeat, over a
-   * limit, which is warned of and nothing more, or no longer taken by the review: how many were kept.
+   * limit, which is warned of and nothing more, or no longer taken by the review: how many were
+   * kept.
    */
   const ask = (review: ReviewRecord, questions: ReadonlyArray<ThreadQuestion>, now: number) =>
     Effect.gen(function* () {

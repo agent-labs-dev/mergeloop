@@ -177,7 +177,7 @@ export interface QuestionLimits {
   readonly perDay: number;
 }
 
-/** What asking a question came to: kept, an exact repeat, over one of its limits, or taken by none. */
+/** What asking a question came to: kept, a repeat, over one of its limits, or taken by none. */
 export type QuestionAsked =
   | { readonly kind: "asked"; readonly question: Review.Question }
   | { readonly kind: "repeat" }
@@ -266,7 +266,8 @@ export const QUESTIONS_MAX = 4 * FINDINGS_MAX;
 
 /**
  * Whether `review` takes a question about its finding `f`: it asks or asks for changes, and `f`
- * has its thread, is asked or sent back, and is neither withdrawn, settled, nor answered by a person.
+ * has its thread, is asked or sent back, and is neither withdrawn, settled, nor answered by a
+ * person.
  */
 export const takesQuestion = (review: ReviewRecord, f: Review.Judged): boolean =>
   (review.status === "asks" || review.status === "changes") &&

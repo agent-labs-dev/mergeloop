@@ -2,7 +2,7 @@
 95d7234c8453e461d83cb357a5a1a482056ea8b12a3f8cfe8d329acf7bb46242  packages/handlers/test/fixtures/stats/Cargo.toml
 f66f861c5a090eaec10da2fd19bb83746524a4437b09749e8ce16423042780a4  packages/handlers/test/fixtures/stats/src/main.rs
 ea11206944919c1b372fe21dcf2862d7ae0ba5634dda88a713323f6d171a0130  packages/handlers/test/fixtures/stats/src/pg.rs
-aad0ed9303ee7c83b90a9603527f8eabd2bf05fe66ed907c7876180e8d775305  packages/handlers/test/fixtures/stats/src/web.rs
+89387b2403f1656275813992653b2199c9bf1bf5df19444745794b430220adec  packages/handlers/test/fixtures/stats/src/web.rs
 558e9dc86d23f675fd9d4ba4d7fde33febfda6ffaca42ed1093d09891db87242  packages/handlers/test/fixtures/stats/store.sql.txt
 21f988594444ba5f549e7d909c3682a612891f9a578eded21ed84f536ca860db  crates/core/src/lane.rs
 0441c06da1ea63fb4db25ab2cca0ec70fa37875ed724fef8350ea70b1f5db72a  crates/core/src/review.rs

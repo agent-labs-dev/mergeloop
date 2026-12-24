@@ -69,6 +69,8 @@ const makeRun = (
     claims?: Array<number>;
     /** What each asking of a question came to, logged. */
     kept?: Array<string>;
+    /** Whether the runner refuses every answer's run for good. */
+    refuses?: boolean;
   } = {},
 ) =>
   Effect.gen(function* () {
@@ -113,6 +115,7 @@ const makeRun = (
           Effect.gen(function* () {
             o.started?.push(`answer ${ask.repo} ${ask.pr} ${ask.question} ${ask.attempt}`);
             o.answers?.push(ask);
+            if (o.refuses === true) return { kind: "refused", why: "not taken" } as const;
             yield* store.attemptAwaited(
               { review: ask.review, kind: "answer", question: ask.question, attempt: ask.attempt },
               0,
@@ -776,7 +779,12 @@ describe("a question for the agent, with the agent not answering questions", () 
   /** A review of PR 7 concluded on `findings` and posted, its threads `T_<id>`, the agent answering. */
   const answering = (
     found: ReadonlyArray<ReturnType<typeof finding>>,
-    o: { answers?: Array<QuestionAsk>; claims?: Array<number>; kept?: Array<string> } = {},
+    o: {
+      answers?: Array<QuestionAsk>;
+      claims?: Array<number>;
+      kept?: Array<string>;
+      refuses?: boolean;
+    } = {},
   ) =>
     Effect.gen(function* () {
       const world = makeWorld({
@@ -899,6 +907,27 @@ describe("a question for the agent, with the agent not answering questions", () 
         ]);
         expect(Option.getOrThrow(yield* store.review(r.id)).questions).toEqual([]);
       }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect("makes no take the pass after one that kept a question and answered it", () =>
+    Effect.gen(function* () {
+      const claims: Array<number> = [];
+      const { store, r, run, says } = yield* answering(
+        [finding("f1", "Is this the right timeout", "src/a.ts", 10, true)],
+        { claims, refuses: true },
+      );
+      says("f1", "@mergeloop is it, for a slow runner?");
+      yield* (yield* Store.Heard).keep("d1", [{ kind: "thread", pr: PR, by: "maint" }], 2_000);
+      // Kept and taken: the runner refuses it, so it is answered with why.
+      expect((yield* run(2_000)).question).toMatchObject({ kind: "errored", why: "not taken" });
+      expect(claims).toHaveLength(1);
+      // The next pass keeps none, and none is open: no take.
+      const next = yield* run(3_000);
+      expect([next.question, claims.length]).toEqual([{ kind: "none" }, 1]);
+      expect(Option.getOrThrow(yield* store.review(r.id)).questions.map((q) => q.error)).toEqual([
+        Option.some("not taken"),
+      ]);
+    }).pipe(Effect.provide(stores)),
   );
 
   it.effect("with the agent answering, is heard and taken in the same pass", () =>

@@ -33,6 +33,7 @@ import { endSaid } from "../src/Keys.ts";
 import { REVIEW_MARKS } from "../src/Pass.ts";
 import { openedMark, postMark } from "../src/Post.ts";
 import type { QuestionAsk } from "../src/Questions.ts";
+import { QUESTION_LIMITS } from "../src/Replies.ts";
 import { type RunOf, reviewRun } from "../src/Run.ts";
 import { POST_RETRY_MS } from "../src/Sending.ts";
 import { wake } from "../src/Wake.ts";
@@ -66,6 +67,8 @@ const makeRun = (
     agentAnswers?: boolean;
     /** Each time a take claims a question, logged. */
     claims?: Array<number>;
+    /** What each asking of a question came to, logged. */
+    kept?: Array<string>;
   } = {},
 ) =>
   Effect.gen(function* () {
@@ -83,6 +86,10 @@ const makeRun = (
         place: { installationId: 1, repoId: 2, publicUrl: "https://example.com" },
         store: {
           ...store,
+          askQuestion: (...args) =>
+            Effect.tap(store.askQuestion(...args), (a) =>
+              Effect.sync(() => void o.kept?.push(a.kind)),
+            ),
           claimQuestion: (stale, at) =>
             Effect.tap(store.claimQuestion(stale, at), () =>
               Effect.sync(() => void o.claims?.push(at)),
@@ -769,7 +776,7 @@ describe("a question for the agent, with the agent not answering questions", () 
   /** A review of PR 7 concluded on `findings` and posted, its threads `T_<id>`, the agent answering. */
   const answering = (
     found: ReadonlyArray<ReturnType<typeof finding>>,
-    o: { answers?: Array<QuestionAsk>; claims?: Array<number> } = {},
+    o: { answers?: Array<QuestionAsk>; claims?: Array<number>; kept?: Array<string> } = {},
   ) =>
     Effect.gen(function* () {
       const world = makeWorld({
@@ -853,46 +860,45 @@ describe("a question for the agent, with the agent not answering questions", () 
     }).pipe(Effect.provide(stores)),
   );
 
-  it.effect("makes no take in a pass whose replies kept no question: none asked, or a repeat", () =>
-    Effect.gen(function* () {
-      const claims: Array<number> = [];
-      const { store, r, run, says } = yield* answering(
-        [
-          finding("f1", "Is this the right timeout", "src/a.ts", 10, true),
-          finding("f2", "Is this the right limit", "src/a.ts", 20, true),
-        ],
-        { claims },
-      );
-      // A writer's word on one ask, no question: the review still waits on the other.
-      says("f1", "I will look at it");
-      yield* (yield* Store.Heard).keep("d1", [{ kind: "thread", pr: PR, by: "maint" }], 2_000);
-      const plain = yield* run(2_000);
-      expect([plain.replies, plain.question, claims]).toEqual([
-        [{ kind: "unanswered", pr: PR }],
-        { kind: "none" },
-        [],
-      ]);
-      // A question kept, taken and answered; the same question heard again is a repeat.
-      says("f2", "@mergeloop which limit?");
-      yield* (yield* Store.Heard).keep("d2", [{ kind: "thread", pr: PR, by: "maint" }], 3_000);
-      expect((yield* run(3_000)).question).toMatchObject({ kind: "started" });
-      const id = r.id;
-      const attempt = Option.getOrThrow(yield* store.review(id)).claim;
-      yield* store.answerDelivered(
-        { review: id, kind: "answer", question: "q1", attempt },
-        { kind: "answered", text: "The runner's.", withdraws: Option.none() },
-        3_500,
-      );
-      claims.length = 0;
-      yield* (yield* Store.Heard).keep("d3", [{ kind: "thread", pr: PR, by: "maint" }], 4_000);
-      const again = yield* run(4_000);
-      expect([again.replies, again.question, claims]).toEqual([
-        [{ kind: "unanswered", pr: PR }],
-        { kind: "none" },
-        [],
-      ]);
-      expect(Option.getOrThrow(yield* store.review(id)).questions).toHaveLength(1);
-    }).pipe(Effect.provide(stores)),
+  it.effect(
+    "makes no take in a pass whose replies kept no question: none asked, or one over its limit",
+    () =>
+      Effect.gen(function* () {
+        const claims: Array<number> = [];
+        const kept: Array<string> = [];
+        const { store, r, run, says } = yield* answering(
+          [
+            finding("f1", "Is this the right timeout", "src/a.ts", 10, true),
+            finding("f2", "Is this the right limit", "src/a.ts", 20, true),
+          ],
+          { claims, kept },
+        );
+        // A writer's word on one ask, no question: the review still waits on the other.
+        says("f1", "I will look at it");
+        yield* (yield* Store.Heard).keep("d1", [{ kind: "thread", pr: PR, by: "maint" }], 2_000);
+        const plain = yield* run(2_000);
+        expect([plain.replies, plain.question, claims]).toEqual([
+          [{ kind: "unanswered", pr: PR }],
+          { kind: "none" },
+          [],
+        ]);
+        // The day's answers used up: a question is over its limit, and kept by no one.
+        const sql = yield* SqlClient.SqlClient;
+        for (let n = 1; n <= QUESTION_LIMITS.perDay; n++)
+          yield* sql`INSERT INTO review_attempts
+            (review, kind, question, attempt, awaited_at, concluded_at)
+          VALUES (${r.id}, 'answer', 'q9', ${n}, 2_500, 2_500)`;
+        says("f2", "@mergeloop which limit?");
+        yield* (yield* Store.Heard).keep("d2", [{ kind: "thread", pr: PR, by: "maint" }], 3_000);
+        const over = yield* run(3_000);
+        expect([over.replies, over.question, claims, kept]).toEqual([
+          [{ kind: "unanswered", pr: PR }],
+          { kind: "none" },
+          [],
+          ["over"],
+        ]);
+        expect(Option.getOrThrow(yield* store.review(r.id)).questions).toEqual([]);
+      }).pipe(Effect.provide(stores)),
   );
 
   it.effect("with the agent answering, is heard and taken in the same pass", () =>

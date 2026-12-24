@@ -644,6 +644,13 @@ describe("a PR held by a review whose agent answers a question in its threads", 
         expect(yield* idOf("review_failed", dropped)).toBe(yield* idOf("review_failed", failed));
         // A hold that takes questions begins anew.
         expect(yield* idOf("review_asks", dropped)).not.toBe(yield* idOf("review_asks", failed));
+        // A post given up takes none either: its hold stays the same.
+        const gaveUp = [logged("00:10", "review-post-given-up", "its post was given up")];
+        const after = [
+          logged("00:20", "review-answered", "the answer about f1 was not posted"),
+          ...gaveUp,
+        ];
+        expect(yield* idOf("review_unposted", after)).toBe(yield* idOf("review_unposted", gaveUp));
       }),
   );
 

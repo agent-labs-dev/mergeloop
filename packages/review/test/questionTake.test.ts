@@ -979,7 +979,7 @@ describe("a question for the agent, taken", () => {
     expect(QUESTION_LIFE_MS).toBe(24 * 60 * 60 * 1000);
   });
 
-  it.effect("is not under way by another question's run", () =>
+  it.effect("is not under way by another question's run, nor by a run of the review's own", () =>
     Effect.gen(function* () {
       const store = yield* Store.ReviewStore;
       const id = yield* asked();
@@ -988,7 +988,7 @@ describe("a question for the agent, taken", () => {
       yield* SqlClient.SqlClient.pipe(
         Effect.flatMap(
           (sql) => sql`INSERT INTO review_attempts (review, kind, question, attempt, awaited_at)
-            VALUES (${id}, 'answer', 'q2', 1, ${late - 1})`,
+            VALUES (${id}, 'answer', 'q2', 1, ${late - 1}), (${id}, 'review', '', 99, ${late - 1})`,
         ),
       );
       expect(yield* (yield* take()).run(late)).toMatchObject({

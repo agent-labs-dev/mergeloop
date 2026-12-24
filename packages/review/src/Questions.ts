@@ -6,11 +6,13 @@
 // - answered with why there is none, no run asked and nothing counted, its reply owed: the review
 //   no longer its PR's latest, the head moved, the PR merging into another branch or no longer
 //   told to merge, the day's questions used up (counted as asking counts them), no key; or the
-//   runner refusing it for good, or past the longest a run may stay untold;
+//   runner refusing it for good, or past the longest a run may stay untold; or a day past its
+//   asking, with no run of it under way;
 // - answered with why there is none and no reply: its finding no longer takes a question, or
 //   GitHub has no such PR;
 // - its claim given back, to be taken again: a limit (until it lifts, stopping the pass), a read
-//   or a start that failed for now, the runner at capacity, or a run it cannot yet tell;
+//   or a start that failed for now, the runner at capacity, or a run it cannot yet tell; or, a day
+//   past its asking, a run of it under way, until that run's bound, nothing started;
 // - its run begun; or its claim found over, nothing written.
 import { Provider, RepoConfig, type Review, ReviewStatus } from "@mergeloop/core";
 import { GitHubNotFound } from "@mergeloop/github";
@@ -40,6 +42,8 @@ export const NO_LONGER_HOLDS = "Its finding no longer holds.";
 export const DAY_USED = "The repository's answers for today are used up.";
 export const PR_GONE = "The PR is no longer on GitHub.";
 export const EXPIRED = "No answer came within a day of the question.";
+/** Why a question past its day is waited on: a run of it, begun before, may still deliver. */
+export const WAITING_RUN = "a run of it begun within its day may still deliver";
 
 /** How long a question waits for its answer: past it, with no run of it under way, none comes. */
 export const QUESTION_LIFE_MS = 24 * 60 * 60 * 1000;
@@ -149,14 +153,18 @@ export const questionTake = (deps: QuestionDeps) => {
       const runs = Effect.map(store.attemptsAwaiting(r.id), (all) =>
         all.filter((w) => w.attempt.kind === "answer" && w.attempt.question === q.id),
       );
-      const underWay = underWayAt(yield* runs, now);
-      // A day past its asking, with nothing under way: whatever kept it waiting, no answer comes.
-      if (!underWay && now >= (yield* store.questionAskedAt(r.id, q.id)) + QUESTION_LIFE_MS)
-        return yield* errored(EXPIRED);
       const latest = yield* store.latestReview(r.number);
       if (!Option.exists(latest, (l) => l.id === r.id)) return yield* errored(NOT_LATEST);
       const f = r.findings.find((f) => f.finding.id === q.finding);
       if (f === undefined || !takesQuestion(r, f)) return yield* errored(NO_LONGER_HOLDS, false);
+      // A day past its asking, no start is asked for it again: a run of it under way may still
+      // deliver until its own bound, and is waited for; with none, no answer comes.
+      if (now >= (yield* store.questionAskedAt(r.id, q.id)) + QUESTION_LIFE_MS) {
+        const until = boundOf(yield* runs, now);
+        return until === undefined
+          ? yield* errored(EXPIRED)
+          : yield* released(WAITING_RUN, until - now);
+      }
       const read = yield* Effect.result(
         Effect.gen(function* () {
           const pull = yield* deps.pull(r.number);
@@ -165,12 +173,11 @@ export const questionTake = (deps: QuestionDeps) => {
           if (!ReviewStatus.answersFor(r, pull.trunk)) return OTHER_BRANCH;
           const told = yield* deps.told(r.number, pull);
           if (!told.requested) return NOT_TOLD_TO_MERGE;
-          // A run under way needs no new one: no day's count, no key, the start attaches to it.
-          if (!underWay && (yield* store.questionsToday(now, r.id, q.id)) >= QUESTION_LIMITS.perDay)
+          if ((yield* store.questionsToday(now, r.id, q.id)) >= QUESTION_LIMITS.perDay)
             return DAY_USED;
           const [provider] = RepoConfig.agentModel(told.settings.agent, "review");
           const credential = yield* deps.credential(provider);
-          if (!underWay && Option.isNone(credential)) return noKey(provider);
+          if (Option.isNone(credential)) return noKey(provider);
           const ask: QuestionAsk = {
             place: deps.place,
             repo: deps.repo,
@@ -184,7 +191,7 @@ export const questionTake = (deps: QuestionDeps) => {
             below: pull.base === pull.trunk ? null : pull.base,
             fork: pull.fork,
             settings: encodeSettings(told.settings),
-            onPlan: Option.exists(credential, (c) => c.onPlan),
+            onPlan: credential.value.onPlan,
             question: q.id,
             finding: f.finding,
             text: q.question,
@@ -227,7 +234,16 @@ export const questionTake = (deps: QuestionDeps) => {
 export const underWayAt = (
   runs: ReadonlyArray<{ readonly awaitedAt: number }>,
   now: number,
-): boolean => runs.some((w) => now < w.awaitedAt + NOT_YET_FOR_MS);
+): boolean => boundOf(runs, now) !== undefined;
+
+/** When the last of `runs` under way at `now` reaches its bound: none where none is under way. */
+const boundOf = (
+  runs: ReadonlyArray<{ readonly awaitedAt: number }>,
+  now: number,
+): number | undefined => {
+  const bounds = runs.map((w) => w.awaitedAt + NOT_YET_FOR_MS).filter((b) => now < b);
+  return bounds.length === 0 ? undefined : Math.max(...bounds);
+};
 
 /** Why there is no answer without a key for `provider`'s models. */
 const noKey = (provider: Provider.Provider) =>

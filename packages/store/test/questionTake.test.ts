@@ -259,4 +259,44 @@ describe("a question's take, as the store keeps it", () => {
       );
     }).pipe(Effect.provide(Stores)),
   );
+
+  it.effect("readsEachReviewsOwnQuestionAskedAtTheFirstOfItsId", () =>
+    Effect.gen(function* () {
+      const store = yield* ReviewStore;
+      const one = yield* asked();
+      const two = yield* asked(8 as PrNumber);
+      yield* exec("UPDATE review_questions SET asked_at = ? WHERE review = ?", T0 + 50, two);
+      expect([
+        yield* store.questionAskedAt(one, "q1"),
+        yield* store.questionAskedAt(two, "q1"),
+      ]).toEqual([T0 + 3, T0 + 50]);
+      // Two rows of one review by the same id: the first by position is the question, though it
+      // was kept after the other.
+      yield* exec(
+        "INSERT INTO review_questions (review, position, id, finding, question, asked_by, asked_at) VALUES (?, 0, 'q1', 'f1', 'again', 'ann', ?)",
+        one,
+        T0 + 99,
+      );
+      expect(yield* store.questionAskedAt(one, "q1")).toBe(T0 + 99);
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("saysOfEachReviewWhetherAReplyItsAnswerOwesIsUnsettled", () =>
+    Effect.gen(function* () {
+      const store = yield* ReviewStore;
+      const owing = yield* asked();
+      const none = yield* asked(8 as PrNumber);
+      const [r] = Option.getOrThrow(yield* store.claimQuestion(0, T0 + 10));
+      expect(r.id).toBe(owing);
+      yield* store.answerQuestion(owing, r.claim, "q1", { error: "why" }, T0 + 11, true);
+      const read = (id: number) => Effect.map(store.review(id), Option.getOrThrow);
+      expect((yield* read(owing)).replyOwed).toBe(true);
+      expect("replyOwed" in (yield* read(none))).toBe(false);
+      const latest = yield* store.latestReviews([7 as PrNumber, 8 as PrNumber]);
+      expect(latest.map((x) => [x.number, x.replyOwed ?? false])).toEqual([
+        [7, true],
+        [8, false],
+      ]);
+    }).pipe(Effect.provide(Stores)),
+  );
 });

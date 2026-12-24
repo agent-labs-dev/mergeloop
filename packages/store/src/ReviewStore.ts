@@ -842,15 +842,15 @@ export class ReviewStore extends Context.Service<
       now: number,
     ) => Effect.Effect<boolean, StoreError>;
     /**
-     * The day's count a question is held to at `now`, as asking one counts it (`QuestionLimits`),
-     * but for question `question` of review `id` itself, which is about to become a run: neither
-     * its pending entry nor its own runs not yet concluded.
-     */
-    /**
      * When question `question` of review `id` was asked: its review's own time where its row
      * keeps none.
      */
     readonly questionAskedAt: (id: number, question: string) => Effect.Effect<number, StoreError>;
+    /**
+     * The day's count a question is held to at `now`, as asking one counts it (`QuestionLimits`),
+     * but for question `question` of review `id` itself, which is about to become a run: neither
+     * its pending entry nor its own runs not yet concluded.
+     */
     readonly questionsToday: (
       now: number,
       id: number,

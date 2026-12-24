@@ -169,7 +169,10 @@ const ASKING: ReadonlyArray<V1.HoldReasonView> = ["review_changes", "review_asks
 /** What a PR waits on while its review's agent answers a question in its threads. */
 export const ANSWERING = "MergeLoop's agent is answering a question in its review's threads";
 
-/** A review's hold begins anew where its agent answered a question: the answer's reply settled. */
+/**
+ * A hold of a review whose threads take questions begins anew where its agent answered one: the
+ * answer's reply settled.
+ */
 const ANSWERED = "review-answered";
 
 /**
@@ -189,9 +192,11 @@ export const began = (
   const ends =
     hold.reason === "review_unposted"
       ? POST_ENDS
-      : ofReview
+      : ASKING.includes(hold.reason)
         ? [...REVIEW_ENDS, ANSWERED]
-        : undefined;
+        : ofReview
+          ? REVIEW_ENDS
+          : undefined;
   return Option.fromNullishOr(
     events.find((e) =>
       ends !== undefined ? ends.includes(e.kind) : e.kind === "held" && e.message === hold.message,

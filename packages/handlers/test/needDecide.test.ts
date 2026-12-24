@@ -630,6 +630,23 @@ describe("a PR held by a review whose agent answers a question in its threads", 
     }),
   );
 
+  it.effect(
+    "begins anew only a hold whose review takes questions: a failed review's stays the same",
+    () =>
+      Effect.gen(function* () {
+        const failed = [logged("00:10", "review-failed", "failed")];
+        const dropped = [
+          logged("00:20", "review-answered", "the answer about f1 was not posted"),
+          ...failed,
+        ];
+        const idOf = (reason: V1.HoldReasonView, events: ReadonlyArray<NeedEvent>) =>
+          Effect.map(ask(reason, [], { events }), (d) => d.id);
+        expect(yield* idOf("review_failed", dropped)).toBe(yield* idOf("review_failed", failed));
+        // A hold that takes questions begins anew.
+        expect(yield* idOf("review_asks", dropped)).not.toBe(yield* idOf("review_asks", failed));
+      }),
+  );
+
   it.effect("is a new need once the answer's reply settled, though the review is the same", () =>
     Effect.gen(function* () {
       const sentBack = [logged("00:00", "review-sent-back", "sent 1 of 1 things back")];

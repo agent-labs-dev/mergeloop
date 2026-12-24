@@ -134,10 +134,11 @@ describe("the derived job", () => {
       _tag: "Refused",
       reason: "repo",
     });
-    expect(J.derive(request(), pr({ headSha: "other" }))).toEqual({
-      _tag: "Refused",
-      reason: "head moved",
-    });
+    for (const task of ["rebase", "fix", "review", "answer"] as const)
+      expect(J.derive(request({ task }), pr({ headSha: "other" })), task).toEqual({
+        _tag: "Refused",
+        reason: "head moved",
+      });
   });
 
   it("grants an agent only to a PR that is not a fork, when asked; refuses a fork's agent tasks", () => {

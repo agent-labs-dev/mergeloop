@@ -812,14 +812,37 @@ export class ReviewStore extends Context.Service<
       stale: number,
       now: number,
     ) => Effect.Effect<Option.Option<readonly [ReviewRecord, Review.Question]>, StoreError>;
-    /** The agent's answer to a question. False if the worker no longer holds `claim`. */
+    /**
+     * The agent's answer to a question, or why it has none, its reply owed where `owed`. False if
+     * the worker no longer holds `claim`.
+     */
     readonly answerQuestion: (
       id: number,
       claim: number,
       question: string,
       answer: QuestionAnswer,
       now: number,
+      owed?: boolean,
     ) => Effect.Effect<boolean, StoreError>;
+    /**
+     * Gives back the claim on a review a question was taken under, to be taken again `after`
+     * milliseconds on. False if the worker no longer holds `claim`.
+     */
+    readonly releaseQuestion: (
+      id: number,
+      claim: number,
+      after: number,
+      now: number,
+    ) => Effect.Effect<boolean, StoreError>;
+    /**
+     * The day's count a question is held to at `now`, as asking one counts it (`QuestionLimits`),
+     * but for question `question` of review `id` itself, which is about to become a run.
+     */
+    readonly questionsToday: (
+      now: number,
+      id: number,
+      question: string,
+    ) => Effect.Effect<number, StoreError>;
     /**
      * A delivery of answer attempt `at`, taken in one transaction, matched by its attempt's record
      * alone, never by the review's claim: only where `at` is awaited, which it concludes. Where its
@@ -842,6 +865,8 @@ export class ReviewStore extends Context.Service<
       {
         readonly posts: ReadonlyArray<PostDue>;
         readonly replies: ReadonlyArray<QuestionReplyDue>;
+        /** A question is open on a review that asks or asks for changes: one a take can claim. */
+        readonly questionOpen: boolean;
       },
       StoreError
     >;
@@ -1192,6 +1217,27 @@ export class ReviewStore extends Context.Service<
         JOIN review_attempts d ON d.review = o.id
         WHERE o.number = reviews.number AND o.status IN ('pending', 'running')
           AND d.conclusion_due = 1)`;
+      /**
+       * The day's count of questions at `now`, UTC: the answer runs begun today, and the questions
+       * that can still become one (not answered, on a review its PR's latest that asks or asks for
+       * changes, with no run today), but those `except` names.
+       */
+      const dayCount = (now: number, except: Statement.Fragment) => {
+        const day = Math.floor(now / DAY_MS) * DAY_MS;
+        return sql`((SELECT count(*) FROM review_attempts
+              WHERE kind = 'answer' AND awaited_at >= ${day})
+            + (SELECT count(*) FROM review_questions q JOIN reviews r ON r.id = q.review
+              WHERE q.answer IS NULL AND q.error IS NULL
+                AND r.status IN ('asks', 'changes')
+                AND r.id = (SELECT max(id) FROM reviews WHERE number = r.number)
+                AND NOT EXISTS (SELECT 1 FROM review_attempts a
+                  WHERE a.review = q.review AND a.kind = 'answer' AND a.question = q.id
+                    AND a.awaited_at >= ${day})
+                AND NOT ${except}))`;
+      };
+      /** A review (as `r`) that asks or asks for changes has a question open. */
+      const questionOpen = sql`r.status IN ('asks', 'changes') AND EXISTS (SELECT 1
+        FROM review_questions q WHERE q.review = r.id AND q.answer IS NULL AND q.error IS NULL)`;
       /** When each review and each end due falls due, as rows of `at`: `dueAt`'s. */
       const reviewsDue = (
         stale: number,
@@ -1202,7 +1248,11 @@ export class ReviewStore extends Context.Service<
         UNION ALL
         SELECT coalesce(d.conclusion_next_at, 0)
           FROM review_attempts d JOIN reviews r ON r.id = d.review
-          WHERE d.conclusion_due = 1 AND r.status IN ('pending', 'running')`;
+          WHERE d.conclusion_due = 1 AND r.status IN ('pending', 'running')
+        UNION ALL
+        SELECT CASE WHEN r.claimed_at IS NULL THEN coalesce(r.retry_at, 0)
+            ELSE r.claimed_at + ${stale} END
+          FROM reviews r WHERE ${questionOpen}`;
       /** A review (as `reviews`) has no end a delivery handed to the conclusion still due. */
       const noEndDue = sql`NOT EXISTS (SELECT 1 FROM review_attempts d
         WHERE d.review = reviews.id AND d.conclusion_due = 1)`;
@@ -1928,7 +1978,6 @@ export class ReviewStore extends Context.Service<
             yield* cappedText("finding id", finding, QUESTION_CAPS.finding);
             yield* cappedText("login", by, QUESTION_CAPS.askedBy);
             const text = clipUtf8(question, QUESTION_CAPS.question);
-            const day = Math.floor(now / DAY_MS) * DAY_MS;
             return yield* sql.withTransaction(
               Effect.gen(function* () {
                 const [found] = yield* sql<{
@@ -1944,15 +1993,7 @@ export class ReviewStore extends Context.Service<
                       WHERE review = ${id} AND finding = ${finding}) AS of_finding,
                     EXISTS (SELECT 1 FROM review_questions WHERE review = ${id}
                       AND finding = ${finding} AND question = ${text} AND asked_by = ${by}) AS repeat,
-                    (SELECT count(*) FROM review_attempts
-                        WHERE kind = 'answer' AND awaited_at >= ${day})
-                      + (SELECT count(*) FROM review_questions q JOIN reviews r ON r.id = q.review
-                        WHERE q.answer IS NULL AND q.error IS NULL
-                          AND r.status IN ('asks', 'changes')
-                          AND r.id = (SELECT max(id) FROM reviews WHERE number = r.number)
-                          AND NOT EXISTS (SELECT 1 FROM review_attempts a
-                            WHERE a.review = q.review AND a.kind = 'answer' AND a.question = q.id
-                              AND a.awaited_at >= ${day})) AS today
+                    ${dayCount(now, sql.literal("0"))} AS today
                   FROM reviews WHERE id = ${id}`;
                 if (found === undefined) {
                   return yield* new StoreError({ message: `no review ${id}` });
@@ -1989,7 +2030,8 @@ export class ReviewStore extends Context.Service<
                   SELECT q.review FROM review_questions q JOIN reviews r ON r.id = q.review
                   WHERE q.answer IS NULL AND q.error IS NULL
                     AND r.status IN ('asks', 'changes')
-                    AND (r.claimed_at IS NULL OR r.claimed_at <= ${now - stale})
+                    AND ((r.claimed_at IS NULL AND (r.retry_at IS NULL OR r.retry_at <= ${now}))
+                      OR r.claimed_at <= ${now - stale})
                   ORDER BY q.seq LIMIT 1
                 )
                 RETURNING id`,
@@ -2002,7 +2044,7 @@ export class ReviewStore extends Context.Service<
             );
           }).pipe(wrap("claim a question")),
 
-        answerQuestion: (id, claim, questionId, answer, now) =>
+        answerQuestion: (id, claim, questionId, answer, now, owed = false) =>
           Effect.gen(function* () {
             yield* naturals({ id, now });
             yield* integers({ claim });
@@ -2028,12 +2070,34 @@ export class ReviewStore extends Context.Service<
                 yield* sql`UPDATE review_questions
                   SET answer = coalesce(${answered}, answer), error = coalesce(${failed}, error)
                   WHERE ${question}`;
+                if (owed)
+                  yield* sql`UPDATE review_questions SET reply_due = 1, reply_owed_at = ${now},
+                      reply_tried_at = NULL, reply_withdrew = 0
+                    WHERE ${question}`;
                 yield* sql`UPDATE reviews SET claimed_at = NULL, updated_at = ${now}
                   WHERE id = ${id}`;
                 return true;
               }),
             );
           }).pipe(wrap("answer a question")),
+
+        releaseQuestion: (id, claim, after, now) =>
+          Effect.andThen(
+            Effect.andThen(naturals({ id, after, now }), integers({ claim })),
+            sql`UPDATE reviews SET claimed_at = NULL, retry_at = ${now + after}, updated_at = ${now}
+              WHERE id = ${id} AND claim = ${claim} AND status IN ('asks', 'changes')
+                AND claimed_at IS NOT NULL
+              RETURNING id`,
+          ).pipe(Effect.map(one), wrap("give a question's claim back")),
+
+        questionsToday: (now, id, question) =>
+          Effect.andThen(
+            naturals({ now, id }),
+            sql<{ n: number }>`SELECT ${dayCount(now, sql`(q.review = ${id} AND q.id = ${question})`)} AS n`,
+          ).pipe(
+            Effect.map(([row]) => row?.n ?? 0),
+            wrap("count the day's questions"),
+          ),
 
         withdrawFinding: (id, finding, outcome, now) =>
           withdrawing(id, finding, outcome, now).pipe(wrap("withdraw a finding")),
@@ -2085,7 +2149,7 @@ export class ReviewStore extends Context.Service<
           }).pipe(wrap("take an answer's delivery")),
 
         owedDue: sql<{
-          what: "post" | "reply";
+          what: "post" | "reply" | "question";
           review: number;
           ends: number;
           tried_at: number | null;
@@ -2103,8 +2167,12 @@ export class ReviewStore extends Context.Service<
             SELECT 'reply', review, 0, reply_tried_at, NULL, 0, reply_owed_at, id, reply_withdrew,
                 seq
               FROM review_questions WHERE reply_due = 1
+            UNION ALL
+            SELECT 'question', 0, 0, NULL, NULL, 0, NULL, NULL, 0, 0
+              WHERE EXISTS (SELECT 1 FROM reviews r WHERE ${questionOpen})
           ) ORDER BY what, ord`.pipe(
           Effect.map((rows) => ({
+            questionOpen: rows.some((row) => row.what === "question"),
             posts: rows
               .filter((row) => row.what === "post")
               .map(

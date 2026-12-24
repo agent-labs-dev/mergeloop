@@ -63,7 +63,7 @@ const thread = (finding: string, reply: string, resolvedBy?: string): ReviewThre
 });
 
 /** The step over the real store, its GitHub reads `threads`, each a writer's. */
-const step = (store: Store.ReviewStore["Type"], threads: RepliesDeps["threads"]) =>
+const step = (store: RepliesDeps["store"], threads: RepliesDeps["threads"]) =>
   replies({
     agentAnswers: true,
     replied: () => Effect.succeed([PR]),

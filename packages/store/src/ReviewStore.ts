@@ -164,6 +164,22 @@ export type AnswerTaken =
   /** The finding `finding` withdrawn on it. */
   | { readonly kind: "withdrew"; readonly finding: string };
 
+/** How many questions a review takes, counted from what it keeps: its own rows, and the repo's. */
+export interface QuestionLimits {
+  /** Questions about one finding of one review. */
+  readonly perFinding: number;
+  /** Questions of one review. */
+  readonly perReview: number;
+  /** Answer runs begun today, UTC, and questions not yet answered, across the repo. */
+  readonly perDay: number;
+}
+
+/** What asking a question came to: kept, an exact repeat, or over one of its limits. */
+export type QuestionAsked =
+  | { readonly kind: "asked"; readonly question: Review.Question }
+  | { readonly kind: "repeat" }
+  | { readonly kind: "over"; readonly limit: "finding" | "review" | "day" };
+
 /** A reply an answer owes in its finding's thread. */
 export interface QuestionReplyDue {
   readonly review: number;
@@ -748,6 +764,20 @@ export class ReviewStore extends Context.Service<
     readonly nudgeReview: (id: number, now: number) => Effect.Effect<boolean, StoreError>;
     /** Undoes `nudgeReview`, as when posting the note failed. */
     readonly releaseNudge: (id: number) => Effect.Effect<void, StoreError>;
+    /**
+     * A person's question for the agent about finding `finding` of review `id`, its text cut to
+     * the question's cap on a whole code point: kept, unless the same question by the same person
+     * is kept already, or a limit of `limits` is reached, counted from the stored rows, in one
+     * transaction.
+     */
+    readonly askQuestion: (
+      id: number,
+      finding: string,
+      question: string,
+      by: string,
+      now: number,
+      limits: QuestionLimits,
+    ) => Effect.Effect<QuestionAsked, StoreError>;
     /** A human's question for the agent. Returns it, with its id. */
     readonly addQuestion: (
       id: number,
@@ -990,6 +1020,46 @@ export class ReviewStore extends Context.Service<
 
       /** `UPDATE … RETURNING id` ran on one row. */
       const one = (rows: ReadonlyArray<unknown>) => rows.length === 1;
+
+      /** Question `text` by `by` about `finding`, kept after the review's `n` others. */
+      const insertQuestion = (
+        id: number,
+        finding: string,
+        text: string,
+        by: string,
+        now: number,
+        n: number,
+      ) =>
+        Effect.gen(function* () {
+          if (n >= QUESTIONS_MAX) {
+            return yield* new StoreError({
+              message: `a review keeps at most ${QUESTIONS_MAX} questions`,
+            });
+          }
+          const position = n + 1;
+          const q: Review.Question = {
+            id: `q${position}`,
+            finding,
+            question: text,
+            by,
+            answer: Option.none(),
+            error: Option.none(),
+          };
+          yield* fits("review_questions", {
+            review: id,
+            position,
+            id: q.id,
+            finding,
+            question: text,
+            asked_by: by,
+          });
+          yield* sql`INSERT INTO review_questions
+              (review, position, id, finding, question, asked_by, asked_at)
+            VALUES (${id}, ${position}, ${q.id}, ${finding}, ${text}, ${by}, ${now})`;
+          // A worker answering an earlier question keeps it: it takes this one once done.
+          yield* sql`UPDATE reviews SET updated_at = ${now} WHERE id = ${id}`;
+          return q;
+        });
 
       /**
        * Review `id`'s finding `finding`, sent back, withdrawn as `outcome`: only the agent's own
@@ -1829,37 +1899,54 @@ export class ReviewStore extends Context.Service<
                 if (found === undefined) {
                   return yield* new StoreError({ message: `no review ${id}` });
                 }
-                if (found.n >= QUESTIONS_MAX) {
-                  return yield* new StoreError({
-                    message: `a review keeps at most ${QUESTIONS_MAX} questions`,
-                  });
-                }
-                const position = found.n + 1;
-                const q: Review.Question = {
-                  id: `q${position}`,
-                  finding,
-                  question: text,
-                  by,
-                  answer: Option.none(),
-                  error: Option.none(),
-                };
-                yield* fits("review_questions", {
-                  review: id,
-                  position,
-                  id: q.id,
-                  finding,
-                  question: text,
-                  asked_by: by,
-                });
-                yield* sql`INSERT INTO review_questions
-                    (review, position, id, finding, question, asked_by, asked_at)
-                  VALUES (${id}, ${position}, ${q.id}, ${finding}, ${text}, ${by}, ${now})`;
-                // A worker answering an earlier question keeps it: it takes this one once done.
-                yield* sql`UPDATE reviews SET updated_at = ${now} WHERE id = ${id}`;
-                return q;
+                return yield* insertQuestion(id, finding, text, by, now, found.n);
               }),
             );
           }).pipe(wrap("add a question")),
+
+        askQuestion: (id, finding, question, by, now, limits) =>
+          Effect.gen(function* () {
+            yield* naturals({ id, now });
+            yield* cappedText("finding id", finding, QUESTION_CAPS.finding);
+            yield* cappedText("login", by, QUESTION_CAPS.askedBy);
+            const text = clipUtf8(question, QUESTION_CAPS.question);
+            const day = Math.floor(now / DAY_MS) * DAY_MS;
+            return yield* sql.withTransaction(
+              Effect.gen(function* () {
+                const [found] = yield* sql<{
+                  n: number;
+                  of_finding: number;
+                  repeat: number;
+                  today: number;
+                }>`SELECT
+                    (SELECT count(*) FROM review_questions WHERE review = ${id}) AS n,
+                    (SELECT count(*) FROM review_questions
+                      WHERE review = ${id} AND finding = ${finding}) AS of_finding,
+                    EXISTS (SELECT 1 FROM review_questions WHERE review = ${id}
+                      AND finding = ${finding} AND question = ${text} AND asked_by = ${by}) AS repeat,
+                    (SELECT count(*) FROM review_attempts
+                        WHERE kind = 'answer' AND awaited_at >= ${day})
+                      + (SELECT count(*) FROM review_questions
+                        WHERE answer IS NULL AND error IS NULL) AS today
+                  FROM reviews WHERE id = ${id}`;
+                if (found === undefined) {
+                  return yield* new StoreError({ message: `no review ${id}` });
+                }
+                if (found.repeat === 1) return { kind: "repeat" } as const;
+                const over =
+                  found.of_finding >= limits.perFinding
+                    ? ("finding" as const)
+                    : found.n >= limits.perReview
+                      ? ("review" as const)
+                      : found.today >= limits.perDay
+                        ? ("day" as const)
+                        : undefined;
+                if (over !== undefined) return { kind: "over", limit: over } as const;
+                const asked = yield* insertQuestion(id, finding, text, by, now, found.n);
+                return { kind: "asked", question: asked } as const;
+              }),
+            );
+          }).pipe(wrap("ask a question")),
 
         // One transaction, as `claimReview`. The review whose open question was asked first goes
         // first, by the questions' own order: Rust's `updated_at` ties within a millisecond.

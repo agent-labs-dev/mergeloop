@@ -6,6 +6,11 @@
 // - Only a review that waits on a human (`asks`, `failed`) is answered or its PR told how, and
 //   only while the PR is told to merge, into the branch the review was made for (or any, for one
 //   from before the branch was kept). Every other is taken and dropped.
+// - Where the agent answers questions (`agentAnswers`), a person who may write asks it one by
+//   mentioning the App in the last reply of an open thread of a finding the review still holds,
+//   asked or sent back, that no person answered: in a review that asks, or that sent something
+//   back. The question is kept (`askQuestion`) unless it is the same one by the same person, or a
+//   limit (`QUESTION_LIMITS`) is reached; nothing is kept for a review the same threads settle.
 // - A review of the PR at the head the agent reviewed, by someone who may write: an approval
 //   answers each ask as fine, and releases a review that failed; a request for changes sends each
 //   ask back, its body the note, and makes the review `changes`. The first that answers wins.
@@ -44,6 +49,7 @@ import {
   FINDINGS_MAX,
   type KeptReply,
   MAX_REPLIES_PER_PR,
+  type QuestionLimits,
   REPLIES_HOLD_MOST_MS,
   type Replied,
   type RepliedOrder,
@@ -52,6 +58,7 @@ import {
   type ReviewRecord,
   type ReviewStore,
 } from "@mergeloop/store";
+import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import {
@@ -123,8 +130,10 @@ export interface RepliesDeps {
   readonly expire: (now: number) => Effect.Effect<number, unknown>;
   readonly store: Pick<
     ReviewStore["Service"],
-    "latestReview" | "answerReview" | "nudgeReview" | "releaseNudge"
+    "latestReview" | "answerReview" | "nudgeReview" | "releaseNudge" | "askQuestion"
   >;
+  /** Whether the agent answers questions: off, a mention is no question. */
+  readonly agentAnswers: boolean;
   /** The PR now, its author's login, and the reviews that stand on it. */
   readonly pull: (pr: PrNumber) => Effect.Effect<PrRead, unknown>;
   /**
@@ -168,6 +177,8 @@ export type ReplyOutcome =
   | { readonly kind: "dropped"; readonly pr: PrNumber; readonly why: string }
   /** Taken: its threads read, an ask still unanswered. */
   | { readonly kind: "unanswered"; readonly pr: PrNumber }
+  /** Taken: its threads read, `questions` put to the agent. */
+  | { readonly kind: "asked"; readonly pr: PrNumber; readonly questions: number }
   /** Taken: the PR told, once for its review, how to answer it. */
   | { readonly kind: "nudged"; readonly pr: PrNumber }
   /** Kept: the step's share spent before it, read from `until`. */
@@ -245,6 +256,48 @@ export const threadAnswers = (
       if (mentions(body, mention) || !f.asked) return [];
       const note = Str.trim(plain(Str.trim(body), ANSWER_NOTE_CHARS));
       return [{ finding, answer: { call: "change", note }, by: login }];
+    });
+
+/** How many questions a review takes: each a named number, to change in this one place. */
+export const QUESTION_LIMITS: QuestionLimits = { perFinding: 3, perReview: 10, perDay: 50 };
+
+/** A question put to the agent in a thread, and who put it. */
+export interface ThreadQuestion {
+  readonly finding: string;
+  readonly text: string;
+  readonly by: string;
+}
+
+/**
+ * The questions the review's threads put to the agent, as GitHub has them now: each open thread's
+ * last reply, a person's, that mentions the App, on a finding of the review that has its thread,
+ * is asked or sent back, and is neither withdrawn, settled, nor answered by a person (in the
+ * review, or in `answered`). Who may ask is the caller's to check.
+ */
+export const threadQuestions = (
+  review: ReviewRecord,
+  threads: ReadonlyArray<ReviewThread>,
+  mention: string,
+  answered: ReadonlyMap<string, unknown>,
+): Array<ThreadQuestion> =>
+  review.findings
+    .filter(
+      (f) =>
+        f.threaded &&
+        (f.asked || f.sent_back) &&
+        !f.withdrawn &&
+        Option.isNone(f.outcome) &&
+        !review.answers.has(f.finding.id) &&
+        !answered.has(f.finding.id),
+    )
+    .flatMap((f): Array<ThreadQuestion> => {
+      const title = Review.threadTitle(f.finding.title);
+      const t = threads.find((t) => Option.getOrUndefined(Review.findingTitle(t.body)) === title);
+      if (t === undefined || t.resolved || Option.isNone(t.reply)) return [];
+      const { login, body } = t.reply.value;
+      // A reply that is not a person's has no one's name: MergeLoop's own, or any App's.
+      if (login === "" || !mentions(body, mention)) return [];
+      return [{ finding: f.finding.id, text: Str.trim(body), by: login }];
     });
 
 /** Whether each of the review's asks has an answer; a review that asks nothing has none. */
@@ -365,17 +418,21 @@ export const replies = (d: RepliesDeps) => {
       const latest = yield* d.store.latestReview(pr);
       if (Option.isNone(latest)) return dropped("no review");
       const review = latest.value;
-      // Only a review that waits on a human is answered or nudged; threads answer only asks.
-      if (review.status !== "asks" && review.status !== "failed") return dropped("asks no one");
+      // Only a review that waits on a human is answered or nudged; threads answer only asks. Where
+      // the agent answers questions, a review that sent something back is asked about in them.
+      const waits = review.status === "asks" || review.status === "failed";
+      const asking =
+        d.agentAnswers && review.status === "changes" && review.findings.some((f) => f.sent_back);
+      if (!waits && !asking) return dropped("asks no one");
       // A reply heard before the review came to ask answers nothing of it: the person never saw it.
       const asked = yield* d.askedAt(review);
       const heard = kept.filter((k) => Option.exists(asked, (t) => k.heardAt >= t));
       if (heard.length === 0 && kept.length > 0) return dropped("heard before it asked");
-      const ofPr = heard.filter((k) => k.fact.kind !== "thread");
+      const ofPr = waits ? heard.filter((k) => k.fact.kind !== "thread") : [];
       const inThreads =
-        review.status === "asks" ? heard.filter((k) => k.fact.kind === "thread") : [];
+        review.status === "asks" || asking ? heard.filter((k) => k.fact.kind === "thread") : [];
       if (ofPr.length === 0 && inThreads.length === 0)
-        return dropped(review.status === "asks" ? "no thread replied in" : "asks no one");
+        return dropped(review.status === "asks" || asking ? "no thread replied in" : "asks no one");
       // Why nothing of the PR is answered now, once read: not told to merge, or merging into
       // another branch than the review was made for, which answers nothing of it there.
       let read: (PrRead & { readonly stop: string | undefined }) | undefined;
@@ -451,7 +508,9 @@ export const replies = (d: RepliesDeps) => {
         else {
           const { stop, author } = yield* told;
           if (stop !== undefined) return dropped(stop);
-          const found = threadAnswers(review, yield* d.threads(pr), yield* d.mention);
+          const now_ = yield* d.threads(pr);
+          const mention = yield* d.mention;
+          const found = review.status === "asks" ? threadAnswers(review, now_, mention) : [];
           const answers = new Map<string, Review.Answer>();
           let last = "";
           for (const a of found) {
@@ -461,9 +520,18 @@ export const replies = (d: RepliesDeps) => {
             answers.set(a.finding, a.answer);
             last = a.by;
           }
+          // Settled by its threads: no question is kept for it.
           if (everyAskAnswered(review, answers))
             return yield* settle(answered(review, answers, last));
-          threads = { kind: "unanswered", pr };
+          const questions = d.agentAnswers
+            ? yield* ask(review, threadQuestions(review, now_, mention, answers))
+            : 0;
+          threads =
+            questions > 0
+              ? { kind: "asked", pr, questions }
+              : review.status === "asks"
+                ? { kind: "unanswered", pr }
+                : dropped("no question for the agent");
         }
       }
 
@@ -485,6 +553,39 @@ export const replies = (d: RepliesDeps) => {
           : Effect.ignore(d.store.releaseNudge(review.id)),
       );
       return out;
+    });
+
+  /**
+   * Each of `questions` put to the agent by someone who may write, kept unless a repeat or over a
+   * limit, which is warned of and nothing more: how many were kept.
+   */
+  const ask = (review: ReviewRecord, questions: ReadonlyArray<ThreadQuestion>) =>
+    Effect.gen(function* () {
+      let kept = 0;
+      for (const q of questions) {
+        if (!(yield* may(q.by))) continue;
+        const now = yield* Clock.currentTimeMillis;
+        const asked = yield* d.store.askQuestion(
+          review.id,
+          q.finding,
+          q.text,
+          q.by,
+          now,
+          QUESTION_LIMITS,
+        );
+        if (asked.kind === "asked") kept++;
+        else if (asked.kind === "over")
+          yield* Effect.logWarning("a question for the agent is over its limit: not kept").pipe(
+            Effect.annotateLogs({
+              repo: d.repo,
+              pr: review.number,
+              review: review.id,
+              finding: q.finding,
+              limit: asked.limit,
+            }),
+          );
+      }
+      return kept;
     });
 
   const onePr = (pr: PrNumber, kept: ReadonlyArray<KeptReply>, now: number) =>

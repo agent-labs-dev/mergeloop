@@ -68,6 +68,7 @@ const record = (findings: ReadonlyArray<Review.Judged>, status = "asks"): Review
     findings,
     headSha: HEAD_SHA,
     trunk: Option.some("main"),
+    answers: new Map(),
   }) as unknown as ReviewRecord;
 
 const thread = (
@@ -123,6 +124,10 @@ const world = (o: {
   perPr?: boolean;
   /** What the PR's own read fails with, if it fails. */
   pullFails?: Error;
+  /** Whether the agent answers questions: off unless given. */
+  agentAnswers?: boolean;
+  /** What the store answers a question asked: kept unless given. */
+  asked?: unknown;
   /** The branch the PR merges into now: `main` unless given. */
   trunk?: string;
   /** The reviews that stand on GitHub; unless given, each review of the PR kept, as kept. */
@@ -165,8 +170,10 @@ const world = (o: {
   const fencedAt: Array<number> = [];
   let nudged = o.nudged ?? false;
   const answers: Array<ReviewAnswers> = [];
+  const askedQuestions: Array<string> = [];
   const cleared: Array<ReadonlyArray<KeptReply>> = [];
   const d: RepliesDeps = {
+    agentAnswers: o.agentAnswers ?? false,
     replied: (limit, order) =>
       Effect.sync(() => {
         seen.push(`replied ${limit}`);
@@ -234,6 +241,12 @@ const world = (o: {
         Effect.sync(() => {
           seen.push("releaseNudge");
           nudged = false;
+        }),
+      askQuestion: (_id: number, finding: string, text: string, by: string) =>
+        Effect.sync(() => {
+          seen.push("askQuestion");
+          askedQuestions.push(`${finding} ${by}: ${text}`);
+          return o.asked ?? ({ kind: "asked", question: {} } as never);
         }),
     } as unknown as RepliesDeps["store"],
     pull: (pr) =>
@@ -303,6 +316,7 @@ const world = (o: {
   };
   return {
     d,
+    askedQuestions,
     kept: box,
     seen,
     answers,
@@ -1749,6 +1763,7 @@ describe("the replies' pace, kept with the repo", () => {
         { discard: true },
       );
     const d: RepliesDeps = {
+      agentAnswers: false,
       replied: (limit, order) =>
         Effect.sync(() => {
           const later = (p: PrNumber) => order?.overran.indexOf(p) ?? -1;
@@ -2464,5 +2479,178 @@ describe("the replies' pace, kept with the repo", () => {
         ]);
         expect(w.comments[0]).toMatch(/^@dee,/);
       }),
+  );
+});
+
+describe("a question for the agent, in a thread", () => {
+  /** A review that sent finding `s1` back, in its thread. */
+  const SENT_BACK = record([judged("s1", { asked: false, sentBack: true })], "changes");
+  const mentioning = (body: string, login = "bo") => [thread("s1", { reply: { login, body } })];
+  const on = (o: Parameters<typeof world>[0]) =>
+    world({ review: SENT_BACK, replies: [kept("bo")], agentAnswers: true, ...o });
+
+  it.effect("is a writer's mention of the App in an open thread of a finding sent back", () =>
+    Effect.gen(function* () {
+      const w = on({ threads: mentioning("  @mergeloop it is capped upstream  ") });
+      expect(yield* w.run).toEqual([{ kind: "asked", pr: PR, questions: 1 }]);
+      expect(w.askedQuestions).toEqual(["s1 bo: @mergeloop it is capped upstream"]);
+    }),
+  );
+
+  it.effect("is asked of a finding asked of a human too, in a review that asks", () =>
+    Effect.gen(function* () {
+      const w = world({
+        review: ONE_ASK,
+        replies: [kept("bo")],
+        agentAnswers: true,
+        threads: [thread("f1", { reply: { login: "bo", body: "@mergeloop which caller?" } })],
+      });
+      expect(yield* w.run).toEqual([{ kind: "asked", pr: PR, questions: 1 }]);
+    }),
+  );
+
+  it.effect("with the agent not answering questions, reads nothing more than before", () =>
+    Effect.gen(function* () {
+      const off = on({ agentAnswers: false, threads: mentioning("@mergeloop why?") });
+      expect(yield* off.run).toEqual([{ kind: "dropped", pr: PR, why: "asks no one" }]);
+      expect(off.seen).toEqual(["replied 10", "replies 7"]);
+      // A review that asks: its threads read as before, no question kept.
+      const asks = world({
+        review: ONE_ASK,
+        replies: [kept("bo")],
+        threads: [thread("f1", { reply: { login: "bo", body: "@mergeloop which caller?" } })],
+      });
+      expect(yield* asks.run).toEqual([{ kind: "unanswered", pr: PR }]);
+      expect(asks.seen).not.toContain("askQuestion");
+    }),
+  );
+
+  it.effect("leaves the review's own reviews and the nudge to a review that waits on a human", () =>
+    Effect.gen(function* () {
+      const w = on({ replies: [kept("bo", "said"), kept("bo", "approved")] });
+      expect(yield* w.run).toEqual([{ kind: "dropped", pr: PR, why: "no thread replied in" }]);
+      expect(w.seen).not.toContain("nudgeReview");
+      expect(w.answers).toEqual([]);
+      expect(w.comments).toEqual([]);
+    }),
+  );
+
+  for (const [label, login] of [
+    ["is no one's, from someone who may not write", "carl"],
+    ["is no one's, from MergeLoop or any App", ""],
+  ] as const)
+    it.effect(`${label}`, () =>
+      Effect.gen(function* () {
+        const w = on({ threads: mentioning("@mergeloop why?", login) });
+        expect(yield* w.run).toEqual([
+          { kind: "dropped", pr: PR, why: "no question for the agent" },
+        ]);
+        expect(w.askedQuestions).toEqual([]);
+      }),
+    );
+
+  it.effect("is a person's whatever marks of MergeLoop's its text quotes", () =>
+    Effect.gen(function* () {
+      const quoted = `> earlier\n> ${Review.REPLY_MARKS[0]}\n@mergeloop see above <!-- mergeloop-answer 3:q1 -->`;
+      const w = on({ threads: mentioning(quoted) });
+      expect(yield* w.run).toEqual([{ kind: "asked", pr: PR, questions: 1 }]);
+    }),
+  );
+
+  for (const body of ["see `@mergeloop` here", "```\n@mergeloop\n```", "> @mergeloop asked before"])
+    it.effect(`counts a mention inside code or a quote as any other: ${JSON.stringify(body)}`, () =>
+      Effect.gen(function* () {
+        const w = on({ threads: mentioning(body) });
+        expect(yield* w.run).toEqual([{ kind: "asked", pr: PR, questions: 1 }]);
+      }),
+    );
+
+  it.effect("is read as the thread is now: edited, its text now; deleted, none", () =>
+    Effect.gen(function* () {
+      const edited = on({ threads: mentioning("@mergeloop as edited") });
+      yield* edited.run;
+      expect(edited.askedQuestions).toEqual(["s1 bo: @mergeloop as edited"]);
+      const deleted = on({ threads: [thread("s1")] });
+      expect(yield* deleted.run).toEqual([
+        { kind: "dropped", pr: PR, why: "no question for the agent" },
+      ]);
+      expect(deleted.askedQuestions).toEqual([]);
+    }),
+  );
+
+  it.effect("calls the App by the name its replies say it, never another", () =>
+    Effect.gen(function* () {
+      const w = on({ threads: mentioning("@merge-loop why?") });
+      expect(yield* w.run).toEqual([{ kind: "dropped", pr: PR, why: "no question for the agent" }]);
+    }),
+  );
+
+  for (const [label, finding] of [
+    ["withdrawn", { ...judged("s1", { asked: false, sentBack: true }), withdrawn: true }],
+    [
+      "settled",
+      { ...judged("s1", { asked: false, sentBack: true }), outcome: Option.some("fixed") },
+    ],
+    ["without its thread", judged("s1", { asked: false, sentBack: true, threaded: false })],
+  ] as const)
+    it.effect(`is no question about a finding ${label}`, () =>
+      Effect.gen(function* () {
+        const w = on({
+          review: record(
+            [finding as Review.Judged, judged("s2", { asked: false, sentBack: true })],
+            "changes",
+          ),
+          threads: mentioning("@mergeloop why?"),
+        });
+        expect(w.askedQuestions).toEqual([]);
+        expect(yield* w.run).toEqual([
+          { kind: "dropped", pr: PR, why: "no question for the agent" },
+        ]);
+      }),
+    );
+
+  it.effect("is no question in a resolved thread, nor about a finding a person answered", () =>
+    Effect.gen(function* () {
+      const resolved = on({
+        threads: [thread("s1", { resolvedBy: "bo", reply: { login: "bo", body: "@mergeloop" } })],
+      });
+      yield* resolved.run;
+      expect(resolved.askedQuestions).toEqual([]);
+      const answered = on({
+        review: { ...SENT_BACK, answers: new Map([["s1", { call: "fine" }]]) } as ReviewRecord,
+        threads: mentioning("@mergeloop why?"),
+      });
+      yield* answered.run;
+      expect(answered.askedQuestions).toEqual([]);
+    }),
+  );
+
+  it.effect("keeps none for a review its threads settle in the same read", () =>
+    Effect.gen(function* () {
+      const w = world({
+        review: record([judged("f1"), judged("f2")]),
+        replies: [kept("bo")],
+        agentAnswers: true,
+        threads: [
+          thread("f1", { resolvedBy: "bo" }),
+          thread("f2", { resolvedBy: "bo" }),
+          thread("s1", { reply: { login: "bo", body: "@mergeloop why?" } }),
+        ],
+      });
+      expect(yield* w.run).toEqual([{ kind: "answered", pr: PR, status: "approved" }]);
+      expect(w.seen).not.toContain("askQuestion");
+    }),
+  );
+
+  it.effect("keeps none over a limit or a repeat, saying so where a limit holds", () =>
+    Effect.gen(function* () {
+      for (const asked of [{ kind: "over", limit: "day" }, { kind: "repeat" }]) {
+        const w = on({ threads: mentioning("@mergeloop why?"), asked });
+        expect(yield* w.run).toEqual([
+          { kind: "dropped", pr: PR, why: "no question for the agent" },
+        ]);
+        expect(w.seen).toContain("askQuestion");
+      }
+    }),
   );
 });

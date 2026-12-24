@@ -227,7 +227,7 @@ export const makeWorld = (
                     nodes: [t.rest.at(-1) ?? t.first].map((x) => ({
                       databaseId: x.databaseId,
                       body: x.body,
-                      author: { login: x.author.login },
+                      author: { __typename: x.author.__typename, login: x.author.login },
                     })),
                   },
                 })),

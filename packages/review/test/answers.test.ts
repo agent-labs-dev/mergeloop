@@ -407,7 +407,9 @@ describe("an answer's reply", () => {
         Effect.fail(new Store.StoreError({ message: "the store went away" }));
       // The reply sent and its thread resolved, the store failing before it settled.
       const first = yield* sendAt(gh, T0 + 30, failing);
-      expect(first).toMatchObject([{ kind: "failed", review: id, question: "q1" }]);
+      expect(first).toMatchObject([
+        { kind: "failed", review: id, question: "q1", next: T0 + 30 + POST_RETRY_MS },
+      ]);
       // The thread opened again meanwhile: resolved again, the reply never sent twice.
       gh.state.thread = { ...gh.state.thread, resolved: false };
       expect(yield* sendAt(gh, T0 + 40, answerSettle(store, repo))).toEqual([
@@ -530,6 +532,13 @@ describe("an answer's reply, in each of its failures", () => {
       for (const held of [
         { kind: "given up", review: 1, why: "GitHub's rate limits held it", limited: until },
         { kind: "not owed", review: 1, limited: until },
+        // The wake's own budget spent: a limit with no time it lifts.
+        {
+          kind: "given up",
+          review: 1,
+          why: "MergeLoop's own budget held it",
+          limited: Option.none(),
+        },
       ]) {
         const step = postsThenAnswers(
           Effect.succeed({ posts: [], replies: ["r"] }),
@@ -575,7 +584,13 @@ describe("an answer's reply, in each of its failures", () => {
         settle: answerSettle(store, repo),
       })(now, owed);
       expect(out).toMatchObject([
-        { kind: "failed", review: one, question: "q1", next: now + POST_RETRY_MS },
+        {
+          kind: "failed",
+          review: one,
+          question: "q1",
+          why: expect.stringContaining("the store went away"),
+          next: now + POST_RETRY_MS,
+        },
         { kind: "answer sent", review: one, question: "q2" },
       ]);
     }).pipe(Effect.provide(stores)),
@@ -599,11 +614,79 @@ describe("an answer's reply, in each of its failures", () => {
         resolve: gh.resolve,
         settle: answerSettle(store, repo),
       })(now, owed);
-      expect(out).toMatchObject([{ kind: "failed", next: now + POST_RETRY_MS }]);
+      expect(out).toMatchObject([
+        {
+          kind: "failed",
+          why: expect.stringContaining("the store went away"),
+          next: now + POST_RETRY_MS,
+        },
+      ]);
       expect(gh.calls).toEqual([]);
       expect((yield* store.owedDue).replies[0]?.triedAt).toBeUndefined();
     }).pipe(Effect.provide(stores)),
   );
+
+  it.effect("keeps a try the store could not keep to that reply: the replies after it go on", () =>
+    Effect.gen(function* () {
+      const store = yield* Store.ReviewStore;
+      const repo = yield* Store.RepoStore;
+      const id = yield* owing("It holds.");
+      yield* store.addQuestion(id, "f1", "and this?", "ann", T0 + 21);
+      yield* exec_(
+        "UPDATE review_questions SET answer = 'x', reply_due = 1, reply_owed_at = ? WHERE id = 'q2'",
+        T0 + 21,
+      );
+      const now = T0 + 30;
+      const owed = (yield* store.owedDue).replies;
+      let replies = 0;
+      const gh = github({
+        // The first reply GitHub refuses for now; the second it takes.
+        reply: () =>
+          replies++ === 0 ? Effect.fail(new GitHubFailed({ reason: "502" })) : Effect.void,
+      });
+      const out = yield* sendAnswers({
+        store: {
+          ...store,
+          questionReplyTried: () =>
+            Effect.fail(new Store.StoreError({ message: "the store went away" })),
+        },
+        reads: gh.reads,
+        reply: gh.reply,
+        resolve: gh.resolve,
+        settle: answerSettle(store, repo),
+      })(now, owed);
+      expect(out).toMatchObject([
+        {
+          kind: "failed",
+          review: id,
+          question: "q1",
+          why: expect.stringContaining("the store went away"),
+          next: now + POST_RETRY_MS,
+        },
+        { kind: "answer sent", review: id, question: "q2" },
+      ]);
+    }).pipe(Effect.provide(stores)),
+  );
+
+  for (const [label, head, sent] of [
+    ["drops it, asking nothing more, where the PR's head is not the reviewed one", "h9", false],
+    ["sends it where the PR's head is the reviewed one", "h1", true],
+  ] as const)
+    it.effect(`reads a fork's head from its PR where GitHub has no pull ref: ${label}`, () =>
+      Effect.gen(function* () {
+        const id = yield* owing("It holds.");
+        const gh = github({
+          fork: true,
+          head,
+          forkHead: () => Effect.fail(new GitHubNotFound({ what: "ref pull/7/head" })),
+        });
+        expect(yield* sendAt(gh, T0 + 30)).toMatchObject([
+          { kind: sent ? "answer sent" : "answer dropped", review: id, question: "q1" },
+        ]);
+        if (sent) expect(gh.calls).toContain("reply 11");
+        else expect(gh.calls).toEqual(["pull", "pull head"]);
+      }).pipe(Effect.provide(stores)),
+    );
 
   it.effect("reads a fork's head from its pull ref, and its PR's head where GitHub has none", () =>
     Effect.gen(function* () {

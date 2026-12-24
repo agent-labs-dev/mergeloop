@@ -18,6 +18,7 @@ import { endKey } from "./Keys.ts";
 import { REVIEW_MARKS } from "./Pass.ts";
 import { type ReadsOf, reads } from "./Reads.ts";
 import { type RepliesDeps, replies } from "./Replies.ts";
+import { AGENT_ANSWERS } from "./ReviewBody.ts";
 import { type PostSends, sendDue, sending } from "./Sending.ts";
 import type { PassAnswer } from "./Wake.ts";
 import { answerSettle, concluded, failed, postPass, settle } from "./Wiring.ts";
@@ -79,6 +80,7 @@ export const repliesOf = (i: RunOf) => {
     threads: (n) => i.reviewing.threadsMarked(i.repo, n, Review.FINDING_MARKS),
     canWrite: (login) => i.reviewing.canWrite(i.repo, login),
     mention: Effect.map(i.botLogin, mentionOf),
+    agentAnswers: AGENT_ANSWERS,
     comment: (n, body) => i.reviewing.comment(i.repo, n, body),
     askedAt: (r) => i.repoStore.recordedAt(endKey(r.id, r.ends)),
   });

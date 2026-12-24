@@ -164,6 +164,27 @@ export type AnswerTaken =
   /** The finding `finding` withdrawn on it. */
   | { readonly kind: "withdrew"; readonly finding: string };
 
+/** How many questions a review takes, counted from what it keeps: its own rows, and the repo's. */
+export interface QuestionLimits {
+  /** Questions about one finding of one review. */
+  readonly perFinding: number;
+  /** Questions of one review. */
+  readonly perReview: number;
+  /**
+   * Answer runs begun today, UTC, across the repo, and the questions that can still become one:
+   * not answered, on a review its PR's latest that asks or asks for changes, with no run today.
+   */
+  readonly perDay: number;
+}
+
+/** What asking a question came to: kept, a repeat, over one of its limits, or taken by none. */
+export type QuestionAsked =
+  | { readonly kind: "asked"; readonly question: Review.Question }
+  | { readonly kind: "repeat" }
+  /** The review is no longer its PR's latest, or it or its finding takes no question now. */
+  | { readonly kind: "closed" }
+  | { readonly kind: "over"; readonly limit: "finding" | "review" | "day" };
+
 /** A reply an answer owes in its finding's thread. */
 export interface QuestionReplyDue {
   readonly review: number;
@@ -242,6 +263,19 @@ export const FINDINGS_MAX = 25;
  * questions are read back as one JSON value, which may not pass the 8 MiB a value holds.
  */
 export const QUESTIONS_MAX = 4 * FINDINGS_MAX;
+
+/**
+ * Whether `review` takes a question about its finding `f`: it asks or asks for changes, and `f`
+ * has its thread, is asked or sent back, and is neither withdrawn, settled, nor answered by a
+ * person.
+ */
+export const takesQuestion = (review: ReviewRecord, f: Review.Judged): boolean =>
+  (review.status === "asks" || review.status === "changes") &&
+  f.threaded &&
+  (f.asked || f.sent_back) &&
+  !f.withdrawn &&
+  Option.isNone(f.outcome) &&
+  !review.answers.has(f.finding.id);
 
 /**
  * The caps, in UTF-8 bytes, on a question's parts. `json_group_array` writes each byte of text as
@@ -748,6 +782,20 @@ export class ReviewStore extends Context.Service<
     readonly nudgeReview: (id: number, now: number) => Effect.Effect<boolean, StoreError>;
     /** Undoes `nudgeReview`, as when posting the note failed. */
     readonly releaseNudge: (id: number) => Effect.Effect<void, StoreError>;
+    /**
+     * A person's question for the agent about finding `finding` of review `id`, its text cut to
+     * the question's cap on a whole code point: kept, unless the same question by the same person
+     * is kept already, or a limit of `limits` is reached, counted from the stored rows, in one
+     * transaction.
+     */
+    readonly askQuestion: (
+      id: number,
+      finding: string,
+      question: string,
+      by: string,
+      now: number,
+      limits: QuestionLimits,
+    ) => Effect.Effect<QuestionAsked, StoreError>;
     /** A human's question for the agent. Returns it, with its id. */
     readonly addQuestion: (
       id: number,
@@ -990,6 +1038,46 @@ export class ReviewStore extends Context.Service<
 
       /** `UPDATE … RETURNING id` ran on one row. */
       const one = (rows: ReadonlyArray<unknown>) => rows.length === 1;
+
+      /** Question `text` by `by` about `finding`, kept after the review's `n` others. */
+      const insertQuestion = (
+        id: number,
+        finding: string,
+        text: string,
+        by: string,
+        now: number,
+        n: number,
+      ) =>
+        Effect.gen(function* () {
+          if (n >= QUESTIONS_MAX) {
+            return yield* new StoreError({
+              message: `a review keeps at most ${QUESTIONS_MAX} questions`,
+            });
+          }
+          const position = n + 1;
+          const q: Review.Question = {
+            id: `q${position}`,
+            finding,
+            question: text,
+            by,
+            answer: Option.none(),
+            error: Option.none(),
+          };
+          yield* fits("review_questions", {
+            review: id,
+            position,
+            id: q.id,
+            finding,
+            question: text,
+            asked_by: by,
+          });
+          yield* sql`INSERT INTO review_questions
+              (review, position, id, finding, question, asked_by, asked_at)
+            VALUES (${id}, ${position}, ${q.id}, ${finding}, ${text}, ${by}, ${now})`;
+          // A worker answering an earlier question keeps it: it takes this one once done.
+          yield* sql`UPDATE reviews SET updated_at = ${now} WHERE id = ${id}`;
+          return q;
+        });
 
       /**
        * Review `id`'s finding `finding`, sent back, withdrawn as `outcome`: only the agent's own
@@ -1829,37 +1917,66 @@ export class ReviewStore extends Context.Service<
                 if (found === undefined) {
                   return yield* new StoreError({ message: `no review ${id}` });
                 }
-                if (found.n >= QUESTIONS_MAX) {
-                  return yield* new StoreError({
-                    message: `a review keeps at most ${QUESTIONS_MAX} questions`,
-                  });
-                }
-                const position = found.n + 1;
-                const q: Review.Question = {
-                  id: `q${position}`,
-                  finding,
-                  question: text,
-                  by,
-                  answer: Option.none(),
-                  error: Option.none(),
-                };
-                yield* fits("review_questions", {
-                  review: id,
-                  position,
-                  id: q.id,
-                  finding,
-                  question: text,
-                  asked_by: by,
-                });
-                yield* sql`INSERT INTO review_questions
-                    (review, position, id, finding, question, asked_by, asked_at)
-                  VALUES (${id}, ${position}, ${q.id}, ${finding}, ${text}, ${by}, ${now})`;
-                // A worker answering an earlier question keeps it: it takes this one once done.
-                yield* sql`UPDATE reviews SET updated_at = ${now} WHERE id = ${id}`;
-                return q;
+                return yield* insertQuestion(id, finding, text, by, now, found.n);
               }),
             );
           }).pipe(wrap("add a question")),
+
+        askQuestion: (id, finding, question, by, now, limits) =>
+          Effect.gen(function* () {
+            yield* naturals({ id, now, ...limits });
+            yield* cappedText("finding id", finding, QUESTION_CAPS.finding);
+            yield* cappedText("login", by, QUESTION_CAPS.askedBy);
+            const text = clipUtf8(question, QUESTION_CAPS.question);
+            const day = Math.floor(now / DAY_MS) * DAY_MS;
+            return yield* sql.withTransaction(
+              Effect.gen(function* () {
+                const [found] = yield* sql<{
+                  latest: number;
+                  n: number;
+                  of_finding: number;
+                  repeat: number;
+                  today: number;
+                }>`SELECT
+                    id = (SELECT max(id) FROM reviews r WHERE r.number = reviews.number) AS latest,
+                    (SELECT count(*) FROM review_questions WHERE review = ${id}) AS n,
+                    (SELECT count(*) FROM review_questions
+                      WHERE review = ${id} AND finding = ${finding}) AS of_finding,
+                    EXISTS (SELECT 1 FROM review_questions WHERE review = ${id}
+                      AND finding = ${finding} AND question = ${text} AND asked_by = ${by}) AS repeat,
+                    (SELECT count(*) FROM review_attempts
+                        WHERE kind = 'answer' AND awaited_at >= ${day})
+                      + (SELECT count(*) FROM review_questions q JOIN reviews r ON r.id = q.review
+                        WHERE q.answer IS NULL AND q.error IS NULL
+                          AND r.status IN ('asks', 'changes')
+                          AND r.id = (SELECT max(id) FROM reviews WHERE number = r.number)
+                          AND NOT EXISTS (SELECT 1 FROM review_attempts a
+                            WHERE a.review = q.review AND a.kind = 'answer' AND a.question = q.id
+                              AND a.awaited_at >= ${day})) AS today
+                  FROM reviews WHERE id = ${id}`;
+                if (found === undefined) {
+                  return yield* new StoreError({ message: `no review ${id}` });
+                }
+                // As the review is now, not as its caller read it before GitHub's reads.
+                const review = Option.getOrThrow(yield* byId(id));
+                const f = review.findings.find((f) => f.finding.id === finding);
+                if (found.latest !== 1 || f === undefined || !takesQuestion(review, f))
+                  return { kind: "closed" } as const;
+                if (found.repeat === 1) return { kind: "repeat" } as const;
+                const over =
+                  found.of_finding >= limits.perFinding
+                    ? ("finding" as const)
+                    : found.n >= limits.perReview
+                      ? ("review" as const)
+                      : found.today >= limits.perDay
+                        ? ("day" as const)
+                        : undefined;
+                if (over !== undefined) return { kind: "over", limit: over } as const;
+                const asked = yield* insertQuestion(id, finding, text, by, now, found.n);
+                return { kind: "asked", question: asked } as const;
+              }),
+            );
+          }).pipe(wrap("ask a question")),
 
         // One transaction, as `claimReview`. The review whose open question was asked first goes
         // first, by the questions' own order: Rust's `updated_at` ties within a millisecond.

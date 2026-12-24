@@ -75,7 +75,9 @@ it.effect("a bot's GraphQL slug is not the same-named human collaborator's answe
             answerReview: () => Effect.sync(() => (answered = true)),
             nudgeReview: () => Effect.succeed(false),
             releaseNudge: () => Effect.void,
+            askQuestion: () => Effect.die("no question here"),
           },
+          agentAnswers: false,
           pull: () =>
             Effect.succeed({
               now: { trunk: "main" } as never,

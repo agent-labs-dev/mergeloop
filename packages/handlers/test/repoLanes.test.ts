@@ -160,6 +160,47 @@ describe("a review made for another branch than its lane's, in the lanes' view",
       }).pipe(Effect.provide(Stores)),
     );
 
+  it.effect(
+    "waits on the PRs whose review asks a question of its agent: unanswered, or its reply owed",
+    () =>
+      Effect.gen(function* () {
+        const reviews = yield* ReviewStore;
+        for (const [n, status] of [
+          [1, "changes"],
+          [2, "asks"],
+          [3, "approved"],
+        ] as const)
+          yield* ended(n, "main", status);
+        yield* ended(4, "release", "changes");
+        yield* (yield* RepoStore).saveLane("main", {
+          ...Lane.emptyLane,
+          entries: [1, 2, 3, 4].map((n) => entry(n, [], { kind: "waiting" })),
+        });
+        const idOf = (n: number) =>
+          Effect.map(reviews.latestReview(pr(n)), (r) => Option.getOrThrow(r).id);
+        // None asked: none waits, and the read is as before.
+        expect((yield* lanesRead(REPO)).answering).toEqual([]);
+        for (const n of [1, 2, 3, 4])
+          yield* reviews.addQuestion(yield* idOf(n), "f1", "@ml why?", "maint", T0 + 3);
+        // An approval holds nothing, nor a review made for another branch than its lane's.
+        expect((yield* lanesRead(REPO)).answering).toEqual([pr(1), pr(2)]);
+        // PR 1's answered, its reply owed: it still waits; once settled, no longer.
+        const [taken] = Option.getOrThrow(yield* reviews.claimQuestion(0, T0 + 4));
+        expect(taken.number).toBe(pr(1));
+        yield* reviews.answerQuestion(
+          taken.id,
+          taken.claim,
+          "q1",
+          { error: "no key" },
+          T0 + 5,
+          true,
+        );
+        expect((yield* lanesRead(REPO)).answering).toEqual([pr(1), pr(2)]);
+        yield* reviews.questionReplyDone(taken.id, "q1");
+        expect((yield* lanesRead(REPO)).answering).toEqual([pr(2)]);
+      }).pipe(Effect.provide(Stores)),
+  );
+
   it.effect("shows a PR held as made for another branch, and waits on no post of it", () =>
     Effect.gen(function* () {
       yield* ended(1, "main", "changes");

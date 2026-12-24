@@ -175,6 +175,7 @@ export const make = (d: NeedDeps) => {
         judged ? Option.flatten(head.value) : Option.none(),
         after,
         got.read.posting,
+        got.read.answering,
       );
       return needView(status, decided, reader);
     });

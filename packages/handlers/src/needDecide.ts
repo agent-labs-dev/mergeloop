@@ -163,6 +163,15 @@ const POST_ENDS = ["review-post-given-up", "review-post-dropped"];
  */
 const OWES = [...REVIEW_ENDS, ...POST_ENDS];
 
+/** The holds of a review whose threads take questions for its agent. */
+const ASKING: ReadonlyArray<V1.HoldReasonView> = ["review_changes", "review_asks"];
+
+/** What a PR waits on while its review's agent answers a question in its threads. */
+export const ANSWERING = "MergeLoop's agent is answering a question in its review's threads";
+
+/** A review's hold begins anew where its agent answered a question: the answer's reply settled. */
+const ANSWERED = "review-answered";
+
 /**
  * The newest of `events`, newest first, that began `hold`. A hold the agent's review ended in
  * shows as the review ends, before the queue logs it held: its review's end began it, whichever
@@ -177,7 +186,12 @@ export const began = (
     hold.reason === "review_asks" ||
     hold.reason === "review_failed";
   // A post given up began as its post was given up, or dropped before: each new one is a new need.
-  const ends = hold.reason === "review_unposted" ? POST_ENDS : ofReview ? REVIEW_ENDS : undefined;
+  const ends =
+    hold.reason === "review_unposted"
+      ? POST_ENDS
+      : ofReview
+        ? [...REVIEW_ENDS, ANSWERED]
+        : undefined;
   return Option.fromNullishOr(
     events.find((e) =>
       ends !== undefined ? ends.includes(e.kind) : e.kind === "held" && e.message === hold.message,
@@ -258,6 +272,8 @@ export const decide = (
   after: Option.Option<string>,
   /** The PRs whose newest review's post is owed, not yet on GitHub. */
   posting: ReadonlyArray<number> = [],
+  /** The PRs whose newest review has a question unanswered, or a reply its answer owes. */
+  answering: ReadonlyArray<number> = [],
 ): Effect.Effect<Decided> =>
   Effect.gen(function* () {
     // The queue logs `enqueued` as it takes the PR back, before its lane is saved: an exit older
@@ -277,11 +293,18 @@ export const decide = (
       hold !== null &&
       POSTED.includes(hold.reason) &&
       posting.includes(hold.layer ?? status.number);
+    // Held by a review its agent is still answering a question of, in one of its threads.
+    const asked =
+      hold !== null &&
+      ASKING.includes(hold.reason) &&
+      answering.includes(hold.layer ?? status.number);
     let need: Need = joining
       ? { kind: "wait", layer: null, detail: "it is joining the queue" }
       : owed
         ? { kind: "wait", layer: hold.layer, detail: "MergeLoop is posting its review on GitHub" }
-        : needOf(status, kept);
+        : asked
+          ? { kind: "wait", layer: hold.layer, detail: ANSWERING }
+          : needOf(status, kept);
     // The wait for a post began as the post was owed, whichever hold shows it meanwhile.
     const begun = owed
       ? Option.fromNullishOr(events.find((e) => OWES.includes(e.kind)))

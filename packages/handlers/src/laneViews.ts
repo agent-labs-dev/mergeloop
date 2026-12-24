@@ -4,7 +4,15 @@
 // by `laneViews.test.ts`.
 import type { V1 } from "@mergeloop/api";
 import type { Views as ApiViews } from "@mergeloop/api/routes";
-import { Hold, Lane, type PrNumber, type RepoName, ReviewStatus, Steps } from "@mergeloop/core";
+import {
+  Hold,
+  Lane,
+  type PrNumber,
+  type RepoName,
+  Review,
+  ReviewStatus,
+  Steps,
+} from "@mergeloop/core";
 import { RepoStore, ReviewStore, type StoreError } from "@mergeloop/store";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -204,12 +212,17 @@ export const repoLanes = (
 /**
  * `repoLanes`, with the PRs in them whose newest review's post is owed, from the same read: one
  * that approves holds nothing, nor does one made for another branch than its lane's, so its post
- * makes nothing wait.
+ * makes nothing wait. And those whose newest review, asking or asking for changes for their lane's
+ * branch, has a question its agent has not answered or a reply its answer owes.
  */
 export const lanesRead = (
   repo: RepoName,
 ): Effect.Effect<
-  { readonly lanes: Array<ApiViews.LaneView>; readonly posting: Array<PrNumber> },
+  {
+    readonly lanes: Array<ApiViews.LaneView>;
+    readonly posting: Array<PrNumber>;
+    readonly answering: Array<PrNumber>;
+  },
   StoreError,
   RepoStore | ReviewStore
 > =>
@@ -240,6 +253,14 @@ export const lanesRead = (
             r.postDue === true &&
             r.status !== "approved" &&
             ReviewStatus.answersFor(r, trunkOf.get(r.number) ?? ""),
+        )
+        .map((r) => r.number),
+      answering: newest
+        .filter(
+          (r) =>
+            (r.status === "asks" || r.status === "changes") &&
+            ReviewStatus.answersFor(r, trunkOf.get(r.number) ?? "") &&
+            (r.questions.some(Review.pending) || r.replyOwed === true),
         )
         .map((r) => r.number),
     };

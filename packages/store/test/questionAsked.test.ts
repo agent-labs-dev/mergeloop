@@ -290,6 +290,11 @@ describe("a question asked", () => {
       } as const;
       yield* store.answerReview(asks, approve, T0 + 5);
       expect(yield* ask(asks, "f1")).toBe("closed");
+      // Approved on the PR, its finding answered by no one: it takes none either.
+      const whole = yield* review(9, ["f1"], "asks");
+      const none = { answers: new Map(), by: "bo", note: "", status: "approved" } as const;
+      yield* store.answerReview(whole, none, T0 + 5);
+      expect(yield* ask(whole, "f1")).toBe("closed");
       // No review at all.
       expect(
         (yield* Effect.flip(store.askQuestion(999, "f1", "a", "ann", T0, LIMITS))).message,

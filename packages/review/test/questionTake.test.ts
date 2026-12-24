@@ -230,6 +230,7 @@ describe("a question for the agent, taken", () => {
       expect(t.asks[0]).toMatchObject({
         review: id,
         head: HEAD,
+        trunk: "main",
         fork: true,
         below: "layer",
         settings: Schema.encodeSync(RepoConfig.RepoSettings)(defaultSettings()),
@@ -493,12 +494,12 @@ describe("a question for the agent, taken", () => {
       const first = yield* take();
       yield* first.run(NOW);
       // Its run recorded at NOW: the lease runs out, and the runner cannot say. Another
-      // question's run, newer, is not its own.
+      // question's run, newer, is not its own; its own older one is not its newest.
       yield* store.askQuestion(id, "f2", "@mergeloop and this?", "bo", NOW, QUESTION_LIMITS);
       yield* SqlClient.SqlClient.pipe(
         Effect.flatMap(
           (sql) => sql`INSERT INTO review_attempts (review, kind, question, attempt, awaited_at)
-            VALUES (${id}, 'answer', 'q2', 9, ${NOW + 5})`,
+            VALUES (${id}, 'answer', 'q2', 9, ${NOW + 5}), (${id}, 'answer', 'q1', 1, ${T0})`,
         ),
       );
       const notYet = { start: { kind: "not yet", why: "taking it" } } as const;
@@ -515,7 +516,7 @@ describe("a question for the agent, taken", () => {
         why: NOT_TOLD_RUN,
       });
       expect(yield* held(id)).toMatchObject({ error: NOT_TOLD_RUN, reply_due: 1 });
-      expect((yield* store.attemptsAwaiting(id)).length).toBe(2);
+      expect((yield* store.attemptsAwaiting(id)).length).toBe(3);
     }).pipe(Effect.provide(stores)),
   );
 

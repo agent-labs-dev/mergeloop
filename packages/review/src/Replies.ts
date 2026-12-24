@@ -271,14 +271,13 @@ export interface ThreadQuestion {
 /**
  * The questions the review's threads put to the agent, as GitHub has them now: each open thread's
  * last reply, a person's, that mentions the App, on a finding of the review that has its thread,
- * is asked or sent back, and is neither withdrawn, settled, nor answered by a person (in the
- * review, or in `answered`). Who may ask is the caller's to check.
+ * is asked or sent back, and is neither withdrawn, settled, nor answered by a person. Who may ask
+ * is the caller's to check.
  */
 export const threadQuestions = (
   review: ReviewRecord,
   threads: ReadonlyArray<ReviewThread>,
   mention: string,
-  answered: ReadonlyMap<string, unknown>,
 ): Array<ThreadQuestion> =>
   review.findings
     .filter(
@@ -287,8 +286,7 @@ export const threadQuestions = (
         (f.asked || f.sent_back) &&
         !f.withdrawn &&
         Option.isNone(f.outcome) &&
-        !review.answers.has(f.finding.id) &&
-        !answered.has(f.finding.id),
+        !review.answers.has(f.finding.id),
     )
     .flatMap((f): Array<ThreadQuestion> => {
       const title = Review.threadTitle(f.finding.title);
@@ -524,7 +522,7 @@ export const replies = (d: RepliesDeps) => {
           if (everyAskAnswered(review, answers))
             return yield* settle(answered(review, answers, last));
           const questions = d.agentAnswers
-            ? yield* ask(review, threadQuestions(review, threadsNow, mention, answers))
+            ? yield* ask(review, threadQuestions(review, threadsNow, mention))
             : 0;
           threads =
             questions > 0

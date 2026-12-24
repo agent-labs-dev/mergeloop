@@ -171,6 +171,7 @@ const world = (o: {
   let nudged = o.nudged ?? false;
   const answers: Array<ReviewAnswers> = [];
   const askedQuestions: Array<string> = [];
+  const askedLimits: Array<unknown> = [];
   const cleared: Array<ReadonlyArray<KeptReply>> = [];
   const d: RepliesDeps = {
     agentAnswers: o.agentAnswers ?? false,
@@ -242,10 +243,18 @@ const world = (o: {
           seen.push("releaseNudge");
           nudged = false;
         }),
-      askQuestion: (_id: number, finding: string, text: string, by: string) =>
+      askQuestion: (
+        _id: number,
+        finding: string,
+        text: string,
+        by: string,
+        _now: number,
+        limits: unknown,
+      ) =>
         Effect.sync(() => {
           seen.push("askQuestion");
           askedQuestions.push(`${finding} ${by}: ${text}`);
+          askedLimits.push(limits);
           return o.asked ?? ({ kind: "asked", question: {} } as never);
         }),
     } as unknown as RepliesDeps["store"],
@@ -317,6 +326,7 @@ const world = (o: {
   return {
     d,
     askedQuestions,
+    askedLimits,
     kept: box,
     seen,
     answers,
@@ -2494,6 +2504,8 @@ describe("a question for the agent, in a thread", () => {
       const w = on({ threads: mentioning("  @mergeloop it is capped upstream  ") });
       expect(yield* w.run).toEqual([{ kind: "asked", pr: PR, questions: 1 }]);
       expect(w.askedQuestions).toEqual(["s1 bo: @mergeloop it is capped upstream"]);
+      // Held to the limits named in one place: three a finding, ten a review, fifty a day.
+      expect(w.askedLimits).toEqual([{ perFinding: 3, perReview: 10, perDay: 50 }]);
     }),
   );
 
@@ -2525,6 +2537,51 @@ describe("a question for the agent, in a thread", () => {
     }),
   );
 
+  it.effect("reads no thread of a review that sends nothing back, or no longer asks", () =>
+    Effect.gen(function* () {
+      for (const review of [
+        // A person asked for changes: nothing of the agent's is sent back.
+        record([judged("a1")], "changes"),
+        // Approved, whatever its findings still say.
+        record([judged("s1", { asked: false, sentBack: true })], "approved"),
+      ]) {
+        const w = on({ review, threads: mentioning("@mergeloop why?") });
+        expect(yield* w.run).toEqual([{ kind: "dropped", pr: PR, why: "asks no one" }]);
+        expect(w.seen).toEqual(["replied 10", "replies 7"]);
+      }
+    }),
+  );
+
+  it.effect("never answers a review that sent something back by its threads", () =>
+    Effect.gen(function* () {
+      // A person answered its ask with a change; its thread since resolved.
+      const answered = {
+        ...record([judged("a1"), judged("s1", { asked: false, sentBack: true })], "changes"),
+        answers: new Map([["a1", { call: "change", note: "n" }]]),
+      } as ReviewRecord;
+      const w = on({ review: answered, threads: [thread("a1", { resolvedBy: "bo" })] });
+      yield* w.run;
+      expect(w.answers).toEqual([]);
+    }),
+  );
+
+  it.effect("is no question about a finding neither asked nor sent back", () =>
+    Effect.gen(function* () {
+      const w = on({
+        review: record(
+          [
+            judged("s1", { asked: false, sentBack: false }),
+            judged("s2", { asked: false, sentBack: true }),
+          ],
+          "changes",
+        ),
+        threads: mentioning("@mergeloop why?"),
+      });
+      yield* w.run;
+      expect(w.askedQuestions).toEqual([]);
+    }),
+  );
+
   it.effect("leaves the review's own reviews and the nudge to a review that waits on a human", () =>
     Effect.gen(function* () {
       const w = on({ replies: [kept("bo", "said"), kept("bo", "approved")] });
@@ -2541,7 +2598,7 @@ describe("a question for the agent, in a thread", () => {
   ] as const)
     it.effect(`${label}`, () =>
       Effect.gen(function* () {
-        const w = on({ threads: mentioning("@mergeloop why?", login) });
+        const w = on({ threads: mentioning("@mergeloop why?", login), writers: ["", "bo"] });
         expect(yield* w.run).toEqual([
           { kind: "dropped", pr: PR, why: "no question for the agent" },
         ]);

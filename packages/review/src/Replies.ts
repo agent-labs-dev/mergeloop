@@ -508,9 +508,9 @@ export const replies = (d: RepliesDeps) => {
         else {
           const { stop, author } = yield* told;
           if (stop !== undefined) return dropped(stop);
-          const now_ = yield* d.threads(pr);
+          const threadsNow = yield* d.threads(pr);
           const mention = yield* d.mention;
-          const found = review.status === "asks" ? threadAnswers(review, now_, mention) : [];
+          const found = review.status === "asks" ? threadAnswers(review, threadsNow, mention) : [];
           const answers = new Map<string, Review.Answer>();
           let last = "";
           for (const a of found) {
@@ -524,7 +524,7 @@ export const replies = (d: RepliesDeps) => {
           if (everyAskAnswered(review, answers))
             return yield* settle(answered(review, answers, last));
           const questions = d.agentAnswers
-            ? yield* ask(review, threadQuestions(review, now_, mention, answers))
+            ? yield* ask(review, threadQuestions(review, threadsNow, mention, answers))
             : 0;
           threads =
             questions > 0

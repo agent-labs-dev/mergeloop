@@ -10,7 +10,9 @@
 //   mentioning the App in the last reply of an open thread of a finding the review still holds,
 //   asked or sent back, that no person answered: in a review that asks, or that sent something
 //   back. The question is kept (`askQuestion`) unless it is the same one by the same person, or a
-//   limit (`QUESTION_LIMITS`) is reached; nothing is kept for a review the same threads settle.
+//   limit (`QUESTION_LIMITS`) is reached. A review the same threads settle as approved keeps none;
+//   one they settle into changes still hears a question on a finding sent back. The store keeps
+//   none whose review or finding, as it is then, takes no question.
 // - A review of the PR at the head the agent reviewed, by someone who may write: an approval
 //   answers each ask as fine, and releases a review that failed; a request for changes sends each
 //   ask back, its body the note, and makes the review `changes`. The first that answers wins.

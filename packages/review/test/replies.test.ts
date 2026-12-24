@@ -785,6 +785,12 @@ describe("what a person wrote, kept plain", () => {
       expect(mentions(`@mergeloop${lone}`, MENTION)).toBe(true);
       expect(mentions(`a${lone}@mergeloop`, MENTION)).toBe(true);
     }
+    // The first code point past the first plane is read whole on either side; the last of the
+    // first plane is read alone.
+    expect(mentions("\u{10000}@mergeloop", MENTION)).toBe(false);
+    expect(mentions("@mergeloop\u{10000}", MENTION)).toBe(false);
+    expect(mentions("a\uFFFF@mergeloop", MENTION)).toBe(true);
+    expect(mentions("@mergeloop\uFFFFa", MENTION)).toBe(true);
     // A mention right after another word's letter, then a whole one, in a long reply.
     expect(mentions(`${"x@mergeloop".repeat(10_000)} @mergeloop`, MENTION)).toBe(true);
   });

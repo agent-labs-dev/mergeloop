@@ -327,4 +327,105 @@ describe("a question asked", () => {
       expect(yield* rows(id)).toEqual([]);
     }).pipe(Effect.provide(Stores)),
   );
+
+  it.effect("isCountedWhilePendingOnAReviewThatAsks", () =>
+    Effect.gen(function* () {
+      const store = yield* ReviewStore;
+      const asks = yield* review(7, ["f1"], "asks");
+      const other = yield* review(8, ["f1"]);
+      const limits = { perFinding: 3, perReview: 10, perDay: 1 };
+      expect((yield* store.askQuestion(asks, "f1", "a", "ann", T0 + 10, limits)).kind).toBe(
+        "asked",
+      );
+      expect(yield* store.askQuestion(other, "f1", "b", "ann", T0 + 10, limits)).toEqual({
+        kind: "over",
+        limit: "day",
+      });
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("isNotCountedOnAReviewItsPrsLatestThatNoLongerAsks", () =>
+    Effect.gen(function* () {
+      const store = yield* ReviewStore;
+      const limits = { perFinding: 3, perReview: 10, perDay: 1 };
+      for (const [pr, status] of [
+        [7, "failed"],
+        [8, "stale"],
+      ] as const) {
+        const id = yield* review(pr, ["f1"]);
+        expect((yield* store.askQuestion(id, "f1", "a", "ann", T0 + 10, limits)).kind).toBe(
+          "asked",
+        );
+        // A stale review owes no post: it is reviewed again.
+        yield* exec(
+          "UPDATE reviews SET status = ?, post_due = CASE WHEN ? = 'stale' THEN 0 ELSE post_due END WHERE id = ?",
+          status,
+          status,
+          id,
+        );
+      }
+      const other = yield* review(9, ["f1"]);
+      expect((yield* store.askQuestion(other, "f1", "b", "ann", T0 + 10, limits)).kind).toBe(
+        "asked",
+      );
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("isCountedPendingWhereOnlyAnotherReviewsQuestionOfItsIdHasARunToday", () =>
+    Effect.gen(function* () {
+      const store = yield* ReviewStore;
+      const one = yield* review(7, ["f1"]);
+      const two = yield* review(8, ["f1", "f2"]);
+      const limits = { perFinding: 3, perReview: 10, perDay: 2 };
+      const now = T0 + DAY + 100;
+      // Each review's first question is its q1.
+      expect((yield* store.askQuestion(one, "f1", "a", "ann", now, limits)).kind).toBe("asked");
+      expect((yield* store.askQuestion(two, "f1", "b", "ann", now, limits)).kind).toBe("asked");
+      yield* exec("UPDATE review_questions SET answer = 'x' WHERE review = ?", one);
+      yield* exec(
+        "INSERT INTO review_attempts (review, kind, question, attempt, awaited_at) VALUES (?, 'answer', 'q1', 1, ?)",
+        one,
+        now,
+      );
+      // The run today, and the other review's q1, still pending: two of two.
+      expect(yield* store.askQuestion(two, "f2", "c", "ann", now, limits)).toEqual({
+        kind: "over",
+        limit: "day",
+      });
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("isCountedOnceWhoseRunBeganAtUtcMidnight", () =>
+    Effect.gen(function* () {
+      const store = yield* ReviewStore;
+      const id = yield* review(7, ["f1", "f2"]);
+      const limits = { perFinding: 3, perReview: 10, perDay: 2 };
+      const day = Math.floor((T0 + DAY) / DAY) * DAY;
+      expect((yield* store.askQuestion(id, "f1", "a", "ann", day, limits)).kind).toBe("asked");
+      yield* exec(
+        "INSERT INTO review_attempts (review, kind, question, attempt, awaited_at) VALUES (?, 'answer', 'q1', 1, ?)",
+        id,
+        day,
+      );
+      // Its run and it are one: one of two.
+      expect((yield* store.askQuestion(id, "f2", "b", "ann", day + 5, limits)).kind).toBe("asked");
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("isClosedNotARepeatAskedAgainOnceItsFindingOrReviewTakesNone", () =>
+    Effect.gen(function* () {
+      const store = yield* ReviewStore;
+      const id = yield* review(7, ["f1", "f2"]);
+      const ask = (finding: string) =>
+        Effect.map(
+          store.askQuestion(id, finding, "@ml why?", "ann", T0 + 10, LIMITS),
+          (a) => a.kind,
+        );
+      expect([yield* ask("f1"), yield* ask("f2")]).toEqual(["asked", "asked"]);
+      yield* store.withdrawFinding(id, "f1", "wrong", T0 + 11);
+      expect(yield* ask("f1")).toBe("closed");
+      yield* review(7, ["f2"], "changes", "h7-next");
+      expect(yield* ask("f2")).toBe("closed");
+    }).pipe(Effect.provide(Stores)),
+  );
 });

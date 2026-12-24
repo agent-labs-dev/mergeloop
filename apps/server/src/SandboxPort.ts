@@ -52,6 +52,7 @@ import {
 import {
   AttemptClaimOver,
   keptOf,
+  type QuestionAsk,
   type RunAsk,
   type reviewDeliveriesOf,
   type StartAnswer,
@@ -332,27 +333,10 @@ export const portOf = (deps: PortDeps) => {
   const review = {
     starts: starts_,
     /** A review's run started, as the worker reads the requester's answer (`StartAnswer`). */
-    startFor: (ask: RunAsk, isPrivate: boolean): Effect.Effect<StartAnswer, unknown> =>
-      starts_.review(ask, isPrivate).pipe(
-        Effect.as<StartAnswer>({ kind: "started" }),
-        Effect.catch((e: unknown) =>
-          Effect.suspend((): Effect.Effect<StartAnswer, unknown> => {
-            // A start, a record or a forget under a claim that is over: by its tag, as each says it.
-            if (e instanceof ClaimOver || e instanceof AttemptClaimOver)
-              return Effect.succeed({ kind: "lost", why: e.reason });
-            if (e instanceof RequestRefused)
-              return Effect.succeed({ kind: "refused", why: e.reason });
-            if (e instanceof SandboxNotYet)
-              return Effect.succeed({ kind: "not yet", why: e.reason });
-            // The runner refused it for want of room: the review waits for a slot.
-            if (e instanceof SandboxError && e.reason === REFUSED.AtCapacity)
-              return Effect.succeed({ kind: "at capacity", why: e.reason });
-            if (e instanceof SandboxError || e instanceof RunnerUnavailable)
-              return Effect.succeed({ kind: "for now", why: e.reason });
-            return Effect.fail(e);
-          }),
-        ),
-      ),
+    startFor: (ask: RunAsk, isPrivate: boolean) => startAnswerOf(starts_.review(ask, isPrivate)),
+    /** An answer's run started, as the question's take reads the requester's answer. */
+    answerFor: (ask: QuestionAsk, isPrivate: boolean) =>
+      startAnswerOf(starts_.answer(ask, isPrivate)),
     consumer: reviewConsumer({
       place: deps.place,
       runner: reviewFront,
@@ -367,6 +351,29 @@ export const portOf = (deps: PortDeps) => {
   };
   return { sandbox, adapter, front, review };
 };
+
+/** A start of the review's requester, as the worker reads its answer (`StartAnswer`). */
+const startAnswerOf = (
+  start: Effect.Effect<unknown, unknown>,
+): Effect.Effect<StartAnswer, unknown> =>
+  start.pipe(
+    Effect.as<StartAnswer>({ kind: "started" }),
+    Effect.catch((e: unknown) =>
+      Effect.suspend((): Effect.Effect<StartAnswer, unknown> => {
+        // A start, a record or a forget under a claim that is over: by its tag, as each says it.
+        if (e instanceof ClaimOver || e instanceof AttemptClaimOver)
+          return Effect.succeed({ kind: "lost", why: e.reason });
+        if (e instanceof RequestRefused) return Effect.succeed({ kind: "refused", why: e.reason });
+        if (e instanceof SandboxNotYet) return Effect.succeed({ kind: "not yet", why: e.reason });
+        // The runner refused it for want of room: the review waits for a slot.
+        if (e instanceof SandboxError && e.reason === REFUSED.AtCapacity)
+          return Effect.succeed({ kind: "at capacity", why: e.reason });
+        if (e instanceof SandboxError || e instanceof RunnerUnavailable)
+          return Effect.succeed({ kind: "for now", why: e.reason });
+        return Effect.fail(e);
+      }),
+    ),
+  );
 
 /**
  * The review worker's side, which does not run yet: no review is started, and a delivery of one

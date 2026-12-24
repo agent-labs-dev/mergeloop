@@ -37,8 +37,8 @@ export interface ReviewInputsOf {
   readonly held: Held;
   readonly publicUrl: string;
   readonly clients: Effect.Success<ReturnType<typeof appClients>>;
-  /** The run's start: the runners' port's (`review.startFor`). */
-  readonly start: RunOf["start"];
+  /** The runs' starts: the runners' port's (`review.startFor`, `review.answerFor`). */
+  readonly starts: Pick<RunOf, "start" | "answer">;
   readonly store: ReviewStore["Service"];
   readonly repoStore: RepoStore["Service"];
   /** What the object heard of people's replies: the review takes them, and the object clears them. */
@@ -90,7 +90,7 @@ export const reviewInputs = (i: ReviewInputsOf) =>
         pace: i.heard.pace,
         setPace: i.heard.setPace,
       },
-      start: i.start,
+      ...i.starts,
       isPrivate: privacyOf(workspaces, i.held),
       defaults: settings.inherited(installationId, instance),
       workspaceReview: settings.get(installationId, "review"),

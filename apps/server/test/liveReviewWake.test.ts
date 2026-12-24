@@ -102,20 +102,23 @@ const setUp = (world: ReturnType<typeof makeWorld>, requests = REVIEW_REQUESTS_P
               return clients;
             })
           : Effect.die(`no clients for installation ${installationId}`),
-      startFor: (held, given) =>
+      startsFor: (held, given) =>
         Effect.map(RequestCount.use(Effect.succeed), (c) => {
           seen.counters.push(c);
           seen.startClients.push(given);
-          return (ask, isPrivate) =>
-            Effect.gen(function* () {
-              seen.asks.push({ publicUrl: ask.place.publicUrl, isPrivate });
-              started.push(`start ${held.repo} ${ask.pr} ${ask.attempt}`);
-              yield* store.attemptAwaited(
-                { review: ask.review, kind: "review", attempt: ask.attempt },
-                0,
-              );
-              return { kind: "started" } as const;
-            });
+          return {
+            start: (ask, isPrivate) =>
+              Effect.gen(function* () {
+                seen.asks.push({ publicUrl: ask.place.publicUrl, isPrivate });
+                started.push(`start ${held.repo} ${ask.pr} ${ask.attempt}`);
+                yield* store.attemptAwaited(
+                  { review: ask.review, kind: "review", attempt: ask.attempt },
+                  0,
+                );
+                return { kind: "started" } as const;
+              }),
+            answer: () => Effect.die("no answer is started here"),
+          };
         }),
       store,
       repoStore,

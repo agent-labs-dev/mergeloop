@@ -48,8 +48,14 @@ export interface LiveWakeOf<R = never> {
   readonly publicUrl: string;
   /** The App's clients for the installation, as the alarm built them. */
   readonly clientsFor: (installationId: number) => Effect.Effect<Clients, unknown, R>;
-  /** The run's start for `held`, over `clients`: the runners' port's `review.startFor`. */
-  readonly startFor: (held: Held, clients: Clients) => Effect.Effect<RunOf["start"], unknown, R>;
+  /**
+   * The runs' starts for `held`, over `clients`: the runners' port's `review.startFor` and
+   * `review.answerFor`.
+   */
+  readonly startsFor: (
+    held: Held,
+    clients: Clients,
+  ) => Effect.Effect<Pick<RunOf, "start" | "answer">, unknown, R>;
   readonly store: ReviewStore["Service"];
   readonly repoStore: RepoStore["Service"];
   readonly heard: Heard["Service"];
@@ -77,7 +83,7 @@ export const liveReviewWake =
           held,
           publicUrl: o.publicUrl,
           clients,
-          start: yield* o.startFor(held, clients),
+          starts: yield* o.startsFor(held, clients),
           store: o.store,
           repoStore: o.repoStore,
           heard: o.heard,

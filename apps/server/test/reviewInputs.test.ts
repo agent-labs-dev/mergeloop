@@ -123,7 +123,7 @@ const inputs = (start = () => Effect.succeed({ kind: "started" } as const)) =>
         held,
         publicUrl: "https://mergeloop.example.com",
         clients: fakeClients,
-        start,
+        starts: { start, answer: () => Effect.die("no answer is started here") },
         ...o,
       }),
     };
@@ -240,11 +240,14 @@ describe("the review's inputs for one repository", () => {
         held,
         publicUrl: "https://mergeloop.example.com",
         clients: fakeClients,
-        start: (_ask, isPrivate) =>
-          Effect.sync(() => {
-            asks.push(isPrivate);
-            return { kind: "not yet", why: "the runner is busy" } as const;
-          }),
+        starts: {
+          start: (_ask, isPrivate) =>
+            Effect.sync(() => {
+              asks.push(isPrivate);
+              return { kind: "not yet", why: "the runner is busy" } as const;
+            }),
+          answer: () => Effect.die("no answer is started here"),
+        },
         ...o,
       });
       expect(i.place).toEqual({

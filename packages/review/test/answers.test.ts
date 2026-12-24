@@ -624,6 +624,20 @@ describe("an answer's reply, in each of its failures", () => {
     }).pipe(Effect.provide(stores)),
   );
 
+  it.effect(
+    "takes a not-found naming the PR itself for GitHub's failure, never the PR's head",
+    () =>
+      Effect.gen(function* () {
+        const id = yield* owing("It holds.");
+        const gh = github({
+          fork: true,
+          forkHead: () => Effect.fail(new GitHubNotFound({ what: "pull 7", pr: 7 })),
+        });
+        expect(yield* sendAt(gh, T0 + 30)).toMatchObject([{ kind: "left owed", review: id }]);
+        expect(gh.calls.some((c) => c.startsWith("reply"))).toBe(false);
+      }).pipe(Effect.provide(stores)),
+  );
+
   it.effect("says why a failed answer has none, in the thread", () =>
     Effect.gen(function* () {
       const store = yield* Store.ReviewStore;

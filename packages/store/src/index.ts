@@ -6,6 +6,7 @@ import { RepoStore } from "./RepoStore.ts";
 import { ReviewStore } from "./ReviewStore.ts";
 
 export * from "./Heard.ts";
+export { clipUtf8 } from "./internal.ts";
 export * as Migrations from "./Migrations.ts";
 export * from "./QueueStore.ts";
 export * from "./ReadCache.ts";

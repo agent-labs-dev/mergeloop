@@ -176,4 +176,30 @@ describe("a question's take, as the store keeps it", () => {
       ).toBe("over");
     }).pipe(Effect.provide(Stores)),
   );
+
+  it.effect("countsForATakeNeitherItsPendingEntryNorItsOwnRunsNotYetConcluded", () =>
+    Effect.gen(function* () {
+      const store = yield* ReviewStore;
+      const one = yield* asked();
+      const two = yield* asked(8 as PrNumber);
+      const run = (review: number, question: string, attempt: number, concluded: number | null) =>
+        exec(
+          "INSERT INTO review_attempts (review, kind, question, attempt, awaited_at, concluded_at) VALUES (?, 'answer', ?, ?, ?, ?)",
+          review,
+          question,
+          attempt,
+          T0 + 4,
+          concluded,
+        );
+      // Its own run awaited: not counted against it; another's q1, awaited: counted.
+      yield* run(one, "q1", 1, null);
+      yield* run(two, "q1", 1, null);
+      expect(yield* store.questionsToday(T0 + 5, one, "q1")).toBe(1);
+      // Its own run concluded: that one counts.
+      yield* run(one, "q1", 2, T0 + 5);
+      expect(yield* store.questionsToday(T0 + 5, one, "q1")).toBe(2);
+      // Asked of the day as a whole: every run counts, the questions with a run today not twice.
+      expect(yield* store.questionsToday(T0 + 5, 0, "")).toBe(3);
+    }).pipe(Effect.provide(Stores)),
+  );
 });

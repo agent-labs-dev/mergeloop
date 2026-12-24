@@ -836,7 +836,8 @@ export class ReviewStore extends Context.Service<
     ) => Effect.Effect<boolean, StoreError>;
     /**
      * The day's count a question is held to at `now`, as asking one counts it (`QuestionLimits`),
-     * but for question `question` of review `id` itself, which is about to become a run.
+     * but for question `question` of review `id` itself, which is about to become a run: neither
+     * its pending entry nor its own runs not yet concluded.
      */
     readonly questionsToday: (
       now: number,
@@ -1220,12 +1221,14 @@ export class ReviewStore extends Context.Service<
       /**
        * The day's count of questions at `now`, UTC: the answer runs begun today, and the questions
        * that can still become one (not answered, on a review its PR's latest that asks or asks for
-       * changes, with no run today), but those `except` names.
+       * changes, with no run today). Where a take names question `taking` of review `of`, neither
+       * its pending entry nor its own runs not yet concluded count: a run of it concluded does.
        */
-      const dayCount = (now: number, except: Statement.Fragment) => {
+      const dayCount = (now: number, of = 0, taking = "") => {
         const day = Math.floor(now / DAY_MS) * DAY_MS;
-        return sql`((SELECT count(*) FROM review_attempts
-              WHERE kind = 'answer' AND awaited_at >= ${day})
+        return sql`((SELECT count(*) FROM review_attempts a
+              WHERE a.kind = 'answer' AND a.awaited_at >= ${day}
+                AND NOT (a.review = ${of} AND a.question = ${taking} AND a.concluded_at IS NULL))
             + (SELECT count(*) FROM review_questions q JOIN reviews r ON r.id = q.review
               WHERE q.answer IS NULL AND q.error IS NULL
                 AND r.status IN ('asks', 'changes')
@@ -1233,7 +1236,7 @@ export class ReviewStore extends Context.Service<
                 AND NOT EXISTS (SELECT 1 FROM review_attempts a
                   WHERE a.review = q.review AND a.kind = 'answer' AND a.question = q.id
                     AND a.awaited_at >= ${day})
-                AND NOT ${except}))`;
+                AND NOT (q.review = ${of} AND q.id = ${taking})))`;
       };
       /** A review (as `r`) that asks or asks for changes has a question open. */
       const questionOpen = sql`r.status IN ('asks', 'changes') AND EXISTS (SELECT 1
@@ -1993,7 +1996,7 @@ export class ReviewStore extends Context.Service<
                       WHERE review = ${id} AND finding = ${finding}) AS of_finding,
                     EXISTS (SELECT 1 FROM review_questions WHERE review = ${id}
                       AND finding = ${finding} AND question = ${text} AND asked_by = ${by}) AS repeat,
-                    ${dayCount(now, sql.literal("0"))} AS today
+                    ${dayCount(now)} AS today
                   FROM reviews WHERE id = ${id}`;
                 if (found === undefined) {
                   return yield* new StoreError({ message: `no review ${id}` });
@@ -2090,16 +2093,14 @@ export class ReviewStore extends Context.Service<
               RETURNING id`,
           ).pipe(Effect.map(one), wrap("give a question's claim back")),
 
-        questionsToday: (now, id, question) => {
-          const itself = sql`(q.review = ${id} AND q.id = ${question})`;
-          return Effect.andThen(
+        questionsToday: (now, id, question) =>
+          Effect.andThen(
             naturals({ now, id }),
-            sql<{ n: number }>`SELECT ${dayCount(now, itself)} AS n`,
+            sql<{ n: number }>`SELECT ${dayCount(now, id, question)} AS n`,
           ).pipe(
             Effect.map(([row]) => row?.n ?? 0),
             wrap("count the day's questions"),
-          );
-        },
+          ),
 
         withdrawFinding: (id, finding, outcome, now) =>
           withdrawing(id, finding, outcome, now).pipe(wrap("withdraw a finding")),

@@ -235,6 +235,7 @@ describe("the review's inputs for one repository", () => {
   it.effect("its place, its stores, its start and the App's clients, as handed in", () =>
     Effect.gen(function* () {
       const asks: Array<boolean> = [];
+      const answer = () => Effect.die("no answer is started here");
       const { i, o } = yield* inputs();
       const started = yield* reviewInputs({
         held,
@@ -246,10 +247,12 @@ describe("the review's inputs for one repository", () => {
               asks.push(isPrivate);
               return { kind: "not yet", why: "the runner is busy" } as const;
             }),
-          answer: () => Effect.die("no answer is started here"),
+          answer,
         },
         ...o,
       });
+      // An answer's start is the one it was given.
+      expect(started.answer).toBe(answer);
       expect(i.place).toEqual({
         installationId: 7,
         repoId: 42,

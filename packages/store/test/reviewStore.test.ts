@@ -1283,14 +1283,19 @@ describe("ReviewStore's record of the attempts sent", () => {
       const store = yield* ReviewStore;
       const r = yield* store.startReview(7, "a", "main", Option.none(), Option.none(), T0);
       const q = yield* store.addQuestion(r.id, "f1", "why?", "mona", T0);
-      // Pending, its claim the one asked under: no question of it is answered.
+      // Its claim held, the one asked under: no question of a review in any other status is
+      // answered.
       for (const status of ["pending", "running", "approved", "failed", "stale"]) {
-        yield* exec("UPDATE reviews SET status = ? WHERE id = ?", status, r.id);
+        yield* exec("UPDATE reviews SET status = ?, claimed_at = ? WHERE id = ?", status, T0, r.id);
         expect(yield* store.answerQuestion(r.id, 0, q.id, { answer: "x" }, T0), status).toBe(false);
       }
+      // One that asks or asks for changes: each its own open question answered.
       for (const status of ["asks", "changes"]) {
-        yield* exec("UPDATE reviews SET status = ? WHERE id = ?", status, r.id);
-        expect(yield* store.answerQuestion(r.id, 0, q.id, { answer: "y" }, T0), status).toBe(true);
+        const open = yield* store.addQuestion(r.id, "f1", `and ${status}?`, "mona", T0);
+        yield* exec("UPDATE reviews SET status = ?, claimed_at = ? WHERE id = ?", status, T0, r.id);
+        expect(yield* store.answerQuestion(r.id, 0, open.id, { answer: "y" }, T0), status).toBe(
+          true,
+        );
       }
     }).pipe(Effect.provide(Stores)),
   );

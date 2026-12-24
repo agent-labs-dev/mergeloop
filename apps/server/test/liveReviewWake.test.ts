@@ -6,7 +6,7 @@
 import { generateKeyPairSync } from "node:crypto";
 import * as SqliteClient from "@effect/sql-sqlite-node/SqliteClient";
 import { describe, expect, it } from "@effect/vitest";
-import { Lane, type PrNumber, RepoConfig, RepoName } from "@mergeloop/core";
+import { Lane, type PrNumber, RepoConfig, RepoName, Review } from "@mergeloop/core";
 import { MAX_RATE_LIMIT_SECS, RequestCount } from "@mergeloop/github";
 import { InstanceDefaults, RUST_DEFAULTS } from "@mergeloop/handlers";
 import { keptOf, LEASE_MS, LIMIT_UNTOLD_MS } from "@mergeloop/review";
@@ -18,6 +18,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Redacted from "effect/Redacted";
+import * as Schema from "effect/Schema";
 import { TestClock } from "effect/testing";
 import { HEAD, makeWorld } from "../../../packages/review/test/support/world.ts";
 import {
@@ -102,20 +103,36 @@ const setUp = (world: ReturnType<typeof makeWorld>, requests = REVIEW_REQUESTS_P
               return clients;
             })
           : Effect.die(`no clients for installation ${installationId}`),
-      startFor: (held, given) =>
+      startsFor: (held, given) =>
         Effect.map(RequestCount.use(Effect.succeed), (c) => {
           seen.counters.push(c);
           seen.startClients.push(given);
-          return (ask, isPrivate) =>
-            Effect.gen(function* () {
-              seen.asks.push({ publicUrl: ask.place.publicUrl, isPrivate });
-              started.push(`start ${held.repo} ${ask.pr} ${ask.attempt}`);
-              yield* store.attemptAwaited(
-                { review: ask.review, kind: "review", attempt: ask.attempt },
-                0,
-              );
-              return { kind: "started" } as const;
-            });
+          return {
+            start: (ask, isPrivate) =>
+              Effect.gen(function* () {
+                seen.asks.push({ publicUrl: ask.place.publicUrl, isPrivate });
+                started.push(`start ${held.repo} ${ask.pr} ${ask.attempt}`);
+                yield* store.attemptAwaited(
+                  { review: ask.review, kind: "review", attempt: ask.attempt },
+                  0,
+                );
+                return { kind: "started" } as const;
+              }),
+            answer: (ask) =>
+              Effect.gen(function* () {
+                started.push(`answer ${held.repo} ${ask.pr} ${ask.question} ${ask.attempt}`);
+                yield* store.attemptAwaited(
+                  {
+                    review: ask.review,
+                    kind: "answer",
+                    question: ask.question,
+                    attempt: ask.attempt,
+                  },
+                  0,
+                );
+                return { kind: "started" } as const;
+              }),
+          };
         }),
       store,
       repoStore,
@@ -157,6 +174,52 @@ describe("the review's live wake", () => {
       world.seen.length = 0;
       expect(yield* wake(43)).toEqual({ next: Option.none(), limitedUntil: Option.none() });
       expect(world.seen).toEqual([]);
+    }).pipe(Effect.scoped, Effect.provide(workspace)),
+  );
+
+  it.effect("takes a question where no review is there to take: its answer's run asked", () =>
+    Effect.gen(function* () {
+      const world = makeWorld();
+      const { r, store, started, wake } = yield* setUp(world);
+      // The review concluded, sending a finding back, its post sent; a writer asks about it.
+      const c = Option.getOrThrow(yield* store.claimReview(0, T0));
+      const judged = Schema.decodeUnknownSync(Review.Judged)({
+        id: "f1",
+        kind: "other",
+        title: "Is this the right timeout",
+        confidence: 90,
+        lean: "change",
+        finding: "f",
+        sent_back: true,
+        asked: false,
+        threaded: true,
+        bar: 50,
+      });
+      const done = {
+        status: "changes" as const,
+        error: Option.none(),
+        refused: false,
+        ranOut: Option.none(),
+        summary: "s",
+        findings: [judged],
+        asked: [],
+      };
+      yield* store.concludeReview(
+        c.id,
+        { kind: "claim", claim: c.claim },
+        { kind: "done", done, settles: [] },
+        T0,
+      );
+      yield* store.postDone(r.id, Option.getOrThrow(yield* store.review(r.id)).ends, T0);
+      yield* store.askQuestion(r.id, "f1", "@mergeloop why?", "maint", T0, {
+        perFinding: 3,
+        perReview: 10,
+        perDay: 50,
+      });
+      const held = Option.getOrThrow(yield* store.review(r.id)).claim;
+      yield* wake(42);
+      // Its claim, the question's take's, is its run's attempt.
+      expect(started).toEqual([`answer o/r 7 q1 ${held + 1}`]);
     }).pipe(Effect.scoped, Effect.provide(workspace)),
   );
 

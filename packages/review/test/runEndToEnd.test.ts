@@ -22,6 +22,8 @@ import type { HttpClient } from "effect/http";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import * as SqlClient from "effect/sql/SqlClient";
+import * as Statement from "effect/sql/Statement";
 import { TestClock } from "effect/testing";
 import * as Client from "../../github/src/Client.ts";
 import { appLayer } from "../../github/test/support/app.ts";
@@ -30,6 +32,8 @@ import { keptOf } from "../src/Deliveries.ts";
 import { endSaid } from "../src/Keys.ts";
 import { REVIEW_MARKS } from "../src/Pass.ts";
 import { openedMark, postMark } from "../src/Post.ts";
+import type { QuestionAsk } from "../src/Questions.ts";
+import { QUESTION_LIMITS } from "../src/Replies.ts";
 import { type RunOf, reviewRun } from "../src/Run.ts";
 import { POST_RETRY_MS } from "../src/Sending.ts";
 import { wake } from "../src/Wake.ts";
@@ -58,7 +62,15 @@ const makeRun = (
     start?: "started" | "for now";
     started?: Array<string>;
     asks?: Array<RunAsk>;
+    answers?: Array<QuestionAsk>;
     botLogin?: Effect.Effect<string, unknown>;
+    agentAnswers?: boolean;
+    /** Each time a take claims a question, logged. */
+    claims?: Array<number>;
+    /** What each asking of a question came to, logged. */
+    kept?: Array<string>;
+    /** Whether the runner refuses every answer's run for good. */
+    refuses?: boolean;
   } = {},
 ) =>
   Effect.gen(function* () {
@@ -74,7 +86,17 @@ const makeRun = (
         reviewing: yield* Reviewing,
         botLogin: o.botLogin ?? app.botLogin,
         place: { installationId: 1, repoId: 2, publicUrl: "https://example.com" },
-        store,
+        store: {
+          ...store,
+          askQuestion: (...args) =>
+            Effect.tap(store.askQuestion(...args), (a) =>
+              Effect.sync(() => void o.kept?.push(a.kind)),
+            ),
+          claimQuestion: (stale, at) =>
+            Effect.tap(store.claimQuestion(stale, at), () =>
+              Effect.sync(() => void o.claims?.push(at)),
+            ),
+        },
         repoStore,
         heard: { ...heard, expire: heard.expireReplies },
         start: (ask) =>
@@ -89,6 +111,18 @@ const makeRun = (
             );
             return { kind: "started" } as const;
           }),
+        answer: (ask) =>
+          Effect.gen(function* () {
+            o.started?.push(`answer ${ask.repo} ${ask.pr} ${ask.question} ${ask.attempt}`);
+            o.answers?.push(ask);
+            if (o.refuses === true) return { kind: "refused", why: "not taken" } as const;
+            yield* store.attemptAwaited(
+              { review: ask.review, kind: "answer", question: ask.question, attempt: ask.attempt },
+              0,
+            );
+            return { kind: "started" } as const;
+          }),
+        ...(o.agentAnswers === undefined ? {} : { agentAnswers: o.agentAnswers }),
         isPrivate: Effect.succeed(false),
         defaults: Effect.succeed(defaultSettings()),
         workspaceReview: Effect.succeed(Option.none()),
@@ -635,7 +669,302 @@ describe("an earlier review's thread, reused by the review's post", () => {
   );
 });
 
+/**
+ * The statements one pass makes on a repo with nothing to do, as it made them before questions
+ * were taken: the ends due, what is owed, the PRs replied on, the review's claim.
+ */
+const IDLE_PASS_STATEMENTS = 4;
+/** Those of a pass over a review approved on its PR, its post sent: questions on it change none. */
+const APPROVED_PASS_STATEMENTS = 4;
+
+describe("a pass's reads where no question can be taken", () => {
+  /** The statements `effect` makes, and its answer. */
+  const counted = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+    Effect.gen(function* () {
+      let n = 0;
+      const out = yield* effect.pipe(
+        Effect.provideService(Statement.CurrentTransformer, (st) =>
+          Effect.sync(() => {
+            n += 1;
+            return st;
+          }),
+        ),
+      );
+      return { n, out };
+    });
+
+  /** A review of PR 7 its post sent, approved on the PR; asked about first where `asked`. */
+  const approved = (asked: boolean) =>
+    Effect.gen(function* () {
+      const store = yield* Store.ReviewStore;
+      yield* store.startReview(PR, HEAD, "main", Option.none(), Option.none(), 0);
+      const c = Option.getOrThrow(yield* store.claimReview(0, 1));
+      const f = { ...finding("f1", "Is this the right timeout", "src/a.ts", 10, true) };
+      const judged = Schema.decodeUnknownSync(Review.Judged)({
+        ...Schema.encodeSync(Review.Finding)(f),
+        sent_back: false,
+        asked: true,
+        threaded: true,
+        bar: 50,
+      });
+      const done = {
+        status: "asks" as const,
+        error: Option.none(),
+        refused: false,
+        ranOut: Option.none(),
+        summary: "s",
+        findings: [judged],
+        asked: [],
+      };
+      yield* store.concludeReview(
+        c.id,
+        { kind: "claim", claim: c.claim },
+        { kind: "done", done, settles: [] },
+        2,
+      );
+      yield* (yield* SqlClient.SqlClient)`UPDATE reviews SET post_due = 0 WHERE id = ${c.id}`;
+      if (asked)
+        yield* store.askQuestion(c.id, "f1", "@mergeloop why?", "maint", 3, {
+          perFinding: 3,
+          perReview: 10,
+          perDay: 50,
+        });
+      const none = { answers: new Map(), by: "maint", note: "", status: "approved" } as const;
+      yield* store.answerReview(c.id, none, 4);
+    });
+
+  it.effect("are main's on an idle repo, and as many with a question no take can claim", () =>
+    Effect.gen(function* () {
+      const world = makeWorld();
+      const run = yield* makeRun(world);
+      const idle = yield* counted(run(1_000));
+      expect(idle.out.question).toEqual({ kind: "none" });
+      expect([idle.n, world.calls.length]).toEqual([IDLE_PASS_STATEMENTS, 0]);
+    }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect("takes a question open on a review that asks, where no review is there to take", () =>
+    Effect.gen(function* () {
+      const store = yield* Store.ReviewStore;
+      yield* approved(true);
+      // Asking still: the PR not yet approved.
+      yield* (yield* SqlClient.SqlClient)`UPDATE reviews SET status = 'asks', answered_by = NULL`;
+      const world = makeWorld();
+      const answers: Array<QuestionAsk> = [];
+      const run = yield* makeRun(world, { answers });
+      const pass = yield* counted(run(1_000));
+      expect(pass.out.question).toMatchObject({ kind: "started", question: "q1" });
+      expect(answers.map((a) => [a.pr, a.question, a.head, a.text, a.sentBack])).toEqual([
+        [PR, "q1", HEAD, "@mergeloop why?", false],
+      ]);
+      expect((yield* store.attemptsAwaiting(1)).map((a) => a.attempt.kind)).toEqual(["answer"]);
+    }).pipe(Effect.provide(stores)),
+  );
+
+  for (const asked of [false, true])
+    it.effect(`reads as much on an approved review ${asked ? "with" : "without"} a question`, () =>
+      Effect.gen(function* () {
+        yield* approved(asked);
+        const world = makeWorld();
+        const run = yield* makeRun(world);
+        const pass = yield* counted(run(1_000));
+        expect(pass.out.question).toEqual({ kind: "none" });
+        expect([pass.n, world.calls.length]).toEqual([APPROVED_PASS_STATEMENTS, 0]);
+        expect(yield* (yield* Store.ReviewStore).dueAt(LEASE_MS)).toEqual(Option.none());
+      }).pipe(Effect.provide(stores)),
+    );
+});
+
 describe("a question for the agent, with the agent not answering questions", () => {
+  /** A review of PR 7 concluded on `findings` and posted, its threads `T_<id>`, the agent answering. */
+  const answering = (
+    found: ReadonlyArray<ReturnType<typeof finding>>,
+    o: {
+      answers?: Array<QuestionAsk>;
+      claims?: Array<number>;
+      kept?: Array<string>;
+      refuses?: boolean;
+    } = {},
+  ) =>
+    Effect.gen(function* () {
+      const world = makeWorld({
+        writers: ["maint"],
+        initialThreads: found.map((f, i) => THREAD(`T_${f.id}`, 101 + i, f.title, false)),
+      });
+      const done = yield* delivered(
+        world,
+        { kind: "reviewed", output: { summary: "To ask about.", findings: [...found] } },
+        { agentAnswers: true, ...o },
+      );
+      yield* passingTime(wake(done.run, done.store));
+      /** Writer `by` says `body` last in finding `id`'s thread. */
+      const says = (id: string, body: string, by = "maint") =>
+        world.threads
+          .find((t) => t.id === `T_${id}`)
+          ?.rest.push({
+            databaseId: 900 + body.length,
+            body,
+            author: { __typename: "User", login: by },
+          });
+      return { ...done, world, says };
+    });
+
+  it.effect("is taken in the pass that kept it, though the replies also nudged someone", () =>
+    Effect.gen(function* () {
+      const answers: Array<QuestionAsk> = [];
+      const { store, r, run, says } = yield* answering(
+        [finding("f1", "Is this the right timeout", "src/a.ts", 10, true)],
+        { answers },
+      );
+      says("f1", "@mergeloop is it, for a slow runner?");
+      // A comment on the PR that answers nothing, and the thread's reply, heard together.
+      yield* (yield* Store.Heard).keep(
+        "d1",
+        [
+          { kind: "said", pr: PR, by: "bob" },
+          { kind: "thread", pr: PR, by: "maint" },
+        ],
+        2_000,
+      );
+      const out = yield* run(2_000);
+      expect(out.replies).toEqual([{ kind: "nudged", pr: PR }]);
+      expect(Option.getOrThrow(yield* store.review(r.id)).questions).toHaveLength(1);
+      expect(out.question).toMatchObject({ kind: "started", question: "q1" });
+      expect(answers).toHaveLength(1);
+    }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect("is taken in the pass that kept it, though the same threads settled the review", () =>
+    Effect.gen(function* () {
+      const answers: Array<QuestionAsk> = [];
+      const { store, r, run, world, says } = yield* answering(
+        [
+          finding("f1", "Is this the right timeout", "src/a.ts", 10, true),
+          finding("f2", "Null dereference on empty queue", "src/a.ts", 20, false),
+        ],
+        { answers },
+      );
+      const before = Option.getOrThrow(yield* store.review(r.id));
+      expect([before.status, before.findings.map((f) => [f.asked, f.sent_back])]).toEqual([
+        "asks",
+        [
+          [true, false],
+          [false, true],
+        ],
+      ]);
+      // The ask resolved as fine, and a question about the finding sent back, in one read.
+      const ask = world.threads.find((t) => t.id === "T_f1");
+      if (ask !== undefined) {
+        ask.isResolved = true;
+        ask.resolvedBy = "maint";
+      }
+      says("f2", "@mergeloop can this ever be empty here?");
+      yield* (yield* Store.Heard).keep("d1", [{ kind: "thread", pr: PR, by: "maint" }], 2_000);
+      const out = yield* run(2_000);
+      expect(out.replies).toEqual([{ kind: "answered", pr: PR, status: "changes" }]);
+      expect(Option.getOrThrow(yield* store.review(r.id)).questions).toHaveLength(1);
+      expect(out.question).toMatchObject({ kind: "started", question: "q1" });
+      expect(answers).toHaveLength(1);
+    }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect(
+    "makes no take in a pass whose replies kept no question: none asked, or one over its limit",
+    () =>
+      Effect.gen(function* () {
+        const claims: Array<number> = [];
+        const kept: Array<string> = [];
+        const { store, r, run, says } = yield* answering(
+          [
+            finding("f1", "Is this the right timeout", "src/a.ts", 10, true),
+            finding("f2", "Is this the right limit", "src/a.ts", 20, true),
+          ],
+          { claims, kept },
+        );
+        // A writer's word on one ask, no question: the review still waits on the other.
+        says("f1", "I will look at it");
+        yield* (yield* Store.Heard).keep("d1", [{ kind: "thread", pr: PR, by: "maint" }], 2_000);
+        const plain = yield* run(2_000);
+        expect([plain.replies, plain.question, claims]).toEqual([
+          [{ kind: "unanswered", pr: PR }],
+          { kind: "none" },
+          [],
+        ]);
+        // The day's answers used up: a question is over its limit, and kept by no one.
+        const sql = yield* SqlClient.SqlClient;
+        for (let n = 1; n <= QUESTION_LIMITS.perDay; n++)
+          yield* sql`INSERT INTO review_attempts
+            (review, kind, question, attempt, awaited_at, concluded_at)
+          VALUES (${r.id}, 'answer', 'q9', ${n}, 2_500, 2_500)`;
+        says("f2", "@mergeloop which limit?");
+        yield* (yield* Store.Heard).keep("d2", [{ kind: "thread", pr: PR, by: "maint" }], 3_000);
+        const over = yield* run(3_000);
+        expect([over.replies, over.question, claims, kept]).toEqual([
+          [{ kind: "unanswered", pr: PR }],
+          { kind: "none" },
+          [],
+          ["over"],
+        ]);
+        expect(Option.getOrThrow(yield* store.review(r.id)).questions).toEqual([]);
+      }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect("makes no take the pass after one that kept a question and answered it", () =>
+    Effect.gen(function* () {
+      const claims: Array<number> = [];
+      const { store, r, run, says } = yield* answering(
+        [finding("f1", "Is this the right timeout", "src/a.ts", 10, true)],
+        { claims, refuses: true },
+      );
+      says("f1", "@mergeloop is it, for a slow runner?");
+      yield* (yield* Store.Heard).keep("d1", [{ kind: "thread", pr: PR, by: "maint" }], 2_000);
+      // Kept and taken: the runner refuses it, so it is answered with why.
+      expect((yield* run(2_000)).question).toMatchObject({ kind: "errored", why: "not taken" });
+      expect(claims).toHaveLength(1);
+      // The next pass keeps none, and none is open: no take.
+      const next = yield* run(3_000);
+      expect([next.question, claims.length]).toEqual([{ kind: "none" }, 1]);
+      expect(Option.getOrThrow(yield* store.review(r.id)).questions.map((q) => q.error)).toEqual([
+        Option.some("not taken"),
+      ]);
+    }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect("with the agent answering, is heard and taken in the same pass", () =>
+    Effect.gen(function* () {
+      const title = "Is this the right timeout";
+      const world = makeWorld({
+        writers: ["maint"],
+        initialThreads: [THREAD("T_Q", 101, title, false)],
+      });
+      const answers: Array<QuestionAsk> = [];
+      const { store, run } = yield* delivered(
+        world,
+        {
+          kind: "reviewed",
+          output: {
+            summary: "One to ask about.",
+            findings: [finding("f1", title, "src/a.ts", 10, true)],
+          },
+        },
+        { agentAnswers: true, answers },
+      );
+      yield* passingTime(wake(run, store));
+      world.threads
+        .find((t) => t.id === "T_Q")
+        ?.rest.push({
+          databaseId: 900,
+          body: "@mergeloop is it, for a slow runner?",
+          author: { __typename: "User", login: "maint" },
+        });
+      yield* (yield* Store.Heard).keep("d1", [{ kind: "thread", pr: PR, by: "maint" }], 2_000);
+      const out = yield* run(2_000);
+      expect(out.replies).toEqual([{ kind: "asked", pr: PR, questions: 1 }]);
+      expect(out.question).toMatchObject({ kind: "started", question: "q1" });
+      expect(answers.map((a) => a.text)).toEqual(["@mergeloop is it, for a slow runner?"]);
+    }).pipe(Effect.provide(stores)),
+  );
+
   it.effect("is kept nowhere: a writer's mention of the App in a thread answers nothing", () =>
     Effect.gen(function* () {
       const title = "Is this the right timeout";

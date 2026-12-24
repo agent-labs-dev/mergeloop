@@ -569,21 +569,22 @@ export default class RepoQueue extends Cloudflare.DurableObject<RepoQueue>()(
             publicUrl,
             clientsFor: (installationId) =>
               Effect.flatMap(readApp, (app) => gitHubFor(app, installationId)),
-            startFor: (held, clients) =>
+            startsFor: (held, clients) =>
               Effect.gen(function* () {
                 const setup = yield* billingSetup;
                 const billed = yield* Layer.build(
                   yield* billing(held, { billing: setup, publicUrl }),
                 );
                 const runs = runCountsOf(Context.get(billed, Billing));
-                return portFor(
+                const { review } = portFor(
                   held,
                   clients,
                   asked,
                   yield* Vault,
                   yield* Projection,
                   yield* Workspaces,
-                )(runs).review.startFor;
+                )(runs);
+                return { start: review.startFor, answer: review.answerFor };
               }),
             store: Context.get(context, Store.ReviewStore),
             repoStore: Context.get(context, Store.RepoStore),

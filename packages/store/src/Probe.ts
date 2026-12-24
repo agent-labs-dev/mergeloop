@@ -769,7 +769,8 @@ export const probe: Effect.Effect<
         );
         // A review that takes questions, as only one asking a human does.
         yield* run("UPDATE reviews SET status = 'asks' WHERE id = ?", started.id);
-        // Control characters: JSON writes each as 6 bytes, the most any byte becomes.
+        // Control characters: JSON writes each as 6 bytes, the most any byte becomes. A question
+        // holds an answer or an error, never both: the answer at its cap, the larger, is the worst.
         const worst = (n: number) => "\u0001".repeat(n);
         for (let i = 0; i < QUESTIONS_MAX; i++) {
           const q = yield* reviews.addQuestion(
@@ -779,6 +780,8 @@ export const probe: Effect.Effect<
             worst(QUESTION_CAPS.askedBy),
             now,
           );
+          // Under a claim held, as a take answers one.
+          yield* run("UPDATE reviews SET claimed_at = ? WHERE id = ?", now, started.id);
           const answered = yield* reviews.answerQuestion(
             started.id,
             0,
@@ -787,14 +790,6 @@ export const probe: Effect.Effect<
             now,
           );
           yield* expectThat(answered, `question ${i} not answered`);
-          const failed = yield* reviews.answerQuestion(
-            started.id,
-            0,
-            q.id,
-            { error: worst(QUESTION_CAPS.error) },
-            now,
-          );
-          yield* expectThat(failed, `question ${i}'s error not written`);
         }
         const more = yield* reviews
           .addQuestion(started.id, "f1", "one more", PROBE_PREFIX, now)

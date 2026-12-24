@@ -332,12 +332,48 @@ describe("a review's run, over the object's port", () => {
     }),
   );
 
-  it.effect("counts a review's run as its repository is, private or not", () =>
+  it.effect(
+    "says an answer's start as it says a review's: started, not yet, for now, at capacity, refused",
+    () =>
+      Effect.gen(function* () {
+        const t = portWith({ reviews: recording });
+        expect(yield* t.port.review.answerFor(answer(), false)).toEqual({ kind: "started" });
+        const recorded = portWith({
+          down: { on: true },
+          reviews: { ...recording, isAwaited: () => Effect.succeed(true) },
+        });
+        expect(yield* recorded.port.review.answerFor(answer(), false)).toMatchObject({
+          kind: "not yet",
+        });
+        const fresh = portWith({ down: { on: true }, reviews: recording });
+        expect(yield* fresh.port.review.answerFor(answer(), false)).toMatchObject({
+          kind: "for now",
+        });
+        const full = portWith({ reviews: recording, refuses: { reason: "AtCapacity" } });
+        expect(yield* full.port.review.answerFor(answer(), false)).toMatchObject({
+          kind: "at capacity",
+        });
+        expect(
+          yield* portWith({ reviews: recording }).port.review.answerFor(
+            { ...answer(), onPlan: true },
+            false,
+          ),
+        ).toMatchObject({ kind: "refused" });
+        // A claim that is over: lost.
+        const over = portWith({ reviews: { ...recording, holds: () => Effect.succeed(false) } });
+        expect(yield* over.port.review.answerFor(answer(), false)).toMatchObject({ kind: "lost" });
+      }),
+  );
+
+  it.effect("counts a review's run and an answer's as their repository is, private or not", () =>
     Effect.gen(function* () {
       for (const isPrivate of [false, true]) {
         const t = portWith({ reviews: recording });
         expect(yield* t.port.review.startFor(review, isPrivate)).toEqual({ kind: "started" });
         expect(t.privately).toEqual([isPrivate]);
+        const a = portWith({ reviews: recording });
+        expect(yield* a.port.review.answerFor(answer(), isPrivate)).toEqual({ kind: "started" });
+        expect(a.privately).toEqual([isPrivate]);
       }
     }),
   );

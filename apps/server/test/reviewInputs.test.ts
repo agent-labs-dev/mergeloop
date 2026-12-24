@@ -123,7 +123,7 @@ const inputs = (start = () => Effect.succeed({ kind: "started" } as const)) =>
         held,
         publicUrl: "https://mergeloop.example.com",
         clients: fakeClients,
-        start,
+        starts: { start, answer: () => Effect.die("no answer is started here") },
         ...o,
       }),
     };
@@ -235,18 +235,24 @@ describe("the review's inputs for one repository", () => {
   it.effect("its place, its stores, its start and the App's clients, as handed in", () =>
     Effect.gen(function* () {
       const asks: Array<boolean> = [];
+      const answer = () => Effect.die("no answer is started here");
       const { i, o } = yield* inputs();
       const started = yield* reviewInputs({
         held,
         publicUrl: "https://mergeloop.example.com",
         clients: fakeClients,
-        start: (_ask, isPrivate) =>
-          Effect.sync(() => {
-            asks.push(isPrivate);
-            return { kind: "not yet", why: "the runner is busy" } as const;
-          }),
+        starts: {
+          start: (_ask, isPrivate) =>
+            Effect.sync(() => {
+              asks.push(isPrivate);
+              return { kind: "not yet", why: "the runner is busy" } as const;
+            }),
+          answer,
+        },
         ...o,
       });
+      // An answer's start is the one it was given.
+      expect(started.answer).toBe(answer);
       expect(i.place).toEqual({
         installationId: 7,
         repoId: 42,

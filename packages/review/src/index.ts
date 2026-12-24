@@ -7,6 +7,7 @@ export * from "./Keys.ts";
 export * from "./Pass.ts";
 export * from "./Post.ts";
 export * from "./Posting.ts";
+export * from "./Questions.ts";
 export * from "./Reads.ts";
 export * from "./Replies.ts";
 export * from "./Retry.ts";

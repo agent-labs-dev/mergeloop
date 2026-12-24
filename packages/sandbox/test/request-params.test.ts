@@ -246,10 +246,10 @@ describe("what a job is asked", () => {
       }),
   );
 
-  it("takes an answer about a head the PR has since moved on from; nothing else", () => {
+  it("refuses every task, an answer too, about a head the PR has since moved on from", () => {
     for (const task of TASKS) {
       const got = J.derive(requestOf(task, prng(1)), { ...pr, headSha: "head1" });
-      expect(got._tag, task).toBe(task === "answer" ? "Job" : "Refused");
+      expect(got, task).toEqual({ _tag: "Refused", reason: "head moved" });
     }
   });
 

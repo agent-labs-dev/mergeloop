@@ -16,6 +16,7 @@ import { postsThenAnswers, sendAnswers } from "./Answers.ts";
 import { conclusion, pass } from "./Conclusion.ts";
 import { endKey } from "./Keys.ts";
 import { REVIEW_MARKS } from "./Pass.ts";
+import { type QuestionDeps, questionTake } from "./Questions.ts";
 import { type ReadsOf, reads } from "./Reads.ts";
 import { type RepliesDeps, replies } from "./Replies.ts";
 import { AGENT_ANSWERS } from "./ReviewBody.ts";
@@ -49,6 +50,10 @@ export interface RunOf extends ReadsOf {
   readonly repoStore: RepoStore["Service"];
   /** The run's start, as the server's port answers it (`StartAnswer`). */
   readonly start: WorkerDeps["start"];
+  /** An answer's run's start, as the server's port answers it. */
+  readonly answer: QuestionDeps["start"];
+  /** Whether the agent answers questions: `AGENT_ANSWERS` unless given. */
+  readonly agentAnswers?: boolean;
 }
 
 /** How the App is called into a thread: `@` and its slug, from its bot's login. */
@@ -80,7 +85,7 @@ export const repliesOf = (i: RunOf) => {
     threads: (n) => i.reviewing.threadsMarked(i.repo, n, Review.FINDING_MARKS),
     canWrite: (login) => i.reviewing.canWrite(i.repo, login),
     mention: Effect.map(i.botLogin, mentionOf),
-    agentAnswers: AGENT_ANSWERS,
+    agentAnswers: i.agentAnswers ?? AGENT_ANSWERS,
     comment: (n, body) => i.reviewing.comment(i.repo, n, body),
     askedAt: (r) => i.repoStore.recordedAt(endKey(r.id, r.ends)),
   });
@@ -91,9 +96,23 @@ export const repliesOf = (i: RunOf) => {
  * once for the wake.
  */
 export const reviewRun = (i: RunOf) => {
-  const heard = repliesOf(i);
+  // Whether the replies kept a question this pass, as the store's own answer to it says.
+  let kept = false;
+  const heard = repliesOf({
+    ...i,
+    store: {
+      ...i.store,
+      askQuestion: (...args) =>
+        Effect.tap(i.store.askQuestion(...args), (asked) =>
+          Effect.sync(() => {
+            if (asked.kind === "asked") kept = true;
+          }),
+        ),
+    },
+  });
   return (now: number): Effect.Effect<PassAnswer, unknown> =>
     Effect.gen(function* () {
+      kept = false;
       const read = reads(i);
       const w = worker({
         place: i.place,
@@ -123,12 +142,32 @@ export const reviewRun = (i: RunOf) => {
         resolve: (thread, resolved) => i.reviewing.resolveThread(thread, resolved),
         settle: answerSettle(i.store, i.repoStore),
       });
+      // Whether a question is open, as the posts' one read of what is owed says, or as the replies
+      // kept one this pass: none, no take.
+      let questionOpen = false;
+      const owed = Effect.tap(i.store.owedDue, (o) =>
+        Effect.sync(() => {
+          questionOpen = o.questionOpen;
+        }),
+      );
       const posts = postsThenAnswers(
-        i.store.owedDue,
+        owed,
         (at, owed: ReadonlyArray<PostDue>) =>
           sendDue({ ...postPass(i.store, i.repoStore), postsDue: Effect.succeed(owed) }, send)(at),
         answers,
       );
-      return yield* pass(w, c, posts, heard)(now);
+      const question = questionTake({
+        place: i.place,
+        repo: i.repo.toString(),
+        store: i.store,
+        pull: read.pull,
+        told: read.told,
+        headOf: read.headOf,
+        credential: read.credential,
+        start: i.answer,
+      });
+      return yield* pass(w, c, posts, heard, (at) =>
+        questionOpen || kept ? question(at) : Effect.succeed({ kind: "none" } as const),
+      )(now);
     });
 };

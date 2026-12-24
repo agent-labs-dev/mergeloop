@@ -1073,6 +1073,7 @@ describe("the step's share of the wake's requests", () => {
     limited: undefined,
     // The take found nothing: the replies alone say when.
     ran: { kind: "none" },
+    question: undefined,
     own: undefined,
   });
   const under = <A, E>(run: Effect.Effect<A, E>, wake: { count: number; limit?: number }) =>
@@ -1996,6 +1997,7 @@ describe("the replies' pace, kept with the repo", () => {
           replies: out,
           limited: undefined,
           ran: { kind: "none" },
+          question: undefined,
           own: undefined,
         };
         expect(nextPass(pass, Option.none(), NOW)).toEqual({ kind: "at", at: reset });

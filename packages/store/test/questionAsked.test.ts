@@ -5,7 +5,7 @@ import { type PrNumber, Review } from "@mergeloop/core";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
-import { QUESTION_CAPS, ReviewStore } from "../src/ReviewStore.ts";
+import { QUESTION_CAPS, QUESTIONS_MAX, ReviewStore } from "../src/ReviewStore.ts";
 import { exec, Stores, T0 } from "./support.ts";
 
 const PR = 7 as PrNumber;
@@ -140,6 +140,12 @@ describe("a question asked", () => {
           attempt,
           at,
         );
+      // A review's own run begun today is no answer run.
+      yield* exec(
+        "INSERT INTO review_attempts (review, kind, question, attempt, awaited_at) VALUES (?, 'review', '', 1, ?)",
+        one,
+        day,
+      );
       expect((yield* store.askQuestion(one, "f1", "a", "ann", now, limits)).kind).toBe("asked");
       // An answered question is pending no more.
       yield* exec("UPDATE review_questions SET answer = 'x'");
@@ -149,6 +155,22 @@ describe("a question asked", () => {
         kind: "over",
         limit: "day",
       });
+    }).pipe(Effect.provide(Stores)),
+  );
+
+  it.effect("isRefusedPastTheMostQuestionsAReviewKeeps", () =>
+    Effect.gen(function* () {
+      const store = yield* ReviewStore;
+      const id = yield* review();
+      const limits = { perFinding: 1_000, perReview: 1_000, perDay: 1_000 };
+      for (let i = 0; i < QUESTIONS_MAX; i++)
+        expect((yield* store.askQuestion(id, "f1", `q ${i}`, "ann", T0 + 10, limits)).kind).toBe(
+          "asked",
+        );
+      const past = yield* Effect.flip(
+        store.askQuestion(id, "f1", "one more", "ann", T0 + 10, limits),
+      );
+      expect(past.message).toContain(`at most ${QUESTIONS_MAX} questions`);
     }).pipe(Effect.provide(Stores)),
   );
 });

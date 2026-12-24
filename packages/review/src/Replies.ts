@@ -270,9 +270,10 @@ export interface ThreadQuestion {
 
 /**
  * The questions the review's threads put to the agent, as GitHub has them now: each open thread's
- * last reply, a person's, that mentions the App, on a finding of the review that has its thread,
- * is asked or sent back, and is neither withdrawn, settled, nor answered by a person. Who may ask
- * is the caller's to check.
+ * last reply that mentions the App, on a finding of the review that has its thread, is asked or
+ * sent back, and is neither withdrawn, settled, nor answered by a person. Who asked, and whether
+ * they may, is the caller's to check: a reply that is not a person's has no one's name,
+ * MergeLoop's own or any App's, and no one of no name may.
  */
 export const threadQuestions = (
   review: ReviewRecord,
@@ -293,8 +294,7 @@ export const threadQuestions = (
       const t = threads.find((t) => Option.getOrUndefined(Review.findingTitle(t.body)) === title);
       if (t === undefined || t.resolved || Option.isNone(t.reply)) return [];
       const { login, body } = t.reply.value;
-      // A reply that is not a person's has no one's name: MergeLoop's own, or any App's.
-      if (login === "" || !mentions(body, mention)) return [];
+      if (!mentions(body, mention)) return [];
       return [{ finding: f.finding.id, text: Str.trim(body), by: login }];
     });
 

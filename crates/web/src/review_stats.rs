@@ -147,7 +147,7 @@ fn rounds(each: impl Iterator<Item = Option<u32>>) -> RoundsView {
         v.one_round += u32::from(n <= 2);
         v.five_plus += u32::from(n >= 5);
     }
-    v.mean_reviews = (v.passed > 0).then(|| f64::from(total) / f64::from(v.passed));
+    v.mean_reviews = (v.passed > 0).then_some(f64::from(total) / f64::from(v.passed));
     v
 }
 

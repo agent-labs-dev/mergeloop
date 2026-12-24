@@ -65,6 +65,8 @@ const fixture = vi.hoisted(() => ({
   secretRows: undefined as unknown,
   /** Each runner's start, by its key; what it answers. */
   started: [] as Array<string>,
+  /** Each run the runners were asked for: its task and its requester id. */
+  asked: [] as Array<string>,
   /** Whether setting the alarm fails. */
   setFails: false,
   /** Each alarm set, in order. */
@@ -287,8 +289,9 @@ const objectWith = <A>(
         ? {
             getByName: (key: string) => ({
               status: () => Effect.succeed(undefined),
-              start: () =>
+              start: (asked: { readonly requesterId: string; readonly task: string }) =>
                 Effect.sync(() => {
+                  fixture.asked.push(`${asked.task} ${asked.requesterId}`);
                   fixture.started.push(key);
                   return { _tag: "Accepted", acceptedAt: 0 };
                 }),
@@ -303,6 +306,7 @@ const objectWith = <A>(
       fixture.requests = [];
       fixture.counted = [];
       fixture.started = [];
+      fixture.asked = [];
       const initialize = fixture.construct as Effect.Effect<Effect.Effect<Obj>>;
       const outer = yield* initialize.pipe(
         Effect.provideService(Cloudflare.DurableObjectState, {} as never),
@@ -591,6 +595,114 @@ describe("with the review's switch on", () => {
               ).toHaveLength(1);
               expect(Option.getOrThrow(yield* store.review(r.id)).status).toBe("failed");
               expect(yield* store.postsDue).toEqual([]);
+            }),
+        );
+        fixture.clients = undefined;
+        fixture.secretRows = undefined;
+      }).pipe(Effect.scoped),
+  );
+
+  it.effect(
+    "a question open where no review is there to take: the alarm's wake asks the runner for its answer's run",
+    () =>
+      Effect.gen(function* () {
+        const world = makeWorld();
+        // The workspace's vault, with a key for the review's model.
+        const rows = yield* Layer.build(SecretRows.memory());
+        fixture.secretRows = Context.get(rows, SecretRows);
+        const [provider] = RepoConfig.agentModel(RUST_DEFAULTS.agent, "review");
+        yield* Effect.provide(
+          Effect.gen(function* () {
+            yield* (yield* Vault).set(
+              VaultScope.installation(7),
+              apiKeySecret(provider),
+              "sk-fake-review",
+            );
+          }),
+          Vault.layerFromKeys(Redacted.make(KEY)).pipe(Layer.provide(Layer.succeedContext(rows))),
+        );
+        const app = {
+          creds: { id: 1, pem: Redacted.make(pem) },
+          webhookSecret: false,
+        } as unknown as AppNow;
+        // The real clients, as the alarm builds them, over the scripted GitHub.
+        const real = yield* Effect.promise(() =>
+          vi.importActual<typeof import("../src/QueueEnv.ts")>("../src/QueueEnv.ts"),
+        );
+        fixture.clients = yield* Effect.provide(real.appClients(app, 7), world.http);
+        yield* objectWith(
+          { sandbox: "true", review: "true", runners: true, billing: true },
+          (obj, stores) =>
+            Effect.gen(function* () {
+              const store = Context.get(stores, Store.ReviewStore);
+              const repoStore = Context.get(stores, Store.RepoStore);
+              // As the gate starts one: PR 7 queued, its review pending.
+              yield* repoStore.saveLane("main", {
+                ...Lane.emptyLane,
+                entries: [
+                  {
+                    number: 7 as PrNumber,
+                    priority: false,
+                    state: { kind: "waiting" },
+                    summary: Lane.emptyPrSummary,
+                    layers: [],
+                    heads: [],
+                    recheck: Option.none(),
+                    gaveUp: Option.none(),
+                    labeled: [],
+                  },
+                ],
+              });
+              // PR 7's review sent a finding back, its post sent; a writer asked about it.
+              yield* store.startReview(
+                7 as PrNumber,
+                HEAD,
+                "main",
+                Option.none(),
+                Option.none(),
+                0,
+              );
+              const c = Option.getOrThrow(yield* store.claimReview(0, 0));
+              const f1 = Schema.decodeUnknownSync(Review.Judged)({
+                id: "f1",
+                kind: "other",
+                title: "Is this the right timeout",
+                confidence: 90,
+                lean: "change",
+                finding: "f",
+                sent_back: true,
+                asked: false,
+                threaded: true,
+                bar: 50,
+              });
+              const done = {
+                status: "changes" as const,
+                error: Option.none(),
+                refused: false,
+                ranOut: Option.none(),
+                summary: "s",
+                findings: [f1],
+                asked: [],
+              };
+              yield* store.concludeReview(
+                c.id,
+                { kind: "claim", claim: c.claim },
+                { kind: "done", done, settles: [] },
+                0,
+              );
+              yield* store.postDone(c.id, Option.getOrThrow(yield* store.review(c.id)).ends, 0);
+              yield* store.askQuestion(c.id, "f1", "@mergeloop why?", "maint", 0, {
+                perFinding: 3,
+                perReview: 10,
+                perDay: 50,
+              });
+              yield* alarmAt(obj, repoStore, 1_000);
+              expect(fixture.wakes).toEqual([42]);
+              // The runner asked for the answer's run, by the answer's own requester id.
+              expect(fixture.started).toHaveLength(1);
+              const claim = Option.getOrThrow(yield* store.review(c.id)).claim;
+              expect(fixture.asked).toEqual([`answer a/7/${c.id}/q1/${claim}`]);
+              expect(fixture.counted).toEqual([[7, "job"]]);
             }),
         );
         fixture.clients = undefined;

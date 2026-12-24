@@ -365,12 +365,15 @@ describe("a review's run, over the object's port", () => {
       }),
   );
 
-  it.effect("counts a review's run as its repository is, private or not", () =>
+  it.effect("counts a review's run and an answer's as their repository is, private or not", () =>
     Effect.gen(function* () {
       for (const isPrivate of [false, true]) {
         const t = portWith({ reviews: recording });
         expect(yield* t.port.review.startFor(review, isPrivate)).toEqual({ kind: "started" });
         expect(t.privately).toEqual([isPrivate]);
+        const a = portWith({ reviews: recording });
+        expect(yield* a.port.review.answerFor(answer(), isPrivate)).toEqual({ kind: "started" });
+        expect(a.privately).toEqual([isPrivate]);
       }
     }),
   );

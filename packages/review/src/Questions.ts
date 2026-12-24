@@ -7,7 +7,8 @@
 //   no longer its PR's latest, the head moved, the PR merging into another branch or no longer
 //   told to merge, the day's questions used up (counted as asking counts them), no key; or the
 //   runner refusing it for good, or past the longest a run may stay untold;
-// - answered with why there is none and no reply: its finding no longer takes a question;
+// - answered with why there is none and no reply: its finding no longer takes a question, or
+//   GitHub has no such PR;
 // - its claim given back, to be taken again: a limit (until it lifts, stopping the pass), a read
 //   or a start that failed for now, the runner at capacity, or a run it cannot yet tell;
 // - its run begun; or its claim found over, nothing written.

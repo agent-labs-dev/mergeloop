@@ -96,9 +96,23 @@ export const repliesOf = (i: RunOf) => {
  * once for the wake.
  */
 export const reviewRun = (i: RunOf) => {
-  const heard = repliesOf(i);
+  // Whether the replies kept a question this pass, as the store's own answer to it says.
+  let kept = false;
+  const heard = repliesOf({
+    ...i,
+    store: {
+      ...i.store,
+      askQuestion: (...args) =>
+        Effect.tap(i.store.askQuestion(...args), (asked) =>
+          Effect.sync(() => {
+            if (asked.kind === "asked") kept = true;
+          }),
+        ),
+    },
+  });
   return (now: number): Effect.Effect<PassAnswer, unknown> =>
     Effect.gen(function* () {
+      kept = false;
       const read = reads(i);
       const w = worker({
         place: i.place,
@@ -129,7 +143,7 @@ export const reviewRun = (i: RunOf) => {
         settle: answerSettle(i.store, i.repoStore),
       });
       // Whether a question is open, as the posts' one read of what is owed says, or as the replies
-      // heard one this pass: none, no take.
+      // kept one this pass: none, no take.
       let questionOpen = false;
       const owed = Effect.tap(i.store.owedDue, (o) =>
         Effect.sync(() => {
@@ -152,14 +166,8 @@ export const reviewRun = (i: RunOf) => {
         credential: read.credential,
         start: i.answer,
       });
-      const hearing = (at: number) =>
-        Effect.tap(heard(at), (outs) =>
-          Effect.sync(() => {
-            if (outs.some((o) => o.kind === "asked")) questionOpen = true;
-          }),
-        );
-      return yield* pass(w, c, posts, hearing, (at) =>
-        questionOpen ? question(at) : Effect.succeed({ kind: "none" } as const),
+      return yield* pass(w, c, posts, heard, (at) =>
+        questionOpen || kept ? question(at) : Effect.succeed({ kind: "none" } as const),
       )(now);
     });
 };

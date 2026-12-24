@@ -224,10 +224,8 @@ const pointBefore = (s: string, at: number): string | undefined =>
   (s.codePointAt(at - 2) ?? 0) > 0xffff ? s.slice(at - 2, at) : s[at - 1];
 
 /** The code point of `s` that begins at `at`, a pair of surrogates read as one. */
-const pointAt = (s: string, at: number): string | undefined => {
-  const c = s.codePointAt(at);
-  return c === undefined ? undefined : String.fromCodePoint(c);
-};
+const pointAt = (s: string, at: number): string | undefined =>
+  (s.codePointAt(at) ?? 0) > 0xffff ? s.slice(at, at + 2) : s[at];
 
 /** An ask's answer in its thread, and who gave it. */
 export interface ThreadAnswer {

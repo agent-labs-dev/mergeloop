@@ -39,6 +39,10 @@ export const NOT_TOLD_TO_MERGE = "The PR is no longer told to merge.";
 export const NO_LONGER_HOLDS = "Its finding no longer holds.";
 export const DAY_USED = "The repository's answers for today are used up.";
 export const PR_GONE = "The PR is no longer on GitHub.";
+export const EXPIRED = "No answer came within a day of the question.";
+
+/** How long a question waits for its answer: past it, with no run of it under way, none comes. */
+export const QUESTION_LIFE_MS = 24 * 60 * 60 * 1000;
 export const NOT_TOLD_RUN =
   "The job runner could not say whether its run was still going, past the longest a run takes.";
 
@@ -74,6 +78,7 @@ export interface QuestionDeps
     | "answerQuestion"
     | "releaseQuestion"
     | "questionsToday"
+    | "questionAskedAt"
     | "attemptsAwaiting"
   >;
   /** The answer's run asked of the job runner through the review's requester, as it answered. */
@@ -140,6 +145,14 @@ export const questionTake = (deps: QuestionDeps) => {
                   { kind: "limited", ...named, until: limit.until } as const,
                 ),
             });
+      // Its runs not concluded, as the store has them now.
+      const runs = Effect.map(store.attemptsAwaiting(r.id), (all) =>
+        all.filter((w) => w.attempt.kind === "answer" && w.attempt.question === q.id),
+      );
+      const underWay = underWayAt(yield* runs, now);
+      // A day past its asking, with nothing under way: whatever kept it waiting, no answer comes.
+      if (!underWay && now >= (yield* store.questionAskedAt(r.id, q.id)) + QUESTION_LIFE_MS)
+        return yield* errored(EXPIRED);
       const latest = yield* store.latestReview(r.number);
       if (!Option.exists(latest, (l) => l.id === r.id)) return yield* errored(NOT_LATEST);
       const f = r.findings.find((f) => f.finding.id === q.finding);
@@ -152,11 +165,12 @@ export const questionTake = (deps: QuestionDeps) => {
           if (!ReviewStatus.answersFor(r, pull.trunk)) return OTHER_BRANCH;
           const told = yield* deps.told(r.number, pull);
           if (!told.requested) return NOT_TOLD_TO_MERGE;
-          if ((yield* store.questionsToday(now, r.id, q.id)) >= QUESTION_LIMITS.perDay)
+          // A run under way needs no new one: no day's count, no key, the start attaches to it.
+          if (!underWay && (yield* store.questionsToday(now, r.id, q.id)) >= QUESTION_LIMITS.perDay)
             return DAY_USED;
           const [provider] = RepoConfig.agentModel(told.settings.agent, "review");
           const credential = yield* deps.credential(provider);
-          if (Option.isNone(credential)) return noKey(provider);
+          if (!underWay && Option.isNone(credential)) return noKey(provider);
           const ask: QuestionAsk = {
             place: deps.place,
             repo: deps.repo,
@@ -170,7 +184,7 @@ export const questionTake = (deps: QuestionDeps) => {
             below: pull.base === pull.trunk ? null : pull.base,
             fork: pull.fork,
             settings: encodeSettings(told.settings),
-            onPlan: credential.value.onPlan,
+            onPlan: Option.exists(credential, (c) => c.onPlan),
             question: q.id,
             finding: f.finding,
             text: q.question,
@@ -195,18 +209,25 @@ export const questionTake = (deps: QuestionDeps) => {
         case "at capacity":
         case "for now":
           return yield* released(said(a.why));
+        // Bounded as a review's is: a run of it kept, none under way, is past the longest it may take.
         case "not yet": {
-          // Bounded as a review's is: past the longest its newest run may take, no answer.
-          const newest = (yield* store.attemptsAwaiting(r.id))
-            .filter((w) => w.attempt.kind === "answer" && w.attempt.question === q.id)
-            .at(-1);
-          return newest !== undefined && now >= newest.awaitedAt + NOT_YET_FOR_MS
+          const kept = yield* runs;
+          return kept.length > 0 && !underWayAt(kept, now)
             ? yield* errored(NOT_TOLD_RUN)
             : yield* released(said(a.why));
         }
       }
     });
 };
+
+/**
+ * Whether a run of a question is under way at `now`: one of its runs not concluded, recorded within
+ * the longest a run may stay untold (`NOT_YET_FOR_MS`).
+ */
+export const underWayAt = (
+  runs: ReadonlyArray<{ readonly awaitedAt: number }>,
+  now: number,
+): boolean => runs.some((w) => now < w.awaitedAt + NOT_YET_FOR_MS);
 
 /** Why there is no answer without a key for `provider`'s models. */
 const noKey = (provider: Provider.Provider) =>

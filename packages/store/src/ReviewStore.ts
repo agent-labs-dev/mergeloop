@@ -92,6 +92,8 @@ export interface ReviewRecord {
   readonly postRound?: number;
   /** Its post is owed: absent where none is. */
   readonly postDue?: true;
+  /** A reply an answer to one of its questions owes is not yet settled: absent where none is. */
+  readonly replyOwed?: true;
 }
 
 /**
@@ -223,6 +225,8 @@ type Row = {
   post_ended: string | null;
   post_round: number;
   post_due: number;
+  /** A reply an answer to one of its questions owes is not yet settled. */
+  reply_owed: number;
   /** The review's questions, as a JSON array of `QuestionRow`s. */
   questions: string;
   /** One finding of the review, on each row the join gives it; NULL for a review without. */
@@ -249,6 +253,8 @@ type QuestionRow = typeof QuestionRow.Type;
 const COLUMNS = `id, number, head_sha, since_head, diff_id, trunk, status, claim, ends, error, refused, ran_out,
   attempts, summary, asked, answers, answered_by, note, created_at, updated_at,
   asked_at, answered_at, post_ended, post_round, post_due,
+  EXISTS (SELECT 1 FROM review_questions q WHERE q.review = reviews.id AND q.reply_due = 1)
+    AS reply_owed,
   (SELECT json_group_array(json_object('position', q.position, 'id', q.id,
       'finding', q.finding, 'question', q.question, 'asked_by', q.asked_by,
       'answer', q.answer, 'error', q.error))
@@ -388,6 +394,7 @@ const record = (rows: readonly [Row, ...Array<Row>]): Effect.Effect<ReviewRecord
         : {}),
       ...(row.post_round === 0 ? {} : { postRound: row.post_round }),
       ...(row.post_due === 1 ? { postDue: true as const } : {}),
+      ...(row.reply_owed === 1 ? { replyOwed: true as const } : {}),
     };
   });
 
@@ -839,6 +846,11 @@ export class ReviewStore extends Context.Service<
      * but for question `question` of review `id` itself, which is about to become a run: neither
      * its pending entry nor its own runs not yet concluded.
      */
+    /**
+     * When question `question` of review `id` was asked: its review's own time where its row
+     * keeps none.
+     */
+    readonly questionAskedAt: (id: number, question: string) => Effect.Effect<number, StoreError>;
     readonly questionsToday: (
       now: number,
       id: number,
@@ -2094,6 +2106,24 @@ export class ReviewStore extends Context.Service<
                 AND claimed_at IS NOT NULL
               RETURNING id`,
           ).pipe(Effect.map(one), wrap("give a question's claim back")),
+
+        questionAskedAt: (id, question) =>
+          Effect.andThen(
+            naturals({ id }),
+            sql<{ at: number }>`SELECT coalesce(q.asked_at, r.created_at) AS at
+              FROM review_questions q JOIN reviews r ON r.id = q.review
+              WHERE q.review = ${id} AND q.id = ${question}
+              ORDER BY q.position LIMIT 1`,
+          ).pipe(
+            Effect.flatMap(([row]) =>
+              row === undefined
+                ? Effect.fail(
+                    new StoreError({ message: `no question ${question} of review ${id}` }),
+                  )
+                : Effect.succeed(row.at),
+            ),
+            wrap("read when a question was asked"),
+          ),
 
         questionsToday: (now, id, question) =>
           Effect.andThen(

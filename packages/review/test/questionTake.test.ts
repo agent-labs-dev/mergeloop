@@ -20,6 +20,7 @@ import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 import {
   DAY_USED,
+  EXPIRED,
   MOVED_ON,
   NO_LONGER_HOLDS,
   NOT_LATEST,
@@ -27,6 +28,7 @@ import {
   NOT_TOLD_TO_MERGE,
   OTHER_BRANCH,
   PR_GONE,
+  QUESTION_LIFE_MS,
   type QuestionAsk,
   type QuestionDeps,
   questionTake,
@@ -184,7 +186,7 @@ const take = (
           return a;
         }),
     };
-    return { run: questionTake(deps), seen, asks, privately };
+    return { run: questionTake(deps), seen, asks, privately, deps };
   });
 
 describe("a question for the agent, taken", () => {
@@ -717,6 +719,271 @@ describe("a question for the agent, taken", () => {
       yield* asked();
       const t = yield* take({ pull: { head: "c".repeat(40), trunk: "next" } });
       expect(yield* t.run(NOW)).toMatchObject({ kind: "errored", why: MOVED_ON });
+    }).pipe(Effect.provide(stores)),
+  );
+
+  /** Asked at `T0 + 3`, as `asked` asks it. */
+  const ASKED = T0 + 3;
+  /** A run of q1 recorded at `at`, not concluded. */
+  const running = (id: number, at: number, attempt = 1) =>
+    SqlClient.SqlClient.pipe(
+      Effect.flatMap(
+        (sql) => sql`INSERT INTO review_attempts (review, kind, question, attempt, awaited_at)
+          VALUES (${id}, 'answer', 'q1', ${attempt}, ${at})`,
+      ),
+    );
+
+  it.effect("is answered, nothing read, once a day has passed since it was asked", () =>
+    Effect.gen(function* () {
+      const id = yield* asked();
+      const before = yield* take();
+      expect((yield* before.run(ASKED + QUESTION_LIFE_MS - 1)).kind).toBe("started");
+      yield* SqlClient.SqlClient.pipe(
+        Effect.flatMap((sql) => sql`DELETE FROM review_attempts WHERE review = ${id}`),
+      );
+      yield* SqlClient.SqlClient.pipe(
+        Effect.flatMap(
+          (sql) => sql`UPDATE reviews SET claimed_at = NULL, retry_at = NULL WHERE id = ${id}`,
+        ),
+      );
+      const past = yield* take();
+      expect(yield* past.run(ASKED + QUESTION_LIFE_MS)).toEqual({
+        kind: "errored",
+        review: id,
+        question: "q1",
+        why: EXPIRED,
+      });
+      expect(past.seen).toEqual([]);
+      expect(yield* held(id)).toMatchObject({ claimed_at: null, error: EXPIRED, reply_due: 1 });
+    }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect(
+    "waits past a day while a run of it is under way, and not once that run is past its bound",
+    () =>
+      Effect.gen(function* () {
+        const id = yield* asked();
+        const late = ASKED + QUESTION_LIFE_MS + 10;
+        // Recorded just within the longest a run may stay untold: under way, so taken on.
+        yield* running(id, late - NOT_YET_FOR_MS + 1);
+        const within = yield* take({ start: { kind: "not yet", why: "taking it" } });
+        expect((yield* within.run(late)).kind).toBe("released");
+        expect(within.seen).toEqual(["pull", "told", "key", "head main", "start"]);
+        // A minute on, that run is past its bound: nothing is under way, and the day has passed.
+        const past = yield* take();
+        expect(yield* past.run(late + RETRY_AFTER_MS)).toMatchObject({
+          kind: "errored",
+          why: EXPIRED,
+        });
+        expect(past.seen).toEqual([]);
+      }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect(
+    "is not under way where its run was recorded the longest a run may stay untold ago",
+    () =>
+      Effect.gen(function* () {
+        const id = yield* asked();
+        const late = ASKED + QUESTION_LIFE_MS;
+        yield* running(id, late - NOT_YET_FOR_MS);
+        expect(yield* (yield* take()).run(late)).toMatchObject({ kind: "errored", why: EXPIRED });
+      }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect("counts a day from its review's own time where it keeps no time asked", () =>
+    Effect.gen(function* () {
+      const store = yield* Store.ReviewStore;
+      const id = yield* asked();
+      yield* SqlClient.SqlClient.pipe(
+        Effect.flatMap(
+          (sql) => sql`UPDATE review_questions SET asked_at = NULL WHERE review = ${id}`,
+        ),
+      );
+      const created = yield* SqlClient.SqlClient.pipe(
+        Effect.flatMap(
+          (sql) => sql<{ at: number }>`SELECT created_at AS at FROM reviews WHERE id = ${id}`,
+        ),
+      );
+      const at = created[0]?.at ?? -1;
+      expect(yield* store.questionAskedAt(id, "q1")).toBe(at);
+      expect(yield* (yield* take()).run(at + QUESTION_LIFE_MS)).toMatchObject({
+        kind: "errored",
+        why: EXPIRED,
+      });
+    }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect("says a day has passed before that a newer review stands", () =>
+    Effect.gen(function* () {
+      const store = yield* Store.ReviewStore;
+      const id = yield* asked();
+      yield* store.startReview(PR, "c".repeat(40), "main", Option.none(), Option.none(), T0 + 6);
+      expect(yield* (yield* take()).run(ASKED + QUESTION_LIFE_MS)).toMatchObject({
+        kind: "errored",
+        review: id,
+        why: EXPIRED,
+      });
+    }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect(
+    "while a run of it is under way, goes to the start without a key or within the day's count",
+    () =>
+      Effect.gen(function* () {
+        const sql = yield* SqlClient.SqlClient;
+        const id = yield* asked();
+        yield* running(id, NOW - 1);
+        // No key: the start is asked all the same, as no plan's.
+        const keyless = yield* take({ key: false });
+        expect((yield* keyless.run(NOW)).kind).toBe("started");
+        expect(keyless.seen).toEqual(["pull", "told", "key", "head main", "start"]);
+        expect(keyless.asks[0]?.onPlan).toBe(false);
+        // The day's count reached, by others' runs: the start is asked all the same.
+        const other = yield* asked({ pr: 8 as PrNumber, head: "d".repeat(40) });
+        for (let n = 1; n <= QUESTION_LIMITS.perDay; n++)
+          yield* sql`INSERT INTO review_attempts
+              (review, kind, question, attempt, awaited_at, concluded_at)
+            VALUES (${other}, 'answer', 'q9', ${n}, ${NOW}, ${NOW})`;
+        yield* sql`UPDATE reviews SET claimed_at = NULL WHERE id = ${id}`;
+        expect(
+          yield* (yield* Store.ReviewStore).questionsToday(NOW, id, "q1"),
+        ).toBeGreaterThanOrEqual(QUESTION_LIMITS.perDay);
+        const counted = yield* take();
+        expect((yield* counted.run(NOW + 1)).kind).toBe("started");
+        // With nothing under way, each holds again.
+        yield* sql`DELETE FROM review_attempts WHERE review = ${id}`;
+        yield* sql`UPDATE reviews SET claimed_at = NULL WHERE id = ${id}`;
+        expect(yield* (yield* take({ key: false })).run(NOW + 2)).toMatchObject({
+          kind: "errored",
+          why: DAY_USED,
+        });
+      }).pipe(Effect.provide(stores)),
+  );
+
+  for (const [label, o, why] of [
+    ["a newer review stands", "newer", NOT_LATEST],
+    ["the head moved", { pull: { head: "c".repeat(40) } }, MOVED_ON],
+    ["another branch", { pull: { trunk: "next" } }, OTHER_BRANCH],
+    ["no longer told to merge", { told: false }, NOT_TOLD_TO_MERGE],
+    ["its finding no longer holds", "withdrawn", NO_LONGER_HOLDS],
+  ] as const)
+    it.effect(`while a run of it is under way, is still answered with none where ${label}`, () =>
+      Effect.gen(function* () {
+        const store = yield* Store.ReviewStore;
+        const id = yield* asked();
+        yield* running(id, NOW - 1);
+        if (o === "newer")
+          yield* store.startReview(
+            PR,
+            "c".repeat(40),
+            "main",
+            Option.none(),
+            Option.none(),
+            T0 + 6,
+          );
+        if (o === "withdrawn") yield* store.withdrawFinding(id, "f1", "wrong", T0 + 6);
+        const t = yield* take(typeof o === "string" ? {} : o);
+        expect(yield* t.run(NOW)).toMatchObject({ kind: "errored", why });
+      }).pipe(Effect.provide(stores)),
+    );
+
+  it.effect(
+    "keeps an answer delivered while it reads its runs: the day's answer with none writes nothing",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* Store.ReviewStore;
+        const id = yield* asked();
+        // A run of it, past its bound, delivers as the take reads its runs.
+        yield* running(id, NOW - NOT_YET_FOR_MS, 1);
+        const at = { review: id, kind: "answer", question: "q1", attempt: 1 } as const;
+        const deps = yield* take();
+        const racing = questionTake({
+          ...deps.deps,
+          store: {
+            ...deps.deps.store,
+            attemptsAwaiting: (review) =>
+              Effect.tap(store.attemptsAwaiting(review), () =>
+                store.answerDelivered(
+                  at,
+                  { kind: "answered", text: "It is capped.", withdraws: Option.none() },
+                  ASKED + QUESTION_LIFE_MS,
+                ),
+              ),
+          },
+        });
+        expect((yield* racing(ASKED + QUESTION_LIFE_MS)).kind).toBe("lost");
+        expect(yield* held(id)).toMatchObject({
+          answer: "It is capped.",
+          error: null,
+          reply_due: 1,
+        });
+      }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect(
+    "while a run of it is under way and no key is set, starts nothing where that run delivers meanwhile",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* Store.ReviewStore;
+        const id = yield* asked();
+        yield* running(id, NOW - 1, 1);
+        const at = { review: id, kind: "answer", question: "q1", attempt: 1 } as const;
+        const deps = (yield* take({ key: false })).deps;
+        const asks: Array<number> = [];
+        const racing = questionTake({
+          ...deps,
+          // The run delivers while the PR is read.
+          pull: (pr) =>
+            Effect.andThen(
+              store.answerDelivered(
+                at,
+                { kind: "answered", text: "It is capped.", withdraws: Option.none() },
+                NOW,
+              ),
+              deps.pull(pr),
+            ),
+          // The requester's start asks nothing under a claim that is over.
+          start: (ask) =>
+            Effect.gen(function* () {
+              asks.push(ask.attempt);
+              const holds = yield* store.attemptHolds({
+                review: ask.review,
+                kind: "answer",
+                question: ask.question,
+                attempt: ask.attempt,
+              });
+              return holds
+                ? ({ kind: "started" } as const)
+                : ({ kind: "lost", why: "its claim is over" } as const);
+            }),
+        });
+        expect((yield* racing(NOW)).kind).toBe("lost");
+        expect(asks).toHaveLength(1);
+        expect(yield* held(id)).toMatchObject({ answer: "It is capped.", error: null });
+      }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect("writes nothing past its day where its review was approved meanwhile", () =>
+    Effect.gen(function* () {
+      const store = yield* Store.ReviewStore;
+      const id = yield* asked({ status: "asks" });
+      const deps = (yield* take()).deps;
+      const racing = questionTake({
+        ...deps,
+        store: {
+          ...deps.store,
+          questionAskedAt: (review, question) =>
+            Effect.tap(store.questionAskedAt(review, question), () =>
+              store.answerReview(
+                review,
+                { answers: new Map(), by: "bo", note: "", status: "approved" },
+                ASKED + QUESTION_LIFE_MS,
+              ),
+            ),
+        },
+      });
+      expect((yield* racing(ASKED + QUESTION_LIFE_MS)).kind).toBe("lost");
+      expect(yield* held(id)).toMatchObject({ answer: null, error: null, reply_due: 0 });
     }).pipe(Effect.provide(stores)),
   );
 });

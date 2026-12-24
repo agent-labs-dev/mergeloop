@@ -220,10 +220,8 @@ export const mentions = (body: string, mention: string): boolean => {
 };
 
 /** The code point of `s` that ends at `at`, a pair of surrogates read as one. */
-const pointBefore = (s: string, at: number): string | undefined => {
-  const c = s.codePointAt(at - 2);
-  return c !== undefined && c > 0xffff ? String.fromCodePoint(c) : s[at - 1];
-};
+const pointBefore = (s: string, at: number): string | undefined =>
+  (s.codePointAt(at - 2) ?? 0) > 0xffff ? s.slice(at - 2, at) : s[at - 1];
 
 /** The code point of `s` that begins at `at`, a pair of surrogates read as one. */
 const pointAt = (s: string, at: number): string | undefined => {

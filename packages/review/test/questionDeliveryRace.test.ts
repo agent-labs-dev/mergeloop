@@ -2,8 +2,7 @@
 // around the retake: whichever the store keeps first stands, and the other writes nothing.
 import * as SqliteClient from "@effect/sql-sqlite-node/SqliteClient";
 import { describe, expect, it } from "@effect/vitest";
-import { type PrNumber, Review, ReviewSettings } from "@mergeloop/core";
-import { defaultSettings } from "@mergeloop/queue";
+import { type PrNumber, Review } from "@mergeloop/core";
 import * as Store from "@mergeloop/store";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -18,8 +17,7 @@ const PR = 7 as PrNumber;
 const HEAD = "a".repeat(40);
 const NOW = 1_700_000_000_000;
 const AT = NOW + 60_000;
-const NO_KEY =
-  "No model API key in the workspace's settings for Anthropic: the agent cannot answer.";
+const NOT_TOLD = "The PR is no longer told to merge.";
 
 /**
  * A review of PR 7 that sent f1 and f2 back, asked about f1; that question taken, its run
@@ -66,7 +64,10 @@ const retaking = Effect.gen(function* () {
   return { store, id: r.id, attempt };
 });
 
-/** The retake, with no key for the model: `meanwhile` runs while it reads the PR. */
+/**
+ * The retake, the PR no longer told to merge, which answers it even while a run of it is under way:
+ * `meanwhile` runs while it reads the PR.
+ */
 const retake = (
   store: Store.ReviewStore["Service"],
   meanwhile: Effect.Effect<void, unknown> = Effect.void,
@@ -84,15 +85,10 @@ const retake = (
         private: false,
         changedFiles: 1,
       }),
-    told: () =>
-      Effect.succeed({
-        requested: true as const,
-        settings: defaultSettings(),
-        bars: ReviewSettings.DEFAULT_SETTINGS,
-      }),
+    told: () => Effect.succeed({ requested: false as const }),
     credential: () => Effect.succeed(Option.none()),
     headOf: () => Effect.succeed("b".repeat(40)),
-    start: () => Effect.die("no key: nothing starts"),
+    start: () => Effect.die("no longer told to merge: nothing starts"),
   })(AT);
 
 /** What the store keeps of the question and the reply it owes. */
@@ -142,14 +138,14 @@ describe("a question taken again while an earlier run of it may deliver", () => 
           kind: "errored",
           review: id,
           question: "q1",
-          why: NO_KEY,
+          why: NOT_TOLD,
         });
         expect(yield* store.answerDelivered(attempt, ANSWER, AT + 1)).toEqual({
           kind: "unchanged",
         });
         expect(yield* kept(store, id)).toEqual({
           answer: null,
-          error: NO_KEY,
+          error: NOT_TOLD,
           replies: [{ review: id, question: "q1", withdrew: false, owedAt: AT }],
           withdrawn: false,
         });

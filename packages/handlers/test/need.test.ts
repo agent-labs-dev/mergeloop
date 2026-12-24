@@ -1,5 +1,6 @@
 // `next_need` through the app (`crates/web/src/need.rs` `next_need` and `read`): the need of a PR
 // read by the id its rule judged, the wait for a newer one, and an ejection told against the head.
+
 import { describe, expect, it } from "@effect/vitest";
 import { Lane, RepoName } from "@mergeloop/core";
 import { Workspaces } from "@mergeloop/workspace";
@@ -12,6 +13,7 @@ import type { TestClock } from "effect/testing";
 import { Limiter, POLICIES } from "../src/Limiter.ts";
 import { laneView } from "../src/laneViews.ts";
 import { EVENTS_READ, MAX_HELD, MAX_WAIT, type NeedRead, POLL_MS } from "../src/need.ts";
+import { ANSWERING } from "../src/needDecide.ts";
 import { FakeGitHub } from "./fakeGitHub.ts";
 import { headersOf } from "./routes.ts";
 import { known } from "./seed.ts";
@@ -299,6 +301,22 @@ describe("what next_need reads, and of whom", () => {
       }),
     );
   });
+
+  it.effect(
+    "the layer that holds it whose review's agent answers a question: it waits for it",
+    () => {
+      const a = world({ queueRead: () => ({ ...heldOn9("review_changes"), answering: [9] }) });
+      return a.run(
+        Effect.gen(function* () {
+          yield* seed;
+          yield* known(1, 501, "o/r");
+          const v = yield* next(a);
+          expect([v.needs, v.layer]).toEqual(["wait", 9]);
+          expect(v.brief).toContain(ANSWERING);
+        }),
+      );
+    },
+  );
 
   it.effect("for_daemon tells the daemon's agent what to change, files only", () => {
     const a = world({ queueRead: () => heldOn9("review_changes") });

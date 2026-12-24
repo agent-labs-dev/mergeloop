@@ -64,7 +64,6 @@ const makeRun = (
     asks?: Array<RunAsk>;
     answers?: Array<QuestionAsk>;
     botLogin?: Effect.Effect<string, unknown>;
-    agentAnswers?: boolean;
     /** Each time a take claims a question, logged. */
     claims?: Array<number>;
     /** What each asking of a question came to, logged. */
@@ -122,7 +121,6 @@ const makeRun = (
             );
             return { kind: "started" } as const;
           }),
-        ...(o.agentAnswers === undefined ? {} : { agentAnswers: o.agentAnswers }),
         isPrivate: Effect.succeed(false),
         defaults: Effect.succeed(defaultSettings()),
         workspaceReview: Effect.succeed(Option.none()),
@@ -273,8 +271,10 @@ describe("a review, end to end", () => {
           ["src/a.ts", 10],
           ["src/b.ts", 20],
         ]);
-        // No question offered to the agent, which nothing answers yet: the App is not named.
-        expect(review?.body).not.toContain("@mergeloop");
+        // The agent offered, the App named as people mention it, never by its bot's login.
+        expect(review?.body).toContain(
+          "To have the agent look again first, reply in the thread with @mergeloop and your question.",
+        );
         expect(review?.body).not.toContain("mergeloop[bot]");
         expect(review?.body).toContain(openedMark([0, 1]));
         expect(review?.body).toContain(postMark(r.id, 1));
@@ -591,11 +591,12 @@ describe("people's replies in the review's threads, through the review's run", (
             author: { __typename: "User", login },
           });
         const permissions = () => world.seen.filter((s) => s.includes("/collaborators/"));
-        // A maintainer asks the App in the thread: a question, no answer.
+        // A maintainer asks the App in the thread: the agent's question, no answer of the ask.
         said("@mergeloop why this value?", "maint");
         yield* heard.keep("d1", [{ kind: "thread", pr: PR, by: "maint" }], 2_000);
         const asked = yield* run(2_000);
-        expect(asked.replies).toEqual([{ kind: "unanswered", pr: PR }]);
+        expect(asked.replies).toEqual([{ kind: "asked", pr: PR, questions: 1 }]);
+        expect(asked.question).toMatchObject({ kind: "started", question: "q1" });
         // The PR's author asks the change of themselves: theirs to make, no answer.
         said("I'll change it", "ada");
         yield* heard.keep("d2", [{ kind: "thread", pr: PR, by: "maint" }], 3_000);
@@ -775,7 +776,7 @@ describe("a pass's reads where no question can be taken", () => {
     );
 });
 
-describe("a question for the agent, with the agent not answering questions", () => {
+describe("a question for the agent, through the review's run", () => {
   /** A review of PR 7 concluded on `findings` and posted, its threads `T_<id>`, the agent answering. */
   const answering = (
     found: ReadonlyArray<ReturnType<typeof finding>>,
@@ -794,7 +795,7 @@ describe("a question for the agent, with the agent not answering questions", () 
       const done = yield* delivered(
         world,
         { kind: "reviewed", output: { summary: "To ask about.", findings: [...found] } },
-        { agentAnswers: true, ...o },
+        o,
       );
       yield* passingTime(wake(done.run, done.store));
       /** Writer `by` says `body` last in finding `id`'s thread. */
@@ -947,7 +948,7 @@ describe("a question for the agent, with the agent not answering questions", () 
             findings: [finding("f1", title, "src/a.ts", 10, true)],
           },
         },
-        { agentAnswers: true, answers },
+        { answers },
       );
       yield* passingTime(wake(run, store));
       world.threads
@@ -962,38 +963,6 @@ describe("a question for the agent, with the agent not answering questions", () 
       expect(out.replies).toEqual([{ kind: "asked", pr: PR, questions: 1 }]);
       expect(out.question).toMatchObject({ kind: "started", question: "q1" });
       expect(answers.map((a) => a.text)).toEqual(["@mergeloop is it, for a slow runner?"]);
-    }).pipe(Effect.provide(stores)),
-  );
-
-  it.effect("is kept nowhere: a writer's mention of the App in a thread answers nothing", () =>
-    Effect.gen(function* () {
-      const title = "Is this the right timeout";
-      const world = makeWorld({
-        writers: ["maint"],
-        initialThreads: [THREAD("T_Q", 101, title, false)],
-      });
-      const { store, run } = yield* delivered(world, {
-        kind: "reviewed",
-        output: {
-          summary: "One to ask about.",
-          findings: [finding("f1", title, "src/a.ts", 10, true)],
-        },
-      });
-      yield* passingTime(wake(run, store));
-      const latest = Option.getOrThrow(yield* store.latestReview(PR));
-      expect([latest.status, latest.findings.map((f) => f.threaded)]).toEqual(["asks", [true]]);
-      // A maintainer asks the agent in the finding's thread.
-      world.threads
-        .find((t) => t.id === "T_Q")
-        ?.rest.push({
-          databaseId: 900,
-          body: "@mergeloop is it, for a slow runner?",
-          author: { __typename: "User", login: "maint" },
-        });
-      yield* (yield* Store.Heard).keep("d1", [{ kind: "thread", pr: PR, by: "maint" }], 2_000);
-      const out = yield* run(2_000);
-      expect(out.replies).toEqual([{ kind: "unanswered", pr: PR }]);
-      expect(Option.getOrThrow(yield* store.latestReview(PR)).questions).toEqual([]);
     }).pipe(Effect.provide(stores)),
   );
 });

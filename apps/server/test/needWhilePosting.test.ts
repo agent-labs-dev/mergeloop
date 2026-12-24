@@ -120,6 +120,7 @@ const needOf = (pr: number, after: string | null) =>
       Option.none(),
       Option.fromNullishOr(after),
       got.read.posting,
+      got.read.answering,
     );
     return { kind: d.need.kind, unposted: d.need.unposted ?? false, layer: d.need.layer, id: d.id };
   });
@@ -206,6 +207,53 @@ describe("the need of a PR held by a review whose post is owed", () => {
         yield* concluded(7, "approved", "b".repeat(40));
         yield* queued(7, undefined, CHANGES);
         expect(yield* needOf(7, null)).toMatchObject({ kind: "threads" });
+      }).pipe(Effect.provide(Layer.fresh(stores))),
+  );
+});
+
+describe("the need of a PR held by a review whose agent answers a question in its threads", () => {
+  it.effect(
+    "waits while a question is unanswered or its reply owed, then is the review's own anew",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(T0);
+        yield* (yield* Store.RepoStore).setMeta(REPO_ID, "42");
+        const reviews = yield* Store.ReviewStore;
+        yield* queued(7, undefined, CHANGES);
+        const id = yield* sentBack(7);
+        yield* settled(7, id, "posted", T0 + 2);
+        const threads = yield* needOf(7, null);
+        expect(threads.kind).toBe("threads");
+        // A question for its agent: the PR waits on the answer.
+        yield* reviews.addQuestion(id, "f1", "@mergeloop why?", "maint", T0 + 3);
+        const waiting = yield* needOf(7, threads.id);
+        expect(waiting).toMatchObject({ kind: "wait", layer: null });
+        expect(waiting.id).not.toBe(threads.id);
+        // Answered, its reply owed: still the same wait.
+        const [taken] = Option.getOrThrow(yield* reviews.claimQuestion(0, T0 + 4));
+        expect(
+          yield* reviews.answerQuestion(
+            id,
+            taken.claim,
+            "q1",
+            { answer: "It holds." },
+            T0 + 5,
+            true,
+          ),
+        ).toBe(true);
+        expect(yield* needOf(7, waiting.id)).toEqual(waiting);
+        // Its reply settled, the answer logged: the review's own need, a new one.
+        yield* reviews.questionReplyDone(id, "q1");
+        yield* (yield* Store.RepoStore).record(
+          7 as PrNumber,
+          "review-answered",
+          "answered q1 on f1",
+          T0 + 6,
+          `answered:${id}:q1`,
+        );
+        const after = yield* needOf(7, waiting.id);
+        expect(after.kind).toBe("threads");
+        expect(new Set([threads.id, waiting.id, after.id]).size).toBe(3);
       }).pipe(Effect.provide(Layer.fresh(stores))),
   );
 });

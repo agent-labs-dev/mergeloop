@@ -65,6 +65,11 @@ export interface QueueRead {
    * holds them, not of an approval.
    */
   readonly posting?: ReadonlyArray<number>;
+  /**
+   * The PRs in its lanes whose newest review, which holds them, has a question its agent has not
+   * answered, or a reply its answer owes.
+   */
+  readonly answering?: ReadonlyArray<number>;
 }
 
 /** `QueueRead` of `prs`, read inside the repository's object, over its stores. */
@@ -73,11 +78,13 @@ export const queueRead = (
   prs: ReadonlyArray<PrNumber>,
 ): Effect.Effect<QueueRead, StoreError, RepoStore | ReviewStore> =>
   Effect.gen(function* () {
-    const { lanes, posting } = yield* lanesRead(repo);
+    const { lanes, posting, answering } = yield* lanesRead(repo);
     const exits = yield* (yield* RepoStore).lastExits(prs);
     return {
       lanes,
       posting,
+      // Where no question waits, the read is as it was before questions.
+      ...(answering.length === 0 ? {} : { answering }),
       exits: exits.map((e) => ({ pr: e.pr, outcome: e.outcome, detail: e.detail, at: e.at })),
     };
   });

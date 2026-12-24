@@ -5,6 +5,7 @@ import type { V1 } from "@mergeloop/api";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import {
+  ANSWERING,
   type Decided,
   debugString,
   decide,
@@ -575,6 +576,101 @@ describe("a PR held by a review whose post is owed", () => {
         );
         expect(before).not.toBe(yield* waitOf("review_changes", sentBack));
       }),
+  );
+});
+
+describe("a PR held by a review whose agent answers a question in its threads", () => {
+  const ask = (
+    reason: V1.HoldReasonView,
+    answering: ReadonlyArray<number>,
+    o: {
+      layer?: number | null;
+      posting?: ReadonlyArray<number>;
+      events?: ReadonlyArray<NeedEvent>;
+    } = {},
+  ) =>
+    decide(
+      status(held(reason, o.layer ?? null)),
+      Option.none(),
+      o.events ?? [],
+      Option.none(),
+      Option.none(),
+      Option.none(),
+      o.posting ?? [],
+      answering,
+    );
+
+  it.effect("waits where the review that holds it takes questions, and only on that PR", () =>
+    Effect.gen(function* () {
+      for (const reason of ["review_changes", "review_asks"] as const) {
+        expect((yield* ask(reason, [6])).need, reason).toEqual({
+          kind: "wait",
+          layer: null,
+          detail: ANSWERING,
+        });
+        expect((yield* ask(reason, [4], { layer: 4 })).need, reason).toMatchObject({
+          kind: "wait",
+          layer: 4,
+        });
+        expect((yield* ask(reason, [6], { layer: 4 })).need.kind, reason).not.toBe("wait");
+        expect((yield* ask(reason, [])).need.kind, reason).not.toBe("wait");
+      }
+      // A hold no question of the review's is part of: as before.
+      for (const reason of [
+        "review_failed",
+        "review_unposted",
+        "unresolved_threads",
+        "draft",
+      ] as const)
+        expect((yield* ask(reason, [6])).need.kind, reason).not.toBe("wait");
+      // A post owed waits as that, first.
+      expect((yield* ask("review_changes", [6], { posting: [6] })).need.detail).toBe(
+        "MergeLoop is posting its review on GitHub",
+      );
+    }),
+  );
+
+  it.effect(
+    "begins anew only a hold whose review takes questions: a failed review's stays the same",
+    () =>
+      Effect.gen(function* () {
+        const failed = [logged("00:10", "review-failed", "failed")];
+        const dropped = [
+          logged("00:20", "review-answered", "the answer about f1 was not posted"),
+          ...failed,
+        ];
+        const idOf = (reason: V1.HoldReasonView, events: ReadonlyArray<NeedEvent>) =>
+          Effect.map(ask(reason, [], { events }), (d) => d.id);
+        expect(yield* idOf("review_failed", dropped)).toBe(yield* idOf("review_failed", failed));
+        // A hold that takes questions begins anew.
+        expect(yield* idOf("review_asks", dropped)).not.toBe(yield* idOf("review_asks", failed));
+        // A post given up takes none either: its hold stays the same.
+        const gaveUp = [logged("00:10", "review-post-given-up", "its post was given up")];
+        const after = [
+          logged("00:20", "review-answered", "the answer about f1 was not posted"),
+          ...gaveUp,
+        ];
+        expect(yield* idOf("review_unposted", after)).toBe(yield* idOf("review_unposted", gaveUp));
+      }),
+  );
+
+  it.effect("is a new need once the answer's reply settled, though the review is the same", () =>
+    Effect.gen(function* () {
+      const sentBack = [logged("00:00", "review-sent-back", "sent 1 of 1 things back")];
+      const before = yield* ask("review_changes", [], { events: sentBack });
+      const waiting = yield* ask("review_changes", [6], { events: sentBack });
+      const answered = [logged("00:30", "review-answered", "answered q1 on f1"), ...sentBack];
+      const after = yield* ask("review_changes", [], { events: answered });
+      expect([before.need.kind, waiting.need.kind, after.need.kind]).toEqual([
+        "threads",
+        "wait",
+        "threads",
+      ]);
+      expect(new Set([before.id, waiting.id, after.id]).size).toBe(3);
+      // A later hold logged after it changes nothing: the answer began it.
+      const logged_ = [logged("00:40", "held", "the hold"), ...answered];
+      expect((yield* ask("review_changes", [], { events: logged_ })).id).toBe(after.id);
+    }),
   );
 });
 

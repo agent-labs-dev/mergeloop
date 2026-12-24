@@ -6,11 +6,13 @@
 // - answered with why there is none, no run asked and nothing counted, its reply owed: the review
 //   no longer its PR's latest, the head moved, the PR merging into another branch or no longer
 //   told to merge, the day's questions used up (counted as asking counts them), no key; or the
-//   runner refusing it for good, or past the longest a run may stay untold;
+//   runner refusing it for good, or past the longest a run may stay untold; or a day past its
+//   asking, with no run of it under way;
 // - answered with why there is none and no reply: its finding no longer takes a question, or
 //   GitHub has no such PR;
 // - its claim given back, to be taken again: a limit (until it lifts, stopping the pass), a read
-//   or a start that failed for now, the runner at capacity, or a run it cannot yet tell;
+//   or a start that failed for now, the runner at capacity, or a run it cannot yet tell; or, a day
+//   past its asking, a run of it under way, until that run's bound, nothing started;
 // - its run begun; or its claim found over, nothing written.
 import { Provider, RepoConfig, type Review, ReviewStatus } from "@mergeloop/core";
 import { GitHubNotFound } from "@mergeloop/github";
@@ -39,6 +41,12 @@ export const NOT_TOLD_TO_MERGE = "The PR is no longer told to merge.";
 export const NO_LONGER_HOLDS = "Its finding no longer holds.";
 export const DAY_USED = "The repository's answers for today are used up.";
 export const PR_GONE = "The PR is no longer on GitHub.";
+export const EXPIRED = "No answer came within a day of the question.";
+/** Why a question past its day is waited on: a run of it, begun before, may still deliver. */
+export const WAITING_RUN = "a run of it begun within its day may still deliver";
+
+/** How long a question waits for its answer: past it, with no run of it under way, none comes. */
+export const QUESTION_LIFE_MS = 24 * 60 * 60 * 1000;
 export const NOT_TOLD_RUN =
   "The job runner could not say whether its run was still going, past the longest a run takes.";
 
@@ -74,6 +82,7 @@ export interface QuestionDeps
     | "answerQuestion"
     | "releaseQuestion"
     | "questionsToday"
+    | "questionAskedAt"
     | "attemptsAwaiting"
   >;
   /** The answer's run asked of the job runner through the review's requester, as it answered. */
@@ -140,10 +149,22 @@ export const questionTake = (deps: QuestionDeps) => {
                   { kind: "limited", ...named, until: limit.until } as const,
                 ),
             });
+      // Its runs not concluded, as the store has them now.
+      const runs = Effect.map(store.attemptsAwaiting(r.id), (all) =>
+        all.filter((w) => w.attempt.kind === "answer" && w.attempt.question === q.id),
+      );
       const latest = yield* store.latestReview(r.number);
       if (!Option.exists(latest, (l) => l.id === r.id)) return yield* errored(NOT_LATEST);
       const f = r.findings.find((f) => f.finding.id === q.finding);
       if (f === undefined || !takesQuestion(r, f)) return yield* errored(NO_LONGER_HOLDS, false);
+      // A day past its asking, no start is asked for it again: a run of it under way may still
+      // deliver until its own bound, and is waited for; with none, no answer comes.
+      if (now >= (yield* store.questionAskedAt(r.id, q.id)) + QUESTION_LIFE_MS) {
+        const until = boundOf(yield* runs, now);
+        return until === undefined
+          ? yield* errored(EXPIRED)
+          : yield* released(WAITING_RUN, until - now);
+      }
       const read = yield* Effect.result(
         Effect.gen(function* () {
           const pull = yield* deps.pull(r.number);
@@ -195,17 +216,33 @@ export const questionTake = (deps: QuestionDeps) => {
         case "at capacity":
         case "for now":
           return yield* released(said(a.why));
+        // Bounded as a review's is: a run of it kept, none under way, is past the longest it may take.
         case "not yet": {
-          // Bounded as a review's is: past the longest its newest run may take, no answer.
-          const newest = (yield* store.attemptsAwaiting(r.id))
-            .filter((w) => w.attempt.kind === "answer" && w.attempt.question === q.id)
-            .at(-1);
-          return newest !== undefined && now >= newest.awaitedAt + NOT_YET_FOR_MS
+          const kept = yield* runs;
+          return kept.length > 0 && !underWayAt(kept, now)
             ? yield* errored(NOT_TOLD_RUN)
             : yield* released(said(a.why));
         }
       }
     });
+};
+
+/**
+ * Whether a run of a question is under way at `now`: one of its runs not concluded, recorded within
+ * the longest a run may stay untold (`NOT_YET_FOR_MS`).
+ */
+export const underWayAt = (
+  runs: ReadonlyArray<{ readonly awaitedAt: number }>,
+  now: number,
+): boolean => boundOf(runs, now) !== undefined;
+
+/** When the last of `runs` under way at `now` reaches its bound: none where none is under way. */
+const boundOf = (
+  runs: ReadonlyArray<{ readonly awaitedAt: number }>,
+  now: number,
+): number | undefined => {
+  const bounds = runs.map((w) => w.awaitedAt + NOT_YET_FOR_MS).filter((b) => now < b);
+  return bounds.length === 0 ? undefined : Math.max(...bounds);
 };
 
 /** Why there is no answer without a key for `provider`'s models. */

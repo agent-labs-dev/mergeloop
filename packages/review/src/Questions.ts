@@ -12,7 +12,8 @@
 //   or a start that failed for now, the runner at capacity, or a run it cannot yet tell;
 // - its run begun; or its claim found over, nothing written.
 import { Provider, RepoConfig, type Review, ReviewStatus } from "@mergeloop/core";
-import { type ReviewStore, takesQuestion } from "@mergeloop/store";
+import { GitHubNotFound } from "@mergeloop/github";
+import { clipUtf8, QUESTION_CAPS, type ReviewStore, takesQuestion } from "@mergeloop/store";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
@@ -36,6 +37,7 @@ export const OTHER_BRANCH = "The PR merges into another branch than the review w
 export const NOT_TOLD_TO_MERGE = "The PR is no longer told to merge.";
 export const NO_LONGER_HOLDS = "Its finding no longer holds.";
 export const DAY_USED = "The repository's answers for today are used up.";
+export const PR_GONE = "The PR is no longer on GitHub.";
 export const NOT_TOLD_RUN =
   "The job runner could not say whether its run was still going, past the longest a run takes.";
 
@@ -105,27 +107,38 @@ export const questionTake = (deps: QuestionDeps) => {
       const [r, q] = claimed.value;
       const named = { review: r.id, question: q.id };
       const lost = { kind: "lost", ...named } as const;
-      /** No answer, saying `why`: no run asked, its reply owed where `owed`. */
-      const errored = (why: string, owed = true) =>
-        Effect.map(store.answerQuestion(r.id, r.claim, q.id, { error: why }, now, owed), (wrote) =>
-          wrote ? ({ kind: "errored", ...named, why } as const) : lost,
+      /** No answer, saying `why` cut to the store's cap: no run asked, its reply owed where `owed`. */
+      const errored = (text: string, owed = true) => {
+        const why = clipUtf8(text, QUESTION_CAPS.error);
+        return Effect.map(
+          store.answerQuestion(r.id, r.claim, q.id, { error: why }, now, owed),
+          (wrote) => (wrote ? ({ kind: "errored", ...named, why } as const) : lost),
         );
+      };
       /** Its claim given back, to be taken again `after` on. */
       const released = (why: string, after = RETRY_AFTER_MS) =>
         Effect.map(store.releaseQuestion(r.id, r.claim, after, now), (wrote) =>
           wrote ? ({ kind: "released", ...named, why } as const) : lost,
         );
-      /** A read or a start that failed: a limit gives the claim back until it lifts. */
+      /**
+       * A read or a start that failed: GitHub has no such PR, for good, with no PR to reply on; a
+       * limit gives the claim back until it lifts, told even where the store cannot keep that.
+       */
       const failed = (e: unknown): Effect.Effect<QuestionTaken, unknown> =>
-        Option.match(limitOf(e), {
-          onNone: () => released(said(e)),
-          onSome: (limit) =>
-            Effect.as(released(said(e), limitWait(limit.until, now)), {
-              kind: "limited",
-              ...named,
-              until: limit.until,
-            } as const),
-        });
+        e instanceof GitHubNotFound && e.pr === r.number
+          ? errored(PR_GONE, false)
+          : Option.match(limitOf(e), {
+              onNone: () => released(said(e)),
+              onSome: (limit) =>
+                Effect.as(
+                  Effect.catch(released(said(e), limitWait(limit.until, now)), (s) =>
+                    Effect.logWarning(
+                      "a question's pause on a limit could not be kept: the limit still stops the pass",
+                    ).pipe(Effect.annotateLogs({ review: r.id, question: q.id, why: said(s) })),
+                  ),
+                  { kind: "limited", ...named, until: limit.until } as const,
+                ),
+            });
       const latest = yield* store.latestReview(r.number);
       if (!Option.exists(latest, (l) => l.id === r.id)) return yield* errored(NOT_LATEST);
       const f = r.findings.find((f) => f.finding.id === q.finding);

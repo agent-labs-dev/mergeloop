@@ -63,6 +63,7 @@ const makeRun = (
     asks?: Array<RunAsk>;
     answers?: Array<QuestionAsk>;
     botLogin?: Effect.Effect<string, unknown>;
+    agentAnswers?: boolean;
   } = {},
 ) =>
   Effect.gen(function* () {
@@ -103,6 +104,7 @@ const makeRun = (
             );
             return { kind: "started" } as const;
           }),
+        ...(o.agentAnswers === undefined ? {} : { agentAnswers: o.agentAnswers }),
         isPrivate: Effect.succeed(false),
         defaults: Effect.succeed(defaultSettings()),
         workspaceReview: Effect.succeed(Option.none()),
@@ -756,6 +758,41 @@ describe("a pass's reads where no question can be taken", () => {
 });
 
 describe("a question for the agent, with the agent not answering questions", () => {
+  it.effect("with the agent answering, is heard and taken in the same pass", () =>
+    Effect.gen(function* () {
+      const title = "Is this the right timeout";
+      const world = makeWorld({
+        writers: ["maint"],
+        initialThreads: [THREAD("T_Q", 101, title, false)],
+      });
+      const answers: Array<QuestionAsk> = [];
+      const { store, run } = yield* delivered(
+        world,
+        {
+          kind: "reviewed",
+          output: {
+            summary: "One to ask about.",
+            findings: [finding("f1", title, "src/a.ts", 10, true)],
+          },
+        },
+        { agentAnswers: true, answers },
+      );
+      yield* passingTime(wake(run, store));
+      world.threads
+        .find((t) => t.id === "T_Q")
+        ?.rest.push({
+          databaseId: 900,
+          body: "@mergeloop is it, for a slow runner?",
+          author: { __typename: "User", login: "maint" },
+        });
+      yield* (yield* Store.Heard).keep("d1", [{ kind: "thread", pr: PR, by: "maint" }], 2_000);
+      const out = yield* run(2_000);
+      expect(out.replies).toEqual([{ kind: "asked", pr: PR, questions: 1 }]);
+      expect(out.question).toMatchObject({ kind: "started", question: "q1" });
+      expect(answers.map((a) => a.text)).toEqual(["@mergeloop is it, for a slow runner?"]);
+    }).pipe(Effect.provide(stores)),
+  );
+
   it.effect("is kept nowhere: a writer's mention of the App in a thread answers nothing", () =>
     Effect.gen(function* () {
       const title = "Is this the right timeout";

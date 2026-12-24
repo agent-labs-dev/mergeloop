@@ -52,6 +52,8 @@ export interface RunOf extends ReadsOf {
   readonly start: WorkerDeps["start"];
   /** An answer's run's start, as the server's port answers it. */
   readonly answer: QuestionDeps["start"];
+  /** Whether the agent answers questions: `AGENT_ANSWERS` unless given. */
+  readonly agentAnswers?: boolean;
 }
 
 /** How the App is called into a thread: `@` and its slug, from its bot's login. */
@@ -83,7 +85,7 @@ export const repliesOf = (i: RunOf) => {
     threads: (n) => i.reviewing.threadsMarked(i.repo, n, Review.FINDING_MARKS),
     canWrite: (login) => i.reviewing.canWrite(i.repo, login),
     mention: Effect.map(i.botLogin, mentionOf),
-    agentAnswers: AGENT_ANSWERS,
+    agentAnswers: i.agentAnswers ?? AGENT_ANSWERS,
     comment: (n, body) => i.reviewing.comment(i.repo, n, body),
     askedAt: (r) => i.repoStore.recordedAt(endKey(r.id, r.ends)),
   });
@@ -126,7 +128,8 @@ export const reviewRun = (i: RunOf) => {
         resolve: (thread, resolved) => i.reviewing.resolveThread(thread, resolved),
         settle: answerSettle(i.store, i.repoStore),
       });
-      // Whether a question is open, as the posts' one read of what is owed says: none, no take.
+      // Whether a question is open, as the posts' one read of what is owed says, or as the replies
+      // heard one this pass: none, no take.
       let questionOpen = false;
       const owed = Effect.tap(i.store.owedDue, (o) =>
         Effect.sync(() => {
@@ -149,7 +152,13 @@ export const reviewRun = (i: RunOf) => {
         credential: read.credential,
         start: i.answer,
       });
-      return yield* pass(w, c, posts, heard, (at) =>
+      const hearing = (at: number) =>
+        Effect.tap(heard(at), (outs) =>
+          Effect.sync(() => {
+            if (outs.some((o) => o.kind === "asked")) questionOpen = true;
+          }),
+        );
+      return yield* pass(w, c, posts, hearing, (at) =>
         questionOpen ? question(at) : Effect.succeed({ kind: "none" } as const),
       )(now);
     });

@@ -3,12 +3,18 @@
 import * as SqliteClient from "@effect/sql-sqlite-node/SqliteClient";
 import { describe, expect, it } from "@effect/vitest";
 import { type PrNumber, RepoConfig, Review, ReviewSettings } from "@mergeloop/core";
-import { GitHubBudgetExceeded, GitHubFailed, GitHubRateLimited } from "@mergeloop/github";
+import {
+  GitHubBudgetExceeded,
+  GitHubFailed,
+  GitHubNotFound,
+  GitHubRateLimited,
+} from "@mergeloop/github";
 import { defaultSettings } from "@mergeloop/queue";
 import * as Store from "@mergeloop/store";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -20,6 +26,7 @@ import {
   NOT_TOLD_RUN,
   NOT_TOLD_TO_MERGE,
   OTHER_BRANCH,
+  PR_GONE,
   type QuestionAsk,
   type QuestionDeps,
   questionTake,
@@ -119,6 +126,8 @@ const take = (
     told?: boolean;
     key?: boolean;
     start?: StartAnswer | Error;
+    /** Whether a start that is not yet records its run as awaited, as one the runner holds. */
+    records?: boolean;
     /** The store's writes as these answer them, where given: a claim over meanwhile. */
     writes?: Partial<Pick<QuestionDeps["store"], "answerQuestion" | "releaseQuestion">>;
   } = {},
@@ -167,7 +176,7 @@ const take = (
           privately.push(isPrivate);
           if (o.start instanceof Error) return yield* Effect.fail(o.start);
           const a = o.start ?? { kind: "started" };
-          if (a.kind === "started")
+          if (a.kind === "started" || (a.kind === "not yet" && o.records === true))
             yield* store.attemptAwaited(
               { review: ask.review, kind: "answer", question: ask.question, attempt: ask.attempt },
               NOW,
@@ -574,6 +583,140 @@ describe("a question for the agent, taken", () => {
       );
       expect(yield* store.workDueAt(LEASE_MS, 0, NOW)).toEqual(Option.none());
       expect((yield* store.owedDue).questionOpen).toBe(false);
+    }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect(
+    "is taken again within the day's count after a run of it the runner could not yet tell, and that run's answer is kept",
+    () =>
+      Effect.gen(function* () {
+        const store = yield* Store.ReviewStore;
+        const sql = yield* SqlClient.SqlClient;
+        const other = yield* asked({ pr: 8 as PrNumber, head: "d".repeat(40) });
+        yield* sql`UPDATE review_questions SET answer = 'done' WHERE review = ${other}`;
+        // One run short of the day's limit, all of them another's, concluded.
+        for (let n = 1; n < QUESTION_LIMITS.perDay; n++)
+          yield* sql`INSERT INTO review_attempts
+              (review, kind, question, attempt, awaited_at, concluded_at)
+            VALUES (${other}, 'answer', 'q1', ${n}, ${NOW}, ${NOW})`;
+        const id = yield* asked();
+        // Its run recorded, the runner unable to say: given back.
+        const first = yield* take({ start: { kind: "not yet", why: "taking it" }, records: true });
+        expect((yield* first.run(NOW)).kind).toBe("released");
+        const claim = first.asks[0]?.attempt ?? -1;
+        // Taken again: its own run, not yet concluded, does not count against it.
+        expect(yield* store.questionsToday(NOW + RETRY_AFTER_MS, id, "q1")).toBe(
+          QUESTION_LIMITS.perDay - 1,
+        );
+        const again = yield* take();
+        expect(yield* again.run(NOW + RETRY_AFTER_MS)).toEqual({
+          kind: "started",
+          review: id,
+          question: "q1",
+        });
+        // The first run delivers: its answer is the question's.
+        expect(
+          yield* store.answerDelivered(
+            { review: id, kind: "answer", question: "q1", attempt: claim },
+            { kind: "answered", text: "It is capped upstream.", withdraws: Option.none() },
+            NOW + 2 * RETRY_AFTER_MS,
+          ),
+        ).toEqual({ kind: "answered" });
+        expect(yield* held(id)).toMatchObject({
+          answer: "It is capped upstream.",
+          error: null,
+          reply_due: 1,
+        });
+      }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect("keeps a refusal's text cut to the store's cap on a whole code point", () =>
+    Effect.gen(function* () {
+      const id = yield* asked();
+      const t = yield* take({ start: { kind: "refused", why: "é".repeat(750) } });
+      const out = yield* t.run(NOW);
+      const why = out.kind === "errored" ? (out.why ?? "") : "";
+      const bytes = new TextEncoder().encode(why).length;
+      expect([out.kind, bytes <= Store.QUESTION_CAPS.error, why.endsWith("…")]).toEqual([
+        "errored",
+        true,
+        true,
+      ]);
+      expect(yield* held(id)).toMatchObject({ claimed_at: null, error: why, reply_due: 1 });
+    }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect("is answered for good, no reply owed, where GitHub has no such PR", () =>
+    Effect.gen(function* () {
+      const id = yield* asked();
+      const t = yield* take({ pull: new GitHubNotFound({ what: "pull 7", pr: PR }) });
+      expect(yield* t.run(NOW)).toEqual({
+        kind: "errored",
+        review: id,
+        question: "q1",
+        why: PR_GONE,
+      });
+      expect(yield* held(id)).toMatchObject({ claimed_at: null, error: PR_GONE, reply_due: 0 });
+    }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect("gives its claim back where what was not found is not the PR", () =>
+    Effect.gen(function* () {
+      const id = yield* asked();
+      for (const missing of [
+        new GitHubNotFound({ what: "ref heads/main" }),
+        new GitHubNotFound({ what: "pull 8", pr: 8 }),
+      ]) {
+        const t = yield* take({ pull: missing });
+        expect((yield* t.run(NOW + RETRY_AFTER_MS * (missing.pr === undefined ? 0 : 1))).kind).toBe(
+          "released",
+        );
+      }
+      expect(yield* held(id)).toMatchObject({ error: null, reply_due: 0 });
+    }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect("still says a limit where the store cannot give its claim back", () =>
+    Effect.gen(function* () {
+      const id = yield* asked();
+      const logs: Array<string> = [];
+      const logged = Logger.layer([Logger.make((l) => void logs.push(Logger.formatLogFmt.log(l)))]);
+      const t = yield* take({
+        pull: new GitHubBudgetExceeded(400),
+        writes: {
+          releaseQuestion: () =>
+            Effect.fail(new Store.StoreError({ message: "store unavailable" })),
+        },
+      });
+      expect(yield* t.run(NOW).pipe(Effect.provide(logged))).toEqual({
+        kind: "limited",
+        review: id,
+        question: "q1",
+        until: Option.none(),
+      });
+      const warned = logs.filter((l) => l.includes("could not be kept"));
+      expect(warned.length).toBe(1);
+      for (const field of ["level=WARN", `review=${id}`, "question=q1", "store unavailable"])
+        expect(warned[0]).toContain(field);
+    }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect("says a newer review stands before that its finding no longer holds", () =>
+    Effect.gen(function* () {
+      const store = yield* Store.ReviewStore;
+      const id = yield* asked();
+      yield* store.withdrawFinding(id, "f1", "wrong", T0 + 5);
+      yield* store.startReview(PR, "c".repeat(40), "main", Option.none(), Option.none(), T0 + 6);
+      expect(yield* (yield* take()).run(NOW)).toMatchObject({ kind: "errored", why: NOT_LATEST });
+      expect(yield* held(id)).toMatchObject({ error: NOT_LATEST, reply_due: 1 });
+    }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect("says the head moved before that the PR merges into another branch", () =>
+    Effect.gen(function* () {
+      yield* asked();
+      const t = yield* take({ pull: { head: "c".repeat(40), trunk: "next" } });
+      expect(yield* t.run(NOW)).toMatchObject({ kind: "errored", why: MOVED_ON });
     }).pipe(Effect.provide(stores)),
   );
 });

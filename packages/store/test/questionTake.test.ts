@@ -245,4 +245,18 @@ describe("a question's take, as the store keeps it", () => {
       ).toEqual([{ answer: "delivered", error: null }]);
     }).pipe(Effect.provide(Stores)),
   );
+
+  it.effect("readsWhenAQuestionWasAskedAndRefusesOneNotKept", () =>
+    Effect.gen(function* () {
+      const store = yield* ReviewStore;
+      const id = yield* asked();
+      expect(yield* store.questionAskedAt(id, "q1")).toBe(T0 + 3);
+      expect((yield* Effect.flip(store.questionAskedAt(id, "q9"))).message).toBe(
+        `no question q9 of review ${id}`,
+      );
+      expect((yield* Effect.flip(store.questionAskedAt(-1, "q1"))).message).toContain(
+        "must be an integer",
+      );
+    }).pipe(Effect.provide(Stores)),
+  );
 });

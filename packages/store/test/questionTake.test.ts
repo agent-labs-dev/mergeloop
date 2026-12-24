@@ -65,9 +65,14 @@ describe("a question's take, as the store keeps it", () => {
       expect(yield* store.dueAt(LEASE)).toEqual(Option.some(T0 + 10 + LEASE));
       expect(yield* store.releaseQuestion(id, r.claim, 60_000, T0 + 20)).toBe(true);
       expect(yield* store.dueAt(LEASE)).toEqual(Option.some(T0 + 20 + 60_000));
-      // Answered: nothing open, nothing due.
+      // Answered, or answered with why there is none: nothing open, nothing due.
       const [again] = Option.getOrThrow(yield* store.claimQuestion(LEASE, T0 + 20 + 60_000));
-      yield* store.answerQuestion(id, again.claim, "q1", { error: "no" }, T0 + 90_000);
+      yield* store.answerQuestion(id, again.claim, "q1", { answer: "because" }, T0 + 90_000);
+      expect(yield* store.dueAt(LEASE)).toEqual(Option.none());
+      expect((yield* store.owedDue).questionOpen).toBe(false);
+      const other = yield* asked(8 as PrNumber);
+      const [o] = Option.getOrThrow(yield* store.claimQuestion(LEASE, T0 + 90_001));
+      yield* store.answerQuestion(other, o.claim, "q1", { error: "no" }, T0 + 90_002);
       expect(yield* store.dueAt(LEASE)).toEqual(Option.none());
       expect((yield* store.owedDue).questionOpen).toBe(false);
     }).pipe(Effect.provide(Stores)),
@@ -103,9 +108,28 @@ describe("a question's take, as the store keeps it", () => {
         retry_at: number | null;
       }>;
       expect(held).toEqual({ claimed_at: T0 + 10, retry_at: null });
+      // Given back once: not again, though its claim is the same.
+      expect(yield* store.releaseQuestion(id, r.claim, 60_000, T0 + 20)).toBe(true);
+      expect(yield* store.releaseQuestion(id, r.claim, 60_000, T0 + 21)).toBe(false);
+      // A wait, a time or an id that is no natural is refused.
+      for (const [after, at, of] of [
+        [-1, T0, id],
+        [60_000, -1, id],
+        [60_000, T0, -1],
+      ] as const)
+        expect(
+          (yield* Effect.flip(store.releaseQuestion(of, r.claim, after, at))).message,
+        ).toContain("must be an integer");
+      expect((yield* Effect.flip(store.questionsToday(-1, id, "q1"))).message).toContain(
+        "must be an integer",
+      );
+      expect((yield* Effect.flip(store.questionsToday(T0, -1, "q1"))).message).toContain(
+        "must be an integer",
+      );
+      yield* store.claimQuestion(0, T0 + 30);
       // Approved since: its claim is no question's.
       yield* exec("UPDATE reviews SET status = 'approved' WHERE id = ?", id);
-      expect(yield* store.releaseQuestion(id, r.claim, 60_000, T0 + 20)).toBe(false);
+      expect(yield* store.releaseQuestion(id, r.claim + 1, 60_000, T0 + 40)).toBe(false);
     }).pipe(Effect.provide(Stores)),
   );
 

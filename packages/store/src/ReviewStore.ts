@@ -2093,7 +2093,10 @@ export class ReviewStore extends Context.Service<
         questionsToday: (now, id, question) =>
           Effect.andThen(
             naturals({ now, id }),
-            sql<{ n: number }>`SELECT ${dayCount(now, sql`(q.review = ${id} AND q.id = ${question})`)} AS n`,
+            sql<{
+              n: number;
+            }>`SELECT ${dayCount(now, sql`(q.review = ${id} AND q.id = ${question})`)}
+              AS n`,
           ).pipe(
             Effect.map(([row]) => row?.n ?? 0),
             wrap("count the day's questions"),

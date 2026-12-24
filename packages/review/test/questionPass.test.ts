@@ -74,7 +74,7 @@ describe("a question's take in a pass", () => {
 });
 
 describe("the pass after a question's take", () => {
-  const after = (question: QuestionTaken): PassAnswer =>
+  const answerAfter = (question: QuestionTaken): PassAnswer =>
     ({
       due: [],
       posts: [],
@@ -88,7 +88,7 @@ describe("the pass after a question's take", () => {
 
   it("is at once where it began an answer's run, or answered it with why there is none", () => {
     for (const kind of ["started", "errored"] as const)
-      expect(nextPass(after({ kind, ...named }), Option.none(), NOW), kind).toEqual({
+      expect(nextPass(answerAfter({ kind, ...named }), Option.none(), NOW), kind).toEqual({
         kind: "now",
       });
   });
@@ -99,12 +99,12 @@ describe("the pass after a question's take", () => {
       { kind: "lost", ...named },
       { kind: "none" },
     ] as const)
-      expect(nextPass(after(q), Option.some(NOW + 60_000), NOW), q.kind).toEqual({
+      expect(nextPass(answerAfter(q), Option.some(NOW + 60_000), NOW), q.kind).toEqual({
         kind: "at",
         at: NOW + 60_000,
       });
     // Due already: no sooner than the gap.
-    expect(nextPass(after({ kind: "none" }), Option.some(0), NOW)).toEqual({
+    expect(nextPass(answerAfter({ kind: "none" }), Option.some(0), NOW)).toEqual({
       kind: "at",
       at: NOW + PASS_GAP_MS,
     });

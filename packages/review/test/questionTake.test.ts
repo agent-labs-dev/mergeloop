@@ -2,7 +2,7 @@
 // no claim is left held where it is given back, and when the question is taken again.
 import * as SqliteClient from "@effect/sql-sqlite-node/SqliteClient";
 import { describe, expect, it } from "@effect/vitest";
-import { type PrNumber, Review, ReviewSettings } from "@mergeloop/core";
+import { type PrNumber, RepoConfig, Review, ReviewSettings } from "@mergeloop/core";
 import { GitHubBudgetExceeded, GitHubFailed, GitHubRateLimited } from "@mergeloop/github";
 import { defaultSettings } from "@mergeloop/queue";
 import * as Store from "@mergeloop/store";
@@ -119,16 +119,19 @@ const take = (
     told?: boolean;
     key?: boolean;
     start?: StartAnswer | Error;
+    /** The store's writes as these answer them, where given: a claim over meanwhile. */
+    writes?: Partial<Pick<QuestionDeps["store"], "answerQuestion" | "releaseQuestion">>;
   } = {},
 ) =>
   Effect.gen(function* () {
     const store = yield* Store.ReviewStore;
     const seen: Array<string> = [];
     const asks: Array<QuestionAsk> = [];
+    const privately: Array<boolean> = [];
     const deps: QuestionDeps = {
       place: { installationId: 1, repoId: 2, publicUrl: "https://example.com" },
       repo: "o/r",
-      store,
+      store: { ...store, ...o.writes },
       pull: () =>
         Effect.suspend(() => {
           seen.push("pull");
@@ -157,10 +160,11 @@ const take = (
           seen.push("key");
           return (o.key ?? true) ? Option.some({ onPlan: false }) : Option.none();
         }),
-      start: (ask) =>
+      start: (ask, isPrivate) =>
         Effect.gen(function* () {
           seen.push("start");
           asks.push(ask);
+          privately.push(isPrivate);
           if (o.start instanceof Error) return yield* Effect.fail(o.start);
           const a = o.start ?? { kind: "started" };
           if (a.kind === "started")
@@ -171,7 +175,7 @@ const take = (
           return a;
         }),
     };
-    return { run: questionTake(deps), seen, asks };
+    return { run: questionTake(deps), seen, asks, privately };
   });
 
 describe("a question for the agent, taken", () => {
@@ -212,6 +216,78 @@ describe("a question for the agent, taken", () => {
         // Its claim stays held for the run's delivery.
         expect((yield* held(id)).claimed_at).toBe(NOW);
       }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect("asks a fork's or a layer's, its head the review's, onto the base it merges onto", () =>
+    Effect.gen(function* () {
+      const id = yield* asked();
+      // A fork's head as its GraphQL lags it: not checked. A stack's layer: below its base.
+      const t = yield* take({
+        pull: { fork: true, head: "c".repeat(40), base: "layer", private: true },
+      });
+      expect((yield* t.run(NOW)).kind).toBe("started");
+      expect(t.seen).toEqual(["pull", "told", "key", "head layer", "start"]);
+      expect(t.asks[0]).toMatchObject({
+        review: id,
+        head: HEAD,
+        fork: true,
+        below: "layer",
+        settings: Schema.encodeSync(RepoConfig.RepoSettings)(defaultSettings()),
+      });
+      expect(t.privately).toEqual([true]);
+    }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect("writes nothing where its claim is found over as it ends", () =>
+    Effect.gen(function* () {
+      const id = yield* asked();
+      const over = { kind: "lost", review: id, question: "q1" };
+      const ended = yield* take({
+        told: false,
+        writes: { answerQuestion: () => Effect.succeed(false) },
+      });
+      expect(yield* ended.run(NOW)).toEqual(over);
+      const given = yield* take({
+        start: { kind: "for now", why: "down" },
+        writes: { releaseQuestion: () => Effect.succeed(false) },
+      });
+      expect(yield* given.run(NOW + LEASE_MS)).toEqual(over);
+    }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect("is answered, nothing read, about a finding its review does not have", () =>
+    Effect.gen(function* () {
+      const store = yield* Store.ReviewStore;
+      yield* store.startReview(PR, HEAD, "main", Option.none(), Option.none(), T0);
+      const c = Option.getOrThrow(yield* store.claimReview(0, T0 + 1));
+      yield* store.concludeReview(
+        c.id,
+        { kind: "claim", claim: c.claim },
+        {
+          kind: "done",
+          done: {
+            status: "changes",
+            error: Option.none(),
+            refused: false,
+            ranOut: Option.none(),
+            summary: "s",
+            findings: [judged("f1", true)],
+            asked: [],
+          },
+          settles: [],
+        },
+        T0 + 2,
+      );
+      yield* store.addQuestion(c.id, "f9", "@mergeloop which?", "bo", T0 + 3);
+      const t = yield* take();
+      expect(yield* t.run(NOW)).toEqual({
+        kind: "errored",
+        review: c.id,
+        question: "q1",
+        why: NO_LONGER_HOLDS,
+      });
+      expect(t.seen).toEqual([]);
+    }).pipe(Effect.provide(stores)),
   );
 
   it.effect("carries the question's text as the store kept it: cut to its cap", () =>
@@ -416,7 +492,15 @@ describe("a question for the agent, taken", () => {
       const id = yield* asked();
       const first = yield* take();
       yield* first.run(NOW);
-      // Its run recorded at NOW: the lease runs out, and the runner cannot say.
+      // Its run recorded at NOW: the lease runs out, and the runner cannot say. Another
+      // question's run, newer, is not its own.
+      yield* store.askQuestion(id, "f2", "@mergeloop and this?", "bo", NOW, QUESTION_LIMITS);
+      yield* SqlClient.SqlClient.pipe(
+        Effect.flatMap(
+          (sql) => sql`INSERT INTO review_attempts (review, kind, question, attempt, awaited_at)
+            VALUES (${id}, 'answer', 'q2', 9, ${NOW + 5})`,
+        ),
+      );
       const notYet = { start: { kind: "not yet", why: "taking it" } } as const;
       const within = yield* take(notYet);
       expect((yield* within.run(NOW + NOT_YET_FOR_MS - 1)).kind).toBe("released");
@@ -431,7 +515,7 @@ describe("a question for the agent, taken", () => {
         why: NOT_TOLD_RUN,
       });
       expect(yield* held(id)).toMatchObject({ error: NOT_TOLD_RUN, reply_due: 1 });
-      expect((yield* store.attemptsAwaiting(id)).length).toBe(1);
+      expect((yield* store.attemptsAwaiting(id)).length).toBe(2);
     }).pipe(Effect.provide(stores)),
   );
 

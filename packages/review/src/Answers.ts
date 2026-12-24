@@ -17,7 +17,7 @@
 // Differs from the Rust on purpose: the reply is owed until it is sent, dropped or given up, and
 // it is sent only for the PR's latest review at the PR's head.
 import { type PrNumber, Review, ReviewStatus } from "@mergeloop/core";
-import type { CommentedThread } from "@mergeloop/github";
+import { type CommentedThread, GitHubNotFound, isGitHubError } from "@mergeloop/github";
 import type { EndSaid, QuestionReplyDue, ReviewStore } from "@mergeloop/store";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -119,10 +119,11 @@ const threadAbout = (title: string, threads: ReadonlyArray<CommentedThread>) =>
 
 /**
  * The posts step: what is owed read once (`owedDue`), the reviews' posts sent first, then the
- * answers' replies, unless a limit stopped the posts.
+ * answers' replies, unless a post's result carries a limit: one it met, or one that held it when
+ * it was given up or found not owed.
  */
 export const postsThenAnswers =
-  <P extends { readonly kind: string }, R, Q, A>(
+  <P extends { readonly kind: string; readonly limited?: unknown }, R, Q, A>(
     owedDue: Effect.Effect<{ readonly posts: R; readonly replies: Q }, unknown>,
     posts: (now: number, owed: R) => Effect.Effect<ReadonlyArray<P>, unknown>,
     answers: (now: number, owed: Q) => Effect.Effect<ReadonlyArray<A>, unknown>,
@@ -131,7 +132,7 @@ export const postsThenAnswers =
     Effect.gen(function* () {
       const owed = yield* owedDue;
       const sent = yield* posts(now, owed.posts);
-      if (sent.some((s) => s.kind === "limited")) return sent;
+      if (sent.some((s) => s.kind === "limited" || s.limited !== undefined)) return sent;
       return [...sent, ...(yield* answers(now, owed.replies))];
     });
 
@@ -181,11 +182,15 @@ export const sendAnswers =
           });
         // Past its bound from when it was owed: given up, nothing asked of GitHub.
         if (now - due.owedAt > POST_OWED_MS) {
-          const r = Option.getOrUndefined(yield* d.store.review(review));
+          const found = yield* Effect.result(d.store.review(review));
+          if (found._tag === "Failure") {
+            out.push(storeFailed(due, now, found.failure));
+            continue;
+          }
           out.push(
             yield* settled(
               "answer given up",
-              r?.number,
+              Option.getOrUndefined(found.success)?.number,
               `the answer to ${question} was not posted: it was owed past ${POST_OWED_MS / 3_600_000} hours`,
             ),
           );
@@ -204,7 +209,11 @@ export const sendAnswers =
             });
             break;
           }
-          out.push(yield* leftOwed(d, due, now, said(read.failure)));
+          out.push(
+            isGitHubError(read.failure)
+              ? yield* leftOwed(d, due, now, said(read.failure))
+              : storeFailed(due, now, read.failure),
+          );
           continue;
         }
         const t = read.success;
@@ -253,6 +262,16 @@ export const sendAnswers =
       return out;
     });
 
+/** The store failed on reply `due` at `now`: owed still, tried again a minute on, nothing kept. */
+const storeFailed = (due: QuestionReplyDue, now: number, e: unknown) =>
+  ({
+    kind: "failed",
+    review: due.review,
+    question: due.question,
+    why: said(e),
+    next: now + POST_RETRY_MS,
+  }) as const;
+
 /** Tried and left owed at `now`: next tried as a post is. */
 const leftOwed = (d: AnswerSends, due: QuestionReplyDue, now: number, why: string) =>
   Effect.gen(function* () {
@@ -296,11 +315,20 @@ const target = (d: AnswerSends, due: QuestionReplyDue): Effect.Effect<Target, un
         ? { err: q.error.value }
         : undefined;
     if (answer === undefined) return drop("it has no answer");
-    const pull = yield* d.reads.pull(r.number);
-    const head = pull.fork ? yield* d.reads.pullHead(r.number) : pull.head;
+    // The store first: a reply of a review no longer the PR's latest asks GitHub nothing.
     const latest = yield* d.store.latestReview(r.number);
-    if (!Option.exists(latest, (l) => l.id === r.id) || r.headSha !== head)
-      return drop("a newer head's review took its review's place");
+    if (!Option.exists(latest, (l) => l.id === r.id))
+      return drop("a newer review of the PR took its review's place");
+    const pull = yield* d.reads.pull(r.number);
+    // A fork's pull ref GitHub no longer has: the head it gave for the PR.
+    const head = pull.fork
+      ? yield* Effect.catch(d.reads.pullHead(r.number), (e) =>
+          e instanceof GitHubNotFound && e.pr === undefined
+            ? Effect.succeed(pull.head)
+            : Effect.fail(e),
+        )
+      : pull.head;
+    if (r.headSha !== head) return drop("the PR moved on from its review's head");
     if (!ReviewStatus.answersFor(r, pull.trunk))
       return drop("the PR merges into another branch than its review was made for");
     if (!(yield* d.reads.told(r.number, pull)).requested)

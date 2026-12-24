@@ -152,8 +152,8 @@ export const reviewDeliveriesOf = (
       return "concluded" as const;
     }),
   /**
-   * Question `question` of review `review`, its attempt `attempt`, delivered: taken whole, `kept`
-   * (the delivery, JSON) on its attempt's row; its reply owed, which arms the alarm. Not awaited
+   * Question `question` of review `review`, its attempt `attempt`, delivered: taken whole, its
+   * attempt concluded, its reply owed, which arms the alarm. Not awaited
    * where the store records no such attempt: then nothing is written.
    */
   answered: (
@@ -164,7 +164,6 @@ export const reviewDeliveriesOf = (
       readonly attempt: number;
     },
     ended: AnswerEnd,
-    kept: string,
   ): Effect.Effect<"concluded" | "not awaited", unknown> =>
     Effect.gen(function* () {
       const now = yield* Clock.currentTimeMillis;
@@ -175,7 +174,7 @@ export const reviewDeliveriesOf = (
         attempt: named.attempt,
       } as const;
       const taken: AnswerTaken = yield* due.inOne(
-        Effect.tap(store.answerDelivered(at, answerDeliveredOf(ended), kept, now), (t) =>
+        Effect.tap(store.answerDelivered(at, answerDeliveredOf(ended), now), (t) =>
           t.kind === "withdrew"
             ? Effect.andThen(
                 record(

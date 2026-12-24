@@ -529,8 +529,8 @@ const REVIEW_TRUNK_DDL = [
  */
 const REVIEW_QUESTION_REPLIES_DDL = [
   "ALTER TABLE review_questions ADD COLUMN asked_at INTEGER CHECK (asked_at IS NULL OR asked_at >= 0)",
-  "ALTER TABLE review_questions ADD COLUMN reply_due INTEGER NOT NULL DEFAULT 0 CHECK (reply_due IN (0, 1))",
   "ALTER TABLE review_questions ADD COLUMN reply_owed_at INTEGER CHECK (reply_owed_at IS NULL OR reply_owed_at >= 0)",
+  "ALTER TABLE review_questions ADD COLUMN reply_due INTEGER NOT NULL DEFAULT 0 CHECK (reply_due IN (0, 1) AND (reply_due = 0 OR reply_owed_at IS NOT NULL))",
   "ALTER TABLE review_questions ADD COLUMN reply_tried_at INTEGER CHECK (reply_tried_at IS NULL OR reply_tried_at >= 0)",
   "ALTER TABLE review_questions ADD COLUMN reply_withdrew INTEGER NOT NULL DEFAULT 0 CHECK (reply_withdrew IN (0, 1))",
   "CREATE INDEX review_questions_reply_due ON review_questions (seq) WHERE reply_due = 1",

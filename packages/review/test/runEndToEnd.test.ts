@@ -5,7 +5,7 @@
 // answers; and a rate limit, a spent budget or a failure at each read and write.
 import * as SqliteClient from "@effect/sql-sqlite-node/SqliteClient";
 import { describe, expect, it } from "@effect/vitest";
-import type { PrNumber } from "@mergeloop/core";
+import { type PrNumber, Review } from "@mergeloop/core";
 import {
   App,
   GitHub,
@@ -21,6 +21,7 @@ import * as Fiber from "effect/Fiber";
 import type { HttpClient } from "effect/http";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 import { TestClock } from "effect/testing";
 import * as Client from "../../github/src/Client.ts";
 import { appLayer } from "../../github/test/support/app.ts";
@@ -839,6 +840,60 @@ describe("a standing review counts only from a person", () => {
         expect((yield* run(3_000)).replies).toEqual([
           { kind: "answered", pr: PR, status: "approved" },
         ]);
+      }).pipe(Effect.provide(stores)),
+  );
+});
+
+describe("an answer's reply, in the wake's posts", () => {
+  it.effect(
+    "goes out in its finding's thread, which it resolves where it withdrew the finding",
+    () =>
+      Effect.gen(function* () {
+        const title = "Retry has no cap";
+        const world = makeWorld({ initialThreads: [THREAD("T_F", 101, title, false)] });
+        const store = yield* Store.ReviewStore;
+        const r = yield* store.startReview(PR, HEAD, "main", Option.none(), Option.none(), 0);
+        const c = Option.getOrThrow(yield* store.claimReview(LEASE_MS, 1));
+        const sentBack = Schema.decodeUnknownSync(Review.Judged)({
+          ...Schema.encodeSync(Review.Finding)(finding("f1", title, "src/a.ts", 10, false)),
+          sent_back: true,
+          asked: false,
+          threaded: true,
+          bar: 50,
+        });
+        const done = {
+          status: "changes" as const,
+          error: Option.none(),
+          refused: false,
+          ranOut: Option.none(),
+          summary: "s",
+          findings: [sentBack],
+          asked: [],
+        };
+        yield* store.concludeReview(
+          r.id,
+          { kind: "claim", claim: c.claim },
+          { kind: "done", done, settles: [] },
+          2,
+        );
+        yield* store.postDone(r.id, 1, 3);
+        const q = yield* store.addQuestion(r.id, "f1", "it is capped upstream", "ann", 4);
+        const [taken] = Option.getOrThrow(yield* store.claimQuestion(LEASE_MS, 5));
+        const at = { review: r.id, kind: "answer", question: q.id, attempt: taken.claim } as const;
+        yield* store.attemptAwaited(at, 6);
+        const text = "It is capped upstream.\nVERDICT: withdrawn";
+        expect(
+          (yield* store.answerDelivered(
+            at,
+            { kind: "answered", text, withdraws: Option.some("wrong") },
+            7,
+          )).kind,
+        ).toBe("withdrew");
+        yield* TestClock.adjust(1_000);
+        yield* wake(yield* makeRun(world), store);
+        expect(world.seen).toContain("POST /repos/o/r/pulls/7/comments/101/replies");
+        expect(world.seen).toContain("graphql resolve T_F");
+        expect((yield* store.owedDue).replies).toEqual([]);
       }).pipe(Effect.provide(stores)),
   );
 });

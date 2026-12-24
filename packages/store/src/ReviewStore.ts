@@ -774,8 +774,8 @@ export class ReviewStore extends Context.Service<
     ) => Effect.Effect<boolean, StoreError>;
     /**
      * A delivery of answer attempt `at`, taken in one transaction, matched by its attempt's record
-     * alone, never by the review's claim: only where `at` is awaited, which it concludes, keeping
-     * `delivery` (JSON) on its row. Where its question is still open, its answer or why it has
+     * alone, never by the review's claim: only where `at` is awaited, which it concludes. Where its
+     * question is still open, its answer or why it has
      * none is kept, bounded to the question's caps, and the review's claim given back. Only where
      * the review still asks or sends something back and is the PR's latest does the answer act:
      * its reply is owed, and, its finding sent back and its verdict withdrawing it, the finding is
@@ -784,7 +784,6 @@ export class ReviewStore extends Context.Service<
     readonly answerDelivered: (
       at: Extract<ReviewAttempt, { readonly kind: "answer" }>,
       ended: AnswerDelivered,
-      delivery: string,
       now: number,
     ) => Effect.Effect<AnswerTaken, StoreError>;
     /**
@@ -1922,7 +1921,7 @@ export class ReviewStore extends Context.Service<
         withdrawFinding: (id, finding, outcome, now) =>
           withdrawing(id, finding, outcome, now).pipe(wrap("withdraw a finding")),
 
-        answerDelivered: (at, ended, delivery, now) =>
+        answerDelivered: (at, ended, now) =>
           Effect.gen(function* () {
             yield* attemptArgs(at, { now });
             return yield* sql.withTransaction(
@@ -1931,9 +1930,7 @@ export class ReviewStore extends Context.Service<
                   FROM review_attempts WHERE ${attemptWhere(at)}`;
                 if (row === undefined) return { kind: "not awaited" } as const;
                 if (row.concluded_at !== null) return { kind: "replayed" } as const;
-                yield* fits("review_attempts", { delivery }, { where: attemptWhere(at) });
-                yield* sql`UPDATE review_attempts
-                  SET concluded_at = max(${now}, awaited_at), delivery = ${delivery}
+                yield* sql`UPDATE review_attempts SET concluded_at = max(${now}, awaited_at)
                   WHERE ${attemptWhere(at)}`;
                 // The first question by that id, as `answerQuestion` reads it, while it is open.
                 const question = sql`review = ${at.review} AND position = (SELECT min(position)

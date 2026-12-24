@@ -3,7 +3,13 @@
 import * as SqliteClient from "@effect/sql-sqlite-node/SqliteClient";
 import { describe, expect, it } from "@effect/vitest";
 import { type PrNumber, RepoName, Review, ReviewSettings } from "@mergeloop/core";
-import { type CommentedThread, GitHub, GitHubFailed, GitHubRateLimited } from "@mergeloop/github";
+import {
+  type CommentedThread,
+  GitHub,
+  GitHubFailed,
+  GitHubNotFound,
+  GitHubRateLimited,
+} from "@mergeloop/github";
 import * as Store from "@mergeloop/store";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -16,7 +22,7 @@ import { type AnswerSends, answerMark, postsThenAnswers, sendAnswers } from "../
 import { reviewDeliveriesOf } from "../src/Deliveries.ts";
 import { reviewHold } from "../src/Gate.ts";
 import { answerKey } from "../src/Keys.ts";
-import { nextTry, POST_OWED_MS } from "../src/Sending.ts";
+import { nextTry, POST_OWED_MS, POST_RETRY_MS } from "../src/Sending.ts";
 import { answerSettle } from "../src/Wiring.ts";
 
 const T0 = 1_800_000_000_000;
@@ -104,6 +110,9 @@ const github = (
     reply?: () => Effect.Effect<void, unknown>;
     /** What reading the PR fails with, if it fails. */
     pullFails?: unknown;
+    /** A fork: its real head is its pull ref's (`pullHead`), as `forkHead` answers it. */
+    fork?: boolean;
+    forkHead?: () => Effect.Effect<string, unknown>;
   } = {},
 ) => {
   const calls: Array<string> = [];
@@ -128,7 +137,7 @@ const github = (
       }).pipe(
         Effect.map(() => ({
           head: o.head ?? "h1",
-          fork: false,
+          fork: o.fork ?? false,
           base: "main",
           trunk: o.trunk ?? "main",
           private: false,
@@ -136,7 +145,11 @@ const github = (
           author: Option.none(),
         })),
       ),
-    pullHead: () => Effect.succeed(o.head ?? "h1"),
+    pullHead: () =>
+      Effect.andThen(
+        Effect.sync(() => calls.push("pull head")),
+        o.forkHead?.() ?? Effect.succeed(o.head ?? "h1"),
+      ),
     told: () =>
       Effect.sync(() => {
         calls.push("told");
@@ -195,7 +208,7 @@ describe("an answer's delivery", () => {
       // An answer past the store's cap, its verdict at its very end.
       const text = `${"é".repeat(Store.QUESTION_CAPS.answer)}\nVERDICT: withdrawn`;
       const d = yield* consumer(armed);
-      expect(yield* d.answered(named, { kind: "answered", text }, "{}")).toBe("concluded");
+      expect(yield* d.answered(named, { kind: "answered", text })).toBe("concluded");
       expect(armed.n).toBe(1);
       expect(yield* kinds).toContain("review-withdrew: withdrew f1 on the author's reply");
       const r = get(yield* store.review(id));
@@ -205,7 +218,7 @@ describe("an answer's delivery", () => {
       );
       expect((yield* store.owedDue).replies).toMatchObject([{ review: id, withdrew: true }]);
       // Delivered again: nothing more.
-      expect(yield* d.answered(named, { kind: "answered", text }, "{}")).toBe("concluded");
+      expect(yield* d.answered(named, { kind: "answered", text })).toBe("concluded");
       expect(armed.n).toBe(1);
     }).pipe(Effect.provide(stores)),
   );
@@ -218,7 +231,7 @@ describe("an answer's delivery", () => {
       const armed = { n: 0 };
       const d = yield* consumer(armed);
       const why = "the agent failed: out of turns";
-      expect(yield* d.answered(named, { kind: "failed", why }, "{}")).toBe("concluded");
+      expect(yield* d.answered(named, { kind: "failed", why })).toBe("concluded");
       // Its reply owed: armed, nothing withdrawn, no line.
       expect(armed.n).toBe(1);
       expect(yield* kinds).not.toContain("review-withdrew: withdrew f1 on the author's reply");
@@ -235,15 +248,11 @@ describe("an answer's delivery", () => {
       const named = yield* asked(id);
       const d = yield* consumer(armed);
       expect(
-        yield* d.answered(
-          { ...named, attempt: named.attempt + 5 },
-          { kind: "failed", why: "x" },
-          "{}",
-        ),
+        yield* d.answered({ ...named, attempt: named.attempt + 5 }, { kind: "failed", why: "x" }),
       ).toBe("not awaited");
       yield* store.startReview(PR, "h2", "main", Option.none(), Option.none(), T0 + 15);
       const text = "VERDICT: withdrawn";
-      expect(yield* d.answered(named, { kind: "answered", text }, "{}")).toBe("concluded");
+      expect(yield* d.answered(named, { kind: "answered", text })).toBe("concluded");
       expect(armed.n).toBe(0);
       expect(yield* kinds).not.toContain("review-withdrew: withdrew f1 on the author's reply");
       expect((yield* store.owedDue).replies).toEqual([]);
@@ -261,7 +270,7 @@ describe("an answer's delivery", () => {
       const two = yield* concluded("h2", [judged("f1")], T0 + 20);
       const d = yield* consumer(armed);
       const text = "It is capped upstream.\nVERDICT: withdrawn";
-      expect(yield* d.answered(named, { kind: "answered", text }, "{}")).toBe("concluded");
+      expect(yield* d.answered(named, { kind: "answered", text })).toBe("concluded");
       expect(get(yield* store.review(one)).findings[0]?.sent_back).toBe(true);
       expect((yield* store.owedDue).replies).toEqual([]);
       const gh = github({ head: "h2" });
@@ -294,7 +303,7 @@ const owing = (text: string) =>
     const id = yield* concluded("h1", [judged("f1"), judged("f2")]);
     const named = yield* asked(id);
     yield* TestClock.setTime(T0 + 20);
-    yield* (yield* consumer({ n: 0 })).answered(named, { kind: "answered", text }, "{}");
+    yield* (yield* consumer({ n: 0 })).answered(named, { kind: "answered", text });
     return id;
   });
 
@@ -426,6 +435,8 @@ describe("an answer's reply", () => {
           { kind: "answer dropped", review: id, question: "q1", withdrew: true },
         ]);
         expect(gh.calls.filter((c) => !["pull", "told"].includes(c))).toEqual([]);
+        // A newer review's reply asks GitHub nothing: the store says so first.
+        if (newer) expect(gh.calls).toEqual([]);
         expect(
           (yield* kinds).some((k) =>
             k.startsWith("review-answered: the answer about f1 was not posted"),
@@ -508,5 +519,137 @@ describe("the posts step", () => {
         expect(yield* step("limited")(T0)).toEqual([{ kind: "limited" }]);
         expect([reads, said]).toEqual([2, ["posts p", "replies r", "posts p"]]);
       }),
+  );
+});
+
+describe("an answer's reply, in each of its failures", () => {
+  it.effect("sends no reply in a pass where any post's result carries a limit", () =>
+    Effect.gen(function* () {
+      const replies: Array<string> = [];
+      const until = Option.some(T0 + 60_000);
+      for (const held of [
+        { kind: "given up", review: 1, why: "GitHub's rate limits held it", limited: until },
+        { kind: "not owed", review: 1, limited: until },
+      ]) {
+        const step = postsThenAnswers(
+          Effect.succeed({ posts: [], replies: ["r"] }),
+          () => Effect.succeed([held]),
+          () =>
+            Effect.sync(() => {
+              replies.push("r");
+              return [];
+            }),
+        );
+        expect(yield* step(T0)).toEqual([held]);
+      }
+      expect(replies).toEqual([]);
+    }),
+  );
+
+  it.effect("keeps one reply's store failure to that reply: the replies after it go on", () =>
+    Effect.gen(function* () {
+      const store = yield* Store.ReviewStore;
+      const repo = yield* Store.RepoStore;
+      const one = yield* owing("It holds.");
+      yield* store.addQuestion(one, "f1", "and this?", "ann", T0 + 21);
+      yield* exec_(
+        "UPDATE review_questions SET answer = 'x', reply_due = 1, reply_owed_at = ? WHERE id = 'q2'",
+        T0 + POST_OWED_MS,
+      );
+      const now = T0 + 20 + POST_OWED_MS + 1;
+      const owed = (yield* store.owedDue).replies;
+      let reads = 0;
+      const gh = github();
+      const out = yield* sendAnswers({
+        // The first read of the review, the first reply's give-up, fails.
+        store: {
+          ...store,
+          review: (id) =>
+            reads++ === 0
+              ? Effect.fail(new Store.StoreError({ message: "the store went away" }))
+              : store.review(id),
+        },
+        reads: gh.reads,
+        reply: gh.reply,
+        resolve: gh.resolve,
+        settle: answerSettle(store, repo),
+      })(now, owed);
+      expect(out).toMatchObject([
+        { kind: "failed", review: one, question: "q1", next: now + POST_RETRY_MS },
+        { kind: "answer sent", review: one, question: "q2" },
+      ]);
+    }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect("takes a store failure reading where it goes for no GitHub failure: nothing kept", () =>
+    Effect.gen(function* () {
+      const store = yield* Store.ReviewStore;
+      const repo = yield* Store.RepoStore;
+      yield* owing("It holds.");
+      const now = T0 + 20 + 3_600_000;
+      const owed = (yield* store.owedDue).replies;
+      const gh = github();
+      const out = yield* sendAnswers({
+        store: {
+          ...store,
+          latestReview: () => Effect.fail(new Store.StoreError({ message: "the store went away" })),
+        },
+        reads: gh.reads,
+        reply: gh.reply,
+        resolve: gh.resolve,
+        settle: answerSettle(store, repo),
+      })(now, owed);
+      expect(out).toMatchObject([{ kind: "failed", next: now + POST_RETRY_MS }]);
+      expect(gh.calls).toEqual([]);
+      expect((yield* store.owedDue).replies[0]?.triedAt).toBeUndefined();
+    }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect("reads a fork's head from its pull ref, and its PR's head where GitHub has none", () =>
+    Effect.gen(function* () {
+      const id = yield* owing("It holds.");
+      // Its pull ref is the head under review, its PR's read lagging behind.
+      const lagging = github({ fork: true, head: "h0", forkHead: () => Effect.succeed("h1") });
+      expect(yield* sendAt(lagging, T0 + 30)).toMatchObject([{ kind: "answer sent", review: id }]);
+      yield* exec_("UPDATE review_questions SET reply_due = 1");
+      // GitHub has no pull ref, and the PR is out of the queue: dropped, not left owed.
+      const gone = github({
+        fork: true,
+        told: false,
+        forkHead: () => Effect.fail(new GitHubNotFound({ what: "ref pull/7/head" })),
+      });
+      expect(yield* sendAt(gone, T0 + 40)).toEqual([
+        { kind: "answer dropped", review: id, question: "q1", withdrew: false },
+      ]);
+    }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect("says why a failed answer has none, in the thread", () =>
+    Effect.gen(function* () {
+      const store = yield* Store.ReviewStore;
+      const id = yield* concluded("h1");
+      const named = yield* asked(id);
+      yield* TestClock.setTime(T0 + 20);
+      yield* (yield* consumer({ n: 0 })).answered(named, {
+        kind: "failed",
+        why: "the agent ran out of turns",
+      });
+      const gh = github();
+      expect(yield* sendAt(gh, T0 + 30)).toMatchObject([{ kind: "answer sent", review: id }]);
+      expect(gh.state.thread.comments.at(-1)?.body).toContain(
+        "The agent could not answer: the agent ran out of turns",
+      );
+      expect((yield* store.owedDue).replies).toEqual([]);
+    }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect("is still tried at its bound, given up only past it", () =>
+    Effect.gen(function* () {
+      const id = yield* owing("It holds.");
+      const owedAt = (yield* (yield* Store.ReviewStore).owedDue).replies[0]?.owedAt ?? 0;
+      expect(yield* sendAt(github(), owedAt + POST_OWED_MS)).toMatchObject([
+        { kind: "answer sent", review: id },
+      ]);
+    }).pipe(Effect.provide(stores)),
   );
 });

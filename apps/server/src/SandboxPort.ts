@@ -400,12 +400,7 @@ export const reviewDeliveriesOver = (
       d.request.expectedHead,
       keptOf(ended, d.request.trunk, d.metered, d.ran?.events ?? []),
     ),
-  answered: (named, ended, d) =>
-    deliveries.answered(
-      named,
-      ended,
-      JSON.stringify({ ended, metered: d.metered ?? null, events: d.ran?.events ?? [] }),
-    ),
+  answered: (named, ended) => deliveries.answered(named, ended),
 });
 
 /**

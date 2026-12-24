@@ -991,10 +991,10 @@ describe("arming the alarm for review work that appears outside it", () => {
                 text: "It is capped upstream.\nVERDICT: withdrawn",
               } as const;
               expect(
-                yield* deliveries.answered({ ...named, attempt: named.attempt + 9 }, ended, "{}"),
+                yield* deliveries.answered({ ...named, attempt: named.attempt + 9 }, ended),
               ).toBe("not awaited");
               expect(fixture.alarm).toBe(NOW + 3_600_000);
-              expect(yield* deliveries.answered(named, ended, "{}")).toBe("concluded");
+              expect(yield* deliveries.answered(named, ended)).toBe("concluded");
               expect((yield* store.owedDue).replies).toMatchObject([
                 { review: r.id, withdrew: true },
               ]);

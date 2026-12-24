@@ -799,13 +799,21 @@ describe("Migrations", () => {
           reply_withdrew: 0,
         },
       ]);
-      for (const set of ["reply_due = 2", "reply_withdrew = 2", "asked_at = -1"])
+      // A reply owed is owed since a time.
+      for (const set of [
+        "reply_due = 2",
+        "reply_withdrew = 2",
+        "asked_at = -1",
+        "reply_owed_at = -1",
+        "reply_due = 1",
+      ])
         expect(
           Exit.isFailure(yield* Effect.exit(exec(`UPDATE review_questions SET ${set}`))),
           set,
         ).toBe(true);
+      yield* exec("UPDATE review_questions SET reply_due = 1, reply_owed_at = 5");
       yield* Effect.gen(function* () {
-        expect((yield* (yield* ReviewStore).owedDue).replies).toEqual([]);
+        expect((yield* (yield* ReviewStore).owedDue).replies).toMatchObject([{ owedAt: 5 }]);
       }).pipe(Effect.provide(ReviewStore.layer));
     }).pipe(Effect.provide(Sqlite)),
   );

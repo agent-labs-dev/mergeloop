@@ -89,9 +89,7 @@ describe("an answer's delivery", () => {
       const at = yield* asked(id, "f1");
       // Its claim run past: taken again, the review's claim moved on.
       expect(get(yield* store.claimQuestion(0, T0 + LEASE + 20))[0].claim).toBe(at.attempt + 1);
-      expect(
-        yield* store.answerDelivered(at, answered("It holds."), "{}", T0 + LEASE + 30),
-      ).toEqual({
+      expect(yield* store.answerDelivered(at, answered("It holds."), T0 + LEASE + 30)).toEqual({
         kind: "answered",
       });
       expect(yield* question(id)).toEqual([
@@ -116,24 +114,20 @@ describe("an answer's delivery", () => {
       const id = yield* concluded("h1", "changes", [judged("f1", "sent_back")]);
       const at = yield* asked(id, "f1");
       expect(
-        (yield* store.answerDelivered(
-          { ...at, attempt: at.attempt + 9 },
-          answered("x"),
-          "{}",
-          T0 + 20,
-        )).kind,
+        (yield* store.answerDelivered({ ...at, attempt: at.attempt + 9 }, answered("x"), T0 + 20))
+          .kind,
       ).toBe("not awaited");
       // A later attempt of the same question begun while it was still open: taken again, its
       // review's claim moved on.
       const later = { ...at, attempt: get(yield* store.claimQuestion(0, T0 + 15))[0].claim };
       yield* store.attemptAwaited(later, T0 + 16);
-      expect((yield* store.answerDelivered(at, answered("It holds."), "{}", T0 + 20)).kind).toBe(
+      expect((yield* store.answerDelivered(at, answered("It holds."), T0 + 20)).kind).toBe(
         "answered",
       );
       const again = { kind: "failed", why: "the agent failed" } as const;
-      expect((yield* store.answerDelivered(at, again, "{}", T0 + 30)).kind).toBe("replayed");
+      expect((yield* store.answerDelivered(at, again, T0 + 30)).kind).toBe("replayed");
       // The later attempt delivered once the question has its answer: nothing changes.
-      expect((yield* store.answerDelivered(later, again, "{}", T0 + 40)).kind).toBe("unchanged");
+      expect((yield* store.answerDelivered(later, again, T0 + 40)).kind).toBe("unchanged");
       expect(yield* question(id)).toMatchObject([{ answer: "It holds.", error: null }]);
     }).pipe(Effect.provide(Stores)),
   );
@@ -144,7 +138,7 @@ describe("an answer's delivery", () => {
       const id = yield* concluded("h1", "changes", [judged("f1", "sent_back")]);
       const at = yield* asked(id, "f1");
       const withdrawn = answered("It was wrong.\nVERDICT: withdrawn", Option.some("wrong"));
-      expect(yield* store.answerDelivered(at, withdrawn, "{}", T0 + 20)).toEqual({
+      expect(yield* store.answerDelivered(at, withdrawn, T0 + 20)).toEqual({
         kind: "withdrew",
         finding: "f1",
       });
@@ -158,13 +152,27 @@ describe("an answer's delivery", () => {
     }).pipe(Effect.provide(Stores)),
   );
 
+  it.effect("withdrawsAFindingAsIntendedWhereTheVerdictSaysSo", () =>
+    Effect.gen(function* () {
+      const store = yield* ReviewStore;
+      const id = yield* concluded("h1", "changes", [judged("f1", "sent_back")]);
+      const at = yield* asked(id, "f1");
+      const intended = answered(
+        "It does what it means.\nVERDICT: intended",
+        Option.some("intended"),
+      );
+      expect((yield* store.answerDelivered(at, intended, T0 + 20)).kind).toBe("withdrew");
+      expect(get(yield* store.review(id)).findings[0]?.outcome).toEqual(Option.some("intended"));
+    }).pipe(Effect.provide(Stores)),
+  );
+
   it.effect("answersAnAskedFindingWithoutWithdrawingItWhateverItsLastLine", () =>
     Effect.gen(function* () {
       const store = yield* ReviewStore;
       const id = yield* concluded("h1", "asks", [judged("a1", "asked")]);
       const at = yield* asked(id, "a1");
       const withdrawn = answered("VERDICT: withdrawn", Option.some("wrong"));
-      expect((yield* store.answerDelivered(at, withdrawn, "{}", T0 + 20)).kind).toBe("answered");
+      expect((yield* store.answerDelivered(at, withdrawn, T0 + 20)).kind).toBe("answered");
       const r = get(yield* store.review(id));
       expect([r.status, r.findings[0]?.asked, r.findings[0]?.withdrawn]).toEqual([
         "asks",
@@ -188,9 +196,7 @@ describe("an answer's delivery", () => {
           yield* store.startReview(PR, "h2", "main", Option.none(), Option.none(), T0 + 15);
         else yield* exec("UPDATE reviews SET status = 'approved' WHERE id = ?", id);
         const withdrawn = answered("VERDICT: withdrawn", Option.some("wrong"));
-        expect((yield* store.answerDelivered(at, withdrawn, "{}", T0 + 20)).kind).toBe(
-          "superseded",
-        );
+        expect((yield* store.answerDelivered(at, withdrawn, T0 + 20)).kind).toBe("superseded");
         expect(yield* question(id)).toMatchObject([
           { answer: "VERDICT: withdrawn", reply_due: 0, reply_withdrew: 0 },
         ]);
@@ -205,7 +211,7 @@ describe("an answer's delivery", () => {
       const one = yield* concluded("h1", "changes", [judged("f1", "sent_back")]);
       const long = `${"é".repeat(QUESTION_CAPS.answer)}`;
       expect(
-        (yield* store.answerDelivered(yield* asked(one, "f1"), answered(long), "{}", T0 + 20)).kind,
+        (yield* store.answerDelivered(yield* asked(one, "f1"), answered(long), T0 + 20)).kind,
       ).toBe("answered");
       const [kept] = (yield* question(one)) as Array<{ answer: string }>;
       expect(bytes(kept?.answer ?? "")).toBeLessThanOrEqual(QUESTION_CAPS.answer);
@@ -217,7 +223,6 @@ describe("an answer's delivery", () => {
         (yield* store.answerDelivered(
           yield* asked(two, "f1", T0 + 110),
           { kind: "failed", why },
-          "{}",
           T0 + 120,
         )).kind,
       ).toBe("answered");
@@ -233,7 +238,7 @@ describe("an answer's reply owed", () => {
       const store = yield* ReviewStore;
       const id = yield* concluded("h1", "changes", [judged("f1", "sent_back")]);
       const at = yield* asked(id, "f1");
-      yield* store.answerDelivered(at, answered("It holds."), "{}", T0 + 20);
+      yield* store.answerDelivered(at, answered("It holds."), T0 + 20);
       const owed = yield* store.owedDue;
       // The review's own post is owed too, from its conclusion.
       expect(owed.posts.map((p) => p.review)).toEqual([id]);
@@ -276,7 +281,7 @@ describe("an answer's reply owed", () => {
       const at = yield* asked(id, "f1");
       // The review's post settled: only the reply is owed.
       yield* store.postDone(id, 1, T0 + 5);
-      yield* store.answerDelivered(at, answered("It holds."), "{}", T0 + 20);
+      yield* store.answerDelivered(at, answered("It holds."), T0 + 20);
       expect(yield* store.workDueAt(LEASE, 60_000, T0 + 21)).toEqual(Option.some(0));
       yield* store.questionReplyTried(id, "q1", T0 + 30);
       expect(yield* store.workDueAt(LEASE, 60_000, T0 + 31)).toEqual(Option.some(T0 + 60_030));

@@ -57,8 +57,8 @@ import {
   type ReviewAnswers,
   type ReviewRecord,
   type ReviewStore,
+  takesQuestion,
 } from "@mergeloop/store";
-import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import {
@@ -214,12 +214,21 @@ export const plain = (text: string, max: number): string =>
 export const mentions = (body: string, mention: string): boolean => {
   const [b, m] = [body.toLowerCase(), mention.toLowerCase()];
   const word = (c: string | undefined) => c !== undefined && /[\p{L}\p{N}_-]/u.test(c);
-  for (let at = b.indexOf(m); at !== -1; at = b.indexOf(m, at + 1)) {
-    const before = [...b.slice(0, at)].at(-1);
-    const after = [...b.slice(at + m.length)][0];
-    if (!word(before) && !word(after)) return true;
-  }
+  for (let at = b.indexOf(m); at !== -1; at = b.indexOf(m, at + 1))
+    if (!word(pointBefore(b, at)) && !word(pointAt(b, at + m.length))) return true;
   return false;
+};
+
+/** The code point of `s` that ends at `at`, a pair of surrogates read as one. */
+const pointBefore = (s: string, at: number): string | undefined => {
+  const c = s.codePointAt(at - 2);
+  return c !== undefined && c > 0xffff ? String.fromCodePoint(c) : s[at - 1];
+};
+
+/** The code point of `s` that begins at `at`, a pair of surrogates read as one. */
+const pointAt = (s: string, at: number): string | undefined => {
+  const c = s.codePointAt(at);
+  return c === undefined ? undefined : String.fromCodePoint(c);
 };
 
 /** An ask's answer in its thread, and who gave it. */
@@ -270,8 +279,7 @@ export interface ThreadQuestion {
 
 /**
  * The questions the review's threads put to the agent, as GitHub has them now: each open thread's
- * last reply that mentions the App, on a finding of the review that has its thread, is asked or
- * sent back, and is neither withdrawn, settled, nor answered by a person. Who asked, and whether
+ * last reply that mentions the App, on a finding the review takes a question about. Who asked, and whether
  * they may, is the caller's to check: a reply that is not a person's has no one's name,
  * MergeLoop's own or any App's, and no one of no name may.
  */
@@ -281,14 +289,7 @@ export const threadQuestions = (
   mention: string,
 ): Array<ThreadQuestion> =>
   review.findings
-    .filter(
-      (f) =>
-        f.threaded &&
-        (f.asked || f.sent_back) &&
-        !f.withdrawn &&
-        Option.isNone(f.outcome) &&
-        !review.answers.has(f.finding.id),
-    )
+    .filter((f) => takesQuestion(review, f))
     .flatMap((f): Array<ThreadQuestion> => {
       const title = Review.threadTitle(f.finding.title);
       const t = threads.find((t) => Option.getOrUndefined(Review.findingTitle(t.body)) === title);
@@ -518,12 +519,15 @@ export const replies = (d: RepliesDeps) => {
             answers.set(a.finding, a.answer);
             last = a.by;
           }
-          // Settled by its threads: no question is kept for it.
-          if (everyAskAnswered(review, answers))
-            return yield* settle(answered(review, answers, last));
+          // Settled by its threads: settled approved, it takes no question; still holding the PR, a
+          // finding sent back does.
+          const settled = everyAskAnswered(review, answers)
+            ? yield* settle(answered(review, answers, last))
+            : undefined;
           const questions = d.agentAnswers
-            ? yield* ask(review, threadQuestions(review, threadsNow, mention))
+            ? yield* ask(review, threadQuestions(review, threadsNow, mention), now)
             : 0;
+          if (settled !== undefined) return settled;
           threads =
             questions > 0
               ? { kind: "asked", pr, questions }
@@ -554,15 +558,14 @@ export const replies = (d: RepliesDeps) => {
     });
 
   /**
-   * Each of `questions` put to the agent by someone who may write, kept unless a repeat or over a
-   * limit, which is warned of and nothing more: how many were kept.
+   * Each of `questions` put to the agent by someone who may write, kept unless a repeat, over a
+   * limit, which is warned of and nothing more, or no longer taken by the review: how many were kept.
    */
-  const ask = (review: ReviewRecord, questions: ReadonlyArray<ThreadQuestion>) =>
+  const ask = (review: ReviewRecord, questions: ReadonlyArray<ThreadQuestion>, now: number) =>
     Effect.gen(function* () {
       let kept = 0;
       for (const q of questions) {
         if (!(yield* may(q.by))) continue;
-        const now = yield* Clock.currentTimeMillis;
         const asked = yield* d.store.askQuestion(
           review.id,
           q.finding,

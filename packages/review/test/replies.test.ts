@@ -172,6 +172,9 @@ const world = (o: {
   const answers: Array<ReviewAnswers> = [];
   const askedQuestions: Array<string> = [];
   const askedLimits: Array<unknown> = [];
+  /** The time each question was asked at, and how many answers were settled before it. */
+  const askedNow: Array<number> = [];
+  const settledBefore: Array<number> = [];
   const cleared: Array<ReadonlyArray<KeptReply>> = [];
   const d: RepliesDeps = {
     agentAnswers: o.agentAnswers ?? false,
@@ -248,11 +251,13 @@ const world = (o: {
         finding: string,
         text: string,
         by: string,
-        _now: number,
+        now: number,
         limits: unknown,
       ) =>
         Effect.sync(() => {
           seen.push("askQuestion");
+          askedNow.push(now);
+          settledBefore.push(answers.length);
           askedQuestions.push(`${finding} ${by}: ${text}`);
           askedLimits.push(limits);
           return o.asked ?? ({ kind: "asked", question: {} } as never);
@@ -327,6 +332,8 @@ const world = (o: {
     d,
     askedQuestions,
     askedLimits,
+    askedNow,
+    settledBefore,
     kept: box,
     seen,
     answers,
@@ -765,6 +772,21 @@ describe("what a person wrote, kept plain", () => {
     expect(mentions("@mergeloop2", MENTION)).toBe(false);
     expect(mentions("x@mergeloop and @mergeloop", MENTION)).toBe(true);
     expect(mentions("nothing here", MENTION)).toBe(false);
+  });
+
+  it("reads the one code point on each side of a mention, a pair of surrogates as one", () => {
+    // A letter past the first plane is a letter on either side.
+    expect(mentions("\u{1D400}@mergeloop", MENTION)).toBe(false);
+    expect(mentions("@mergeloop\u{1D400}", MENTION)).toBe(false);
+    // An emoji is no letter, and a surrogate alone is none either, on either side.
+    expect(mentions("😀@mergeloop😀", MENTION)).toBe(true);
+    for (const lone of ["\uD835", "\uDC00"]) {
+      expect(mentions(`${lone}@mergeloop`, MENTION)).toBe(true);
+      expect(mentions(`@mergeloop${lone}`, MENTION)).toBe(true);
+      expect(mentions(`a${lone}@mergeloop`, MENTION)).toBe(true);
+    }
+    // A mention right after another word's letter, then a whole one, in a long reply.
+    expect(mentions(`${"x@mergeloop".repeat(10_000)} @mergeloop`, MENTION)).toBe(true);
   });
 });
 
@@ -2506,6 +2528,8 @@ describe("a question for the agent, in a thread", () => {
       expect(w.askedQuestions).toEqual(["s1 bo: @mergeloop it is capped upstream"]);
       // Held to the limits named in one place: three a finding, ten a review, fifty a day.
       expect(w.askedLimits).toEqual([{ perFinding: 3, perReview: 10, perDay: 50 }]);
+      // At the time of the wake, as every other write of the step.
+      expect(w.askedNow).toEqual([NOW]);
     }),
   );
 
@@ -2659,10 +2683,10 @@ describe("a question for the agent, in a thread", () => {
           ),
           threads: mentioning("@mergeloop why?"),
         });
-        expect(w.askedQuestions).toEqual([]);
         expect(yield* w.run).toEqual([
           { kind: "dropped", pr: PR, why: "no question for the agent" },
         ]);
+        expect(w.askedQuestions).toEqual([]);
       }),
     );
 
@@ -2682,32 +2706,85 @@ describe("a question for the agent, in a thread", () => {
     }),
   );
 
-  it.effect("keeps none for a review its threads settle in the same read", () =>
+  it.effect("keeps none for a review its threads settle as approved", () =>
     Effect.gen(function* () {
       const w = world({
         review: record([judged("f1"), judged("f2")]),
         replies: [kept("bo")],
         agentAnswers: true,
-        threads: [
-          thread("f1", { resolvedBy: "bo" }),
-          thread("f2", { resolvedBy: "bo" }),
-          thread("s1", { reply: { login: "bo", body: "@mergeloop why?" } }),
-        ],
+        threads: [thread("f1", { resolvedBy: "bo" }), thread("f2", { resolvedBy: "bo" })],
       });
       expect(yield* w.run).toEqual([{ kind: "answered", pr: PR, status: "approved" }]);
       expect(w.seen).not.toContain("askQuestion");
     }),
   );
 
-  it.effect("keeps none over a limit or a repeat, saying so where a limit holds", () =>
+  it.effect("asks about a finding sent back once its threads settle the review to changes", () =>
     Effect.gen(function* () {
-      for (const asked of [{ kind: "over", limit: "day" }, { kind: "repeat" }]) {
-        const w = on({ threads: mentioning("@mergeloop why?"), asked });
-        expect(yield* w.run).toEqual([
-          { kind: "dropped", pr: PR, why: "no question for the agent" },
-        ]);
-        expect(w.seen).toContain("askQuestion");
-      }
+      const w = world({
+        review: record([judged("f1"), judged("s1", { asked: false, sentBack: true })]),
+        replies: [kept("bo")],
+        agentAnswers: true,
+        threads: [
+          thread("f1", { resolvedBy: "bo" }),
+          thread("s1", { reply: { login: "bo", body: "@mergeloop is this capped upstream?" } }),
+        ],
+      });
+      expect(yield* w.run).toEqual([{ kind: "answered", pr: PR, status: "changes" }]);
+      expect(w.askedQuestions).toEqual(["s1 bo: @mergeloop is this capped upstream?"]);
+      // Settled first: the question is kept on the review as it now stands.
+      expect(w.settledBefore).toEqual([1]);
     }),
+  );
+
+  it.effect("keeps none settling to changes with the agent not answering questions", () =>
+    Effect.gen(function* () {
+      const w = world({
+        review: record([judged("f1"), judged("s1", { asked: false, sentBack: true })]),
+        replies: [kept("bo")],
+        threads: [
+          thread("f1", { resolvedBy: "bo" }),
+          thread("s1", { reply: { login: "bo", body: "@mergeloop why?" } }),
+        ],
+      });
+      expect(yield* w.run).toEqual([{ kind: "answered", pr: PR, status: "changes" }]);
+      expect(w.seen).not.toContain("askQuestion");
+    }),
+  );
+
+  it.effect(
+    "keeps none over a limit, a repeat or a review that takes none, warning of a limit alone",
+    () =>
+      Effect.gen(function* () {
+        for (const asked of [
+          { kind: "over", limit: "day" },
+          { kind: "repeat" },
+          { kind: "closed" },
+        ]) {
+          const logs: Array<string> = [];
+          const logged = Logger.layer([
+            Logger.make((l) => void logs.push(Logger.formatLogFmt.log(l))),
+          ]);
+          const w = on({ threads: mentioning("@mergeloop why?"), asked });
+          expect(yield* w.run.pipe(Effect.provide(logged))).toEqual([
+            { kind: "dropped", pr: PR, why: "no question for the agent" },
+          ]);
+          expect(w.seen).toContain("askQuestion");
+          const warned = logs.filter((l) => l.includes("over its limit"));
+          if (asked.kind !== "over") expect(warned).toEqual([]);
+          else {
+            expect(warned.length).toBe(1);
+            for (const field of [
+              "level=WARN",
+              "repo=o/r",
+              `pr=${PR}`,
+              "review=3",
+              "finding=s1",
+              "limit=day",
+            ])
+              expect(warned[0]).toContain(field);
+          }
+        }
+      }),
   );
 });

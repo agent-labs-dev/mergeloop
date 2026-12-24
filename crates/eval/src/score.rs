@@ -149,7 +149,7 @@ impl Totals {
 
     /// The share of expected bugs caught, `None` with no bugs to catch.
     pub fn recall(&self) -> Option<f64> {
-        (self.bugs > 0).then(|| self.caught as f64 / self.bugs as f64)
+        (self.bugs > 0).then_some(self.caught as f64 / self.bugs as f64)
     }
 }
 

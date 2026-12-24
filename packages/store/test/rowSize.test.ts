@@ -137,21 +137,22 @@ describe("a write's size", () => {
     }).pipe(Effect.provide(Stores)),
   );
 
-  it.effect("countsTheKeptAnswerWhenAQuestionFails", () =>
+  it.effect("keepsAnAnswerAloneWhereAnErrorComesAfterIt", () =>
     Effect.gen(function* () {
       const reviews = yield* ReviewStore;
       const r = yield* reviews.startReview(7, "a", "main", Option.none(), Option.none(), T0);
-      // A review that takes questions: one asking a human.
-      yield* exec("UPDATE reviews SET status = 'asks' WHERE id = ?", r.id);
+      // A review that takes questions: one asking a human, its claim held.
+      yield* exec("UPDATE reviews SET status = 'asks', claimed_at = ? WHERE id = ?", T0, r.id);
       const q = yield* reviews.addQuestion(r.id, "f1", "why?", "mona", T0);
-      yield* reviews.answerQuestion(r.id, 0, q.id, { answer: "because" }, T0);
-      // The row holds both now: within the caps, never near the limit.
-      yield* reviews.answerQuestion(r.id, 0, q.id, { error: "late" }, T0);
+      expect(yield* reviews.answerQuestion(r.id, 0, q.id, { answer: "because" }, T0)).toBe(true);
+      // Answered, it takes no error, under a claim held or not: a row holds one or the other.
+      yield* exec("UPDATE reviews SET claimed_at = ? WHERE id = ?", T0, r.id);
+      expect(yield* reviews.answerQuestion(r.id, 0, q.id, { error: "late" }, T0)).toBe(false);
       const [row] = (yield* exec(
         "SELECT answer, error FROM review_questions WHERE review = ?",
         r.id,
-      )) as ReadonlyArray<{ answer: string; error: string }>;
-      expect([row?.answer, row?.error]).toEqual(["because", "late"]);
+      )) as ReadonlyArray<{ answer: string; error: string | null }>;
+      expect([row?.answer, row?.error]).toEqual(["because", null]);
     }).pipe(Effect.provide(Stores)),
   );
 });
@@ -185,6 +186,8 @@ describe("a review's questions", () => {
       expect(
         (yield* Effect.flip(add("f", "é".repeat(QUESTION_CAPS.question / 2 + 1), "b")))._tag,
       ).toBe("StoreError");
+      // Under a claim held, the answer at its cap is taken.
+      yield* exec("UPDATE reviews SET claimed_at = ? WHERE id = ?", T0, r.id);
       expect(
         yield* reviews.answerQuestion(r.id, 0, q.id, { answer: text(QUESTION_CAPS.answer) }, T0),
       ).toBe(true);
@@ -199,8 +202,10 @@ describe("a review's questions", () => {
       const r = yield* reviews.startReview(7, "a", "main", Option.none(), Option.none(), T0);
       // A review that takes questions: one asking a human.
       yield* exec("UPDATE reviews SET status = 'asks' WHERE id = ?", r.id);
-      // Control characters: JSON writes each as 6 bytes, the most any byte becomes.
+      // Control characters: JSON writes each as 6 bytes, the most any byte becomes. A question
+      // holds an answer or an error, never both: the larger, the answer at its cap, is the worst.
       const worst = (n: number) => "\u0001".repeat(n);
+      expect(QUESTION_CAPS.answer).toBeGreaterThan(QUESTION_CAPS.error);
       for (let i = 0; i < QUESTIONS_MAX; i++) {
         const q = yield* reviews.addQuestion(
           r.id,
@@ -209,8 +214,11 @@ describe("a review's questions", () => {
           worst(QUESTION_CAPS.askedBy),
           T0,
         );
-        yield* reviews.answerQuestion(r.id, 0, q.id, { answer: worst(QUESTION_CAPS.answer) }, T0);
-        yield* reviews.answerQuestion(r.id, 0, q.id, { error: worst(QUESTION_CAPS.error) }, T0);
+        // Under a claim held, as a take answers one.
+        yield* exec("UPDATE reviews SET claimed_at = ? WHERE id = ?", T0, r.id);
+        expect(
+          yield* reviews.answerQuestion(r.id, 0, q.id, { answer: worst(QUESTION_CAPS.answer) }, T0),
+        ).toBe(true);
       }
       const more = yield* Effect.flip(reviews.addQuestion(r.id, "f", "q", "b", T0));
       expect(more.message).toContain(`at most ${QUESTIONS_MAX} questions`);

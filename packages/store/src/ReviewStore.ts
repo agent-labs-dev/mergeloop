@@ -2057,21 +2057,23 @@ export class ReviewStore extends Context.Service<
             if (failed !== null) yield* cappedText("question's error", failed, QUESTION_CAPS.error);
             return yield* sql.withTransaction(
               Effect.gen(function* () {
-                // Only on a review that takes questions, as the claim of one is taken.
-                const [held] = yield* sql`SELECT 1 FROM reviews
-                  WHERE id = ${id} AND claim = ${claim} AND status IN ('asks', 'changes')`;
-                if (held === undefined) return false;
                 // The first question by that id, as Rust's `find`.
                 const question = sql`review = ${id} AND position = (SELECT min(position)
                   FROM review_questions WHERE review = ${id} AND id = ${questionId})`;
-                // The part it does not set is kept, and counts.
+                // Only under the claim the take holds, on a review that takes questions, and on a
+                // question still open: a delivery may have answered it meanwhile.
+                const [held] = yield* sql`SELECT 1 FROM reviews r JOIN review_questions q
+                    ON q.review = r.id AND ${question}
+                  WHERE r.id = ${id} AND r.claim = ${claim} AND r.status IN ('asks', 'changes')
+                    AND r.claimed_at IS NOT NULL
+                    AND q.answer IS NULL AND q.error IS NULL`;
+                if (held === undefined) return false;
                 yield* fits(
                   "review_questions",
                   answered !== null ? { answer: answered } : { error: failed },
                   { where: question },
                 );
-                yield* sql`UPDATE review_questions
-                  SET answer = coalesce(${answered}, answer), error = coalesce(${failed}, error)
+                yield* sql`UPDATE review_questions SET answer = ${answered}, error = ${failed}
                   WHERE ${question}`;
                 if (owed)
                   yield* sql`UPDATE review_questions SET reply_due = 1, reply_owed_at = ${now},

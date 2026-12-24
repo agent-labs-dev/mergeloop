@@ -202,4 +202,47 @@ describe("a question's take, as the store keeps it", () => {
       expect(yield* store.questionsToday(T0 + 5, 0, "")).toBe(3);
     }).pipe(Effect.provide(Stores)),
   );
+
+  it.effect("isAnsweredOnlyUnderTheClaimHeldAndOnlyWhileItIsOpen", () =>
+    Effect.gen(function* () {
+      const store = yield* ReviewStore;
+      const id = yield* asked();
+      const row = () =>
+        exec(
+          "SELECT answer, error, reply_due FROM review_questions WHERE review = ? AND id = 'q1'",
+          id,
+        );
+      const [r] = Option.getOrThrow(yield* store.claimQuestion(LEASE, T0 + 10));
+      // Its claim's number matching, but given back: nothing written.
+      yield* exec("UPDATE reviews SET claimed_at = NULL WHERE id = ?", id);
+      expect(yield* store.answerQuestion(id, r.claim, "q1", { error: "why" }, T0 + 11, true)).toBe(
+        false,
+      );
+      expect(yield* row()).toEqual([{ answer: null, error: null, reply_due: 0 }]);
+      // Held: answered once, its reply owed.
+      yield* exec("UPDATE reviews SET claimed_at = ? WHERE id = ?", T0 + 12, id);
+      expect(yield* store.answerQuestion(id, r.claim, "q1", { error: "why" }, T0 + 13, true)).toBe(
+        true,
+      );
+      // Answered, with an error or an answer: never again, though the claim is held.
+      for (const [question, answer] of [
+        ["q1", { answer: "because" }],
+        ["q1", { error: "again" }],
+      ] as const) {
+        yield* exec("UPDATE reviews SET claimed_at = ? WHERE id = ?", T0 + 14, id);
+        expect(yield* store.answerQuestion(id, r.claim, question, answer, T0 + 15)).toBe(false);
+      }
+      expect(yield* row()).toEqual([{ answer: null, error: "why", reply_due: 1 }]);
+      // One with an answer, as a delivery leaves it: no error beside it.
+      const other = yield* asked(8 as PrNumber);
+      const [o] = Option.getOrThrow(yield* store.claimQuestion(LEASE, T0 + 20));
+      yield* exec("UPDATE review_questions SET answer = 'delivered' WHERE review = ?", other);
+      expect(yield* store.answerQuestion(other, o.claim, "q1", { error: "no key" }, T0 + 21)).toBe(
+        false,
+      );
+      expect(
+        yield* exec("SELECT answer, error FROM review_questions WHERE review = ?", other),
+      ).toEqual([{ answer: "delivered", error: null }]);
+    }).pipe(Effect.provide(Stores)),
+  );
 });

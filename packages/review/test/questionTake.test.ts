@@ -127,6 +127,8 @@ const take = (
     pull?: Partial<typeof PULL> | Error;
     told?: boolean;
     key?: boolean;
+    /** The key is a plan's login. */
+    plan?: boolean;
     start?: StartAnswer | Error;
     /** Whether a start that is not yet records its run as awaited, as one the runner holds. */
     records?: boolean;
@@ -169,7 +171,7 @@ const take = (
       credential: () =>
         Effect.sync(() => {
           seen.push("key");
-          return (o.key ?? true) ? Option.some({ onPlan: false }) : Option.none();
+          return (o.key ?? true) ? Option.some({ onPlan: o.plan === true }) : Option.none();
         }),
       start: (ask, isPrivate) =>
         Effect.gen(function* () {
@@ -985,5 +987,51 @@ describe("a question for the agent, taken", () => {
       expect((yield* racing(ASKED + QUESTION_LIFE_MS)).kind).toBe("lost");
       expect(yield* held(id)).toMatchObject({ answer: null, error: null, reply_due: 0 });
     }).pipe(Effect.provide(stores)),
+  );
+
+  it("waits a day for a question's answer", () => {
+    expect(QUESTION_LIFE_MS).toBe(24 * 60 * 60 * 1000);
+  });
+
+  it.effect("is not under way by another question's run", () =>
+    Effect.gen(function* () {
+      const store = yield* Store.ReviewStore;
+      const id = yield* asked();
+      yield* store.askQuestion(id, "f2", "@mergeloop and this?", "bo", T0 + 4, QUESTION_LIMITS);
+      const late = ASKED + QUESTION_LIFE_MS;
+      yield* SqlClient.SqlClient.pipe(
+        Effect.flatMap(
+          (sql) => sql`INSERT INTO review_attempts (review, kind, question, attempt, awaited_at)
+            VALUES (${id}, 'answer', 'q2', 1, ${late - 1})`,
+        ),
+      );
+      expect(yield* (yield* take()).run(late)).toMatchObject({
+        kind: "errored",
+        question: "q1",
+        why: EXPIRED,
+      });
+    }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect("asks the start as a plan's where the key is a plan's login", () =>
+    Effect.gen(function* () {
+      yield* asked();
+      const t = yield* take({ plan: true });
+      expect((yield* t.run(NOW)).kind).toBe("started");
+      expect(t.asks[0]?.onPlan).toBe(true);
+    }).pipe(Effect.provide(stores)),
+  );
+
+  it.effect(
+    "gives its claim back where its start records a fresh run and cannot yet tell it, though an older one is past its bound",
+    () =>
+      Effect.gen(function* () {
+        const id = yield* asked();
+        // An older run of it, past its bound: nothing is under way as the retake begins.
+        yield* running(id, NOW - NOT_YET_FOR_MS, 1);
+        const t = yield* take({ start: { kind: "not yet", why: "taking it" }, records: true });
+        expect((yield* t.run(NOW)).kind).toBe("released");
+        expect(yield* held(id)).toMatchObject({ error: null, reply_due: 0 });
+      }).pipe(Effect.provide(stores)),
   );
 });

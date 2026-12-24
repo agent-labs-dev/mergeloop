@@ -31,6 +31,7 @@ import type { AnswerOutcome } from "./Answers.ts";
 import { ended, heldLine, judge, type Output } from "./Decide.ts";
 import { type DeliveredEnd, keptEnd } from "./Deliveries.ts";
 import { endSaid } from "./Keys.ts";
+import type { QuestionTaken } from "./Questions.ts";
 import type { ReplyOutcome } from "./Replies.ts";
 import type { PostOutcome } from "./Sending.ts";
 import {
@@ -436,12 +437,24 @@ const heldBy = (o: {
 }): Option.Option<number> | undefined =>
   o.kind === "limited" ? (o.until as Option.Option<number>) : o.limited;
 
+/** A pass stopped by `limited` before its take: nothing ran, no review nor question taken. */
+const stoppedAt = <D, P, R>(due: D, posts: P, replies: R, limited: Option.Option<number>) => ({
+  due,
+  posts,
+  replies,
+  limited,
+  ran: undefined,
+  own: undefined,
+  question: undefined,
+});
+
 /**
  * One pass of the worker: every end due concluded first, so that a later review of the same PR
  * reads what they came to; then every post owed sent (`sendDue`), so a review's post goes before
  * the next review of its PR is taken; then people's replies in its threads taken (`replies`), so
  * an answer lands before the next take reads the PR's reviews; then the next review taken, prepared and started, and
- * concluded under its claim where any of those ends it unreviewed. A rate limit, or the calls'
+ * concluded under its claim where any of those ends it unreviewed; where there was none, a
+ * question taken (`questions`). A rate limit, or the calls'
  * budget spent, answers `limited`, saying when the limit lifts where GitHub said, from whichever
  * part met it, and nothing after that part runs: on an end due or a post it stops the pass before
  * it takes a review, so no attempt is spent against it; on the worker's own end its claim is given
@@ -454,22 +467,21 @@ export const pass =
     posts: (now: number) => Effect.Effect<ReadonlyArray<PostOutcome | AnswerOutcome>, unknown>,
     replies: (now: number) => Effect.Effect<ReadonlyArray<ReplyOutcome>, unknown> = () =>
       Effect.succeed([]),
+    questions: (now: number) => Effect.Effect<QuestionTaken, unknown> = () =>
+      Effect.succeed({ kind: "none" }),
   ) =>
   (now: number) =>
     Effect.gen(function* () {
       const due = yield* c.concludeDue(now);
       const stopped = due.map(heldBy).find((h) => h !== undefined);
-      if (stopped !== undefined)
-        return { due, posts: [], replies: [], limited: stopped, ran: undefined, own: undefined };
+      if (stopped !== undefined) return stoppedAt(due, [], [], stopped);
       const sent = yield* posts(now);
       const held = sent.map(heldBy).find((h) => h !== undefined);
-      if (held !== undefined)
-        return { due, posts: sent, replies: [], limited: held, ran: undefined, own: undefined };
+      if (held !== undefined) return stoppedAt(due, sent, [], held);
       // People's replies in the review's threads, once its posts are sent: a thread is there.
       const heard = yield* replies(now);
       const limit = heard.map(heldBy).find((h) => h !== undefined);
-      if (limit !== undefined)
-        return { due, posts: sent, replies: heard, limited: limit, ran: undefined, own: undefined };
+      if (limit !== undefined) return stoppedAt(due, sent, heard, limit);
       // The take, its prep, its start and its own end, one unit: begun where the wake stands now.
       const from = yield* requestsSoFar;
       const taken: Taken = yield* w.take(now, from);
@@ -479,14 +491,20 @@ export const pass =
         ran.kind === "unreviewed"
           ? yield* c.concludeOwn(ran.review, ran.unreviewed, now, from)
           : undefined;
+      // A question, only where no review was there to take: one a pass.
+      const question = ran.kind === "none" ? yield* questions(now) : undefined;
       // The take's reads on a limit, or the worker's own end on one, say so too, for the wake to
       // wait it out.
       return {
         due,
         posts: sent,
         replies: heard,
-        limited: (own === undefined ? undefined : heldBy(own)) ?? heldBy(ran),
+        limited:
+          (own === undefined ? undefined : heldBy(own)) ??
+          heldBy(ran) ??
+          (question === undefined ? undefined : heldBy(question)),
         ran,
         own,
+        question,
       };
     });

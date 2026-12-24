@@ -3,8 +3,9 @@
 //
 // One time for the repo: the earliest of everything a later pass has work for. A pass that met a
 // limit waits it out; one that made progress (the worker's own end concluded, whose post became
-// owed after the posts ran, or found stale; or its take started, dropped or ended a review, so
-// another may be ready; or it took a full page of replies, none failed nor left for want of its
+// owed after the posts ran, or found stale; or its take started, dropped or ended a review, or a
+// question's take began its answer or answered it with why there is none, so another may be
+// ready; or it took a full page of replies, none failed nor left for want of its
 // share of the wake's requests) is followed at once, up to `PASSES_PER_WAKE` passes a wake. One
 // whose replies answered a review is due at once, ending the wake: the answer lets the PR go, and
 // the queue runs at the alarm that time brings. Otherwise the earliest of the posts' and the
@@ -40,6 +41,9 @@ export type Next =
 /** The take's outcomes that change what the next take finds: another review may be ready. */
 const PROGRESS: ReadonlySet<string> = new Set(["started", "stale", "failed"]);
 
+/** A question's take that changes what the next finds: another question may be ready. */
+const QUESTION_PROGRESS: ReadonlySet<string> = new Set(["started", "errored"]);
+
 const atLeastGap = (t: number, now: number): Next => ({
   kind: "at",
   at: Math.max(t, now + PASS_GAP_MS),
@@ -60,7 +64,8 @@ const settled = (a: PassAnswer, now: number): Next | undefined => {
       !a.replies?.some((r) => r.kind === "failed" || r.kind === "spent")) ||
     a.own?.kind === "concluded" ||
     a.own?.kind === "stale" ||
-    (a.ran !== undefined && PROGRESS.has(a.ran.kind))
+    (a.ran !== undefined && PROGRESS.has(a.ran.kind)) ||
+    (a.question !== undefined && QUESTION_PROGRESS.has(a.question.kind))
   )
     return { kind: "now" };
   return undefined;

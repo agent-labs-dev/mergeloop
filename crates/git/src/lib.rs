@@ -14,11 +14,21 @@ use tokio::io::AsyncWriteExt;
 /// dropped sooner, by TCP keepalive.
 const FETCH_TIMEOUT: Duration = Duration::from_secs(20 * 60);
 
+/// How many times a fetch that git failed is run, and the wait before the second, doubled by
+/// each attempt after: the wire fails now and then, and a rebase or review that fetched must not
+/// take that for its branch's fault.
+const FETCH_ATTEMPTS: u32 = 3;
+const FETCH_BACKOFF: Duration = Duration::from_secs(2);
+
 /// Committer of the local rebase. The published commits get GitHub's bot identity instead.
 const COMMITTER: (&str, &str) = ("MergeLoop", "mergeloop@users.noreply.github.com");
 
 #[derive(Clone, Copy, Default)]
 pub struct Git;
+
+/// Serializes `git worktree` add and remove: git validates every worktree of a repo as it
+/// changes one, so two at once can each see the other's half-removed admin files and fail.
+static WORKTREE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// A worktree whose files someone else may have written, such as a build's agent. Git runs on
 /// it by its git dir, named here, never found through the tree's `.git`, which could point at a
@@ -165,7 +175,7 @@ impl Git {
     /// Fetches `refspecs`. The token goes in through the environment, not the arguments,
     /// so it does not show in `ps`. An empty token fetches without auth.
     pub async fn fetch(&self, repo: &Path, token: &str, refspecs: &[&str]) -> Result<()> {
-        self.fetch_within(repo, token, refspecs, FETCH_TIMEOUT)
+        self.fetch_within(repo, token, refspecs, FETCH_TIMEOUT, FETCH_BACKOFF)
             .await
     }
 
@@ -175,6 +185,7 @@ impl Git {
         token: &str,
         refspecs: &[&str],
         timeout: Duration,
+        backoff: Duration,
     ) -> Result<()> {
         // No `http.lowSpeedLimit`: while the server prepares a large pack, a quiet fetch gets only
         // its keepalive, 5 bytes every 5 seconds (`uploadpack.keepAlive`), which curl rounds down
@@ -182,13 +193,23 @@ impl Git {
         // keepalive on, which drops a dead connection in about 10 minutes; `timeout` caps the rest.
         let mut args = vec!["fetch", "-q", "--no-tags", "--force", "origin"];
         args.extend(refspecs);
-        let mut cmd = self.git(repo, &args);
-        authorize(&mut cmd, token);
-        // Dropping the command kills git.
-        tokio::time::timeout(timeout, output(cmd, "git fetch"))
-            .await
-            .with_context(|| format!("git fetch: no result after {}s", timeout.as_secs()))??;
-        Ok(())
+        // A fetch changes nothing but the refs it updates, so it is safe to run again. Git exits
+        // the same way for a dropped connection and for a missing ref, so every failure gets
+        // the attempts: one that failed for good fails the same way each time and surfaces
+        // after the last. A timeout is not retried: it already spent `timeout`.
+        for attempt in 1..=FETCH_ATTEMPTS {
+            let mut cmd = self.git(repo, &args);
+            authorize(&mut cmd, token);
+            // Dropping the command kills git.
+            let ran = tokio::time::timeout(timeout, output(cmd, "git fetch"))
+                .await
+                .with_context(|| format!("git fetch: no result after {}s", timeout.as_secs()))?;
+            match ran {
+                Err(_) if attempt < FETCH_ATTEMPTS => tokio::time::sleep(backoff * attempt).await,
+                ran => return ran.map(drop),
+            }
+        }
+        unreachable!("the last attempt returns")
     }
 
     /// The commit `branch` is at on `origin`, or `None` when it has no such branch. The token goes
@@ -280,12 +301,19 @@ impl Git {
     }
 
     pub async fn add_worktree(&self, cache: &Path, dir: &Path, rev: &str) -> Result<()> {
-        let _ = self.remove_worktree(cache, dir).await;
+        let _guard = WORKTREE_LOCK.lock().await;
+        let _ = self.remove_worktree_inner(cache, dir).await;
         self.run(
             cache,
             &["worktree", "add", "-q", "--detach", path_str(dir)?, rev],
         )
         .await?;
+        Ok(())
+    }
+
+    async fn remove_worktree_inner(&self, cache: &Path, dir: &Path) -> Result<()> {
+        self.run(cache, &["worktree", "remove", "--force", path_str(dir)?])
+            .await?;
         Ok(())
     }
 
@@ -298,6 +326,7 @@ impl Git {
         branch: &str,
         rev: &str,
     ) -> Result<Tree> {
+        let _guard = WORKTREE_LOCK.lock().await;
         self.run(
             clone,
             &["worktree", "add", "-q", "-B", branch, path_str(dir)?, rev],
@@ -389,9 +418,8 @@ impl Git {
     }
 
     pub async fn remove_worktree(&self, cache: &Path, dir: &Path) -> Result<()> {
-        self.run(cache, &["worktree", "remove", "--force", path_str(dir)?])
-            .await?;
-        Ok(())
+        let _guard = WORKTREE_LOCK.lock().await;
+        self.remove_worktree_inner(cache, dir).await
     }
 
     pub async fn rev_parse(&self, wt: &Path, rev: &str) -> Result<String> {
@@ -977,6 +1005,7 @@ mod tests {
                 "",
                 &["+refs/heads/main:refs/x"],
                 Duration::from_secs(1),
+                Duration::ZERO,
             )
             .await
             .unwrap_err();
@@ -984,6 +1013,57 @@ mod tests {
         assert!(start.elapsed() < Duration::from_secs(10));
     }
     use super::*;
+
+    #[tokio::test]
+    async fn a_fetch_that_failed_on_the_wire_is_run_again() {
+        let tmp = tempfile::tempdir().unwrap();
+        let remote = tmp.path().join("remote");
+        let cache = tmp.path().join("cache.git");
+        Git.ensure_cache(&cache, remote.to_str().unwrap())
+            .await
+            .unwrap();
+        // The remote is absent for the first attempt and there for a later one.
+        let make = {
+            let remote = remote.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                std::fs::create_dir(&remote).unwrap();
+                sh(&remote, &["init", "-q"]);
+                commit(&remote, "a", "a")
+            })
+        };
+        Git.fetch_within(
+            &cache,
+            "",
+            &["+HEAD:refs/x"],
+            Duration::from_secs(30),
+            Duration::from_millis(400),
+        )
+        .await
+        .unwrap();
+        let sha = make.await.unwrap();
+        assert_eq!(Git.rev_parse(&cache, "refs/x").await.unwrap(), sha);
+    }
+
+    #[tokio::test]
+    async fn a_fetch_that_keeps_failing_fails_with_gits_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tmp.path().join("cache.git");
+        Git.ensure_cache(&cache, tmp.path().join("none").to_str().unwrap())
+            .await
+            .unwrap();
+        let err = Git
+            .fetch_within(
+                &cache,
+                "",
+                &["+HEAD:refs/x"],
+                Duration::from_secs(30),
+                Duration::ZERO,
+            )
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("git fetch:"), "{err:#}");
+    }
 
     #[test]
     fn parses_raw_diff() {
@@ -1138,6 +1218,45 @@ mod tests {
         .unwrap();
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// Panels seat and clear several worktrees of one repo at once: every add and remove
+    /// must succeed, and no tree may be left behind.
+    #[tokio::test]
+    async fn worktrees_of_one_repo_seat_and_clear_at_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("repo");
+        std::fs::create_dir(&dir).unwrap();
+        sh(&dir, &["init", "-q", "-b", "main"]);
+        let head = commit(&dir, "a.txt", "a\n");
+        let trees: Vec<PathBuf> = (0..9)
+            .map(|n| tmp.path().join(format!("repo.seat{n}")))
+            .collect();
+        let mut adds = tokio::task::JoinSet::new();
+        for tree in &trees {
+            let tree = tree.clone();
+            let head = head.clone();
+            let dir = dir.clone();
+            adds.spawn(async move { Git.add_worktree(&dir, &tree, &head).await });
+        }
+        while let Some(added) = adds.join_next().await {
+            added.unwrap().unwrap();
+        }
+        for tree in &trees {
+            assert!(tree.join("a.txt").exists(), "{tree:?}");
+        }
+        let mut removes = tokio::task::JoinSet::new();
+        for tree in &trees {
+            let tree = tree.clone();
+            let dir = dir.clone();
+            removes.spawn(async move { Git.remove_worktree(&dir, &tree).await });
+        }
+        while let Some(removed) = removes.join_next().await {
+            removed.unwrap().unwrap();
+        }
+        for tree in &trees {
+            assert!(!tree.exists(), "{tree:?}");
+        }
     }
 
     #[tokio::test]

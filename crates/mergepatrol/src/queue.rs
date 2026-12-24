@@ -1444,6 +1444,41 @@ impl SyncWhileRunning {
         Self(Instant::now())
     }
 
+    /// Awaits `work`, a job's step in the sandbox that can take an hour, and syncs the lanes
+    /// every poll meanwhile: a PR labeled while a rebase or an agent runs shows its place in the
+    /// queue then, not once the step is over. `work` runs on beside each sync, never paused: it may
+    /// hold the repo's cache lock (`Caches`), which the sync waits for when it takes a PR out of the
+    /// queue (`forget_refs`), so a paused `work` would hold up the sync, and the sync the job, for good.
+    async fn during<T>(
+        &mut self,
+        ctx: &Ctx,
+        gh: &dyn GitHub,
+        key: &LaneKey,
+        lane: &mut Lane,
+        work: impl Future<Output = T>,
+    ) -> T {
+        tokio::pin!(work);
+        loop {
+            tokio::select! {
+                out = &mut work => return out,
+                () = tokio::time::sleep(ctx.config.poll) => {}
+            }
+            // A sync is not dropped half way either: `work` may end first, and returns after it.
+            let mut done = None;
+            let sync = self.poll(ctx, gh, key, lane);
+            tokio::pin!(sync);
+            loop {
+                tokio::select! {
+                    out = &mut work, if done.is_none() => done = Some(out),
+                    () = &mut sync => break,
+                }
+            }
+            if let Some(out) = done {
+                return out;
+            }
+        }
+    }
+
     /// Syncs the repo's lanes with GitHub, if a poll has passed since the last time, so a PR
     /// labeled while the job waits shows its place in the queue. The job's own entries in `lane`
     /// stay as they are: the job sees to them. A lane whose sync fails stays as it was, for the
@@ -2127,8 +2162,9 @@ pub(crate) async fn units(
     Ok(units)
 }
 
-/// Puts `trigger` on every layer of each stack in `units`, so a workflow that runs its checks
-/// only on a PR with the label runs them on each layer the stack merges. A layer the stack's
+/// Takes a stale `failed` off each lone PR in `units`. Puts `trigger` on every layer of each
+/// stack, so a workflow that runs its checks only on a PR with the label runs them on each layer
+/// the stack merges. A layer the stack's
 /// queue entry in `lanes` saved as labeled, now without the label, had it taken off by a person:
 /// the stack leaves the queue, and its other layers lose the label too.
 async fn label_layers(
@@ -2143,7 +2179,21 @@ async fn label_layers(
     for mut unit in units {
         // A stack with a PR from a fork is ejected as it is: a label would start that PR's
         // label-gated workflows on code nobody approved.
-        if !unit.stacked || unit.layers.iter().any(|pr| pr.is_cross_repository) {
+        if unit.layers.iter().any(|pr| pr.is_cross_repository) {
+            kept.push(unit);
+            continue;
+        }
+        if !unit.stacked {
+            // Queued again by hand after an ejection, the trigger is back and the ejection's
+            // `failed` is not: it would stay on the PR through its run and its merge.
+            for pr in unit
+                .layers
+                .iter_mut()
+                .filter(|pr| pr.has_label(&labels.failed))
+            {
+                gh.remove_label(repo, pr.number, &labels.failed).await?;
+                pr.labels.retain(|l| *l != labels.failed);
+            }
             kept.push(unit);
             continue;
         }
@@ -3581,7 +3631,15 @@ async fn run_job(
                 record_all(ctx, key, &prs, "rebasing", &format!("onto {}", key.trunk)).await?;
                 let comment = format!("Rebasing onto `{}`.", key.trunk);
                 comment_all(gh, repo, &prs, &comment).await?;
-                let event = sandbox.rebase(at, &now, Conflicts::when(agent)).await?;
+                let event = sync
+                    .during(
+                        ctx,
+                        gh,
+                        key,
+                        lane,
+                        sandbox.rebase(at, &now, Conflicts::when(agent)),
+                    )
+                    .await?;
                 if event == Event::RebaseConflict {
                     ctx.prep
                         .conflicted(key, unit.number, &now.top().head_ref_oid);
@@ -3763,8 +3821,14 @@ async fn run_job(
                     &heads[failing - 1]
                 };
                 let failures = gh.check_failures(repo, head, failed).await?;
-                let event = sandbox
-                    .fix(at, &now, failing, head, below, &failures)
+                let event = sync
+                    .during(
+                        ctx,
+                        gh,
+                        key,
+                        lane,
+                        sandbox.fix(at, &now, failing, head, below, &failures),
+                    )
                     .await?;
                 published_at = Instant::now();
                 // What the restack judged, with the fix below already published.
@@ -3817,7 +3881,15 @@ async fn run_job(
                     "The agent found nothing to fix in the code for {what}. Running the checks again."
                 );
                 comment_all(gh, repo, &prs, &comment).await?;
-                let event = sandbox.recheck(at, &now, failing, &heads[failing]).await?;
+                let event = sync
+                    .during(
+                        ctx,
+                        gh,
+                        key,
+                        lane,
+                        sandbox.recheck(at, &now, failing, &heads[failing]),
+                    )
+                    .await?;
                 published_at = Instant::now();
                 if let Event::RestackFailed(_, fetched) = &event {
                     heads.clone_from(fetched);

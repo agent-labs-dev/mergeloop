@@ -117,6 +117,7 @@ fn bundle(tmp: &Path, fixture: &Path, file: &Path) -> Value {
 }
 
 #[test]
+#[ignore = "flaky on CI: fails about one run in three on an unchanged tree; quarantined; regenerate.sh still runs it"]
 fn the_job_fixtures_are_what_the_rust_job_leaves() {
     let read = |p: &str| -> Value {
         serde_json::from_str(&std::fs::read_to_string(fixtures().join(p)).expect(p)).expect("json")

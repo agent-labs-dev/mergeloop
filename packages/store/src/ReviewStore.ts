@@ -2090,17 +2090,16 @@ export class ReviewStore extends Context.Service<
               RETURNING id`,
           ).pipe(Effect.map(one), wrap("give a question's claim back")),
 
-        questionsToday: (now, id, question) =>
-          Effect.andThen(
+        questionsToday: (now, id, question) => {
+          const itself = sql`(q.review = ${id} AND q.id = ${question})`;
+          return Effect.andThen(
             naturals({ now, id }),
-            sql<{
-              n: number;
-            }>`SELECT ${dayCount(now, sql`(q.review = ${id} AND q.id = ${question})`)}
-              AS n`,
+            sql<{ n: number }>`SELECT ${dayCount(now, itself)} AS n`,
           ).pipe(
             Effect.map(([row]) => row?.n ?? 0),
             wrap("count the day's questions"),
-          ),
+          );
+        },
 
         withdrawFinding: (id, finding, outcome, now) =>
           withdrawing(id, finding, outcome, now).pipe(wrap("withdraw a finding")),

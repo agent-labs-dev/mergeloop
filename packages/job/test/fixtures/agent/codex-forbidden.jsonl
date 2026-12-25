@@ -1,0 +1,9 @@
+{"type":"thread.started","thread_id":"01a284ea-5ee9-7983-8e2b-a2445225f748"}
+{"type":"turn.started"}
+{"type":"error","message":"Reconnecting... 1/5 (unexpected status 403 Forbidden: Country, region, or territory not supported, url: http://127.0.0.1:PORT/v1/responses)"}
+{"type":"error","message":"Reconnecting... 2/5 (unexpected status 403 Forbidden: Country, region, or territory not supported, url: http://127.0.0.1:PORT/v1/responses)"}
+{"type":"error","message":"Reconnecting... 3/5 (unexpected status 403 Forbidden: Country, region, or territory not supported, url: http://127.0.0.1:PORT/v1/responses)"}
+{"type":"error","message":"Reconnecting... 4/5 (unexpected status 403 Forbidden: Country, region, or territory not supported, url: http://127.0.0.1:PORT/v1/responses)"}
+{"type":"error","message":"Reconnecting... 5/5 (unexpected status 403 Forbidden: Country, region, or territory not supported, url: http://127.0.0.1:PORT/v1/responses)"}
+{"type":"error","message":"unexpected status 403 Forbidden: Country, region, or territory not supported, url: http://127.0.0.1:PORT/v1/responses"}
+{"type":"turn.failed","error":{"message":"unexpected status 403 Forbidden: Country, region, or territory not supported, url: http://127.0.0.1:PORT/v1/responses"}}

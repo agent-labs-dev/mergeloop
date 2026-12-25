@@ -1,0 +1,4 @@
+{"type":"thread.started","thread_id":"01a284ea-45c8-72b2-84cf-facd3eba17a8"}
+{"type":"turn.started"}
+{"type":"error","message":"{\"error\":{\"message\":\"Invalid 'input': too long.\",\"type\":\"invalid_request_error\",\"code\":\"invalid_request\"}}"}
+{"type":"turn.failed","error":{"message":"{\"error\":{\"message\":\"Invalid 'input': too long.\",\"type\":\"invalid_request_error\",\"code\":\"invalid_request\"}}"}}

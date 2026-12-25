@@ -1,0 +1,18 @@
+# Computes what the Rust answers the history statistics and review statistics routes with, for
+# each history of `../histories.json` and each of its queries: the store's statistics as
+# Postgres runs their SQL (`src/pg.rs`, of `store.sql.txt`), then the web crate's own code
+# (`src/web.rs`, copied by `extract.ts`). Not part of the repo's workspace. `regenerate.sh`
+# runs it. Its `Cargo.lock` starts from the workspace's, so serde is the version the Rust runs
+# on: `stats.test.ts` checks every package they share has one version.
+[package]
+name = "stats-fixtures"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+mergepatrol-core = { path = "../../../../../crates/core" }
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = "=1.0.154"

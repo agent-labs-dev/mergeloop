@@ -1,0 +1,10 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "types": ["node"],
+    // Node runs `bundle.ts` as TypeScript with its types stripped: only syntax that strips away is
+    // allowed.
+    "erasableSyntaxOnly": true
+  },
+  "include": ["test", "vitest.config.ts", "bundle.ts"]
+}

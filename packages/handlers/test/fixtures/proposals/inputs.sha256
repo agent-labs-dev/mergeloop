@@ -1,0 +1,9 @@
+b1da3bffa21580b5cb36c90e0e4f64b9e5678ae4ea9e297eb691594d72480c02  packages/handlers/test/fixtures/proposals/Cargo.lock
+4bf4ef4b210ddb864c82d40d794006dc9fa607cba8c2092fc707aa1b22c9e3f9  packages/handlers/test/fixtures/proposals/Cargo.toml
+e8ddb2168aec0f869e6e8ffed921b096e4d8b75dc25e9c586c5c32285fc21532  packages/handlers/test/fixtures/proposals/src/main.rs
+078d284071240107dc07294210f3611e5dec4836990aa3270231fdb2fe5f34a0  packages/handlers/test/fixtures/proposals/src/web.rs
+bd27a7f9f449e019935bcc79b74184ae020ba57d67c165ada777994af4bef0a0  crates/core/src/repo_config.rs
+0441c06da1ea63fb4db25ab2cca0ec70fa37875ed724fef8350ea70b1f5db72a  crates/core/src/review.rs
+cc8bb80f579caf8ba1888c5fe819f2b07f56db40e408d9ba8622ff80a1f6b050  crates/core/src/lib.rs
+1a3465522eff2ef881028554f8b54d836055906f537790de6a24d3b12b5b0398  crates/web/src/skill.md
+8a7ac2c480a8774955d461d2797049d757be33c2e0ead7f5717b627bb9892925  packages/handlers/test/fixtures/proposals/cases.ts: cases()

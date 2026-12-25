@@ -1,0 +1,6 @@
+{"type":"thread.started","thread_id":"01a284e9-b7de-7a70-b9cd-733623aa50f2"}
+{"type":"turn.started"}
+{"type":"item.started","item":{"id":"item_0","type":"command_execution","command":"/usr/bin/bash -lc 'echo checked'","aggregated_output":"","exit_code":null,"status":"in_progress"}}
+{"type":"item.completed","item":{"id":"item_0","type":"command_execution","command":"/usr/bin/bash -lc 'echo checked'","aggregated_output":"checked\n","exit_code":0,"status":"completed"}}
+{"type":"item.completed","item":{"id":"item_1","type":"agent_message","text":"Checked: done."}}
+{"type":"turn.completed","usage":{"input_tokens":10400,"cached_input_tokens":8000,"cache_write_input_tokens":0,"output_tokens":120,"reasoning_output_tokens":40}}

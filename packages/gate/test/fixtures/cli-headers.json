@@ -1,0 +1,82 @@
+{
+  "how": "Each pinned CLI run through its driver (Claude Code 2.1.332, Codex 0.172.0) against a local fake of its API, behind a server that noted each request's header names. No provider was called.",
+  "requests": [
+    {
+      "cli": "claude-code 2.1.332",
+      "method": "HEAD",
+      "path": "/anthropic/api/hello",
+      "headers": ["accept", "accept-encoding", "connection", "host", "user-agent"]
+    },
+    {
+      "cli": "claude-code 2.1.332",
+      "method": "POST",
+      "path": "/anthropic/v1/messages?beta=true",
+      "headers": [
+        "accept",
+        "accept-encoding",
+        "anthropic-beta",
+        "anthropic-dangerous-direct-browser-access",
+        "anthropic-version",
+        "connection",
+        "content-length",
+        "content-type",
+        "host",
+        "user-agent",
+        "x-api-key",
+        "x-app",
+        "x-claude-code-session-id",
+        "x-stainless-arch",
+        "x-stainless-lang",
+        "x-stainless-os",
+        "x-stainless-package-version",
+        "x-stainless-retry-count",
+        "x-stainless-runtime",
+        "x-stainless-runtime-version",
+        "x-stainless-timeout"
+      ]
+    },
+    {
+      "cli": "codex 0.172.0, model gpt-6.1-sol",
+      "method": "POST",
+      "path": "/openai/v1/responses",
+      "headers": [
+        "accept",
+        "accept-encoding",
+        "authorization",
+        "content-length",
+        "content-type",
+        "host",
+        "originator",
+        "session-id",
+        "thread-id",
+        "user-agent",
+        "x-client-request-id",
+        "x-codex-beta-features",
+        "x-codex-turn-metadata",
+        "x-codex-window-id",
+        "x-openai-internal-codex-responses-lite"
+      ]
+    },
+    {
+      "cli": "codex 0.172.0, model gpt-5.2",
+      "method": "POST",
+      "path": "/openai/v1/responses",
+      "headers": [
+        "accept",
+        "accept-encoding",
+        "authorization",
+        "content-length",
+        "content-type",
+        "host",
+        "originator",
+        "session-id",
+        "thread-id",
+        "user-agent",
+        "x-client-request-id",
+        "x-codex-beta-features",
+        "x-codex-turn-metadata",
+        "x-codex-window-id"
+      ]
+    }
+  ]
+}

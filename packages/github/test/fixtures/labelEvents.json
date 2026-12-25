@@ -1,0 +1,42 @@
+{
+  "_source": "GitHub GraphQL, agent-labs-dev/mergeloop#377, the PR read's labelEvents selection, recorded 2026-12-10",
+  "labelEvents": {
+    "nodes": [
+      {
+        "__typename": "LabeledEvent",
+        "createdAt": "2026-12-02T15:49:56Z",
+        "label": {
+          "name": "mergepatrol"
+        }
+      },
+      {
+        "__typename": "UnlabeledEvent",
+        "createdAt": "2026-12-02T16:25:46Z",
+        "label": {
+          "name": "mergepatrol"
+        }
+      },
+      {
+        "__typename": "LabeledEvent",
+        "createdAt": "2026-12-02T16:25:47Z",
+        "label": {
+          "name": "mergepatrol:failed"
+        }
+      },
+      {
+        "__typename": "LabeledEvent",
+        "createdAt": "2026-12-02T16:26:47Z",
+        "label": {
+          "name": "mergepatrol"
+        }
+      },
+      {
+        "__typename": "UnlabeledEvent",
+        "createdAt": "2026-12-02T16:45:09Z",
+        "label": {
+          "name": "mergepatrol"
+        }
+      }
+    ]
+  }
+}

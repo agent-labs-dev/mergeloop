@@ -1,0 +1,8 @@
+473129452e7ef5f688368d9db77cdeee9c1e987750eb114a99dc544488fbd3d5  packages/handlers/test/fixtures/providers/Cargo.lock
+65229685149acd142b61979ea4fbc7caed980df30150ef50c044d770e73c31eb  packages/handlers/test/fixtures/providers/Cargo.toml
+89bcaff76621fd2c7dfcdf522f852bc52a24a3ab283dcc6e65ea07ffa5419f57  packages/handlers/test/fixtures/providers/src/main.rs
+93869b2505f796fe7e148cbdfe22355643a16cd48c1f16d001b7078855ccac7f  packages/handlers/test/fixtures/providers/src/keys.rs
+ae6adfebe57712dc9618120ef78c115cb7b9be62aa78e9f9e5f470da09b87dc5  crates/resolver/src/keys.rs
+43de52adf2b044739e7ab1e9bf0f868ad2278b8588a628025713a4f4b0b48d45  crates/resolver/src/chatgpt.rs
+cc8bb80f579caf8ba1888c5fe819f2b07f56db40e408d9ba8622ff80a1f6b050  crates/core/src/lib.rs
+c8455af2d51eca803c5800015a744ab1e71544d71444c8e16562809f9a2ca490  packages/handlers/test/fixtures/providers/cases.ts: cases()

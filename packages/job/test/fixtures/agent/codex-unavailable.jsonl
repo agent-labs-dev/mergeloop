@@ -1,0 +1,9 @@
+{"type":"thread.started","thread_id":"01a284ea-d571-7f43-b587-e75d2e3d6303"}
+{"type":"turn.started"}
+{"type":"error","message":"Reconnecting... 1/5 (unexpected status 503 Service Unavailable: The engine is currently overloaded., url: http://127.0.0.1:PORT/v1/responses)"}
+{"type":"error","message":"Reconnecting... 2/5 (unexpected status 503 Service Unavailable: The engine is currently overloaded., url: http://127.0.0.1:PORT/v1/responses)"}
+{"type":"error","message":"Reconnecting... 3/5 (unexpected status 503 Service Unavailable: The engine is currently overloaded., url: http://127.0.0.1:PORT/v1/responses)"}
+{"type":"error","message":"Reconnecting... 4/5 (unexpected status 503 Service Unavailable: The engine is currently overloaded., url: http://127.0.0.1:PORT/v1/responses)"}
+{"type":"error","message":"Reconnecting... 5/5 (unexpected status 503 Service Unavailable: The engine is currently overloaded., url: http://127.0.0.1:PORT/v1/responses)"}
+{"type":"error","message":"unexpected status 503 Service Unavailable: The engine is currently overloaded., url: http://127.0.0.1:PORT/v1/responses"}
+{"type":"turn.failed","error":{"message":"unexpected status 503 Service Unavailable: The engine is currently overloaded., url: http://127.0.0.1:PORT/v1/responses"}}

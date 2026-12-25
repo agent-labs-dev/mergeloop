@@ -1,0 +1,1841 @@
+[
+  {
+    "name": "a clean rebase comes back as a bundle",
+    "repo": "linear",
+    "spec": {}
+  },
+  {
+    "name": "a stack layer replays only its own commits onto the layer below",
+    "repo": "stack",
+    "spec": {
+      "trunk_sha": "layer2",
+      "base_ref": "layer2",
+      "upstream": "layer"
+    }
+  },
+  {
+    "name": "a rebase that leaves nothing says so",
+    "repo": "upstream",
+    "spec": {}
+  },
+  {
+    "name": "a head that is gone says the branch moved",
+    "repo": "linear",
+    "spec": {
+      "head_sha": "0123456789012345678901234567890123456789"
+    }
+  },
+  {
+    "name": "a conflict left for off the lane stops with no agent",
+    "repo": "conflict",
+    "spec": {
+      "leave_conflicts": true
+    }
+  },
+  {
+    "name": "a conflict without a key fails with the reason",
+    "repo": "conflict",
+    "spec": {}
+  },
+  {
+    "name": "a conflict without a key or settings fails with the reason",
+    "repo": "conflict",
+    "spec": {
+      "settings_url": null,
+      "provider": "openai"
+    }
+  },
+  {
+    "name": "a branch that merged the trunk in is updated by merging it again",
+    "repo": "merged",
+    "spec": {
+      "update": "either"
+    }
+  },
+  {
+    "name": "a merge is asked for and comes back clean",
+    "repo": "linear",
+    "spec": {
+      "update": "merge"
+    }
+  },
+  {
+    "name": "a linear branch whose rebase conflicts and merge does not is merged",
+    "repo": "revert",
+    "spec": {
+      "update": "either"
+    }
+  },
+  {
+    "name": "a linear branch that rebases cleanly is rebased",
+    "repo": "linear",
+    "spec": {
+      "update": "either"
+    }
+  },
+  {
+    "name": "a merge that conflicts, with no key",
+    "repo": "conflict",
+    "spec": {
+      "update": "merge"
+    }
+  },
+  {
+    "name": "a repository's CI is what its agent would run",
+    "repo": "ci",
+    "spec": {}
+  },
+  {
+    "name": "configured verify commands are not run after a clean rebase",
+    "repo": "linear",
+    "spec": {
+      "verify": ["exit 1"]
+    }
+  },
+  {
+    "name": "configured verify commands are the agent's, not its CI's",
+    "repo": "ci",
+    "spec": {
+      "verify": ["npm test"]
+    }
+  },
+  {
+    "name": "a stack layer's merge names the layer below",
+    "repo": "stack",
+    "spec": {
+      "base_ref": "layer",
+      "update": "merge"
+    }
+  },
+  {
+    "name": "a conflict the agent resolves comes back as a bundle",
+    "repo": "conflict",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      }
+    },
+    "agent": "n=$(cat \"$BIN/count\" 2>/dev/null || echo 0)\necho $((n+1)) > \"$BIN/count\"\ncase $n in\n0)\nprintf 'a\\nfrom main\\nfrom the pr\\nc\\n' > shared.txt\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"Resolved.\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n;;\nesac\n"
+  },
+  {
+    "name": "a resolution then passes the verify commands",
+    "repo": "conflict",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "verify": ["grep -q 'from the pr' shared.txt"]
+    },
+    "agent": "n=$(cat \"$BIN/count\" 2>/dev/null || echo 0)\ncase \"$*\" in\n*\"grep -q 'from the pr' shared.txt\"*) ;;\n*) echo '{\"type\":\"result\",\"result\":\"MERGEPATROL_GIVE_UP: the prompt names no checks\"}'; exit 0;;\nesac\necho $((n+1)) > \"$BIN/count\"\ncase $n in\n0)\nprintf 'a\\nfrom main\\nfrom the pr\\nc\\n' > shared.txt\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"Resolved.\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n;;\nesac\n"
+  },
+  {
+    "name": "a resolution whose verify command fails",
+    "repo": "conflict",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "verify": ["echo it broke; exit 1"]
+    },
+    "agent": "n=$(cat \"$BIN/count\" 2>/dev/null || echo 0)\necho $((n+1)) > \"$BIN/count\"\ncase $n in\n0)\nprintf 'a\\nfrom main\\nfrom the pr\\nc\\n' > shared.txt\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"Resolved.\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n;;\nesac\n"
+  },
+  {
+    "name": "an agent that gives up",
+    "repo": "conflict",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      }
+    },
+    "agent": "n=$(cat \"$BIN/count\" 2>/dev/null || echo 0)\necho $((n+1)) > \"$BIN/count\"\ncase $n in\n0)\n:\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"Both sides rename it.\\nMERGEPATROL_GIVE_UP: both sides rename the function\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n;;\nesac\n"
+  },
+  {
+    "name": "an agent past its turns",
+    "repo": "conflict",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      }
+    },
+    "agent": "n=$(cat \"$BIN/count\" 2>/dev/null || echo 0)\necho $((n+1)) > \"$BIN/count\"\ncase $n in\n0)\nprintf 'a\\nfrom main\\nfrom the pr\\nc\\n' > shared.txt\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"Resolved.\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n;;\nesac\n"
+  },
+  {
+    "name": "a provider that refuses before any work",
+    "repo": "conflict",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      }
+    },
+    "agent": "n=$(cat \"$BIN/count\" 2>/dev/null || echo 0)\necho $((n+1)) > \"$BIN/count\"\ncase $n in\n0)\n:\ncat <<'LINE'\n{\"type\": \"assistant\", \"error\": \"authentication_failed\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"is_error\": true, \"result\": \"Invalid API key \\u00b7 Fix external API key\"}\nLINE\n;;\nesac\n"
+  },
+  {
+    "name": "a provider that refuses after the agent worked",
+    "repo": "twice",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      }
+    },
+    "agent": "n=$(cat \"$BIN/count\" 2>/dev/null || echo 0)\necho $((n+1)) > \"$BIN/count\"\ncase $n in\n0)\nprintf 'a\\nfrom main\\nfrom the pr\\nc\\n' > shared.txt\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"Resolved.\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n;;\n1)\n:\ncat <<'LINE'\n{\"type\": \"assistant\", \"error\": \"authentication_failed\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"is_error\": true, \"result\": \"Invalid API key \\u00b7 Fix external API key\"}\nLINE\n;;\nesac\n"
+  },
+  {
+    "name": "an agent that moves HEAD",
+    "repo": "conflict",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      }
+    },
+    "agent": "n=$(cat \"$BIN/count\" 2>/dev/null || echo 0)\necho $((n+1)) > \"$BIN/count\"\ncase $n in\n0)\nprintf 'a\\nfrom main\\nfrom the pr\\nc\\n' > shared.txt && git add -A && git -c user.name=a -c user.email=a@example.com commit -qm moved\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"Resolved.\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n;;\nesac\n"
+  },
+  {
+    "name": "an agent that leaves conflict markers",
+    "repo": "conflict",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      }
+    },
+    "agent": "n=$(cat \"$BIN/count\" 2>/dev/null || echo 0)\necho $((n+1)) > \"$BIN/count\"\ncase $n in\n0)\n:\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"Resolved.\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n;;\nesac\n"
+  },
+  {
+    "name": "a merge that conflicts has the agent resolve it once",
+    "repo": "conflict",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "update": "merge"
+    },
+    "agent": "n=$(cat \"$BIN/count\" 2>/dev/null || echo 0)\necho $((n+1)) > \"$BIN/count\"\ncase $n in\n0)\nprintf 'a\\nfrom main\\nfrom the pr\\nc\\n' > shared.txt\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"Resolved.\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n;;\nesac\n"
+  },
+  {
+    "name": "an agent that outlasts its time",
+    "repo": "conflict",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "timeout_secs": 1
+    },
+    "agent": "n=$(cat \"$BIN/count\" 2>/dev/null || echo 0)\necho $((n+1)) > \"$BIN/count\"\ncase $n in\n0)\nsleep 10\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"Resolved.\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n;;\nesac\n"
+  },
+  {
+    "name": "an OpenRouter model of Anthropic's is run by Claude Code",
+    "repo": "conflict",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "provider": "openrouter",
+      "model": "anthropic/claude-opus-5-5"
+    },
+    "agent": "n=$(cat \"$BIN/count\" 2>/dev/null || echo 0)\necho $((n+1)) > \"$BIN/count\"\ncase $n in\n0)\nprintf 'a\\nfrom main\\nfrom the pr\\nc\\n' > shared.txt\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"Resolved.\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n;;\nesac\n"
+  },
+  {
+    "name": "a merge resolved, then its verify command fails",
+    "repo": "conflict",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "update": "merge",
+      "verify": ["echo merge broke; exit 1"]
+    },
+    "agent": "n=$(cat \"$BIN/count\" 2>/dev/null || echo 0)\necho $((n+1)) > \"$BIN/count\"\ncase $n in\n0)\nprintf 'a\\nfrom main\\nfrom the pr\\nc\\n' > shared.txt\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"Resolved.\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n;;\nesac\n"
+  },
+  {
+    "name": "a repository's workflows are read as the Rust reads them: regular files of UTF-8 alone",
+    "repo": "workflows",
+    "spec": {}
+  },
+  {
+    "name": "a trunk that is gone says the branch moved",
+    "repo": "linear",
+    "spec": { "trunk_sha": "0123456789abcdef0123456789abcdef01234567" }
+  },
+  {
+    "name": "a fork's PR merges its base, naming the base alone",
+    "repo": "fork",
+    "spec": { "head_ref": "refs/pull/42/head", "update": "merge" }
+  },
+  {
+    "name": "an agent CLI that cannot start fails, with no spend",
+    "repo": "conflict",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      }
+    }
+  },
+  {
+    "name": "a Codex run is priced from its tokens",
+    "repo": "conflict",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "provider": "openai",
+      "model": "gpt-6.1-sol"
+    },
+    "cli": "codex",
+    "agent": "n=$(cat \"$BIN/count\" 2>/dev/null || echo 0)\necho $((n+1)) > \"$BIN/count\"\ncase $n in\n0)\nprintf 'a\\nfrom main\\nfrom the pr\\nc\\n' > shared.txt\ncat <<'LINE'\n{\"type\": \"item.completed\", \"item\": {\"type\": \"command_execution\", \"text\": \"\"}}\nLINE\ncat <<'LINE'\n{\"type\": \"item.completed\", \"item\": {\"type\": \"agent_message\", \"text\": \"Resolved.\"}}\nLINE\ncat <<'LINE'\n{\"type\": \"turn.completed\", \"usage\": {\"input_tokens\": 620813, \"cached_input_tokens\": 560591, \"cache_write_input_tokens\": 60177, \"output_tokens\": 4391, \"reasoning_output_tokens\": 930}}\nLINE\n;;\nesac\n"
+  },
+  {
+    "name": "a Codex run on a ChatGPT plan costs nothing",
+    "repo": "conflict",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": true
+      },
+      "provider": "openai",
+      "model": "gpt-6.1-sol"
+    },
+    "cli": "codex",
+    "agent": "n=$(cat \"$BIN/count\" 2>/dev/null || echo 0)\necho $((n+1)) > \"$BIN/count\"\ncase $n in\n0)\nprintf 'a\\nfrom main\\nfrom the pr\\nc\\n' > shared.txt\ncat <<'LINE'\n{\"type\": \"item.completed\", \"item\": {\"type\": \"command_execution\", \"text\": \"\"}}\nLINE\ncat <<'LINE'\n{\"type\": \"item.completed\", \"item\": {\"type\": \"agent_message\", \"text\": \"Resolved.\"}}\nLINE\ncat <<'LINE'\n{\"type\": \"turn.completed\", \"usage\": {\"input_tokens\": 620813, \"cached_input_tokens\": 560591, \"cache_write_input_tokens\": 60177, \"output_tokens\": 4391, \"reasoning_output_tokens\": 930}}\nLINE\n;;\nesac\n"
+  },
+  {
+    "name": "an agent that leaves only a closing marker",
+    "repo": "conflict",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      }
+    },
+    "agent": "n=$(cat \"$BIN/count\" 2>/dev/null || echo 0)\necho $((n+1)) > \"$BIN/count\"\ncase $n in\n0)\nprintf 'a\\nfrom main\\n>>>>>>> pr\\nc\\n' > shared.txt\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"Resolved.\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n;;\nesac\n"
+  },
+  {
+    "name": "a file the trunk deleted, resolved by deleting it",
+    "repo": "deleted",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      }
+    },
+    "agent": "n=$(cat \"$BIN/count\" 2>/dev/null || echo 0)\necho $((n+1)) > \"$BIN/count\"\ncase $n in\n0)\nrm shared.txt\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"Resolved.\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n;;\nesac\n"
+  },
+  {
+    "name": "a review that finds nothing",
+    "repo": "review",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "task": {
+        "type": "review",
+        "answered": [],
+        "sent_back": [],
+        "since": null,
+        "reviewed": null,
+        "depth": "standard",
+        "max_turns": null
+      }
+    },
+    "agent": "cat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"{\\\"summary\\\": \\\"Looks fine.\\\", \\\"findings\\\": []}\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n"
+  },
+  {
+    "name": "a quick review that finds nothing",
+    "repo": "review",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "task": {
+        "type": "review",
+        "answered": [],
+        "sent_back": [],
+        "since": null,
+        "reviewed": null,
+        "depth": "quick",
+        "max_turns": null
+      }
+    },
+    "agent": "cat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"{\\\"summary\\\": \\\"Fine.\\\", \\\"findings\\\": []}\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n"
+  },
+  {
+    "name": "a review's findings carry their code, the PR's hunks and the head's files",
+    "repo": "review",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "task": {
+        "type": "review",
+        "answered": [],
+        "sent_back": [],
+        "since": null,
+        "reviewed": null,
+        "depth": "standard",
+        "max_turns": null
+      }
+    },
+    "agent": "cat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"Here is the review.\\n```json\\n{\\\"summary\\\": \\\"Two hunks change a.txt; one of them misses a case.\\\", \\\"findings\\\": [{\\\"kind\\\": \\\"other\\\", \\\"title\\\": \\\"Line 5 drops the trailing case\\\", \\\"file\\\": \\\"a.txt\\\", \\\"line\\\": 5, \\\"confidence\\\": 150, \\\"lean\\\": \\\"change\\\", \\\"finding\\\": \\\"It no longer handles the last line.\\\", \\\"suggestion\\\": \\\"Keep the case.\\\", \\\"also_at\\\": [{\\\"file\\\": \\\"a.txt\\\", \\\"line\\\": 30}], \\\"related\\\": [{\\\"file\\\": \\\"long.txt\\\", \\\"line\\\": 2, \\\"why\\\": \\\"the caller\\\"}]}, {\\\"kind\\\": \\\"other\\\", \\\"title\\\": \\\"The new file reads well\\\", \\\"file\\\": \\\"new.txt\\\", \\\"line\\\": 1, \\\"confidence\\\": 80, \\\"lean\\\": \\\"fine\\\", \\\"finding\\\": \\\"Fine.\\\"}, {\\\"kind\\\": \\\"other\\\", \\\"title\\\": \\\"An old off-by-one\\\", \\\"file\\\": \\\"long.txt\\\", \\\"line\\\": 25, \\\"confidence\\\": 60, \\\"lean\\\": \\\"pre_existing\\\", \\\"finding\\\": \\\"Older than the PR.\\\"}, {\\\"kind\\\": \\\"other\\\", \\\"title\\\": \\\"   \\\", \\\"file\\\": \\\"a.txt\\\", \\\"line\\\": 1, \\\"confidence\\\": 10, \\\"lean\\\": \\\"fine\\\", \\\"finding\\\": \\\"No title, so dropped.\\\"}, {\\\"kind\\\": \\\"other\\\", \\\"title\\\": \\\"About the PR as a whole\\\", \\\"confidence\\\": 70, \\\"lean\\\": \\\"fine\\\", \\\"finding\\\": \\\"No place.\\\"}]}\\n```\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n"
+  },
+  {
+    "name": "a change's evidence is taken from the checkout and run on the head",
+    "repo": "review",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "task": {
+        "type": "review",
+        "answered": [],
+        "sent_back": [],
+        "since": null,
+        "reviewed": null,
+        "depth": "standard",
+        "max_turns": null
+      }
+    },
+    "agent": "printf 'echo checking new.txt; test \"$(sed -n 2p new.txt)\" = \"with three lines\"\\n' > check.sh\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"{\\\"summary\\\": \\\"A change, shown by a test.\\\", \\\"findings\\\": [{\\\"kind\\\": \\\"other\\\", \\\"title\\\": \\\"new.txt lost its second line's meaning\\\", \\\"file\\\": \\\"new.txt\\\", \\\"line\\\": 2, \\\"confidence\\\": 90, \\\"lean\\\": \\\"change\\\", \\\"finding\\\": \\\"See the test.\\\", \\\"evidence\\\": {\\\"command\\\": \\\"sh check.sh\\\", \\\"files\\\": [\\\"check.sh\\\"], \\\"output\\\": \\\"the agent says it failed\\\", \\\"failed\\\": true}}, {\\\"kind\\\": \\\"other\\\", \\\"title\\\": \\\"A change whose evidence writes CI's config\\\", \\\"file\\\": \\\"a.txt\\\", \\\"line\\\": 5, \\\"confidence\\\": 90, \\\"lean\\\": \\\"change\\\", \\\"finding\\\": \\\"x\\\", \\\"evidence\\\": {\\\"command\\\": \\\"true\\\", \\\"files\\\": [\\\".github/workflows/x.yml\\\"]}}, {\\\"kind\\\": \\\"other\\\", \\\"title\\\": \\\"A fine finding with a command\\\", \\\"file\\\": \\\"a.txt\\\", \\\"line\\\": 30, \\\"confidence\\\": 90, \\\"lean\\\": \\\"fine\\\", \\\"finding\\\": \\\"x\\\", \\\"evidence\\\": {\\\"command\\\": \\\"false\\\", \\\"files\\\": []}}]}\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n"
+  },
+  {
+    "name": "a reply that is no review fails the job",
+    "repo": "review",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "task": {
+        "type": "review",
+        "answered": [],
+        "sent_back": [],
+        "since": null,
+        "reviewed": null,
+        "depth": "standard",
+        "max_turns": null
+      }
+    },
+    "agent": "cat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"I could not decide.\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n"
+  },
+  {
+    "name": "a review past its turns says so",
+    "repo": "review",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "task": {
+        "type": "review",
+        "answered": [],
+        "sent_back": [],
+        "since": null,
+        "reviewed": null,
+        "depth": "standard",
+        "max_turns": 2
+      }
+    },
+    "agent": "cat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"{\\\"summary\\\": \\\"x\\\", \\\"findings\\\": []}\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n"
+  },
+  {
+    "name": "a review whose evidence names an ignored file fails, and its run is still spent",
+    "repo": "review",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "task": {
+        "type": "review",
+        "answered": [],
+        "sent_back": [],
+        "since": null,
+        "reviewed": null,
+        "depth": "standard",
+        "max_turns": null
+      }
+    },
+    "agent": "git config advice.addIgnoredFile false\nprintf '*.ignored\\n' > .gitignore\nprintf 'x\\n' > temp.ignored\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"{\\\"summary\\\": \\\"One.\\\", \\\"findings\\\": [{\\\"kind\\\": \\\"other\\\", \\\"title\\\": \\\"Shown by a file git ignores\\\", \\\"file\\\": \\\"a.txt\\\", \\\"line\\\": 5, \\\"confidence\\\": 90, \\\"lean\\\": \\\"change\\\", \\\"finding\\\": \\\"f\\\", \\\"suggestion\\\": \\\"Change it.\\\", \\\"evidence\\\": {\\\"command\\\": \\\"true\\\", \\\"files\\\": [\\\"temp.ignored\\\"]}}]}\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n"
+  },
+  {
+    "name": "a review after findings went back on a head the trunk was since merged into reads the whole PR",
+    "repo": "review",
+    "spec": {
+      "trunk": "trunk-moved",
+      "trunk_sha": "trunk-moved",
+      "head_ref": "refs/heads/trunk-merged",
+      "head_sha": "trunk-merged",
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "task": {
+        "type": "review",
+        "answered": [],
+        "sent_back": [],
+        "since": null,
+        "reviewed": "331292aad2dce58f4ecc3afbff19808bca587c06",
+        "depth": "standard",
+        "max_turns": null
+      }
+    },
+    "agent": "h=$(printf '%s' \"$2\" | cksum | tr ' ' '-')\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\nprintf '{\"type\": \"result\", \"result\": \"{\\\\\"summary\\\\\": \\\\\"prompt %s\\\\\", \\\\\"findings\\\\\": []}\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\\n' \"$h\"\n"
+  },
+  {
+    "name": "a review whose agent runs out of its time says so",
+    "repo": "review",
+    "spec": {
+      "timeout_secs": 1,
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "task": {
+        "type": "review",
+        "answered": [],
+        "sent_back": [],
+        "since": null,
+        "reviewed": null,
+        "depth": "standard",
+        "max_turns": null
+      }
+    },
+    "agent": "sleep 5\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"{\\\"summary\\\": \\\"late\\\", \\\"findings\\\": []}\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n"
+  },
+  {
+    "name": "a review the provider refuses before any work is unavailable",
+    "repo": "review",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "task": {
+        "type": "review",
+        "answered": [],
+        "sent_back": [],
+        "since": null,
+        "reviewed": null,
+        "depth": "standard",
+        "max_turns": null
+      }
+    },
+    "agent": "cat <<'LINE'\n{\"type\": \"assistant\", \"error\": \"authentication_failed\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"Invalid API key\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}, \"is_error\": true}\nLINE\n"
+  },
+  {
+    "name": "a review that cannot read what the PR changes fails before reading its checks",
+    "repo": "unrelated",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "task": {
+        "type": "review",
+        "answered": [],
+        "sent_back": [],
+        "since": null,
+        "reviewed": null,
+        "depth": "standard",
+        "max_turns": null
+      }
+    },
+    "agent": "cat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"{\\\"summary\\\": \\\"s\\\", \\\"findings\\\": []}\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n"
+  },
+  {
+    "name": "a review reads the whole PR, its prompt as the Rust's",
+    "repo": "review",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "task": {
+        "type": "review",
+        "answered": [],
+        "sent_back": [],
+        "since": null,
+        "reviewed": null,
+        "depth": "standard",
+        "max_turns": null
+      }
+    },
+    "agent": "h=$(printf '%s' \"$2\" | cksum | tr ' ' '-')\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\nprintf '{\"type\": \"result\", \"result\": \"{\\\\\"summary\\\\\": \\\\\"prompt %s\\\\\", \\\\\"findings\\\\\": []}\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\\n' \"$h\"\n"
+  },
+  {
+    "name": "a review since an approved commit the author pushed on reads only what came after",
+    "repo": "review",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "task": {
+        "type": "review",
+        "answered": [],
+        "sent_back": [],
+        "since": "c7f0ca2062ccc21e20c8dfc15c6ceefa2427ab34",
+        "reviewed": null,
+        "depth": "standard",
+        "max_turns": null
+      }
+    },
+    "agent": "h=$(printf '%s' \"$2\" | cksum | tr ' ' '-')\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\nprintf '{\"type\": \"result\", \"result\": \"{\\\\\"summary\\\\\": \\\\\"prompt %s\\\\\", \\\\\"findings\\\\\": []}\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\\n' \"$h\"\n"
+  },
+  {
+    "name": "a review since an approved commit only the queue's agent added to reads the agent's commits",
+    "repo": "review",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "task": {
+        "type": "review",
+        "answered": [],
+        "sent_back": [],
+        "since": "331292aad2dce58f4ecc3afbff19808bca587c06",
+        "reviewed": null,
+        "depth": "standard",
+        "max_turns": null
+      }
+    },
+    "agent": "h=$(printf '%s' \"$2\" | cksum | tr ' ' '-')\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\nprintf '{\"type\": \"result\", \"result\": \"{\\\\\"summary\\\\\": \\\\\"prompt %s\\\\\", \\\\\"findings\\\\\": []}\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\\n' \"$h\"\n"
+  },
+  {
+    "name": "a review after findings went back reads what changed since",
+    "repo": "review",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "task": {
+        "type": "review",
+        "answered": [],
+        "sent_back": [],
+        "since": null,
+        "reviewed": "331292aad2dce58f4ecc3afbff19808bca587c06",
+        "depth": "standard",
+        "max_turns": null
+      }
+    },
+    "agent": "h=$(printf '%s' \"$2\" | cksum | tr ' ' '-')\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\nprintf '{\"type\": \"result\", \"result\": \"{\\\\\"summary\\\\\": \\\\\"prompt %s\\\\\", \\\\\"findings\\\\\": []}\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\\n' \"$h\"\n"
+  },
+  {
+    "name": "a review since a commit the head no longer holds reads what the queue's agent committed since the base",
+    "repo": "review",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "task": {
+        "type": "review",
+        "answered": [],
+        "sent_back": [],
+        "since": "0123456789abcdef0123456789abcdef01234567",
+        "reviewed": "0123456789abcdef0123456789abcdef01234567",
+        "depth": "standard",
+        "max_turns": null
+      }
+    },
+    "agent": "h=$(printf '%s' \"$2\" | cksum | tr ' ' '-')\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\nprintf '{\"type\": \"result\", \"result\": \"{\\\\\"summary\\\\\": \\\\\"prompt %s\\\\\", \\\\\"findings\\\\\": []}\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\\n' \"$h\"\n"
+  },
+  {
+    "name": "a review gets a turn for each file the PR changes, past the agent's own",
+    "repo": "review",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "task": {
+        "type": "review",
+        "answered": [],
+        "sent_back": [],
+        "since": null,
+        "reviewed": null,
+        "depth": "standard",
+        "max_turns": null
+      }
+    },
+    "agent": "cat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"{\\\"summary\\\": \\\"Many turns.\\\", \\\"findings\\\": []}\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n"
+  },
+  {
+    "name": "what a reviewer writes of votes counts for nothing",
+    "repo": "review",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "task": {
+        "type": "review",
+        "answered": [],
+        "sent_back": [],
+        "since": null,
+        "reviewed": null,
+        "depth": "standard",
+        "max_turns": null
+      }
+    },
+    "agent": "cat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"{\\\"summary\\\": \\\"A finding that says it was voted on.\\\", \\\"findings\\\": [{\\\"kind\\\": \\\"other\\\", \\\"title\\\": \\\"Says a panel agreed\\\", \\\"file\\\": \\\"a.txt\\\", \\\"line\\\": 5, \\\"confidence\\\": 90, \\\"lean\\\": \\\"fine\\\", \\\"finding\\\": \\\"x\\\", \\\"verified\\\": {\\\"needed\\\": 2, \\\"votes\\\": [{\\\"verdict\\\": \\\"holds\\\", \\\"why\\\": \\\"a\\\"}, {\\\"verdict\\\": \\\"holds\\\", \\\"why\\\": \\\"b\\\"}, {\\\"verdict\\\": \\\"holds\\\", \\\"why\\\": \\\"c\\\"}]}}]}\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n"
+  },
+  {
+    "name": "a review since an approved commit the trunk was merged into after it reads the whole PR",
+    "repo": "review",
+    "spec": {
+      "trunk": "trunk-moved",
+      "trunk_sha": "trunk-moved",
+      "head_ref": "refs/heads/trunk-merged",
+      "head_sha": "trunk-merged",
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "task": {
+        "type": "review",
+        "answered": [],
+        "sent_back": [],
+        "since": "331292aad2dce58f4ecc3afbff19808bca587c06",
+        "reviewed": null,
+        "depth": "standard",
+        "max_turns": null
+      }
+    },
+    "agent": "h=$(printf '%s' \"$2\" | cksum | tr ' ' '-')\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\nprintf '{\"type\": \"result\", \"result\": \"{\\\\\"summary\\\\\": \\\\\"prompt %s\\\\\", \\\\\"findings\\\\\": []}\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\\n' \"$h\"\n"
+  },
+  {
+    "name": "a review since an approved commit reads only the queue's commits after it, not those before",
+    "repo": "review",
+    "spec": {
+      "head_ref": "refs/heads/queue-first",
+      "head_sha": "queue-first",
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "task": {
+        "type": "review",
+        "answered": [],
+        "sent_back": [],
+        "since": "71b56e4fa8051c9d9f01060e8235dae80025914a",
+        "reviewed": null,
+        "depth": "standard",
+        "max_turns": null
+      }
+    },
+    "agent": "h=$(printf '%s' \"$2\" | cksum | tr ' ' '-')\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\nprintf '{\"type\": \"result\", \"result\": \"{\\\\\"summary\\\\\": \\\\\"prompt %s\\\\\", \\\\\"findings\\\\\": []}\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\\n' \"$h\"\n"
+  },
+  {
+    "name": "a security change goes to a panel of three fresh agents, whose votes decide",
+    "repo": "review",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "task": {
+        "type": "review",
+        "answered": [],
+        "sent_back": [],
+        "since": null,
+        "reviewed": null,
+        "depth": "standard",
+        "max_turns": null
+      }
+    },
+    "agent": "case \"$2\" in\n*\"You are checking one finding\"*)\n  seat=${PWD##*seat}\n  a=\"\"\n  if [ -z \"$a\" ]; then case \"$seat\" in\n  1) a=$(cat <<'LINE'\n{\"type\": \"result\", \"result\": \"I read it: the token reaches the log.\\nVERDICT: holds\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n) ;;\n  2) a=$(cat <<'LINE'\n{\"type\": \"result\", \"result\": \"A check stops it before the log.\\nVERDICT: does not hold\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n) ;;\n  3) a=$(cat <<'LINE'\n{\"type\": \"result\", \"result\": \"over its turns\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}, \"is_error\": true}\nLINE\n) ;;\n  esac; fi\n  cat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\n  printf '%s\\n' \"$a\"\n  ;;\n*)\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"{\\\"summary\\\": \\\"One hole.\\\", \\\"findings\\\": [{\\\"kind\\\": \\\"security\\\", \\\"title\\\": \\\"The token is logged\\\", \\\"file\\\": \\\"a.txt\\\", \\\"line\\\": 5, \\\"confidence\\\": 90, \\\"lean\\\": \\\"change\\\", \\\"finding\\\": \\\"It is logged.\\\", \\\"suggestion\\\": \\\"Change it.\\\", \\\"verified\\\": {\\\"needed\\\": 1, \\\"votes\\\": [{\\\"verdict\\\": \\\"holds\\\", \\\"why\\\": \\\"the reviewer says so\\\"}]}}]}\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n  ;;\nesac\n"
+  },
+  {
+    "name": "several findings' panels sit together, each verdict its own, the rest verified by none",
+    "repo": "review",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "task": {
+        "type": "review",
+        "answered": [],
+        "sent_back": [],
+        "since": null,
+        "reviewed": null,
+        "depth": "standard",
+        "max_turns": null
+      }
+    },
+    "agent": "case \"$2\" in\n*\"You are checking one finding\"*)\n  seat=${PWD##*seat}\n  case \"$2\" in\n  *\"It is cached\"*) a=$(cat <<'LINE'\n{\"type\": \"result\", \"result\": \"A check stops it before the log.\\nVERDICT: does not hold\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n) ;;\n  *) a=\"\"\n  esac\n  if [ -z \"$a\" ]; then case \"$seat\" in\n  1) a=$(cat <<'LINE'\n{\"type\": \"result\", \"result\": \"I read it: the token reaches the log.\\nVERDICT: holds\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n) ;;\n  2) a=$(cat <<'LINE'\n{\"type\": \"result\", \"result\": \"I read it: the token reaches the log.\\nVERDICT: holds\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n) ;;\n  3) a=$(cat <<'LINE'\n{\"type\": \"result\", \"result\": \"I read it: the token reaches the log.\\nVERDICT: holds\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n) ;;\n  esac; fi\n  cat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\n  printf '%s\\n' \"$a\"\n  ;;\n*)\n  printf 'exit 1\\n' > check.sh\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"{\\\"summary\\\": \\\"Several.\\\", \\\"findings\\\": [{\\\"kind\\\": \\\"security\\\", \\\"title\\\": \\\"Logged one\\\", \\\"file\\\": \\\"a.txt\\\", \\\"line\\\": 5, \\\"confidence\\\": 90, \\\"lean\\\": \\\"change\\\", \\\"finding\\\": \\\"It is logged.\\\", \\\"suggestion\\\": \\\"Change it.\\\"}, {\\\"kind\\\": \\\"security\\\", \\\"title\\\": \\\"Cached one\\\", \\\"file\\\": \\\"a.txt\\\", \\\"line\\\": 30, \\\"confidence\\\": 90, \\\"lean\\\": \\\"change\\\", \\\"finding\\\": \\\"It is cached.\\\", \\\"suggestion\\\": \\\"Change it.\\\"}, {\\\"kind\\\": \\\"security\\\", \\\"title\\\": \\\"Logged two\\\", \\\"file\\\": \\\"a.txt\\\", \\\"line\\\": 6, \\\"confidence\\\": 90, \\\"lean\\\": \\\"change\\\", \\\"finding\\\": \\\"It is logged again.\\\", \\\"suggestion\\\": \\\"Change it.\\\"}, {\\\"kind\\\": \\\"security\\\", \\\"title\\\": \\\"Cached two\\\", \\\"file\\\": \\\"a.txt\\\", \\\"line\\\": 31, \\\"confidence\\\": 90, \\\"lean\\\": \\\"change\\\", \\\"finding\\\": \\\"It is cached again.\\\", \\\"suggestion\\\": \\\"Change it.\\\"}, {\\\"kind\\\": \\\"other\\\", \\\"title\\\": \\\"Off by one\\\", \\\"file\\\": \\\"a.txt\\\", \\\"line\\\": 7, \\\"confidence\\\": 90, \\\"lean\\\": \\\"change\\\", \\\"finding\\\": \\\"It skips the last.\\\", \\\"suggestion\\\": \\\"Change it.\\\"}, {\\\"kind\\\": \\\"security\\\", \\\"title\\\": \\\"Fine as it is\\\", \\\"file\\\": \\\"a.txt\\\", \\\"line\\\": 8, \\\"confidence\\\": 90, \\\"lean\\\": \\\"fine\\\", \\\"finding\\\": \\\"It is safe.\\\"}, {\\\"kind\\\": \\\"security\\\", \\\"title\\\": \\\"Shown by a test\\\", \\\"file\\\": \\\"a.txt\\\", \\\"line\\\": 9, \\\"confidence\\\": 90, \\\"lean\\\": \\\"change\\\", \\\"finding\\\": \\\"It fails.\\\", \\\"suggestion\\\": \\\"Change it.\\\", \\\"evidence\\\": {\\\"command\\\": \\\"sh check.sh\\\", \\\"files\\\": [\\\"check.sh\\\"]}}]}\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n  ;;\nesac\n"
+  },
+  {
+    "name": "a verifier that names no verdict abstains, with what it said",
+    "repo": "review",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "task": {
+        "type": "review",
+        "answered": [],
+        "sent_back": [],
+        "since": null,
+        "reviewed": null,
+        "depth": "standard",
+        "max_turns": null
+      }
+    },
+    "agent": "case \"$2\" in\n*\"You are checking one finding\"*)\n  seat=${PWD##*seat}\n  a=\"\"\n  if [ -z \"$a\" ]; then case \"$seat\" in\n  1) a=$(cat <<'LINE'\n{\"type\": \"result\", \"result\": \"I read it: the token reaches the log.\\nVERDICT: holds\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n) ;;\n  2) a=$(cat <<'LINE'\n{\"type\": \"result\", \"result\": \"I cannot tell from the code.\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n) ;;\n  3) a=$(cat <<'LINE'\n{\"type\": \"result\", \"result\": \"I read it: the token reaches the log.\\nVERDICT: holds\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n) ;;\n  esac; fi\n  cat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\n  printf '%s\\n' \"$a\"\n  ;;\n*)\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"{\\\"summary\\\": \\\"One hole.\\\", \\\"findings\\\": [{\\\"kind\\\": \\\"security\\\", \\\"title\\\": \\\"The token is logged\\\", \\\"file\\\": \\\"a.txt\\\", \\\"line\\\": 5, \\\"confidence\\\": 90, \\\"lean\\\": \\\"change\\\", \\\"finding\\\": \\\"It is logged.\\\", \\\"suggestion\\\": \\\"Change it.\\\"}]}\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n  ;;\nesac\n"
+  },
+  {
+    "name": "a deep review seats three fresh reviewers, merges what they found, and a panel votes on the unshown",
+    "repo": "review",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "task": {
+        "type": "review",
+        "answered": [],
+        "sent_back": [],
+        "since": null,
+        "reviewed": null,
+        "depth": "deep",
+        "max_turns": null
+      }
+    },
+    "agent": "case \"$2\" in\n*\"You are checking one finding\"*)\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"I read it: the token reaches the log.\\nVERDICT: holds\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n  ;;\n*)\n  case \"${PWD##*seat}\" in\n  1)\n    printf 'exit 1\\n' > check.sh\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"{\\\"summary\\\": \\\"seat 1\\\", \\\"findings\\\": [{\\\"kind\\\": \\\"other\\\", \\\"title\\\": \\\"Off by one\\\", \\\"file\\\": \\\"a.txt\\\", \\\"line\\\": 1, \\\"confidence\\\": 90, \\\"lean\\\": \\\"change\\\", \\\"finding\\\": \\\"f\\\", \\\"suggestion\\\": \\\"Change it.\\\", \\\"evidence\\\": {\\\"command\\\": \\\"sh check.sh\\\", \\\"files\\\": [\\\"check.sh\\\"]}}]}\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n    ;;\n  2)\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"{\\\"summary\\\": \\\"seat 2\\\", \\\"findings\\\": [{\\\"kind\\\": \\\"other\\\", \\\"title\\\": \\\"Skips the last\\\", \\\"file\\\": \\\"a.txt\\\", \\\"line\\\": 2, \\\"confidence\\\": 90, \\\"lean\\\": \\\"change\\\", \\\"finding\\\": \\\"f\\\", \\\"suggestion\\\": \\\"Change it.\\\"}, {\\\"kind\\\": \\\"other\\\", \\\"title\\\": \\\"Null deref\\\", \\\"file\\\": \\\"a.txt\\\", \\\"line\\\": 40, \\\"confidence\\\": 90, \\\"lean\\\": \\\"change\\\", \\\"finding\\\": \\\"f\\\", \\\"suggestion\\\": \\\"Change it.\\\"}]}\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n    ;;\n  3)\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"over its turns\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}, \"is_error\": true}\nLINE\n    ;;\n  esac\n  ;;\nesac\n"
+  },
+  {
+    "name": "a deep review whose reviewers all fail fails with the first one's reason",
+    "repo": "review",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "task": {
+        "type": "review",
+        "answered": [],
+        "sent_back": [],
+        "since": null,
+        "reviewed": null,
+        "depth": "deep",
+        "max_turns": null
+      }
+    },
+    "agent": "case \"$2\" in\n*\"You are checking one finding\"*)\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"I read it: the token reaches the log.\\nVERDICT: holds\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n  ;;\n*)\n  case \"${PWD##*seat}\" in\n  1)\ncat <<'LINE'\n{\"type\": \"assistant\", \"error\": \"authentication_failed\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"Invalid API key\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}, \"is_error\": true}\nLINE\n    ;;\n  2)\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"not a review\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n    ;;\n  3)\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"over its turns\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}, \"is_error\": true}\nLINE\n    ;;\n  esac\n  ;;\nesac\n"
+  },
+  {
+    "name": "a fix without a key fails with the reason",
+    "repo": "review",
+    "spec": {
+      "api": null,
+      "task": {
+        "type": "fix_checks",
+        "failures": [
+          {
+            "name": "test",
+            "details": "1 test failed: a.txt line 5"
+          }
+        ]
+      }
+    },
+    "agent": "printf 'line 5 fixed by the agent\\n' > a.txt\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"Fixed.\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n"
+  },
+  {
+    "name": "a fix is committed with the subject the agent writes",
+    "repo": "review",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "task": {
+        "type": "fix_checks",
+        "failures": [
+          {
+            "name": "test",
+            "details": "1 test failed: a.txt line 5"
+          }
+        ]
+      }
+    },
+    "agent": "printf 'line 5 fixed by the agent\\n' > a.txt\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"I fixed it.\\nMERGELOOP_COMMIT: fix(a): keep line five\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n"
+  },
+  {
+    "name": "a fix without a subject names the checks",
+    "repo": "review",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "task": {
+        "type": "fix_checks",
+        "failures": [
+          {
+            "name": "lint",
+            "details": "a.txt: style"
+          },
+          {
+            "name": "test",
+            "details": "1 failed"
+          }
+        ]
+      }
+    },
+    "agent": "printf 'line 5 fixed by the agent\\n' > a.txt\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"Fixed both.\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n"
+  },
+  {
+    "name": "a fix keeps the agent's new files but not what the checks leave",
+    "repo": "review",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "verify": ["touch left-by-check.txt"],
+      "task": {
+        "type": "fix_checks",
+        "failures": [
+          {
+            "name": "test",
+            "details": "1 test failed: a.txt line 5"
+          }
+        ]
+      }
+    },
+    "agent": "printf 'line 5 fixed by the agent\\n' > a.txt\nprintf 'a test\\n' > made.test.txt\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"Added a test.\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n"
+  },
+  {
+    "name": "a fix that proposes a title says it for the runner to set, and counts as done",
+    "repo": "review",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "task": {
+        "type": "fix_checks",
+        "failures": [
+          {
+            "name": "test",
+            "details": "1 test failed: a.txt line 5"
+          }
+        ]
+      }
+    },
+    "agent": "printf 'line 5 fixed by the agent\\n' > a.txt\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"The title is wrong.\\nMERGEPATROL_RETITLE: fix(a): a title that says it\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n"
+  },
+  {
+    "name": "a fix the agent gives up on fails, and its run is still spent",
+    "repo": "review",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "task": {
+        "type": "fix_checks",
+        "failures": [
+          {
+            "name": "test",
+            "details": "1 test failed: a.txt line 5"
+          }
+        ]
+      }
+    },
+    "agent": "cat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"MERGEPATROL_GIVE_UP: the failure is flaky, not the PR's\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n"
+  },
+  {
+    "name": "a fix whose agent moves HEAD fails",
+    "repo": "review",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "task": {
+        "type": "fix_checks",
+        "failures": [
+          {
+            "name": "test",
+            "details": "1 test failed: a.txt line 5"
+          }
+        ]
+      }
+    },
+    "agent": "printf 'line 5 fixed by the agent\\n' > a.txt\ngit -c user.name=a -c user.email=a@a commit -qam mine\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"Committed.\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n"
+  },
+  {
+    "name": "a fix that changes nothing fails",
+    "repo": "review",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "task": {
+        "type": "fix_checks",
+        "failures": [
+          {
+            "name": "test",
+            "details": "1 test failed: a.txt line 5"
+          }
+        ]
+      }
+    },
+    "agent": "cat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"Nothing to change.\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n"
+  },
+  {
+    "name": "a fix whose verify commands fail fails with what they printed",
+    "repo": "review",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "verify": ["echo still broken; exit 1"],
+      "task": {
+        "type": "fix_checks",
+        "failures": [
+          {
+            "name": "test",
+            "details": "1 test failed: a.txt line 5"
+          }
+        ]
+      }
+    },
+    "agent": "printf 'line 5 fixed by the agent\\n' > a.txt\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"Fixed.\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n"
+  },
+  {
+    "name": "a fix may change CI's config and files outside the PR: the job commits them, the Publisher judges",
+    "repo": "review",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "task": {
+        "type": "fix_checks",
+        "failures": [
+          {
+            "name": "test",
+            "details": "1 test failed: a.txt line 5"
+          }
+        ]
+      }
+    },
+    "agent": "printf 'line 5 fixed by the agent\\n' > a.txt\nmkdir -p .github/workflows && printf 'on: push\\n' > .github/workflows/ci.yml\nprintf 'outside the PR\\n' > x.txt\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"Fixed.\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n"
+  },
+  {
+    "name": "a fix whose agent runs out of its time says so",
+    "repo": "review",
+    "spec": {
+      "timeout_secs": 1,
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "task": {
+        "type": "fix_checks",
+        "failures": [
+          {
+            "name": "test",
+            "details": "1 test failed: a.txt line 5"
+          }
+        ]
+      }
+    },
+    "agent": "sleep 5\nprintf 'line 5 fixed by the agent\\n' > a.txt\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"late\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n"
+  },
+  {
+    "name": "a fix the provider refuses before any work is unavailable",
+    "repo": "review",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "task": {
+        "type": "fix_checks",
+        "failures": [
+          {
+            "name": "test",
+            "details": "1 test failed: a.txt line 5"
+          }
+        ]
+      }
+    },
+    "agent": "cat <<'LINE'\n{\"type\": \"assistant\", \"error\": \"authentication_failed\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"Invalid API key\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}, \"is_error\": true}\nLINE\n"
+  },
+  {
+    "name": "a fix the agent gives up on fails as given up, whatever title it also proposes",
+    "repo": "review",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "task": {
+        "type": "fix_checks",
+        "failures": [
+          {
+            "name": "test",
+            "details": "1 test failed: a.txt line 5"
+          }
+        ]
+      }
+    },
+    "agent": "cat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"MERGEPATROL_RETITLE: fix(a): a title\\nMERGEPATROL_GIVE_UP: the failure is not the PR's\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n"
+  },
+  {
+    "name": "a fix whose agent fails, edits left, commits nothing",
+    "repo": "review",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "task": {
+        "type": "fix_checks",
+        "failures": [
+          {
+            "name": "test",
+            "details": "1 test failed: a.txt line 5"
+          }
+        ]
+      }
+    },
+    "agent": "printf 'line 5 half-fixed by the agent\\n' > a.txt\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"the model broke off\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}, \"is_error\": true}\nLINE\n"
+  },
+  {
+    "name": "a fix whose agent runs past its turns, edits left, fails as failed and commits nothing",
+    "repo": "review",
+    "spec": {
+      "max_turns": 2,
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "task": {
+        "type": "fix_checks",
+        "failures": [
+          {
+            "name": "test",
+            "details": "1 test failed: a.txt line 5"
+          }
+        ]
+      }
+    },
+    "agent": "printf 'line 5 half-fixed by the agent\\n' > a.txt\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"Fixed.\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n"
+  },
+  {
+    "name": "a fix's prompt is the Rust's: its checksum in the commit's subject",
+    "repo": "review",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "task": {
+        "type": "fix_checks",
+        "failures": [
+          {
+            "name": "test",
+            "details": "1 test failed: a.txt line 5"
+          }
+        ]
+      }
+    },
+    "agent": "h=$(printf '%s' \"$2\" | cksum | tr ' ' '-')\nprintf 'line 5 half-fixed by the agent\\n' > a.txt\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\nprintf '%s\\n' \"{\\\"type\\\": \\\"result\\\", \\\"result\\\": \\\"Fixed.\\\\nMERGELOOP_COMMIT: fix prompt $h\\\", \\\"modelUsage\\\": {\\\"claude-opus-5-5\\\": {\\\"inputTokens\\\": 10000, \\\"outputTokens\\\": 4000, \\\"cacheReadInputTokens\\\": 0, \\\"cacheCreationInputTokens\\\": 0, \\\"cacheCreationEphemeral5mInputTokens\\\": 0, \\\"cacheCreationEphemeral1hInputTokens\\\": 0}}}\"\n"
+  },
+  {
+    "name": "a question is answered in plain text",
+    "repo": "review",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "task": {
+        "type": "question",
+        "finding": {
+          "id": "f1",
+          "kind": "other",
+          "title": "line 5 is off by one",
+          "file": "a.txt",
+          "line": 5,
+          "confidence": 70,
+          "lean": "change",
+          "finding": "line 5 counts from one where the rest count from zero",
+          "unsure": "whether the caller expects it",
+          "suggestion": "count from zero"
+        },
+        "question": "Why is line 5 counted from one?",
+        "sent_back": false
+      }
+    },
+    "agent": "cat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"Because it is.\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n"
+  },
+  {
+    "name": "a question's answer is written trimmed, its lines kept",
+    "repo": "review",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "task": {
+        "type": "question",
+        "finding": {
+          "id": "f1",
+          "kind": "other",
+          "title": "line 5 is off by one",
+          "file": "a.txt",
+          "line": 5,
+          "confidence": 70,
+          "lean": "change",
+          "finding": "line 5 counts from one where the rest count from zero",
+          "unsure": "whether the caller expects it",
+          "suggestion": "count from zero"
+        },
+        "question": "Why is line 5 counted from one?",
+        "sent_back": false
+      }
+    },
+    "agent": "cat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"\\n  Line 5 counts from one.\\n\\nThe caller adds one back.  \\n\\n\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n"
+  },
+  {
+    "name": "a reply that shows the finding wrong withdraws it",
+    "repo": "review",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "task": {
+        "type": "question",
+        "finding": {
+          "id": "f1",
+          "kind": "other",
+          "title": "line 5 is off by one",
+          "file": "a.txt",
+          "line": 5,
+          "confidence": 70,
+          "lean": "change",
+          "finding": "line 5 counts from one where the rest count from zero",
+          "unsure": "whether the caller expects it",
+          "suggestion": "count from zero"
+        },
+        "question": "It is right: the caller adds one back.",
+        "sent_back": true
+      }
+    },
+    "agent": "cat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"The caller adds one back, so it is right.\\nVERDICT: withdrawn\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n"
+  },
+  {
+    "name": "a reply that shows the code does what is meant says intended",
+    "repo": "review",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "task": {
+        "type": "question",
+        "finding": {
+          "id": "f1",
+          "kind": "other",
+          "title": "line 5 is off by one",
+          "file": "a.txt",
+          "line": 5,
+          "confidence": 70,
+          "lean": "change",
+          "finding": "line 5 counts from one where the rest count from zero",
+          "unsure": "whether the caller expects it",
+          "suggestion": "count from zero"
+        },
+        "question": "Counting from one is on purpose.",
+        "sent_back": true
+      }
+    },
+    "agent": "cat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"It is meant to count from one.\\nVERDICT: intended\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n"
+  },
+  {
+    "name": "a reply the finding survives says it stands",
+    "repo": "review",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "task": {
+        "type": "question",
+        "finding": {
+          "id": "f1",
+          "kind": "other",
+          "title": "line 5 is off by one",
+          "file": "a.txt",
+          "line": 5,
+          "confidence": 70,
+          "lean": "change",
+          "finding": "line 5 counts from one where the rest count from zero",
+          "unsure": "whether the caller expects it",
+          "suggestion": "count from zero"
+        },
+        "question": "It is fine.",
+        "sent_back": true
+      }
+    },
+    "agent": "cat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"Nothing adds one back.\\nVERDICT: stands\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n"
+  },
+  {
+    "name": "a reply that names no verdict is written as it is",
+    "repo": "review",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "task": {
+        "type": "question",
+        "finding": {
+          "id": "f1",
+          "kind": "other",
+          "title": "line 5 is off by one",
+          "file": "a.txt",
+          "line": 5,
+          "confidence": 70,
+          "lean": "change",
+          "finding": "line 5 counts from one where the rest count from zero",
+          "unsure": "whether the caller expects it",
+          "suggestion": "count from zero"
+        },
+        "question": "It is fine.",
+        "sent_back": true
+      }
+    },
+    "agent": "cat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"I could not tell.\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n"
+  },
+  {
+    "name": "a reply that names two verdicts is written as it is",
+    "repo": "review",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "task": {
+        "type": "question",
+        "finding": {
+          "id": "f1",
+          "kind": "other",
+          "title": "line 5 is off by one",
+          "file": "a.txt",
+          "line": 5,
+          "confidence": 70,
+          "lean": "change",
+          "finding": "line 5 counts from one where the rest count from zero",
+          "unsure": "whether the caller expects it",
+          "suggestion": "count from zero"
+        },
+        "question": "It is fine.",
+        "sent_back": true
+      }
+    },
+    "agent": "cat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"VERDICT: withdrawn\\nOr not.\\nVERDICT: stands\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n"
+  },
+  {
+    "name": "a question's prompt and read-only tools are the Rust's: their checksum in the answer",
+    "repo": "review",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "task": {
+        "type": "question",
+        "finding": {
+          "id": "f1",
+          "kind": "other",
+          "title": "line 5 is off by one",
+          "file": "a.txt",
+          "line": 5,
+          "confidence": 70,
+          "lean": "change",
+          "finding": "line 5 counts from one where the rest count from zero",
+          "unsure": "whether the caller expects it",
+          "suggestion": "count from zero"
+        },
+        "question": "Why is line 5 counted from one?",
+        "sent_back": false
+      }
+    },
+    "agent": "for a; do last=$a; done\nh=$(printf '%s\\n' \"$2\" \"$last\" | cksum | tr ' ' '-')\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\nprintf '%s\\n' \"{\\\"type\\\": \\\"result\\\", \\\"result\\\": \\\"question argv $h\\\", \\\"modelUsage\\\": {\\\"claude-opus-5-5\\\": {\\\"inputTokens\\\": 10000, \\\"outputTokens\\\": 4000, \\\"cacheReadInputTokens\\\": 0, \\\"cacheCreationInputTokens\\\": 0, \\\"cacheCreationEphemeral5mInputTokens\\\": 0, \\\"cacheCreationEphemeral1hInputTokens\\\": 0}}}\"\n"
+  },
+  {
+    "name": "a reply's prompt is the Rust's: its checksum in the answer",
+    "repo": "review",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "task": {
+        "type": "question",
+        "finding": {
+          "id": "f1",
+          "kind": "other",
+          "title": "line 5 is off by one",
+          "file": "a.txt",
+          "line": 5,
+          "confidence": 70,
+          "lean": "change",
+          "finding": "line 5 counts from one where the rest count from zero",
+          "unsure": "whether the caller expects it",
+          "suggestion": "count from zero"
+        },
+        "question": "It is right: the caller adds one back.",
+        "sent_back": true
+      }
+    },
+    "agent": "for a; do last=$a; done\nh=$(printf '%s\\n' \"$2\" \"$last\" | cksum | tr ' ' '-')\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\nprintf '%s\\n' \"{\\\"type\\\": \\\"result\\\", \\\"result\\\": \\\"reply argv $h\\\", \\\"modelUsage\\\": {\\\"claude-opus-5-5\\\": {\\\"inputTokens\\\": 10000, \\\"outputTokens\\\": 4000, \\\"cacheReadInputTokens\\\": 0, \\\"cacheCreationInputTokens\\\": 0, \\\"cacheCreationEphemeral5mInputTokens\\\": 0, \\\"cacheCreationEphemeral1hInputTokens\\\": 0}}}\"\n"
+  },
+  {
+    "name": "a question about a finding whose code has since changed is asked all the same",
+    "repo": "review",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "task": {
+        "type": "question",
+        "finding": {
+          "id": "f1",
+          "kind": "other",
+          "title": "line 5 is off by one",
+          "file": "gone.txt",
+          "line": 99,
+          "confidence": 70,
+          "lean": "change",
+          "finding": "line 5 counts from one where the rest count from zero",
+          "unsure": "whether the caller expects it",
+          "suggestion": "count from zero"
+        },
+        "question": "Is it still there?",
+        "sent_back": false
+      }
+    },
+    "agent": "for a; do last=$a; done\nh=$(printf '%s\\n' \"$2\" \"$last\" | cksum | tr ' ' '-')\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\nprintf '%s\\n' \"{\\\"type\\\": \\\"result\\\", \\\"result\\\": \\\"moved argv $h\\\", \\\"modelUsage\\\": {\\\"claude-opus-5-5\\\": {\\\"inputTokens\\\": 10000, \\\"outputTokens\\\": 4000, \\\"cacheReadInputTokens\\\": 0, \\\"cacheCreationInputTokens\\\": 0, \\\"cacheCreationEphemeral5mInputTokens\\\": 0, \\\"cacheCreationEphemeral1hInputTokens\\\": 0}}}\"\n"
+  },
+  {
+    "name": "a question about the whole PR names no place",
+    "repo": "review",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "task": {
+        "type": "question",
+        "finding": {
+          "id": "f1",
+          "kind": "other",
+          "title": "line 5 is off by one",
+          "confidence": 70,
+          "lean": "change",
+          "finding": "line 5 counts from one where the rest count from zero",
+          "unsure": "whether the caller expects it",
+          "suggestion": "count from zero"
+        },
+        "question": "Why is line 5 counted from one?",
+        "sent_back": false
+      }
+    },
+    "agent": "cat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"The whole PR is fine.\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n"
+  },
+  {
+    "name": "an answer that edits the checkout returns no code",
+    "repo": "review",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "task": {
+        "type": "question",
+        "finding": {
+          "id": "f1",
+          "kind": "other",
+          "title": "line 5 is off by one",
+          "file": "a.txt",
+          "line": 5,
+          "confidence": 70,
+          "lean": "change",
+          "finding": "line 5 counts from one where the rest count from zero",
+          "unsure": "whether the caller expects it",
+          "suggestion": "count from zero"
+        },
+        "question": "Why is line 5 counted from one?",
+        "sent_back": false
+      }
+    },
+    "agent": "printf 'edited by the agent\\n' > a.txt\nprintf 'new\\n' > new.txt\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"Edited, though it should not.\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n"
+  },
+  {
+    "name": "an agent that answers nothing fails, and its run is still spent",
+    "repo": "review",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "task": {
+        "type": "question",
+        "finding": {
+          "id": "f1",
+          "kind": "other",
+          "title": "line 5 is off by one",
+          "file": "a.txt",
+          "line": 5,
+          "confidence": 70,
+          "lean": "change",
+          "finding": "line 5 counts from one where the rest count from zero",
+          "unsure": "whether the caller expects it",
+          "suggestion": "count from zero"
+        },
+        "question": "Why is line 5 counted from one?",
+        "sent_back": false
+      }
+    },
+    "agent": "cat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"  \\n\\t \", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n"
+  },
+  {
+    "name": "an agent that gives up on a question fails as given up",
+    "repo": "review",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "task": {
+        "type": "question",
+        "finding": {
+          "id": "f1",
+          "kind": "other",
+          "title": "line 5 is off by one",
+          "file": "a.txt",
+          "line": 5,
+          "confidence": 70,
+          "lean": "change",
+          "finding": "line 5 counts from one where the rest count from zero",
+          "unsure": "whether the caller expects it",
+          "suggestion": "count from zero"
+        },
+        "question": "Why is line 5 counted from one?",
+        "sent_back": false
+      }
+    },
+    "agent": "cat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"MERGEPATROL_GIVE_UP: the code cannot tell\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n"
+  },
+  {
+    "name": "an agent that fails a question fails",
+    "repo": "review",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "task": {
+        "type": "question",
+        "finding": {
+          "id": "f1",
+          "kind": "other",
+          "title": "line 5 is off by one",
+          "file": "a.txt",
+          "line": 5,
+          "confidence": 70,
+          "lean": "change",
+          "finding": "line 5 counts from one where the rest count from zero",
+          "unsure": "whether the caller expects it",
+          "suggestion": "count from zero"
+        },
+        "question": "Why is line 5 counted from one?",
+        "sent_back": false
+      }
+    },
+    "agent": "cat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"the model broke off\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}, \"is_error\": true}\nLINE\n"
+  },
+  {
+    "name": "an agent past its turns on a question fails as failed",
+    "repo": "review",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "task": {
+        "type": "question",
+        "finding": {
+          "id": "f1",
+          "kind": "other",
+          "title": "line 5 is off by one",
+          "file": "a.txt",
+          "line": 5,
+          "confidence": 70,
+          "lean": "change",
+          "finding": "line 5 counts from one where the rest count from zero",
+          "unsure": "whether the caller expects it",
+          "suggestion": "count from zero"
+        },
+        "question": "Why is line 5 counted from one?",
+        "sent_back": false
+      },
+      "max_turns": 2
+    },
+    "agent": "cat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"Because it is.\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n"
+  },
+  {
+    "name": "an agent out of its time on a question fails as failed",
+    "repo": "review",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "task": {
+        "type": "question",
+        "finding": {
+          "id": "f1",
+          "kind": "other",
+          "title": "line 5 is off by one",
+          "file": "a.txt",
+          "line": 5,
+          "confidence": 70,
+          "lean": "change",
+          "finding": "line 5 counts from one where the rest count from zero",
+          "unsure": "whether the caller expects it",
+          "suggestion": "count from zero"
+        },
+        "question": "Why is line 5 counted from one?",
+        "sent_back": false
+      },
+      "timeout_secs": 1
+    },
+    "agent": "sleep 5\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"late\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n"
+  },
+  {
+    "name": "a question the provider refuses before any work is unavailable",
+    "repo": "review",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "task": {
+        "type": "question",
+        "finding": {
+          "id": "f1",
+          "kind": "other",
+          "title": "line 5 is off by one",
+          "file": "a.txt",
+          "line": 5,
+          "confidence": 70,
+          "lean": "change",
+          "finding": "line 5 counts from one where the rest count from zero",
+          "unsure": "whether the caller expects it",
+          "suggestion": "count from zero"
+        },
+        "question": "Why is line 5 counted from one?",
+        "sent_back": false
+      }
+    },
+    "agent": "cat <<'LINE'\n{\"type\": \"assistant\", \"error\": \"authentication_failed\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"Invalid API key\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}, \"is_error\": true}\nLINE\n"
+  },
+  {
+    "name": "a question without a key fails with the reason",
+    "repo": "review",
+    "spec": {
+      "api": null,
+      "task": {
+        "type": "question",
+        "finding": {
+          "id": "f1",
+          "kind": "other",
+          "title": "line 5 is off by one",
+          "file": "a.txt",
+          "line": 5,
+          "confidence": 70,
+          "lean": "change",
+          "finding": "line 5 counts from one where the rest count from zero",
+          "unsure": "whether the caller expects it",
+          "suggestion": "count from zero"
+        },
+        "question": "Why is line 5 counted from one?",
+        "sent_back": false
+      }
+    },
+    "agent": "cat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"Because it is.\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n"
+  },
+  {
+    "name": "a question to a Codex model is answered",
+    "repo": "review",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "provider": "openai",
+      "model": "gpt-6.1-sol",
+      "task": {
+        "type": "question",
+        "finding": {
+          "id": "f1",
+          "kind": "other",
+          "title": "line 5 is off by one",
+          "file": "a.txt",
+          "line": 5,
+          "confidence": 70,
+          "lean": "change",
+          "finding": "line 5 counts from one where the rest count from zero",
+          "unsure": "whether the caller expects it",
+          "suggestion": "count from zero"
+        },
+        "question": "Why is line 5 counted from one?",
+        "sent_back": false
+      }
+    },
+    "cli": "codex",
+    "agent": "cat <<'LINE'\n{\"type\": \"item.completed\", \"item\": {\"type\": \"agent_message\", \"text\": \"Because it is.\"}}\nLINE\ncat <<'LINE'\n{\"type\": \"turn.completed\", \"usage\": {\"input_tokens\": 1000, \"cached_input_tokens\": 0, \"cache_write_input_tokens\": 0, \"output_tokens\": 100, \"reasoning_output_tokens\": 0}}\nLINE\n"
+  },
+  {
+    "name": "a question on a head the trunk moved on from reads the PR's own changes, from their merge base",
+    "repo": "review",
+    "spec": {
+      "api": {
+        "base_url": "http://127.0.0.1:9",
+        "token": "job-token",
+        "on_plan": false
+      },
+      "task": {
+        "type": "question",
+        "finding": {
+          "id": "f1",
+          "kind": "other",
+          "title": "line 5 is off by one",
+          "file": "a.txt",
+          "line": 5,
+          "confidence": 70,
+          "lean": "change",
+          "finding": "line 5 counts from one where the rest count from zero",
+          "unsure": "whether the caller expects it",
+          "suggestion": "count from zero"
+        },
+        "question": "Why is line 5 counted from one?",
+        "sent_back": false
+      },
+      "head_ref": "refs/heads/trunk-merged",
+      "head_sha": "author",
+      "trunk_sha": "trunk-moved"
+    },
+    "agent": "for a; do last=$a; done\nh=$(printf '%s\\n' \"$2\" \"$last\" | cksum | tr ' ' '-')\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\nprintf '%s\\n' \"{\\\"type\\\": \\\"result\\\", \\\"result\\\": \\\"moved trunk argv $h\\\", \\\"modelUsage\\\": {\\\"claude-opus-5-5\\\": {\\\"inputTokens\\\": 10000, \\\"outputTokens\\\": 4000, \\\"cacheReadInputTokens\\\": 0, \\\"cacheCreationInputTokens\\\": 0, \\\"cacheCreationEphemeral5mInputTokens\\\": 0, \\\"cacheCreationEphemeral1hInputTokens\\\": 0}}}\"\n"
+  }
+]

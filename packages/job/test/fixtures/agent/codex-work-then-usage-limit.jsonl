@@ -1,0 +1,6 @@
+{"type":"thread.started","thread_id":"01a284ec-a398-7cf1-a58e-262ecd06e951"}
+{"type":"turn.started"}
+{"type":"item.started","item":{"id":"item_0","type":"command_execution","command":"/usr/bin/bash -lc 'echo checked'","aggregated_output":"","exit_code":null,"status":"in_progress"}}
+{"type":"item.completed","item":{"id":"item_0","type":"command_execution","command":"/usr/bin/bash -lc 'echo checked'","aggregated_output":"checked\n","exit_code":0,"status":"completed"}}
+{"type":"error","message":"You’ve hit your usage limit. Try again later."}
+{"type":"turn.failed","error":{"message":"You’ve hit your usage limit. Try again later."}}

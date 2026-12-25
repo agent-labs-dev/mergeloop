@@ -32,6 +32,13 @@ pub struct LaneView {
     pub entries: Vec<EntryView>,
     /// The draft PR that tests the active PRs together.
     pub batch: Option<u32>,
+    /// Why the repo's queue cannot be shown, or keeps failing, where the TypeScript API says so:
+    /// on its lanes, or on an entry of its own with no trunk and no PRs, whose contents are then
+    /// unknown, never an empty queue. This server reads every lane from one database, and never
+    /// sets it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub unavailable: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, TS)]
@@ -912,6 +919,7 @@ pub(crate) async fn lanes(
             trunk: key.trunk,
             batch: lane.batch_pr.map(|n| n as u32),
             entries,
+            unavailable: None,
         });
     }
     Ok(Json(views))
@@ -1727,7 +1735,7 @@ pub(crate) async fn propose_repo_config(
 ) -> Result<Json<UpdatePullView>, ApiError> {
     caller.workspace(id)?;
     let repo = repo_name(owner, name)?;
-    let id = caller.repo(&app, id, &repo).await?;
+    let id = caller.repo_writer(&app, id, &repo).await?;
     let token = caller.github_token(&app)?;
     let settings = RepoSettings::from(body);
     settings
@@ -2078,7 +2086,7 @@ pub(crate) async fn update_repo_skill(
 ) -> Result<Json<UpdatePullView>, ApiError> {
     caller.workspace(id)?;
     let repo = repo_name(owner, name)?;
-    let id = caller.repo(&app, id, &repo).await?;
+    let id = caller.repo_writer(&app, id, &repo).await?;
     let token = caller.github_token(&app)?;
     let gh = installation(&app, id).await?;
     let (skill, base) = repo_skill(&gh, &repo).await?;
@@ -2277,7 +2285,7 @@ pub(crate) async fn update_repo(
 ) -> Result<Json<RepoUpdateView>, ApiError> {
     caller.workspace(id)?;
     let repo = repo_name(owner, name)?;
-    let id = caller.repo(&app, id, &repo).await?;
+    let id = caller.repo_writer(&app, id, &repo).await?;
     let token = caller.github_token(&app)?;
     let skip = |why: String| {
         Ok(Json(RepoUpdateView {

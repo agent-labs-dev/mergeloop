@@ -2,3 +2,15 @@ target
 ui/node_modules
 ui/dist
 data
+# The TypeScript workspace: the Rust images build without it.
+node_modules
+.alchemy
+apps
+packages
+alchemy.run.ts
+biome.json
+package.json
+pnpm-lock.yaml
+pnpm-workspace.yaml
+tsconfig.base.json
+tsconfig.json

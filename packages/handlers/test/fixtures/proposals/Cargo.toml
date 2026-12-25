@@ -1,0 +1,19 @@
+# Answers, with the Rust's own code, what the repo routes write into a PR: the config file
+# (`to_yaml` over the settings a request sends), each PR's title and body (`config_pr`,
+# `propose_rewrite`, `propose_skill`), and what they decide (`config_update`, `dequeues_first`,
+# `skill_plan`, `skill_lookups`), for each case of `cases.ts`. `src/web.rs` is copied from
+# crates/web/src by `extract.ts`; `src/main.rs` stands a fake `Installation` in for GitHub, which
+# keeps the proposal it is handed. Not part of the repo's workspace. `regenerate.sh` runs it. Its
+# `Cargo.lock` starts from the workspace's, so serde is the version the Rust runs on.
+[package]
+name = "proposals-fixtures"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+mergepatrol-core = { path = "../../../../../crates/core" }
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = "=1.0.154"

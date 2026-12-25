@@ -6,7 +6,8 @@
 // 3. the body: a `Content-Length` up to `MAX_BODY` (an encoding is a header the shape refuses), read within `BODY_MS`
 //    and the job's deadline, under the isolate's bound on bodies (`Bodies`); a refusal cancels it
 //    unread, so the CLI is not left waiting on its upload;
-// 4. the request decided (`request.ts`) for the job's grant and the workspace's credential;
+// 4. the request checked whole (`request.ts`), and only then the workspace's credential read: none,
+//    or one it cannot give, is the proxy's own 401; then decided for the job's grant;
 // 5. its reservation (`meter.ts`) admitted by the record (`job.ts`); a call that waits for room
 //    asks again, up to the cap's wait;
 // 6. the job asked again at the last moment, then forwarded, with an abort at the deadline and
@@ -67,7 +68,14 @@ import type { Api, Credential, Grant, Provider, Upstreams } from "./grant.ts";
 import { type Access, type Admission, CAPS, type JobRecord, live, type ProxyEvent } from "./job.ts";
 import { type Reservation, reserve } from "./meter.ts";
 import { asked, type Call, type Ledger, type Outcome, relay } from "./relay.ts";
-import { decide, decideWithoutGrant, errorBody, type Incoming } from "./request.ts";
+import {
+  check,
+  decide,
+  decideWithoutGrant,
+  ENCODES_LONGER,
+  errorBody,
+  type Incoming,
+} from "./request.ts";
 import type { Shapes } from "./shape.ts";
 
 /** A request decided to go: only what is sent, and its reservation. */
@@ -253,6 +261,8 @@ const answer = (api: Api, status: number, type: string, message: string) =>
  * and drops a 429's reason; both drivers read a 401 or 429 as the provider's refusal).
  */
 const OVER = { status: 400, type: "invalid_request_error" } as const;
+/** What the proxy answers when the workspace has no credential it can use for the job's model. */
+const NO_CREDENTIAL = { status: 401, type: "authentication_error" } as const;
 const CAPPED = { status: 400, type: "invalid_request_error" } as const;
 
 /** A job's call to the model proxy, answered. */
@@ -295,19 +305,7 @@ export const handle = async (proxy: ModelProxy, request: Request): Promise<Respo
         answer(api, 413, "request_too_large", `a body over ${MAX_BODY} bytes`),
       );
 
-    const credential = await held.credential(access.provider);
-    if (credential === null) {
-      await held.answered("refusal");
-      return await held.leave(
-        answer(
-          api,
-          401,
-          "authentication_error",
-          "the workspace has no credential for the job's model",
-        ),
-      );
-    }
-    return await forward(held, access, credential, length, {
+    return await forward(held, access, length, {
       api,
       path,
       blank,
@@ -677,9 +675,9 @@ const prepare = async (
   held: Held,
   length: number,
   deadline: AbortSignal,
-  grant: Grant,
+  access: Access,
   a: Forwarding,
-): Promise<Prepared | Response> => {
+): Promise<readonly [Prepared, Grant] | Response> => {
   const { api, time } = a;
   if (!(await held.room(length, deadline))) return await held.leave(a.over());
   const reading = AbortSignal.any([deadline, after(time, a.bodyMs)]);
@@ -693,6 +691,36 @@ const prepare = async (
           : answer(api, 400, "invalid_request_error", "a body not of its stated length"),
     );
   }
+  // Checked whole before the credential is read: a body no CLI sends asks nothing of the vault.
+  const checked = held.decided((raw) => [
+    raw,
+    check({ ...a.blank, body: raw }, access.provider, access.model, a.shapes),
+  ]);
+  if (checked !== undefined) {
+    held.drop();
+    // Answered here: none but the hello, which `handle` answered before its body.
+    return checked._tag === "Refused"
+      ? await held.refused(checked)
+      : await held.leave(new Response(null, { status: checked.status }));
+  }
+  // One the port cannot give is the proxy's own answer. A CLI gone meanwhile is heard at the next
+  // step, as anywhere.
+  const credential = await held.credential(access.provider).catch((): "unusable" => "unusable");
+  if (credential === null || credential === "unusable") {
+    held.drop();
+    await held.answered("refusal");
+    return await held.leave(
+      answer(
+        api,
+        NO_CREDENTIAL.status,
+        NO_CREDENTIAL.type,
+        credential === null
+          ? "the workspace has no credential for the job's model"
+          : "the workspace's credential for the job's model cannot be used: sign in again, or set a key, in the dashboard settings",
+      ),
+    );
+  }
+  const grant: Grant = { provider: access.provider, model: access.model, credential };
   const decided = held.decided<Prepared | Refused | "longer">((raw) => {
     const d = decide({ ...a.blank, body: raw }, grant, a.shapes, a.upstreams);
     if (d._tag !== "Forward") return [undefined, d as Refused];
@@ -709,30 +737,26 @@ const prepare = async (
     return [d.body, prepared];
   });
   // Refused: the one route answered here, the hello, was answered by `handle` before its body.
-  if (decided === "longer")
-    return answer(api, 400, "invalid_request_error", "a body that encodes longer than it was sent");
+  if (decided === "longer") return answer(api, 400, "invalid_request_error", ENCODES_LONGER);
   if (!("reservation" in decided)) return await held.refused(decided);
-  return decided;
+  return [decided, grant];
 };
 
 /** The call from its body to the provider's answer, everything it takes owned by `held`. */
 const forward = async (
   held: Held,
   access: Access,
-  credential: Credential,
   length: number,
   a: Forwarding,
 ): Promise<Response> => {
   const { api, time } = a;
-  const grant = { provider: access.provider, model: access.model, credential };
   // The job's deadline, as the latest read of its access says it: the first read's for the body and
   // the wait for room; once admitted, the earlier of the last read's and the call's lease.
   let deadline = after(time, access.deadline - time.now());
   // The body, read and decided (`prepare`): from here its encoding is kept by its `Body` alone.
-  let prepared: Prepared | undefined | Response = await prepare(held, length, deadline, grant, a);
-  if (prepared instanceof Response) return prepared;
-  const { api: sent, url: to, headers: upstreamHeaders, reservation } = prepared;
-  prepared = undefined;
+  const ready = await prepare(held, length, deadline, access, a);
+  if (ready instanceof Response) return ready;
+  const [{ api: sent, url: to, headers: upstreamHeaders, reservation }, grant] = ready;
 
   const route: Route = a.path.split("?")[0]?.endsWith("/count_tokens") ? "count" : "generation";
   const [first, last] = a.waitStepsMs;

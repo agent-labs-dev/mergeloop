@@ -14,7 +14,7 @@ import type { Resolution } from "./agent/claude.ts";
 import { type Agent, agentOf } from "./agent/resolver.ts";
 import { AgentTimedOut, AgentUnavailable } from "./errors.ts";
 import * as Git from "./git/git.ts";
-import { commitSubject, newTitle } from "./markers.ts";
+import { commitSubject, newFiles, newTitle } from "./markers.ts";
 import { fixPrompt } from "./prompts.ts";
 import type { Verify } from "./verify.ts";
 
@@ -51,9 +51,10 @@ const commitFix = async (job: FixJob, agent: Agent, run: Resolution, subject: st
       throw new AgentUnavailable(o.why);
   }
   if ((await Git.revParse(dir, "HEAD")) !== spec.head_sha) throw new Error("the agent moved HEAD");
+  // The checks run on what is committed, so a new file the agent forgot to name fails them.
+  const added = newFiles(run.text);
+  await Git.keepFix(dir, added);
   if (!(await Git.isDirty(dir))) throw new Error("the agent changed nothing");
-  // The fix's new files are those there before MergeLoop's own checks run, which may leave some.
-  const added = await Git.untrackedFiles(dir);
   await job.verify("the fix");
   await Git.commit(dir, added, `${subject}\n\n${Trailers.FIXED_BY}, ${agent.name}`);
 };

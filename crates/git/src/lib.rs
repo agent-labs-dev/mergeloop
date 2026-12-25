@@ -596,40 +596,50 @@ impl Git {
         Ok(())
     }
 
-    /// Selects the fix from working files. A check the fixer ran may have staged its own output.
-    pub async fn fix_tree(&self, wt: &Path, additions: &[String]) -> Result<String> {
-        self.run(wt, &["read-tree", "--reset", "HEAD"]).await?;
-        self.run(wt, &["add", "-u"]).await?;
-        if !additions.is_empty() {
-            let mut add = vec!["--literal-pathspecs", "add", "--force", "--"];
-            for file in additions {
-                let path = Path::new(file);
-                if !path.components().all(|c| {
-                    matches!(
-                        c,
-                        std::path::Component::Normal(_) | std::path::Component::CurDir
-                    )
-                }) {
-                    bail!("expected a repository-relative file: {file}");
-                }
-                let kind = tokio::fs::symlink_metadata(wt.join(path))
-                    .await
-                    .with_context(|| format!("reading requested fix file {file}"))?
-                    .file_type();
-                if !(kind.is_file() || kind.is_symlink()) {
-                    bail!("expected a file: {file}");
-                }
-                add.push(file);
-            }
-            self.run(wt, &add).await?;
-        }
-        Ok(self.run(wt, &["write-tree"]).await?.trim().to_owned())
+    /// Whether the worktree has changes to commit, untracked files included.
+    pub async fn is_dirty(&self, wt: &Path) -> Result<bool> {
+        Ok(!self
+            .run(wt, &["status", "--porcelain"])
+            .await?
+            .trim()
+            .is_empty())
     }
 
-    /// Commits the selected paths with any changes the verifier made to their contents.
-    pub async fn commit(&self, wt: &Path, fix_tree: &str, message: &str) -> Result<()> {
-        // A check may stage its output. Restore only the index, keeping worktree edits from checks.
-        self.run(wt, &["read-tree", fix_tree]).await?;
+    /// Leaves a fix in the worktree and nothing else: the changes to tracked files, and the `new`
+    /// files it names. Any other new file is deleted, such as a tool the agent downloaded or what a
+    /// check wrote, staged or not. Ignored files stay: they hold the dependencies it installed.
+    pub async fn keep_fix(&self, wt: &Path, new: &[String]) -> Result<()> {
+        let is_dir = |f: &&String| wt.join(f).symlink_metadata().is_ok_and(|m| m.is_dir());
+        if let Some(dir) = new.iter().find(is_dir) {
+            bail!("the fix names a directory, not a file: {dir:?}");
+        }
+        self.run(wt, &["reset", "-q"]).await?;
+        if !new.is_empty() {
+            let mut cmd = self.git(
+                wt,
+                &[
+                    "add",
+                    "--force",
+                    "--intent-to-add",
+                    "--pathspec-from-file=-",
+                    "--pathspec-file-nul",
+                ],
+            );
+            cmd.env("GIT_LITERAL_PATHSPECS", "1");
+            input(
+                cmd.stdin(Stdio::piped()),
+                new.join("\0").as_bytes(),
+                "git add",
+            )
+            .await?;
+        }
+        self.run(wt, &["clean", "-ffdq"]).await?;
+        Ok(())
+    }
+
+    /// Commits what `keep_fix` leaves of the worktree, as MergeLoop.
+    pub async fn commit(&self, wt: &Path, new: &[String], message: &str) -> Result<()> {
+        self.keep_fix(wt, new).await?;
         self.run(wt, &["add", "-u"]).await?;
         let author = format!("{} <{}>", COMMITTER.0, COMMITTER.1);
         let mut cmd = self.git(wt, &["commit", "-q", "--author", &author, "-F", "-"]);

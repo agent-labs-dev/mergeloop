@@ -9,7 +9,7 @@
 // with an `argument` failure before any git runs.
 
 import { existsSync } from "node:fs";
-import { rm } from "node:fs/promises";
+import { lstat, rm } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
 import { Str } from "@mergeloop/core";
 import {
@@ -163,25 +163,30 @@ export const unmergedFiles = (wt: string) =>
 export const isDirty = async (wt: string) =>
   Str.trim(await text(wt, fixed("status", "--porcelain"))) !== "";
 
-/** The untracked files in the worktree that `.gitignore` does not ignore. */
-export const untrackedFiles = (wt: string) =>
-  paths(wt, fixed("ls-files", "--others", "--exclude-standard"));
-
 /**
- * Commits the changes to tracked files, and the untracked files in `added` still there, as
- * MergeLoop, with `message`: `crates/git`'s `commit`. The paths go to git on stdin, NUL-separated
- * and literal, never as arguments.
+ * Leaves a fix in the worktree and nothing else: `crates/git`'s `keep_fix`. The `added` paths go
+ * to git on stdin, NUL-separated and literal, never as arguments.
  */
+export const keepFix = async (wt: string, added: ReadonlyArray<string>) => {
+  for (const f of added) {
+    const at = await lstat(join(wt, f)).catch(() => undefined);
+    if (at?.isDirectory())
+      throw new Error(`the fix names a directory, not a file: ${JSON.stringify(f)}`);
+  }
+  await git(wt, fixed("reset", "-q"));
+  if (added.length > 0)
+    await git(
+      wt,
+      fixed("add", "--force", "--intent-to-add", "--pathspec-from-file=-", "--pathspec-file-nul"),
+      { input: added.join("\0"), ...LITERAL, what: "git add" },
+    );
+  await git(wt, fixed("clean", "-ffdq"));
+};
+
+/** Commits what `keepFix` leaves of the worktree, as MergeLoop, with `message`. */
 export const commit = async (wt: string, added: ReadonlyArray<string>, message: string) => {
+  await keepFix(wt, added);
   await git(wt, fixed("add", "-u"));
-  const left = new Set(await untrackedFiles(wt));
-  const still = added.filter((f) => left.has(f));
-  if (still.length > 0)
-    await git(wt, fixed("add", "--pathspec-from-file=-", "--pathspec-file-nul"), {
-      input: still.join("\0"),
-      ...LITERAL,
-      what: "git add",
-    });
   await git(
     wt,
     [

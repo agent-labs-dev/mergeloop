@@ -951,7 +951,7 @@
     "agent": "printf 'line 5 fixed by the agent\\n' > a.txt\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"Fixed both.\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n"
   },
   {
-    "name": "a fix keeps the agent's new files but not what the checks leave",
+    "name": "a fix keeps the new files the agent names, but not its other files or what the checks leave",
     "repo": "review",
     "spec": {
       "api": {
@@ -970,7 +970,7 @@
         ]
       }
     },
-    "agent": "printf 'line 5 fixed by the agent\\n' > a.txt\nprintf 'a test\\n' > made.test.txt\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"Added a test.\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n"
+    "agent": "printf 'line 5 fixed by the agent\\n' > a.txt\nprintf 'a test\\n' > made.test.txt\nprintf 'a tool\\n' > tool.whl\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"Added a test.\\nMERGELOOP_NEW_FILES: [\\\"made.test.txt\\\"]\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n"
   },
   {
     "name": "a fix that proposes a title says it for the runner to set, and counts as done",
@@ -1097,7 +1097,7 @@
         ]
       }
     },
-    "agent": "printf 'line 5 fixed by the agent\\n' > a.txt\nmkdir -p .github/workflows && printf 'on: push\\n' > .github/workflows/ci.yml\nprintf 'outside the PR\\n' > x.txt\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"Fixed.\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n"
+    "agent": "printf 'line 5 fixed by the agent\\n' > a.txt\nmkdir -p .github/workflows && printf 'on: push\\n' > .github/workflows/ci.yml\nprintf 'outside the PR\\n' > x.txt\ncat <<'LINE'\n{\"type\": \"assistant\"}\nLINE\ncat <<'LINE'\n{\"type\": \"result\", \"result\": \"Fixed.\\nMERGELOOP_NEW_FILES: [\\\".github/workflows/ci.yml\\\", \\\"x.txt\\\"]\", \"modelUsage\": {\"claude-opus-5-5\": {\"inputTokens\": 10000, \"outputTokens\": 4000, \"cacheReadInputTokens\": 0, \"cacheCreationInputTokens\": 0, \"cacheCreationEphemeral5mInputTokens\": 0, \"cacheCreationEphemeral1hInputTokens\": 0}}}\nLINE\n"
   },
   {
     "name": "a fix whose agent runs out of its time says so",

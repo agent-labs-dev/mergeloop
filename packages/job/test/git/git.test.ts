@@ -88,8 +88,6 @@ const run = async (
       return Git.rebaseAbort(wt).then(() => null);
     case "unmerged":
       return Git.unmergedFiles(wt);
-    case "untracked":
-      return Git.untrackedFiles(wt);
     case "changedFiles":
       return Git.changedFiles(wt, a, b);
     case "isDirty":

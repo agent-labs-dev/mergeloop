@@ -26,7 +26,7 @@ use mergepatrol_git::{Git, RebaseStep};
 use mergepatrol_resolver::{
     ClaudeResolver, CodexResolver, FixRequest, Group, Outcome, QuestionRequest, Resolution,
     ResolveRequest, Resolver, ReviewRequest, Scope, Stopped, Verify, VerifyRequest, claim,
-    commit_subject, fix_new_files, new_title, vote,
+    commit_subject, new_files, new_title, vote,
 };
 use tokio::io::AsyncReadExt;
 
@@ -173,9 +173,7 @@ fn event(events: &mut Vec<JobEvent>, kind: &str, message: impl Into<String>) {
     });
 }
 
-async fn run(spec: &JobSpec, root: &Path, out: &Path, events: &mut Vec<JobEvent>) -> Result<()> {
-    let repo_dir = root.join("repo");
-    let dir = repo_dir.as_path();
+async fn run(spec: &JobSpec, dir: &Path, out: &Path, events: &mut Vec<JobEvent>) -> Result<()> {
     let git = Git;
     git.init(dir, &spec.clone_url).await?;
     let mut refspecs = vec![
@@ -227,8 +225,7 @@ async fn run(spec: &JobSpec, root: &Path, out: &Path, events: &mut Vec<JobEvent>
     let git = &job.git;
 
     // The bundle holds the commits on top of what the orchestrator already has.
-    let verify_dir = root.join("verify");
-    let (result_dir, exclude, done) = match &spec.task {
+    let (exclude, done) = match &spec.task {
         Task::Rebase => {
             job.update(events).await?;
             let tree = |rev: &str| format!("{rev}^{{tree}}");
@@ -240,11 +237,11 @@ async fn run(spec: &JobSpec, root: &Path, out: &Path, events: &mut Vec<JobEvent>
                     spec.trunk
                 );
             }
-            (dir, &spec.trunk_sha, "rebased")
+            (&spec.trunk_sha, "rebased")
         }
         Task::FixChecks { failures } => {
-            job.fix(failures, &verify_dir, events).await?;
-            (verify_dir.as_path(), &spec.head_sha, "fixed")
+            job.fix(failures, events).await?;
+            (&spec.head_sha, "fixed")
         }
         // These return what the agent said, not code.
         Task::Review {
@@ -272,7 +269,7 @@ async fn run(spec: &JobSpec, root: &Path, out: &Path, events: &mut Vec<JobEvent>
         }
     };
 
-    let head = git.rev_parse(result_dir, "HEAD").await?;
+    let head = git.rev_parse(dir, "HEAD").await?;
     git.create_bundle(dir, &out.join(BUNDLE_FILE), &head, exclude)
         .await?;
     event(events, done, head);
@@ -406,7 +403,7 @@ impl Job<'_> {
             &format!("{RESOLVED_BY}, {}", resolver.name()),
         )
         .await?;
-        self.verify(dir, "the resolution", events).await
+        self.verify("the resolution", events).await
     }
 
     /// Replays the PR's commits from `step`, where `git.rebase` left off, with the agent on each
@@ -438,7 +435,7 @@ impl Job<'_> {
         }
 
         if resolved_any {
-            self.verify(dir, "the resolution", events).await?;
+            self.verify("the resolution", events).await?;
         }
         Ok(())
     }
@@ -551,12 +548,7 @@ const CODE_LINES: usize = 24;
 
 impl Job<'_> {
     /// Has the agent fix the failed checks, and commits its fix on top of the PR head.
-    async fn fix(
-        &self,
-        failures: &[CheckFailure],
-        verify_dir: &Path,
-        events: &mut Vec<JobEvent>,
-    ) -> Result<()> {
+    async fn fix(&self, failures: &[CheckFailure], events: &mut Vec<JobEvent>) -> Result<()> {
         let Self {
             spec,
             resolver,
@@ -592,7 +584,7 @@ impl Job<'_> {
                     let names: Vec<&str> = failures.iter().map(|f| f.name.as_str()).collect();
                     format!("Fix {}", names.join(", "))
                 });
-                self.commit_fix(&run, &subject, verify_dir, events).await
+                self.commit_fix(&run, &subject, events).await
             }
         };
         spent(
@@ -611,7 +603,6 @@ impl Job<'_> {
         &self,
         run: &Resolution,
         subject: &str,
-        verify_dir: &Path,
         events: &mut Vec<JobEvent>,
     ) -> Result<()> {
         let Self {
@@ -631,19 +622,15 @@ impl Job<'_> {
         if git.rev_parse(dir, "HEAD").await? != spec.head_sha {
             bail!("the agent moved HEAD");
         }
-        let tree = git.fix_tree(dir, &fix_new_files(&run.text)?).await?;
-        if tree == git.rev_parse(dir, "HEAD^{tree}").await? {
+        // The checks run on what is committed, so a new file the agent forgot to name fails them.
+        let new = new_files(&run.text)?;
+        git.keep_fix(dir, &new).await?;
+        if !git.is_dirty(dir).await? {
             bail!("the agent changed nothing");
         }
-        git.add_worktree(dir, verify_dir, &spec.head_sha).await?;
-        git.run(verify_dir, &["read-tree", "--reset", "-u", &tree])
-            .await?;
-        self.verify(verify_dir, "the fix", events).await?;
-        if git.rev_parse(verify_dir, "HEAD").await? != spec.head_sha {
-            bail!("verification moved HEAD");
-        }
+        self.verify("the fix", events).await?;
         let message = format!("{subject}\n\n{FIXED_BY}, {}", resolver.name());
-        git.commit(verify_dir, &tree, &message).await
+        git.commit(dir, &new, &message).await
     }
 
     /// Has the agent review the PR, and writes what it found, each finding with its code.
@@ -1424,10 +1411,10 @@ async fn run_command(dir: &Path, cmd: &str) -> Result<Ran> {
 
 impl Job<'_> {
     /// Runs the repo's verify commands, which must pass after `what` the agent did.
-    async fn verify(&self, dir: &Path, what: &str, events: &mut Vec<JobEvent>) -> Result<()> {
+    async fn verify(&self, what: &str, events: &mut Vec<JobEvent>) -> Result<()> {
         for cmd in &self.spec.verify {
             event(events, "verify", cmd.as_str());
-            let ran = run_command(dir, cmd).await?;
+            let ran = run_command(self.dir, cmd).await?;
             if ran.timed_out {
                 bail!("`{cmd}` timed out");
             }

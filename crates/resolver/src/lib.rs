@@ -273,16 +273,15 @@ pub fn new_title(text: &str) -> Option<String> {
         .filter(|t| !t.is_empty())
 }
 
-/// The exact new files a fixer requests. Tracked-only fixes need no list.
-pub fn fix_new_files(text: &str) -> Result<Vec<String>> {
-    let mut lists = text
-        .lines()
-        .filter_map(|l| l.trim().strip_prefix(NEW_FILES));
-    let Some(list) = lists.next() else {
-        return Ok(Vec::new());
-    };
-    anyhow::ensure!(lists.next().is_none(), "expected one {NEW_FILES} list");
-    serde_json::from_str(list).with_context(|| format!("invalid {NEW_FILES} list"))
+/// The new files the agent says its fix needs: none when its last message names none.
+pub fn new_files(text: &str) -> Result<Vec<String>> {
+    text.lines()
+        .find_map(|l| l.trim().strip_prefix(NEW_FILES))
+        .map_or(Ok(Vec::new()), |list| {
+            serde_json::from_str(list).with_context(|| {
+                format!("the agent's {NEW_FILES} line is not a JSON list of paths")
+            })
+        })
 }
 
 /// The subject the agent writes for its fix's commit, if its last message says one.
@@ -439,9 +438,11 @@ Rules:
 - Make the smallest change that fixes the failure, in the spirit of the pull request.
 - Do not delete, skip or weaken tests or checks to make them pass.
 - Do not edit `.github/`, `.mergeloop/` or `.mergepatrol/`: MergeLoop rejects the fix if you do.
-- If the fix needs new files, include one line in your reply before the commit subject: `{NEW_FILES} [\"path/to/file\"]`. Use a JSON array of exact repository-relative file paths. Tracked edits and deletions are included automatically.
-- Download tools outside the checkout. Omit scratch files and check output from your list.
-- Do not run git commands that change state (add, commit, rebase, reset, checkout, stash).
+- When the fix adds files, name each one in one line of your reply: `{NEW_FILES} [\"path/to/file\"]`, \
+a JSON list of paths from the root of the repo. MergeLoop deletes every other new file that git does \
+not ignore, then runs the checks again. Changes to files git tracks need no line.
+- Download tools outside the checkout.
+- Do not run git commands that change state (no add, commit, rebase, reset, checkout, stash).
 - Do not refactor or improve unrelated code.
 
 {verify}
@@ -1238,6 +1239,15 @@ mod retitle_tests {
         );
         assert_eq!(commit_subject("MERGELOOP_COMMIT: "), None);
         assert_eq!(commit_subject("Fixed."), None);
+    }
+
+    #[test]
+    fn new_files_are_read_from_their_line() {
+        let text =
+            "Added it.\n  MERGELOOP_NEW_FILES: [\"src/a b.rs\", \"c.rs\"]\nMERGELOOP_COMMIT: x";
+        assert_eq!(new_files(text).unwrap(), ["src/a b.rs", "c.rs"]);
+        assert!(new_files("Fixed.").unwrap().is_empty());
+        assert!(new_files("MERGELOOP_NEW_FILES: src/a.rs").is_err());
     }
 }
 

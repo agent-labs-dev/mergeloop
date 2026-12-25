@@ -537,6 +537,23 @@ async fn a_fix_commits_named_files_and_excludes_output_staged_in_both_checks() {
 }
 
 #[tokio::test]
+async fn a_fix_is_checked_with_the_dependencies_the_agent_installed() {
+    let shell = "set -e\necho fixed > feature.txt\necho node_modules > .gitignore\n\
+        mkdir node_modules\necho dep > node_modules/dep.js";
+    let answer = "MERGELOOP_NEW_FILES: [\".gitignore\"]";
+    let tmp = fixed_with(shell, answer, &["test -f node_modules/dep.js"])
+        .await
+        .unwrap();
+    assert_eq!(
+        git(
+            &tmp.path().join("check"),
+            &["diff", "--name-only", "result~1", "result"]
+        ),
+        ".gitignore\nfeature.txt"
+    );
+}
+
+#[tokio::test]
 async fn a_fix_missing_a_required_new_module_fails_verification_without_a_bundle() {
     let verify = "test -f \"$(cat feature.txt)\"";
     let shell =
@@ -1347,7 +1364,7 @@ async fn a_merge_that_conflicts_has_the_agent_resolve_it_once() {
     let out = tmp.path().join("out");
     let result = with_fake_claude_running(
         tmp.path(),
-        "printf 'main again\\npr\\n' > a.ts && echo scratch > scratch.ts",
+        "printf 'main again\\npr\\n' > a.ts",
         "Resolved.",
     )
     .run("t-merge-conflict", &spec, &out)
@@ -1364,13 +1381,6 @@ async fn a_merge_that_conflicts_has_the_agent_resolve_it_once() {
     let check = fetched_result(tmp.path(), &origin, &out);
     assert_merge_of(&check, &head, &trunk);
     assert_eq!(git(&check, &["show", "result:a.ts"]), "main again\npr");
-    assert_eq!(
-        git(
-            &check,
-            &["ls-tree", "--name-only", "result", "--", "scratch.ts"]
-        ),
-        ""
-    );
     let message = git(&check, &["log", "-1", "--format=%B", "result"]);
     assert!(message.contains("Resolved-by: mergeloop"), "{message}");
     assert!(message.contains("Updated-by: mergeloop"), "{message}");

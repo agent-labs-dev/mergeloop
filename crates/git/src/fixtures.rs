@@ -100,7 +100,6 @@ async fn run(wt: &mut PathBuf, tmp: &Path, bundle: &Path, s: &[Value]) -> anyhow
             Value::Null
         }
         "unmerged" => json!(git.unmerged_files(wt).await?),
-        "untracked" => json!(git.untracked_files(wt).await?),
         "changedFiles" => json!(git.changed_files(wt, a(1), a(2)).await?),
         "isDirty" => json!(git.is_dirty(wt).await?),
         "hasMerges" => json!(git.has_merges(wt, a(1), a(2)).await?),

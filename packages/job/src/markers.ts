@@ -7,9 +7,11 @@
 // becomes U+FFFD) and cut to `MAX_MARKER_VALUE` bytes, where the Rust keeps it whole.
 import { Str } from "@mergeloop/core";
 import * as Option from "effect/Option";
+import * as Schema from "effect/Schema";
 
 export const GIVE_UP = "MERGEPATROL_GIVE_UP:";
 export const RETITLE = "MERGEPATROL_RETITLE:";
+export const NEW_FILES = "MERGELOOP_NEW_FILES:";
 export const COMMIT = "MERGELOOP_COMMIT:";
 
 /** The most of a marker's value kept: 16 KiB, in bytes of UTF-8. */
@@ -70,6 +72,19 @@ export const gaveUp = (text: string): Option.Option<string> => after(GIVE_UP, te
 /** The title the agent proposes for the PR, if its answer says one. */
 export const newTitle = (text: string): Option.Option<string> =>
   Option.filter(after(RETITLE, text), (t) => t !== "");
+
+const Paths = Schema.fromJsonString(Schema.Array(Schema.String));
+
+/** The new files the agent says its fix needs: none when its answer names none. */
+export const newFiles = (text: string): ReadonlyArray<string> =>
+  Option.match(after(NEW_FILES, text), {
+    onNone: () => [],
+    onSome: (list) =>
+      Option.getOrThrowWith(
+        Schema.decodeUnknownOption(Paths)(list),
+        () => new Error(`the agent's ${NEW_FILES} line is not a JSON list of paths`),
+      ),
+  });
 
 /** The subject the agent writes for its fix's commit, if its answer says one. */
 export const commitSubject = (text: string): Option.Option<string> =>

@@ -51,6 +51,28 @@ describe("codeOwners", () => {
     expect(CodeOwners.awaitsReview(owners, both, ["jnsdls"])).toBe(false);
   });
 
+  it("aSoleCodeOwnerAuthorAwaitsNoReview", () => {
+    const owners = CodeOwners.parse(
+      "main",
+      "/gates/ @joaquim-verges\n/shared/ @joaquim-verges @graeme\n/team/ @joaquim-verges @org/team\n",
+    );
+    const gates = ["gates/onboarding.tsx"];
+    expect(CodeOwners.awaitsReview(owners, gates, [], "joaquim-verges")).toBe(false);
+    expect(CodeOwners.awaitsReview(owners, gates, ["merge-loop"], "JOAQUIM-VERGES")).toBe(false);
+    expect(CodeOwners.awaitsReview(owners, gates, [], "cjber")).toBe(true);
+    // Another eligible owner still has to approve.
+    const shared = ["shared/a.ts"];
+    expect(CodeOwners.awaitsReview(owners, shared, [], "joaquim-verges")).toBe(true);
+    expect(CodeOwners.awaitsReview(owners, shared, ["joaquim-verges"], "joaquim-verges")).toBe(
+      true,
+    );
+    expect(CodeOwners.awaitsReview(owners, shared, ["graeme"], "joaquim-verges")).toBe(false);
+    // A team alongside the author still needs an approval.
+    const team = ["team/a.ts"];
+    expect(CodeOwners.awaitsReview(owners, team, [], "joaquim-verges")).toBe(true);
+    expect(CodeOwners.awaitsReview(owners, team, ["teammate"], "joaquim-verges")).toBe(false);
+  });
+
   it("filesWithoutAnOwnerAwaitNoOne", () => {
     const owners = CodeOwners.parse("main", NEBULA);
     expect(CodeOwners.awaitsReview(owners, ["src/models/postgres/user.py"], [])).toBe(false);

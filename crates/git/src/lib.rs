@@ -605,41 +605,67 @@ impl Git {
             .is_empty())
     }
 
-    /// Leaves a fix in the worktree and nothing else: the changes to tracked files, and the `new`
-    /// files it names. Any other new file is deleted, such as a tool the agent downloaded or what a
-    /// check wrote, staged or not. Ignored files stay: they hold the dependencies it installed.
-    pub async fn keep_fix(&self, wt: &Path, new: &[String]) -> Result<()> {
-        let is_dir = |f: &&String| wt.join(f).symlink_metadata().is_ok_and(|m| m.is_dir());
-        if let Some(dir) = new.iter().find(is_dir) {
-            bail!("the fix names a directory, not a file: {dir:?}");
-        }
+    /// The untracked files in the worktree that `.gitignore` does not ignore.
+    pub async fn untracked_files(&self, wt: &Path) -> Result<Vec<String>> {
+        self.paths(wt, &["ls-files", "--others", "--exclude-standard"])
+            .await
+    }
+
+    /// Deletes the new files a fix leaves but does not name, such as a tool the agent downloaded, and
+    /// tells the ones it names. Ignored files stay: they hold the dependencies the agent installed.
+    /// `named` is `None` when the agent does not say, which fails if there is a file to ask about.
+    pub async fn keep_fix(&self, wt: &Path, named: Option<Vec<String>>) -> Result<Vec<String>> {
         self.run(wt, &["reset", "-q"]).await?;
-        if !new.is_empty() {
-            let mut cmd = self.git(
-                wt,
-                &[
-                    "add",
-                    "--force",
-                    "--intent-to-add",
-                    "--pathspec-from-file=-",
-                    "--pathspec-file-nul",
-                ],
-            );
-            cmd.env("GIT_LITERAL_PATHSPECS", "1");
-            input(
-                cmd.stdin(Stdio::piped()),
-                new.join("\0").as_bytes(),
-                "git add",
-            )
-            .await?;
+        let left = self.untracked_files(wt).await?;
+        let Some(named) = named else {
+            if left.is_empty() {
+                return Ok(left);
+            }
+            let some = left[..left.len().min(5)].join(", ");
+            bail!("the agent left new files without saying which its fix needs: {some}");
+        };
+        // A path ending in `/` is a repository the agent cloned.
+        let (new, rest): (Vec<_>, Vec<_>) = named
+            .into_iter()
+            .partition(|f| left.contains(f) && !f.ends_with('/'));
+        if !rest.is_empty() {
+            let tracked = self.paths(wt, &["ls-files"]).await?;
+            if let Some(f) = rest.iter().find(|f| !tracked.contains(f)) {
+                bail!("the agent names a new file that is not there to commit: {f}");
+            }
         }
+        self.add(wt, &new).await?;
         self.run(wt, &["clean", "-ffdq"]).await?;
+        self.run(wt, &["reset", "-q"]).await?;
+        Ok(new)
+    }
+
+    /// Stages the untracked files `new`.
+    async fn add(&self, wt: &Path, new: &[String]) -> Result<()> {
+        if new.is_empty() {
+            return Ok(());
+        }
+        let mut cmd = self.git(
+            wt,
+            &["add", "--pathspec-from-file=-", "--pathspec-file-nul"],
+        );
+        cmd.env("GIT_LITERAL_PATHSPECS", "1");
+        input(
+            cmd.stdin(Stdio::piped()),
+            new.join("\0").as_bytes(),
+            "git add",
+        )
+        .await?;
         Ok(())
     }
 
-    /// Commits what `keep_fix` leaves of the worktree, as MergeLoop.
+    /// Commits the changes to tracked files, and the untracked files in `new` still there, as
+    /// MergeLoop, whatever a check staged.
     pub async fn commit(&self, wt: &Path, new: &[String], message: &str) -> Result<()> {
-        self.keep_fix(wt, new).await?;
+        self.run(wt, &["reset", "-q"]).await?;
+        let mut left = self.untracked_files(wt).await?;
+        left.retain(|f| new.contains(f));
+        self.add(wt, &left).await?;
         self.run(wt, &["add", "-u"]).await?;
         let author = format!("{} <{}>", COMMITTER.0, COMMITTER.1);
         let mut cmd = self.git(wt, &["commit", "-q", "--author", &author, "-F", "-"]);

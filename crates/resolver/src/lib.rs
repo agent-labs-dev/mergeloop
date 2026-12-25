@@ -273,15 +273,16 @@ pub fn new_title(text: &str) -> Option<String> {
         .filter(|t| !t.is_empty())
 }
 
-/// The new files the agent says its fix needs: none when its last message names none.
-pub fn new_files(text: &str) -> Result<Vec<String>> {
+/// The new files the agent says its fix needs, if its last message says.
+pub fn new_files(text: &str) -> Result<Option<Vec<String>>> {
     text.lines()
         .find_map(|l| l.trim().strip_prefix(NEW_FILES))
-        .map_or(Ok(Vec::new()), |list| {
+        .map(|list| {
             serde_json::from_str(list).with_context(|| {
                 format!("the agent's {NEW_FILES} line is not a JSON list of paths")
             })
         })
+        .transpose()
 }
 
 /// The subject the agent writes for its fix's commit, if its last message says one.
@@ -438,9 +439,10 @@ Rules:
 - Make the smallest change that fixes the failure, in the spirit of the pull request.
 - Do not delete, skip or weaken tests or checks to make them pass.
 - Do not edit `.github/`, `.mergeloop/` or `.mergepatrol/`: MergeLoop rejects the fix if you do.
-- When the fix adds files, name each one in one line of your reply: `{NEW_FILES} [\"path/to/file\"]`, \
-a JSON list of paths from the root of the repo. MergeLoop deletes every other new file that git does \
-not ignore, then runs the checks again. Changes to files git tracks need no line.
+- If you leave new files that git does not ignore, say which ones the fix needs, all in one line of \
+your reply: `{NEW_FILES} [\"path/to/file\"]`, a JSON list of paths from the root of the repo, or \
+`[]` for none. MergeLoop deletes the others before the checks run on the fix, and rejects the fix \
+without this line. Changes to files git tracks need no line.
 - Download tools outside the checkout.
 - Do not run git commands that change state (no add, commit, rebase, reset, checkout, stash).
 - Do not refactor or improve unrelated code.
@@ -1245,8 +1247,8 @@ mod retitle_tests {
     fn new_files_are_read_from_their_line() {
         let text =
             "Added it.\n  MERGELOOP_NEW_FILES: [\"src/a b.rs\", \"c.rs\"]\nMERGELOOP_COMMIT: x";
-        assert_eq!(new_files(text).unwrap(), ["src/a b.rs", "c.rs"]);
-        assert!(new_files("Fixed.").unwrap().is_empty());
+        assert_eq!(new_files(text).unwrap().unwrap(), ["src/a b.rs", "c.rs"]);
+        assert_eq!(new_files("Fixed.").unwrap(), None);
         assert!(new_files("MERGELOOP_NEW_FILES: src/a.rs").is_err());
     }
 }

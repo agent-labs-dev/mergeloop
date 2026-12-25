@@ -118,6 +118,7 @@
       ["checkout", "refs/mergepatrol/head"],
       ["write", "new.txt", "new\n"],
       ["write", "a \"quoted\" name\twith a tab.txt", "odd\n"],
+      ["untracked"],
       ["isDirty"],
       ["revParse", "no-such-ref"]
     ]
@@ -140,6 +141,7 @@
       ["isAncestor", "no-such-ref", "HEAD"],
       ["write", ".gitignore", "*.log\n"],
       ["write", "x.log", "ignored\n"],
+      ["untracked"],
       ["isDirty"]
     ]
   },
@@ -200,6 +202,7 @@
       ["patchOf", "HEAD", "new.txt", "added.txt", "missing.txt"],
       ["patchOf", "HEAD", "missing.txt"],
       ["resetTo", "HEAD"],
+      ["untracked"],
       ["isDirty"],
       [
         "apply",
@@ -212,7 +215,7 @@
     ]
   },
   {
-    "name": "a fix's commit: what changed of the tracked files, and the new files it names, which are files that are there",
+    "name": "a fix's commit: what changed of the tracked files, and the new files it names that are still there",
     "repo": "review",
     "steps": [
       ["checkout", "origin/pr"],
@@ -221,15 +224,35 @@
       ["write", "[m].txt", "a name like a pattern\n"],
       ["write", "m.txt", "not named\n"],
       ["write", "left.txt", "left by a check\n"],
-      ["commit", "a directory", "."],
-      ["commit", "a file that is not there", "missing.txt"],
       [
         "commit",
         "Fix the check\n\nFixed-by: mergeloop, claude (claude-opus-5-5)",
         "made.txt",
-        "[m].txt"
+        "[m].txt",
+        "missing.txt"
       ],
       ["state", "origin/pr"],
+      ["untracked"],
+      ["isDirty"]
+    ]
+  },
+  {
+    "name": "a fix keeps the new files it names, and refuses a name that is not one or no answer",
+    "repo": "review",
+    "steps": [
+      ["checkout", "origin/pr"],
+      ["write", "a.txt", "fixed\n"],
+      ["keepFix"],
+      ["write", "made.txt", "made by the fix\n"],
+      ["write", "[m].txt", "a name like a pattern\n"],
+      ["write", "m.txt", "not named\n"],
+      ["keepFix"],
+      ["keepFix", "."],
+      ["keepFix", "missing/.."],
+      ["keepFix", "missing.txt"],
+      ["untracked"],
+      ["keepFix", "made.txt", "[m].txt", "a.txt"],
+      ["untracked"],
       ["isDirty"]
     ]
   }

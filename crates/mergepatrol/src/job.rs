@@ -622,9 +622,8 @@ impl Job<'_> {
         if git.rev_parse(dir, "HEAD").await? != spec.head_sha {
             bail!("the agent moved HEAD");
         }
-        // The checks run on what is committed, so a new file the agent forgot to name fails them.
-        let new = new_files(&run.text)?;
-        git.keep_fix(dir, &new).await?;
+        // Before the checks, so that they run on what is committed.
+        let new = git.keep_fix(dir, new_files(&run.text)?).await?;
         if !git.is_dirty(dir).await? {
             bail!("the agent changed nothing");
         }

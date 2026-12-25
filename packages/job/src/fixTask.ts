@@ -51,9 +51,8 @@ const commitFix = async (job: FixJob, agent: Agent, run: Resolution, subject: st
       throw new AgentUnavailable(o.why);
   }
   if ((await Git.revParse(dir, "HEAD")) !== spec.head_sha) throw new Error("the agent moved HEAD");
-  // The checks run on what is committed, so a new file the agent forgot to name fails them.
-  const added = newFiles(run.text);
-  await Git.keepFix(dir, added);
+  // Before the checks, so that they run on what is committed.
+  const added = await Git.keepFix(dir, Option.getOrUndefined(newFiles(run.text)));
   if (!(await Git.isDirty(dir))) throw new Error("the agent changed nothing");
   await job.verify("the fix");
   await Git.commit(dir, added, `${subject}\n\n${Trailers.FIXED_BY}, ${agent.name}`);

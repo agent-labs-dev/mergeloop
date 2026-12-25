@@ -138,9 +138,10 @@ export const fixPrompt = (req: FixRequest): string => {
     "- Do not delete, skip or weaken tests or checks to make them pass.\n" +
     "- Do not edit `.github/`, `.mergeloop/` or `.mergepatrol/`: MergeLoop rejects the fix if " +
     "you do.\n" +
-    `- When the fix adds files, name each one in one line of your reply: \`${NEW_FILES} ["path/to/file"]\`, ` +
-    "a JSON list of paths from the root of the repo. MergeLoop deletes every other new file that git does " +
-    "not ignore, then runs the checks again. Changes to files git tracks need no line.\n" +
+    "- If you leave new files that git does not ignore, say which ones the fix needs, all in one line of " +
+    `your reply: \`${NEW_FILES} ["path/to/file"]\`, a JSON list of paths from the root of the repo, or ` +
+    "`[]` for none. MergeLoop deletes the others before the checks run on the fix, and rejects the fix " +
+    "without this line. Changes to files git tracks need no line.\n" +
     "- Download tools outside the checkout.\n" +
     "- Do not run git commands that change state (no add, commit, rebase, reset, checkout, " +
     "stash).\n" +

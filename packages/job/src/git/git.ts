@@ -9,7 +9,7 @@
 // with an `argument` failure before any git runs.
 
 import { existsSync } from "node:fs";
-import { lstat, rm } from "node:fs/promises";
+import { rm } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
 import { Str } from "@mergeloop/core";
 import {
@@ -163,29 +163,58 @@ export const unmergedFiles = (wt: string) =>
 export const isDirty = async (wt: string) =>
   Str.trim(await text(wt, fixed("status", "--porcelain"))) !== "";
 
-/**
- * Leaves a fix in the worktree and nothing else: `crates/git`'s `keep_fix`. The `added` paths go
- * to git on stdin, NUL-separated and literal, never as arguments.
- */
-export const keepFix = async (wt: string, added: ReadonlyArray<string>) => {
-  for (const f of added) {
-    const at = await lstat(join(wt, f)).catch(() => undefined);
-    if (at?.isDirectory())
-      throw new Error(`the fix names a directory, not a file: ${JSON.stringify(f)}`);
-  }
-  await git(wt, fixed("reset", "-q"));
-  if (added.length > 0)
-    await git(
-      wt,
-      fixed("add", "--force", "--intent-to-add", "--pathspec-from-file=-", "--pathspec-file-nul"),
-      { input: added.join("\0"), ...LITERAL, what: "git add" },
-    );
-  await git(wt, fixed("clean", "-ffdq"));
+/** The untracked files in the worktree that `.gitignore` does not ignore. */
+export const untrackedFiles = (wt: string) =>
+  paths(wt, fixed("ls-files", "--others", "--exclude-standard"));
+
+/** Stages the untracked files `added`: NUL-separated on stdin and literal, never as arguments. */
+const add = async (wt: string, added: ReadonlyArray<string>) => {
+  if (added.length === 0) return;
+  await git(wt, fixed("add", "--pathspec-from-file=-", "--pathspec-file-nul"), {
+    input: added.join("\0"),
+    ...LITERAL,
+    what: "git add",
+  });
 };
 
-/** Commits what `keepFix` leaves of the worktree, as MergeLoop, with `message`. */
+/**
+ * Deletes the new files a fix leaves but does not name, and tells the ones it names, where
+ * `undefined` is an agent that does not say: `crates/git`'s `keep_fix`.
+ */
+export const keepFix = async (wt: string, named: ReadonlyArray<string> | undefined) => {
+  await git(wt, fixed("reset", "-q"));
+  const left = await untrackedFiles(wt);
+  if (named === undefined) {
+    if (left.length === 0) return left;
+    const some = left.slice(0, 5).join(", ");
+    throw new Error(`the agent left new files without saying which its fix needs: ${some}`);
+  }
+  // A path ending in `/` is a repository the agent cloned.
+  const isNew = (f: string) => left.includes(f) && !f.endsWith("/");
+  const added = named.filter(isNew);
+  if (added.length < named.length) {
+    const tracked = await paths(wt, fixed("ls-files"));
+    const lost = named.find((f) => !isNew(f) && !tracked.includes(f));
+    if (lost !== undefined)
+      throw new Error(`the agent names a new file that is not there to commit: ${lost}`);
+  }
+  await add(wt, added);
+  await git(wt, fixed("clean", "-ffdq"));
+  await git(wt, fixed("reset", "-q"));
+  return added;
+};
+
+/**
+ * Commits the changes to tracked files, and the untracked files in `added` still there, as
+ * MergeLoop, with `message`: `crates/git`'s `commit`.
+ */
 export const commit = async (wt: string, added: ReadonlyArray<string>, message: string) => {
-  await keepFix(wt, added);
+  await git(wt, fixed("reset", "-q"));
+  const left = await untrackedFiles(wt);
+  await add(
+    wt,
+    left.filter((f) => added.includes(f)),
+  );
   await git(wt, fixed("add", "-u"));
   await git(
     wt,

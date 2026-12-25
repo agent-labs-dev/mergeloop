@@ -75,16 +75,14 @@ export const newTitle = (text: string): Option.Option<string> =>
 
 const Paths = Schema.fromJsonString(Schema.Array(Schema.String));
 
-/** The new files the agent says its fix needs: none when its answer names none. */
-export const newFiles = (text: string): ReadonlyArray<string> =>
-  Option.match(after(NEW_FILES, text), {
-    onNone: () => [],
-    onSome: (list) =>
-      Option.getOrThrowWith(
-        Schema.decodeUnknownOption(Paths)(list),
-        () => new Error(`the agent's ${NEW_FILES} line is not a JSON list of paths`),
-      ),
-  });
+/** The new files the agent says its fix needs, if its answer says. */
+export const newFiles = (text: string): Option.Option<ReadonlyArray<string>> =>
+  Option.map(after(NEW_FILES, text), (list) =>
+    Option.getOrThrowWith(
+      Schema.decodeUnknownOption(Paths)(list),
+      () => new Error(`the agent's ${NEW_FILES} line is not a JSON list of paths`),
+    ),
+  );
 
 /** The subject the agent writes for its fix's commit, if its answer says one. */
 export const commitSubject = (text: string): Option.Option<string> =>

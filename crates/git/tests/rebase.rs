@@ -154,32 +154,22 @@ async fn a_commit_takes_tracked_changes_and_only_the_new_files_named() {
     let tmp = tempfile::tempdir().unwrap();
     let wt = tmp.path();
     sh(wt, &["init", "-q", "-b", "main"]);
-    let root = commit(wt, ".gitignore", "node_modules\n", "root");
+    let root = commit(wt, "a.txt", "one\n", "root");
     commit(wt, "gone.txt", "bye\n", "add gone");
     let git = Git;
-    let new = ["new.txt".to_owned()];
 
-    std::fs::write(wt.join(".gitignore"), "node_modules\n*.log\n").unwrap();
+    std::fs::write(wt.join("a.txt"), "fixed\n").unwrap();
     std::fs::remove_file(wt.join("gone.txt")).unwrap();
     std::fs::write(wt.join("new.txt"), "the fix's\n").unwrap();
-    std::fs::write(wt.join("tool.whl"), "a download\n").unwrap();
-    std::fs::create_dir(wt.join("node_modules")).unwrap();
-    std::fs::write(wt.join("node_modules/dep.js"), "installed\n").unwrap();
-    sh(wt, &["add", "tool.whl"]);
-    git.keep_fix(wt, &new).await.unwrap();
-    assert!(!wt.join("tool.whl").exists());
-    assert!(wt.join("node_modules/dep.js").exists());
-
-    // The checks format the new file, and stage what they write.
-    std::fs::write(wt.join("new.txt"), "formatted\n").unwrap();
+    let new = git.untracked_files(wt).await.unwrap();
+    assert_eq!(new, ["new.txt"]);
     std::fs::write(wt.join("coverage.out"), "a check's\n").unwrap();
-    sh(wt, &["add", "coverage.out"]);
     git.commit(wt, &new, "Fix it").await.unwrap();
 
     let mut changed = git.changed_files(wt, &root, "HEAD").await.unwrap();
     changed.sort();
-    assert_eq!(changed, [".gitignore", "new.txt"]);
-    assert_eq!(sh(wt, &["show", "HEAD:new.txt"]), "formatted");
+    assert_eq!(changed, ["a.txt", "new.txt"]);
+    assert_eq!(git.untracked_files(wt).await.unwrap(), ["coverage.out"]);
 }
 
 #[tokio::test]

@@ -334,7 +334,8 @@ async fn a_fix_that_fails_still_tells_what_it_spent() {
             "MERGEPATROL_GIVE_UP: a flaky test",
             "the agent gave up: a flaky test",
         ),
-        ("Fixed.", "the agent changed nothing"),
+        ("Fixed.", "without saying which its fix needs: tool.whl"),
+        ("MERGELOOP_NEW_FILES: []", "the agent changed nothing"),
     ] {
         let tmp = tempfile::tempdir().unwrap();
         let origin = tmp.path().join("origin");
@@ -558,7 +559,9 @@ async fn a_fix_missing_a_required_new_module_fails_verification_without_a_bundle
     let verify = "test -f \"$(cat feature.txt)\"";
     let shell =
         format!("set -e\necho module.rs > feature.txt\necho required > module.rs\n{verify}");
-    let reason = fixed_with(&shell, "Fixed.", &[verify]).await.unwrap_err();
+    let reason = fixed_with(&shell, "MERGELOOP_NEW_FILES: []", &[verify])
+        .await
+        .unwrap_err();
     assert!(
         reason.contains(&format!("`{verify}` failed after the fix")),
         "{reason}"

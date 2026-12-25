@@ -336,8 +336,8 @@ describe("the markers", () => {
   // `new_files_are_read_from_their_line`
   it("newFilesAreReadFromTheirLine", () => {
     const text = 'Added it.\n  MERGELOOP_NEW_FILES: ["src/a b.rs", "c.rs"]\nMERGELOOP_COMMIT: x';
-    expect(Markers.newFiles(text)).toEqual(["src/a b.rs", "c.rs"]);
-    expect(Markers.newFiles("Fixed.")).toEqual([]);
+    expect(Markers.newFiles(text)).toEqual(Option.some(["src/a b.rs", "c.rs"]));
+    expect(Markers.newFiles("Fixed.")).toEqual(Option.none());
     expect(() => Markers.newFiles("MERGELOOP_NEW_FILES: src/a.rs")).toThrow("not a JSON list");
   });
 

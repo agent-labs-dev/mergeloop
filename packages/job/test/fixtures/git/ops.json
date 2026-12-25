@@ -253,7 +253,10 @@
       ["untracked"],
       ["keepFix", "made.txt", "[m].txt", "a.txt"],
       ["untracked"],
-      ["isDirty"]
+      ["isDirty"],
+      ["write", ".gitignore", "deps\n"],
+      ["write", "deps", "ignored until the fix leaves out .gitignore\n"],
+      ["keepFix", "a.txt"]
     ]
   }
 ]

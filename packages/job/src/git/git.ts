@@ -200,6 +200,10 @@ export const keepFix = async (wt: string, named: ReadonlyArray<string> | undefin
   }
   await add(wt, added);
   await git(wt, fixed("clean", "-ffdq"));
+  // Git keeps a directory in place of a tracked file, and what a deleted `.gitignore` ignored.
+  const kept = await untrackedFiles(wt);
+  if (kept.length > 0)
+    throw new Error(`the agent left new files its fix does not name: ${kept.slice(0, 5).join(", ")}`);
   await git(wt, fixed("reset", "-q"));
   return added;
 };

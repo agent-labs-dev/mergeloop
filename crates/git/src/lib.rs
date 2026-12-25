@@ -636,6 +636,12 @@ impl Git {
         }
         self.add(wt, &new).await?;
         self.run(wt, &["clean", "-ffdq"]).await?;
+        // Git keeps a directory in place of a tracked file, and what a deleted `.gitignore` ignored.
+        let kept = self.untracked_files(wt).await?;
+        if !kept.is_empty() {
+            let some = kept[..kept.len().min(5)].join(", ");
+            bail!("the agent left new files its fix does not name: {some}");
+        }
         self.run(wt, &["reset", "-q"]).await?;
         Ok(new)
     }

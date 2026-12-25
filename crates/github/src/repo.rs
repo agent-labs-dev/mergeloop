@@ -190,7 +190,9 @@ impl PullRequest {
             .filter(|r| r.state == "APPROVED")
             .filter_map(|r| Some(r.author.as_ref()?.login.as_str()))
             .collect();
-        self.awaits_code_owner = owners.is_some_and(|o| o.awaits_review(&self.files, &approvers));
+        let author = self.details.author.as_ref().map(|a| a.login.as_str());
+        self.awaits_code_owner =
+            owners.is_some_and(|o| o.awaits_review(&self.files, &approvers, author));
     }
 
     /// `reviewDecision`, with the code owners' review it leaves out.
@@ -2227,6 +2229,26 @@ mod tests {
             pr.summary().review_decision.as_deref(),
             Some("REVIEW_REQUIRED")
         );
+    }
+
+    #[tokio::test]
+    async fn a_pr_authored_by_its_sole_code_owner_is_not_held() {
+        let body = leak(
+            UNREVIEWED
+                .replace(
+                    r#""codeowners0":{"text":"/.github/ @joaquim-verges @jnsdls\n"}"#,
+                    r#""codeowners0":{"text":"/.github/ @joaquim-verges\n"}"#,
+                )
+                .replace(
+                    r#""author":null"#,
+                    r#""author":{"__typename":"User","login":"joaquim-verges","avatarUrl":"a"}"#,
+                ),
+        );
+        let (gh, _) = fake::serve(vec![(200, "", body)]).await;
+        let repo = RepoName::parse("o/r").unwrap();
+        let pr = gh.pull_request(&repo, 11186).await.unwrap();
+        assert_eq!(pr.hold_reason(), None);
+        assert_eq!(pr.summary().review_decision, None);
     }
 
     /// Whether the author's own approval may stand: GitHub takes none from them, so it stands

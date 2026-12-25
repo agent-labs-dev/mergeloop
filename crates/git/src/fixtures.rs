@@ -101,6 +101,12 @@ async fn run(wt: &mut PathBuf, tmp: &Path, bundle: &Path, s: &[Value]) -> anyhow
         }
         "unmerged" => json!(git.unmerged_files(wt).await?),
         "untracked" => json!(git.untracked_files(wt).await?),
+        "keepFix" => {
+            let named = s
+                .get(1)
+                .map(|_| s[1..].iter().map(|f| f.as_str().unwrap().into()).collect());
+            json!(git.keep_fix(wt, named).await?)
+        }
         "changedFiles" => json!(git.changed_files(wt, a(1), a(2)).await?),
         "isDirty" => json!(git.is_dirty(wt).await?),
         "hasMerges" => json!(git.has_merges(wt, a(1), a(2)).await?),

@@ -90,6 +90,8 @@ const run = async (
       return Git.unmergedFiles(wt);
     case "untracked":
       return Git.untrackedFiles(wt);
+    case "keepFix":
+      return Git.keepFix(wt, s.length > 1 ? s.slice(1) : undefined);
     case "changedFiles":
       return Git.changedFiles(wt, a, b);
     case "isDirty":

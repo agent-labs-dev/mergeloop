@@ -1,5 +1,11 @@
 [
   {
+    "slug": "fix-commit-files",
+    "title": "CI fixes leave downloads and check output out of your pull request",
+    "date": "2026-12-25",
+    "kind": "fixed"
+  },
+  {
     "slug": "queue-keeps-moving-when-a-pr-leaves",
     "title": "The queue keeps moving when a PR leaves it during a rebase or fix",
     "date": "2026-12-23",

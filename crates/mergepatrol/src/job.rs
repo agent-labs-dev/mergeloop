@@ -26,7 +26,7 @@ use mergepatrol_git::{Git, RebaseStep};
 use mergepatrol_resolver::{
     ClaudeResolver, CodexResolver, FixRequest, Group, Outcome, QuestionRequest, Resolution,
     ResolveRequest, Resolver, ReviewRequest, Scope, Stopped, Verify, VerifyRequest, claim,
-    commit_subject, new_title, vote,
+    commit_subject, new_files, new_title, vote,
 };
 use tokio::io::AsyncReadExt;
 
@@ -584,7 +584,7 @@ impl Job<'_> {
                     let names: Vec<&str> = failures.iter().map(|f| f.name.as_str()).collect();
                     format!("Fix {}", names.join(", "))
                 });
-                self.commit_fix(&run.outcome, &subject, events).await
+                self.commit_fix(&run, &subject, events).await
             }
         };
         spent(
@@ -601,7 +601,7 @@ impl Job<'_> {
     /// Checks the agent's fix, and commits it with `subject`.
     async fn commit_fix(
         &self,
-        outcome: &Outcome,
+        run: &Resolution,
         subject: &str,
         events: &mut Vec<JobEvent>,
     ) -> Result<()> {
@@ -612,7 +612,7 @@ impl Job<'_> {
             dir,
             ..
         } = *self;
-        match outcome {
+        match &run.outcome {
             Outcome::Resolved => {}
             Outcome::GaveUp(reason) => bail!("{GAVE_UP}: {reason}"),
             Outcome::Failed(why) | Outcome::OverTurns(why) => bail!("the agent failed: {why}"),
@@ -622,11 +622,11 @@ impl Job<'_> {
         if git.rev_parse(dir, "HEAD").await? != spec.head_sha {
             bail!("the agent moved HEAD");
         }
+        // Before the checks, so that they run on what is committed.
+        let new = git.keep_fix(dir, new_files(&run.text)?).await?;
         if !git.is_dirty(dir).await? {
             bail!("the agent changed nothing");
         }
-        // The fix's new files are those there before MergeLoop's own checks run, which may leave some.
-        let new = git.untracked_files(dir).await?;
         self.verify("the fix", events).await?;
         let message = format!("{subject}\n\n{FIXED_BY}, {}", resolver.name());
         git.commit(dir, &new, &message).await

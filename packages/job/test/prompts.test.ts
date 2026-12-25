@@ -333,6 +333,14 @@ describe("the markers", () => {
     expect(Markers.commitSubject("Fixed.")).toEqual(Option.none());
   });
 
+  // `new_files_are_read_from_their_line`
+  it("newFilesAreReadFromTheirLine", () => {
+    const text = 'Added it.\n  MERGELOOP_NEW_FILES: ["src/a b.rs", "c.rs"]\nMERGELOOP_COMMIT: x';
+    expect(Markers.newFiles(text)).toEqual(Option.some(["src/a b.rs", "c.rs"]));
+    expect(Markers.newFiles("Fixed.")).toEqual(Option.none());
+    expect(() => Markers.newFiles("MERGELOOP_NEW_FILES: src/a.rs")).toThrow("not a JSON list");
+  });
+
   it("the marker names are the legacy ones, verbatim", () => {
     expect(Markers.GIVE_UP).toBe("MERGEPATROL_GIVE_UP:");
     expect(Markers.RETITLE).toBe("MERGEPATROL_RETITLE:");

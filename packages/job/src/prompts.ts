@@ -3,7 +3,7 @@
 // texts are the Rust's; `test/prompts.test.ts` holds every one to what the Rust renders.
 import type { CheckFailure } from "@mergeloop/core";
 import { Str } from "@mergeloop/core";
-import { COMMIT, GIVE_UP, RETITLE } from "./markers.ts";
+import { COMMIT, GIVE_UP, NEW_FILES, RETITLE } from "./markers.ts";
 import { listed, type Verify } from "./verify.ts";
 
 /** Where bringing the PR up to date stopped at its conflict. */
@@ -138,6 +138,11 @@ export const fixPrompt = (req: FixRequest): string => {
     "- Do not delete, skip or weaken tests or checks to make them pass.\n" +
     "- Do not edit `.github/`, `.mergeloop/` or `.mergepatrol/`: MergeLoop rejects the fix if " +
     "you do.\n" +
+    "- If you leave new files that git does not ignore, say which ones the fix needs, all in one line of " +
+    `your reply: \`${NEW_FILES} ["path/to/file"]\`, a JSON list of paths from the root of the repo, or ` +
+    "`[]` for none. MergeLoop deletes the others before the checks run on the fix, and rejects the fix " +
+    "without this line. Changes to files git tracks need no line.\n" +
+    "- Download tools outside the checkout.\n" +
     "- Do not run git commands that change state (no add, commit, rebase, reset, checkout, " +
     "stash).\n" +
     "- Do not refactor or improve unrelated code.\n\n" +

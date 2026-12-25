@@ -235,5 +235,28 @@
       ["untracked"],
       ["isDirty"]
     ]
+  },
+  {
+    "name": "a fix keeps the new files it names, and refuses a name that is not one or no answer",
+    "repo": "review",
+    "steps": [
+      ["checkout", "origin/pr"],
+      ["write", "a.txt", "fixed\n"],
+      ["keepFix"],
+      ["write", "made.txt", "made by the fix\n"],
+      ["write", "[m].txt", "a name like a pattern\n"],
+      ["write", "m.txt", "not named\n"],
+      ["keepFix"],
+      ["keepFix", "."],
+      ["keepFix", "missing/.."],
+      ["keepFix", "missing.txt"],
+      ["untracked"],
+      ["keepFix", "made.txt", "[m].txt", "a.txt"],
+      ["untracked"],
+      ["isDirty"],
+      ["write", ".gitignore", "deps\n"],
+      ["write", "deps", "ignored until the fix leaves out .gitignore\n"],
+      ["keepFix", "a.txt"]
+    ]
   }
 ]

@@ -15,7 +15,7 @@ export const GITHUB_METHODS = [
   "diffId",
   "commits",
   "awaitingApproval",
-  "changesUnder",
+  "changesMatching",
   "branchRules",
   "checks",
   "workflowsRunning",

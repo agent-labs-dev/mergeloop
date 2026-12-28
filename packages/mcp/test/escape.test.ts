@@ -56,6 +56,7 @@ const BODIES: Record<string, unknown> = {
     fix_ci: true,
     fix_ci_attempts: 1,
     branches: [],
+    up_to_date_paths: [],
   },
   set_repo_defaults: {
     label: "l",

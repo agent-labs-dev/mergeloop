@@ -304,6 +304,7 @@ pub verify: Vec<String>,
 pub fix_ci: bool,
 pub fix_ci_attempts: u32,
 pub branches: Vec<String>,
+pub up_to_date_paths: Vec<String>,
 #[serde(default)]
 pub review: RepoReviewView,
 }

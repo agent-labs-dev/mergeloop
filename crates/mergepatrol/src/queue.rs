@@ -1636,7 +1636,7 @@ async fn sync_lane(
         } else if let Some(reason) = unit.hold_reason() {
             Some(reason)
         } else if unit.fork() {
-            match fork_block(gh, key, &snap.trunk_sha, &top).await? {
+            match fork_block(gh, key, &snap.trunk_sha, &top, settings).await? {
                 Some(Block::Hold(reason)) => Some(reason),
                 Some(Block::Eject(why)) => {
                     let why = format!("Ejected: {why}.");
@@ -2084,13 +2084,14 @@ async fn fork_block(
     key: &LaneKey,
     trunk_sha: &str,
     pr: &PullRequest,
+    settings: &RepoSettings,
 ) -> Result<Option<Block>> {
     let repo = &key.repo;
     let trunk = &key.trunk;
     if gh.awaiting_approval(repo, &pr.head_ref_oid).await? {
         return Ok(Some(Block::Hold(Hold::WorkflowApproval)));
     }
-    if !gh.behind(repo, trunk_sha, &pr.head_ref_oid).await? || green_and_clean(gh, key, pr).await? {
+    if !gh.behind(repo, trunk_sha, &pr.head_ref_oid).await? || green_and_clean(gh, key, settings, pr).await? {
         return Ok(None);
     }
     let rebase_it = format!("rebase it onto `{trunk}` yourself");
@@ -2390,7 +2391,13 @@ async fn batchable(
 /// Whether a rebase of `unit` would only cost a run of CI: a lone PR behind the trunk that GitHub
 /// merges as it is. A suspect of a failed batch rebases all the same, to learn whether it is what
 /// broke the batch.
-async fn merges_as_is(gh: &dyn GitHub, key: &LaneKey, lane: &Lane, unit: &Unit) -> Result<bool> {
+async fn merges_as_is(
+    gh: &dyn GitHub,
+    key: &LaneKey,
+    settings: &RepoSettings,
+    lane: &Lane,
+    unit: &Unit,
+) -> Result<bool> {
     let pr = unit.top();
     let suspect = lane
         .bisect
@@ -2401,12 +2408,17 @@ async fn merges_as_is(gh: &dyn GitHub, key: &LaneKey, lane: &Lane, unit: &Unit) 
     }
     let trunk = gh.branch_sha(&key.repo, &key.trunk).await?;
     Ok(gh.behind(&key.repo, &trunk, &pr.head_ref_oid).await?
-        && green_and_clean(gh, key, pr).await?)
+        && green_and_clean(gh, key, settings, pr).await?)
 }
 
-/// Whether GitHub merges `pr` as it is: no conflict, a trunk that is not strict, and its checks
-/// passed on its head.
-async fn green_and_clean(gh: &dyn GitHub, key: &LaneKey, pr: &PullRequest) -> Result<bool> {
+/// Whether `pr`, behind the trunk, merges as it is: no conflict, a trunk that is not strict, its
+/// checks passed on its head, and no change to an `up_to_date_paths` file.
+async fn green_and_clean(
+    gh: &dyn GitHub,
+    key: &LaneKey,
+    settings: &RepoSettings,
+    pr: &PullRequest,
+) -> Result<bool> {
     let repo = &key.repo;
     if pr.conflicting {
         return Ok(false);
@@ -2417,7 +2429,11 @@ async fn green_and_clean(gh: &dyn GitHub, key: &LaneKey, pr: &PullRequest) -> Re
     }
     // With none required, an empty list of checks would pass: CI may not have started.
     let checks = gh.checks(repo, &pr.head_ref_oid).await?;
-    Ok(!checks.by_name.is_empty() && checks.verdict(&rules.checks).0 == CheckState::Passed)
+    if checks.by_name.is_empty() || checks.verdict(&rules.checks).0 != CheckState::Passed {
+        return Ok(false);
+    }
+    let paths = &settings.up_to_date_paths;
+    Ok(paths.is_empty() || !gh.changes_matching(repo, pr.number, paths).await?)
 }
 
 async fn finish(
@@ -3602,7 +3618,7 @@ async fn run_job(
         let event = match &job.phase {
             Phase::Rebasing => 'rebase: {
                 as_is = std::mem::take(&mut may_skip_rebase)
-                    && merges_as_is(gh, key, lane, &now).await?;
+                    && merges_as_is(gh, key, at.settings, lane, &now).await?;
                 if as_is {
                     let base = gh.branch_sha(repo, &key.trunk).await?;
                     heads = now.branch_heads(gh, repo).await?;
@@ -3619,7 +3635,7 @@ async fn run_job(
                 }
                 if now.fork() {
                     let trunk = gh.branch_sha(repo, &key.trunk).await?;
-                    match fork_block(gh, key, &trunk, now.top()).await? {
+                    match fork_block(gh, key, &trunk, now.top(), at.settings).await? {
                         Some(Block::Eject(why)) => {
                             let reason = EjectReason::Fork(why);
                             return Ok(Outcome::Ejected(reason, head_shas(&now)));

@@ -23,6 +23,10 @@ fix_ci_attempts: number,
  */
 branches: Array<string>, 
 /**
+ * Paths, as CODEOWNERS patterns, whose PRs never merge behind their branch.
+ */
+up_to_date_paths: Array<string>, 
+/**
  * The agent's review, over the workspace's settings.
  */
 review: RepoReviewView, };

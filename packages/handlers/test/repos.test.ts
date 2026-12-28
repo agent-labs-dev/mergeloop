@@ -89,6 +89,7 @@ const SETTINGS = {
   fix_ci_attempts: 2,
   verify: [],
   branches: [],
+  up_to_date_paths: [],
 };
 
 describe("crates/web/src/lib.rs", () => {

@@ -16,6 +16,7 @@ export const INSTANCE: RepoConfig.RepoSettings = {
   verify: [],
   fix_ci: RepoConfig.FIX_CI_DEFAULT,
   branches: [],
+  up_to_date_paths: [],
   review: {
     enabled: Option.none(),
     bars: {},

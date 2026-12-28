@@ -2444,9 +2444,16 @@ mod tests {
     #[test]
     fn a_renamed_file_matches_under_either_name() {
         let patterns = ["alembic/versions/**".to_owned()];
-        let file = |now: &str, before: &str| json!({ "filename": now, "previous_filename": before });
-        assert!(file_matches(&file("alembic/versions/a.py", "a.py"), &patterns));
-        assert!(file_matches(&file("a.py", "alembic/versions/a.py"), &patterns));
+        let file =
+            |now: &str, before: &str| json!({ "filename": now, "previous_filename": before });
+        assert!(file_matches(
+            &file("alembic/versions/a.py", "a.py"),
+            &patterns
+        ));
+        assert!(file_matches(
+            &file("a.py", "alembic/versions/a.py"),
+            &patterns
+        ));
         assert!(!file_matches(&file("src/a.py", "src/b.py"), &patterns));
     }
 

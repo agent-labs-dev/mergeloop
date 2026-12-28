@@ -2004,9 +2004,8 @@ async fn a_green_pr_that_merges_cleanly_skips_the_rebase() {
 async fn a_pr_changing_an_up_to_date_path_is_rebased_though_it_merges_cleanly() {
     // #1 and #2 each add a migration. #2 and #3 are behind once #1 merges; #3 adds none.
     let run = Run::on_the_lane(Fake::new(|s| {
-        s.config = Some(
-            "version: 1\nbatch_size: 1\nup_to_date_paths: ['alembic/versions/**']\n".into(),
-        );
+        s.config =
+            Some("version: 1\nbatch_size: 1\nup_to_date_paths: ['alembic/versions/**']\n".into());
         for n in 1..=3 {
             s.add_pr(n);
         }
@@ -2015,8 +2014,16 @@ async fn a_pr_changing_an_up_to_date_path_is_rebased_though_it_merges_cleanly() 
     }));
     run.drain().await;
     assert_eq!(run.merged(), [1, 2, 3]);
-    assert!(run.kinds(2).iter().any(|k| k == "rebasing"), "{:?}", run.kinds(2));
-    assert!(!run.kinds(2).iter().any(|k| k == "rebase-skipped"), "{:?}", run.kinds(2));
+    assert!(
+        run.kinds(2).iter().any(|k| k == "rebasing"),
+        "{:?}",
+        run.kinds(2)
+    );
+    assert!(
+        !run.kinds(2).iter().any(|k| k == "rebase-skipped"),
+        "{:?}",
+        run.kinds(2)
+    );
     assert_eq!(run.kinds(3), ["enqueued", "rebase-skipped", "merged"]);
 }
 

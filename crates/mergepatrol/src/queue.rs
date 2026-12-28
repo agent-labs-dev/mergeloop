@@ -2091,7 +2091,9 @@ async fn fork_block(
     if gh.awaiting_approval(repo, &pr.head_ref_oid).await? {
         return Ok(Some(Block::Hold(Hold::WorkflowApproval)));
     }
-    if !gh.behind(repo, trunk_sha, &pr.head_ref_oid).await? || green_and_clean(gh, key, settings, pr).await? {
+    if !gh.behind(repo, trunk_sha, &pr.head_ref_oid).await?
+        || green_and_clean(gh, key, settings, pr).await?
+    {
         return Ok(None);
     }
     let rebase_it = format!("rebase it onto `{trunk}` yourself");

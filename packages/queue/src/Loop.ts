@@ -3489,8 +3489,12 @@ const resumeAsked = (
         return "committing";
       }
       if (outcome.kind === "screened") screened = true;
-      // Its job runs again, and rebases it.
-      if (outcome.kind === "behind") recordAll(p, merge.prs, "base-moved", TRUNK_MOVED);
+      if (outcome.kind === "behind") {
+        // Its own merge commit passes the head, if it landed and the read still shows it open.
+        sha = yield* gh.mergedAs(repo, merge.top, merge.head);
+        // Else its job runs again, and rebases it.
+        if (Option.isNone(sha)) recordAll(p, merge.prs, "base-moved", TRUNK_MOVED);
+      }
       if (outcome.kind === "pending") {
         // GitHub was asked: the intent waits on GitHub now, and no more on the gate's rows.
         const { waited: _, ...asked } = merge;

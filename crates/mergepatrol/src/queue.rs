@@ -2662,7 +2662,10 @@ async fn resume_merge(
     let sha = if open {
         // A failed read keeps the intent: GitHub may have accepted the ask it was cut short on.
         let asked = if trunk_passed(gh, settings, key, &merge.prs, &merge.head).await? {
-            None
+            // Its own merge commit passes the head, if it landed and the read still shows it open.
+            gh.merged_as(repo, merge.top, &merge.head)
+                .await?
+                .map(|sha| MergeOutcome::Merged { sha })
         } else {
             merge_allowed(gh, settings, key, snap, &merge, 0).await?
         };

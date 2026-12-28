@@ -2234,6 +2234,27 @@ async fn a_guard_failing_after_a_refused_method_does_not_strand_the_lane() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_resumed_merge_that_landed_while_its_pr_reads_open_is_recorded_as_merged() {
+    let run = up_to_date(|s| {
+        s.add_pr(1);
+        s.add_migrations = vec![1];
+    });
+    cut_short_while_merging(&run, MergeHang::Merged).await;
+    // The read lags behind the merge, whose commit the head is now behind.
+    run.gh.with_mut(|s| {
+        s.merged.clear();
+        s.prs.get_mut(&1).unwrap().state = "OPEN".into();
+        let head = s.head(1);
+        s.behind.push(head);
+    });
+    run.tick().await;
+    assert_eq!(
+        run.kinds(1),
+        ["enqueued", "rebasing", "published", "merged"]
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_matching_pr_runs_alone_not_in_a_batch() {
     let run = Run::batching_on_the_lane(Fake::new(|s| {
         s.config = Some("version: 1\nup_to_date_paths: ['alembic/versions/**']\n".into());

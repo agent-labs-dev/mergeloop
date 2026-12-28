@@ -4,7 +4,7 @@
 import { describe, expect, it } from "@effect/vitest";
 import { Hold, Job, Lane, Steps } from "@mergeloop/core";
 import { GettingReady, Loop, Pending, type StepFailed } from "@mergeloop/queue";
-import { RepoStore } from "@mergeloop/store";
+import { QueueStore, RepoStore } from "@mergeloop/store";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -212,6 +212,26 @@ describe("loop_tests", () => {
   );
 
   test(
+    "aResumedMergeThatLandedWhileItsPrReadsOpenIsRecordedAsMerged",
+    () =>
+      upToDate((s) => {
+        s.addPr(1);
+        s.addMigrations = [1];
+      }),
+    (run) =>
+      Effect.gen(function* () {
+        yield* cutShortWhileMerging(run, "merged");
+        yield* seed((yield* QueueStore).deleteRun("main"));
+        // The read lags behind the merge, whose commit the head is now behind.
+        run.gh.state.merged = [];
+        run.gh.state.pr(1).state = "OPEN";
+        run.gh.state.behind.push(run.gh.state.head(1));
+        yield* run.tick();
+        expect(yield* run.kinds(1)).toEqual(["enqueued", "rebasing", "published", "merged"]);
+      }),
+  );
+
+  test(
     "aHeldBackMergeDoesNotCountTowardTheTwoMovesThatEject",
     () => {
       const run = upToDate((s) => {
@@ -247,6 +267,7 @@ describe("loop_tests", () => {
     (run) =>
       Effect.gen(function* () {
         yield* cutShortWhileMerging(run, "pending");
+        yield* seed((yield* QueueStore).deleteRun("main"));
         trunkMoves("outside")(run.gh.state);
         yield* run.drain();
         expect(run.merged()).toEqual([1]);
@@ -276,6 +297,10 @@ describe("loop_tests", () => {
     (run) =>
       Effect.gen(function* () {
         yield* cutShortWhileMerging(run, "pending");
+        yield* seed((yield* QueueStore).deleteRun("main"));
+        // The resume's tick starts no job: the one it arms at once runs #2.
+        yield* run.tick();
+        expect(run.merged()).toEqual([1]);
         yield* run.drain();
         expect(run.merged()).toEqual([1, 2]);
         expect(yield* run.kinds(2)).not.toContain("rebase-skipped");

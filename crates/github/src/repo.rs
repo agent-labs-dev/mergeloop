@@ -871,13 +871,14 @@ impl Installation {
     }
 
     /// Whether PR `number` changes a file that one of `patterns` matches, as CODEOWNERS reads a
-    /// pattern. A renamed file counts under both its names, and a PR with more files than GitHub
-    /// lists counts as matching.
+    /// pattern. A renamed file counts under both its names. `if_cut` answers for a PR whose files
+    /// fill all GitHub lists, with none listed matching.
     pub async fn changes_matching(
         &self,
         repo: &RepoName,
         number: PrNumber,
         patterns: &[String],
+        if_cut: bool,
     ) -> Result<bool> {
         // GitHub lists at most 3000 files, 100 a page.
         for page in 1..=30 {
@@ -896,7 +897,7 @@ impl Installation {
                 return Ok(false);
             }
         }
-        Ok(true)
+        Ok(if_cut)
     }
 
     /// Creates `name`, a full ref outside `refs/heads/`, so that no workflow runs on it.

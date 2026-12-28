@@ -69,7 +69,7 @@ export const matches = (pattern: string, path: string): boolean => {
   const anchored = p.includes("/");
   const parts = p.replace(/^\/+/, "").split("/");
   const segs = path.split("/");
-  const below = parts[parts.length - 1] !== "*";
+  const below = dirOnly || parts[parts.length - 1] !== "*";
   if (anchored) return segments(parts, 0, segs, 0, dirOnly, below);
   for (let start = 0; start < segs.length; start++) {
     if (segments(parts, 0, segs, start, dirOnly, below)) return true;

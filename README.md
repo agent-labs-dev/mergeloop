@@ -252,7 +252,7 @@ fix_ci:
   attempts: 3      # 1 to 5 fixes of its checks before the PR is ejected
 branches:          # queues besides the default branch's: exact names
   - release
-up_to_date_paths:  # a PR that changes a match never merges behind its branch
+up_to_date_paths:  # a PR that changes a match is up to date before it merges
   - alembic/versions/**
 review:            # over the workspace's automatic review settings
   enabled: true
@@ -265,7 +265,7 @@ review:            # over the workspace's automatic review settings
 
 The agent runs Claude Code for Anthropic's models, and Codex for OpenAI's, with the workspace's key for the provider from **Settings**. A workspace signed in to ChatGPT runs Codex on its plan instead of the OpenAI key. A file that sets another provider than the instance's default must set its model too.
 
-Two PRs can each pass their checks and still break the branch together, as two database migrations with the same parent do. List such files in `up_to_date_paths`, as [CODEOWNERS patterns](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/about-code-owners#codeowners-syntax): a PR that changes a matching file and is behind its branch is rebased, and its checks run again, before it merges. A renamed file counts under its old and new path, and a PR with more than the 3000 files GitHub lists counts as matching.
+Two PRs can each pass their checks and still break the branch together, as two database migrations with the same parent do. List such files in `up_to_date_paths`, as [CODEOWNERS patterns](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/about-code-owners#codeowners-syntax): a PR that changes a matching file and is behind its branch is rebased, and its checks run again, before it merges. It runs alone, never in a [batch](#batches). A renamed file counts under its old and new path, and a PR with more than the 3000 files GitHub lists counts as matching.
 
 The agent has three tasks: resolving a rebase's conflicts, fixing failed checks, and reviewing. Each runs the default model unless `agent.overrides` gives it its own. A task that sets another provider than the default's must set its model too. The dashboard offers each provider's current models by name; the file takes the model's API id, and may name any model the provider serves. A file that still says `resolver:`, the section's old name, reads as `agent:`.
 

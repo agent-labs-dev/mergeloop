@@ -35,7 +35,8 @@ const github = Layer.effect(
       diffId: (repo, base, head) => R.diffId(api, repo, base, head),
       commits: (repo, base, head) => R.commits(api, repo, base, head),
       awaitingApproval: (repo, sha) => R.awaitingApproval(api, repo, sha),
-      changesMatching: (repo, number, patterns) => R.changesMatching(api, repo, number, patterns),
+      changesMatching: (repo, number, patterns, ifCut) =>
+        R.changesMatching(api, repo, number, patterns, ifCut),
       branchRules: (repo, branch) => C.branchRules(api, repo, branch),
       checks: (repo, sha) => C.checks(api, repo, sha),
       workflowsRunning: (repo, sha) => C.workflowsRunning(api, repo, sha),

@@ -370,8 +370,9 @@ impl GitHub for Cached<'_> {
         repo: &RepoName,
         number: PrNumber,
         patterns: &[String],
+        if_cut: bool,
     ) -> Result<bool> {
-        GitHub::changes_matching(self.gh, repo, number, patterns).await
+        GitHub::changes_matching(self.gh, repo, number, patterns, if_cut).await
     }
     async fn branch_rules(&self, repo: &RepoName, branch: &str) -> Result<BranchRules> {
         let read = GitHub::branch_rules(self.gh, repo, branch);

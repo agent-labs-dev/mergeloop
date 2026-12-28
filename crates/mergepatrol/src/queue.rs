@@ -1319,7 +1319,7 @@ async fn tick_lane(
 ) -> Result<Ran> {
     let installation = gh.installation_id();
     let settings = read.settings.clone();
-    let mut units = read.units_into(trunk);
+    let units = read.units_into(trunk);
     let snap = lane_snapshot(gh, repo, read, trunk, &units).await?;
     let key = LaneKey {
         installation_id: installation,
@@ -1333,9 +1333,9 @@ async fn tick_lane(
     };
     let mut lane = read.lane(trunk);
     if let Some(merge) = lane.merging.clone() {
-        let number = merge.number;
+        // What it landed may be the config file: the next turn reads the settings again.
         if resume_merge(ctx, gh, at, &mut lane, &units, merge).await? {
-            units.retain(|u| u.number != number);
+            return Ok(Ran::Job);
         }
     }
     sync_lane(ctx, gh, read, at, &mut lane, &units, &[]).await?;
@@ -1372,7 +1372,7 @@ async fn tick_lane(
 
     // GitHub merges a PR behind the trunk, which a batch's PRs are, unless the trunk is strict.
     if next.len() > 1 && !rules.strict {
-        let ready = batchable(gh, repo, &units, &rules.checks, &next).await?;
+        let ready = batchable(gh, repo, &settings, &units, &rules.checks, &next).await?;
         if let Some(batch) =
             build_batch(ctx, gh, &key, &snap, &mut lane, &ready, &settings.labels()).await?
         {
@@ -2110,7 +2110,7 @@ async fn fork_block(
         ))),
         Some(false)
             if gh
-                .changes_matching(repo, pr.number, &[".github/workflows/".to_owned()])
+                .changes_matching(repo, pr.number, &[".github/workflows/".to_owned()], false)
                 .await? =>
         {
             Some(Block::Eject(format!(
@@ -2366,6 +2366,7 @@ async fn comment_all(gh: &dyn GitHub, repo: &RepoName, prs: &[PrNumber], body: &
 async fn batchable(
     gh: &dyn GitHub,
     repo: &RepoName,
+    settings: &RepoSettings,
     units: &[Unit],
     required: &[String],
     next: &[PrNumber],
@@ -2377,6 +2378,10 @@ async fn batchable(
         };
         // A batch's draft PR runs CI with the repo's secrets, which a fork's code must not get.
         if unit.fork() {
+            break;
+        }
+        // A batch that stops partway leaves the trunk at a tree no checks ran on.
+        if changes_up_to_date(gh, repo, settings, &unit.prs()).await? {
             break;
         }
         for pr in &unit.layers {
@@ -2434,8 +2439,28 @@ async fn green_and_clean(
     if checks.by_name.is_empty() || checks.verdict(&rules.checks).0 != CheckState::Passed {
         return Ok(false);
     }
+    Ok(!changes_up_to_date(gh, repo, settings, &[pr.number]).await?)
+}
+
+/// Whether one of `prs` changes an `up_to_date_paths` file: it then merges only on checks that
+/// ran on the trunk as it is, and never in a batch.
+async fn changes_up_to_date(
+    gh: &dyn GitHub,
+    repo: &RepoName,
+    settings: &RepoSettings,
+    prs: &[PrNumber],
+) -> Result<bool> {
     let paths = &settings.up_to_date_paths;
-    Ok(paths.is_empty() || !gh.changes_matching(repo, pr.number, paths).await?)
+    if paths.is_empty() {
+        return Ok(false);
+    }
+    for number in prs {
+        // A list GitHub cut may hide a match.
+        if gh.changes_matching(repo, *number, paths, true).await? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 async fn finish(
@@ -2555,14 +2580,16 @@ async fn start_merge(
     lane: &mut Lane,
     unit: &Unit,
     head: &str,
-) -> Result<()> {
-    lane.merging = Some(PendingMerge {
+) -> Result<PendingMerge> {
+    let merge = PendingMerge {
         number: unit.number,
         prs: unit.prs(),
         top: unit.top().number,
         head: head.to_owned(),
-    });
-    ctx.store.save_lane(key, lane).await
+    };
+    lane.merging = Some(merge.clone());
+    ctx.store.save_lane(key, lane).await?;
+    Ok(merge)
 }
 
 /// Names in each layer's body each issue its commits close, so the merge closes them however
@@ -2631,9 +2658,15 @@ async fn resume_merge(
             && u.hold_reason().is_none()
     });
     let sha = if open {
-        match merge_allowed(gh, settings, key, snap, merge.top, &merge.head, 0).await? {
-            MergeOutcome::Merged { sha } => Some(sha),
-            MergeOutcome::Rejected(_) => None,
+        match merge_allowed(gh, settings, key, snap, &merge, 0).await? {
+            Some(MergeOutcome::Merged { sha }) => Some(sha),
+            Some(MergeOutcome::Rejected(_)) => None,
+            // Its job runs again, and rebases it.
+            None => {
+                let why = "the trunk moved outside the queue";
+                record_all(ctx, key, &merge.prs, "base-moved", why).await?;
+                None
+            }
         }
     } else {
         // A stack can change while this process is down. Confirm each recorded layer instead of
@@ -3124,9 +3157,17 @@ async fn merge_batch(
         }
         let top = tested.top();
         carry_closing_issues(gh, key, snap, &now, &head_shas(tested)).await;
-        start_merge(ctx, key, lane, &now, &top.head_ref_oid).await?;
-        let (number, head) = (top.number, &top.head_ref_oid);
-        match merge_allowed(gh, settings, key, snap, number, head, MERGE_RETRIES).await? {
+        let merge = start_merge(ctx, key, lane, &now, &top.head_ref_oid).await?;
+        let Some(asked) = merge_allowed(gh, settings, key, snap, &merge, MERGE_RETRIES).await?
+        else {
+            // Its paths were listed after the batch formed: it runs alone.
+            lane.merging = None;
+            ctx.store.save_lane(key, lane).await?;
+            let why = "the trunk moved under it, and it changes an `up_to_date_paths` file";
+            record_all(ctx, key, &tested.prs(), "batch-stopped", why).await?;
+            return Ok(());
+        };
+        match asked {
             MergeOutcome::Merged { sha } => {
                 let tree = gh.commit_tree(repo, &sha).await?;
                 let outcome = Outcome::Merged(sha.clone());
@@ -3381,23 +3422,34 @@ async fn merge_allowed(
     settings: &RepoSettings,
     key: &LaneKey,
     snap: &RepoSnapshot,
-    number: PrNumber,
-    head: &str,
+    merge: &PendingMerge,
     retries: u32,
-) -> Result<MergeOutcome> {
+) -> Result<Option<MergeOutcome>> {
+    let (number, head) = (merge.top, merge.head.as_str());
+    // The trunk may have moved since the checks passed, or since a restart cut the merge short.
+    if !settings.up_to_date_paths.is_empty() {
+        let trunk = gh.branch_sha(&key.repo, &key.trunk).await?;
+        if gh.behind(&key.repo, &trunk, head).await?
+            && changes_up_to_date(gh, &key.repo, settings, &merge.prs).await?
+        {
+            return Ok(None);
+        }
+    }
     let method = merge_method(gh, key, snap).await?;
     let outcome = merge_retrying(gh, &key.repo, number, head, &method, retries).await?;
     let MergeOutcome::Rejected(r) = &outcome else {
-        return Ok(outcome);
+        return Ok(Some(outcome));
     };
     if !refuses_method(r) {
-        return Ok(outcome);
+        return Ok(Some(outcome));
     }
     // The merge marked the repo changed, so this reads its settings again.
     let now = gh.snapshot(&key.repo, &settings.labels()).await?;
     match merge_method(gh, key, &now).await? {
-        again if again == method => Ok(outcome),
-        again => merge_retrying(gh, &key.repo, number, head, &again, retries).await,
+        again if again == method => Ok(Some(outcome)),
+        again => merge_retrying(gh, &key.repo, number, head, &again, retries)
+            .await
+            .map(Some),
     }
 }
 
@@ -3948,12 +4000,20 @@ async fn run_job(
                 } {
                     Event::OnHold(reason)
                 } else {
-                    let top = now.top().number;
                     carry_closing_issues(gh, key, snap, &now, &heads).await;
-                    start_merge(ctx, key, lane, &now, head).await?;
-                    match merge_allowed(gh, settings, key, snap, top, head, 0).await? {
-                        MergeOutcome::Merged { sha } => return Ok(Outcome::Merged(sha)),
-                        MergeOutcome::Rejected(r) => {
+                    let merge = start_merge(ctx, key, lane, &now, head).await?;
+                    match merge_allowed(gh, settings, key, snap, &merge, 0).await? {
+                        Some(MergeOutcome::Merged { sha }) => return Ok(Outcome::Merged(sha)),
+                        // The job ends rather than take `BaseMoved`, whose second would eject
+                        // the PR for what others pushed: the next turn rebases it.
+                        None => {
+                            lane.merging = None;
+                            ctx.store.save_lane(key, lane).await?;
+                            let why = "the trunk moved outside the queue";
+                            record_all(ctx, key, &prs, "base-moved", why).await?;
+                            return Ok(Outcome::Restarted(why.into()));
+                        }
+                        Some(MergeOutcome::Rejected(r)) => {
                             lane.merging = None;
                             ctx.store.save_lane(key, lane).await?;
                             // What GitHub refused was the head the rebase skipped.

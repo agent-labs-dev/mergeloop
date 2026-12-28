@@ -569,8 +569,8 @@ describe("repo reads", () => {
         ],
         (gh) =>
           Effect.gen(function* () {
-            expect(yield* gh.changesMatching(repo(), 7, ["infra/**"])).toBe(true);
-            expect(yield* gh.changesMatching(repo(), 7, ["infra/**"])).toBe(false);
+            expect(yield* gh.changesMatching(repo(), 7, ["infra/**"], true)).toBe(true);
+            expect(yield* gh.changesMatching(repo(), 7, ["infra/**"], true)).toBe(false);
           }),
       );
       yield* effect;

@@ -143,12 +143,13 @@ export class GitHub extends Context.Service<
      * name.
      *
      * Requests: 1 to 30: a page per 100 files. GitHub lists no more than 3000, so a PR that fills
-     * the 30th page counts as matching.
+     * the 30th page, none of them matching, answers `ifCut`.
      */
     readonly changesMatching: (
       repo: RepoName,
       number: PrNumber,
       patterns: ReadonlyArray<string>,
+      ifCut: boolean,
     ) => Effect.Effect<boolean, GitHubError>;
     /**
      * What the branch's rulesets and classic protection ask of a merge into it, from

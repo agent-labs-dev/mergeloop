@@ -272,7 +272,7 @@ describe("review 4", () => {
             (gh) => gh.diffId(repo(), "a", "b"),
             (gh) => gh.commits(repo(), "a", "b"),
             (gh) => gh.awaitingApproval(repo(), "s"),
-            (gh) => gh.changesMatching(repo(), 7, ["x/"]),
+            (gh) => gh.changesMatching(repo(), 7, ["x/"], true),
             (gh) => gh.branchRules(repo(), "main"),
             (gh) => gh.checks(repo(), "s"),
             (gh) => gh.workflowsRunning(repo(), "s"),
@@ -545,7 +545,7 @@ describe("review 4", () => {
         [
           "changesMatching",
           [ok(page(100, "src/")), ok(page(3, "src/"))],
-          (gh) => gh.changesMatching(repo(), 7, ["x/"]),
+          (gh) => gh.changesMatching(repo(), 7, ["x/"], true),
         ],
         [
           "commitMessages",

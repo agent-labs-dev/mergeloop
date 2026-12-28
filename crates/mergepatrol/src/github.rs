@@ -38,6 +38,7 @@ pub trait GitHub: Send + Sync {
         repo: &RepoName,
         number: PrNumber,
         patterns: &[String],
+        if_cut: bool,
     ) -> Result<bool>;
     async fn branch_rules(&self, repo: &RepoName, branch: &str) -> Result<BranchRules>;
     async fn checks(&self, repo: &RepoName, sha: &str) -> Result<Checks>;
@@ -177,8 +178,9 @@ impl GitHub for Installation {
         repo: &RepoName,
         number: PrNumber,
         patterns: &[String],
+        if_cut: bool,
     ) -> Result<bool> {
-        Installation::changes_matching(self, repo, number, patterns).await
+        Installation::changes_matching(self, repo, number, patterns, if_cut).await
     }
     async fn branch_rules(&self, repo: &RepoName, branch: &str) -> Result<BranchRules> {
         Installation::branch_rules(self, repo, branch).await

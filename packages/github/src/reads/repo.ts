@@ -362,14 +362,15 @@ export const awaitingApproval = (api: Api_, repo: RepoName, sha: string) =>
 
 /**
  * Whether PR `number` changes a file that one of `patterns` matches, as CODEOWNERS reads a
- * pattern. A renamed file counts under both its names, and a PR with more files than GitHub lists,
- * 3000 at 100 a page, counts as matching.
+ * pattern. A renamed file counts under both its names. `ifCut` answers for a PR whose files fill
+ * all GitHub lists, 3000 at 100 a page, with none listed matching.
  */
 export const changesMatching = (
   api: Api_,
   repo: RepoName,
   number: PrNumber,
   patterns: ReadonlyArray<string>,
+  ifCut: boolean,
 ): Effect.Effect<boolean, GitHubError> =>
   Effect.gen(function* () {
     for (let page = 1; page <= 30; page++) {
@@ -386,7 +387,7 @@ export const changesMatching = (
       if (files.some(matching)) return true;
       if (files.length < 100) return false;
     }
-    return true;
+    return ifCut;
   });
 
 /** The most pages of a PR's commits read: 10000 commits, past what GitHub lists of a PR. */

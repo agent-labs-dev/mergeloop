@@ -174,8 +174,6 @@ export const BOUNDS = {
   branches: 50,
   /** Git's own limit on a ref's name, near enough. */
   branch: 255,
-  paths: 50,
-  path: 255,
 } as const;
 
 /** A character no label, model or branch holds: a control character, or a line separator. */
@@ -187,7 +185,7 @@ const isControl = (x: string): boolean =>
 
 /**
  * Why the request's settings are past what a config file sensibly holds, if they are: each
- * string and list within `BOUNDS`, and no control character in a label, a model, a branch or a path.
+ * string and list within `BOUNDS`, and no control character in a label, a model or a branch.
  * Differs on purpose: the Rust's `check` bounds none of them.
  */
 export const outOfBounds = (s: RepoConfig.RepoSettings): Option.Option<string> => {
@@ -213,14 +211,8 @@ export const outOfBounds = (s: RepoConfig.RepoSettings): Option.Option<string> =
   if (s.branches.some((b) => b.length > BOUNDS.branch)) {
     return Option.some(`branches: a name of at most ${BOUNDS.branch} characters`);
   }
-  if (s.up_to_date_paths.length > BOUNDS.paths) {
-    return Option.some(`up_to_date_paths: at most ${BOUNDS.paths}`);
-  }
-  if (s.up_to_date_paths.some((p) => p.length > BOUNDS.path)) {
-    return Option.some(`up_to_date_paths: a path of at most ${BOUNDS.path} characters`);
-  }
-  if ([s.label, ...models, ...s.branches, ...s.up_to_date_paths].some(isControl)) {
-    return Option.some("label, model, branches and paths hold no control character or line break");
+  if ([s.label, ...models, ...s.branches].some(isControl)) {
+    return Option.some("label, model and branches hold no control character or line break");
   }
   return Option.none();
 };

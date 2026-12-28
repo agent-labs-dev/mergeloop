@@ -126,7 +126,7 @@ const TABLE: ReadonlyArray<
   ["commits", (gh) => gh.commits(repo(), "a", "b"), 1],
   ["awaitingApproval", (gh) => gh.awaitingApproval(repo(), "s"), 1],
   // 1 per 100 files, at most 30.
-  ["changesMatching", (gh) => gh.changesMatching(repo(), 7, ["x/"]), 1],
+  ["changesMatching", (gh) => gh.changesMatching(repo(), 7, ["x/"], true), 1],
   // Always 2.
   ["branchRules", (gh) => gh.branchRules(repo(), "main"), 2],
   // 1 per 100 check runs + (with an Actions run) 1 per 100 workflow runs + 1 per 100 statuses.

@@ -49,6 +49,9 @@ type Action = Box<dyn FnOnce(&mut State) + Send>;
 struct State {
     /// Runs once, as the next merge lands.
     on_merge: Option<Action>,
+    /// One runs per `commit_messages` call: the queue's last read between a PR's checks passing and
+    /// its merge.
+    on_commit_messages: VecDeque<Action>,
     /// `.mergepatrol/mergepatrol.yml` on the trunk.
     config: Option<String>,
     private: bool,
@@ -159,6 +162,8 @@ struct State {
     change_workflows: Vec<PrNumber>,
     /// PRs that add a file under `alembic/versions/`.
     add_migrations: Vec<PrNumber>,
+    /// PRs with more files than GitHub lists.
+    cut_lists: Vec<PrNumber>,
     /// The checks are GitHub Actions jobs, in one workflow run per commit, which may run its
     /// failed jobs again once.
     actions: bool,
@@ -577,6 +582,7 @@ impl GitHub for Fake {
         _: &RepoName,
         number: PrNumber,
         patterns: &[String],
+        if_cut: bool,
     ) -> Result<bool> {
         let s = self.state.lock().unwrap();
         let changed = match patterns {
@@ -586,7 +592,7 @@ impl GitHub for Fake {
                 &s.add_migrations
             }
         };
-        Ok(changed.contains(&number))
+        Ok(changed.contains(&number) || (s.cut_lists.contains(&number) && if_cut))
     }
 
     async fn branch_rules(&self, _: &RepoName, _: &str) -> Result<BranchRules> {
@@ -700,7 +706,10 @@ impl GitHub for Fake {
     }
 
     async fn commit_messages(&self, _: &RepoName, number: PrNumber) -> Result<Vec<String>> {
-        let s = self.state.lock().unwrap();
+        let mut s = self.state.lock().unwrap();
+        if let Some(action) = s.on_commit_messages.pop_front() {
+            action(&mut s);
+        }
         Ok(s.commit_messages.get(&number).cloned().unwrap_or_default())
     }
     async fn pr_body(&self, _: &RepoName, number: PrNumber) -> Result<String> {
@@ -2025,6 +2034,159 @@ async fn a_pr_changing_an_up_to_date_path_is_rebased_though_it_merges_cleanly() 
         run.kinds(2)
     );
     assert_eq!(run.kinds(3), ["enqueued", "rebase-skipped", "merged"]);
+}
+
+/// The trunk moves past the head that was checked: `head` is behind it.
+fn trunk_moves(to: &'static str) -> Action {
+    Box::new(move |s: &mut State| {
+        let head = s.head(1);
+        s.trunk = to.into();
+        s.behind.push(head);
+    })
+}
+
+/// A Fake with up-to-date paths, its `State` as `setup` leaves it.
+fn up_to_date(setup: impl FnOnce(&mut State)) -> Run {
+    Run::on_the_lane(Fake::new(|s| {
+        s.config = Some("version: 1\nup_to_date_paths: ['alembic/versions/**']\n".into());
+        setup(s);
+    }))
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_matching_pr_the_trunk_passed_after_its_checks_is_rebased() {
+    let run = up_to_date(|s| {
+        s.add_pr(1);
+        s.add_migrations = vec![1];
+        s.on_commit_messages.push_back(trunk_moves("outside"));
+    });
+    run.drain().await;
+    assert_eq!(run.merged(), [1]);
+    assert_eq!(run.rebase.count(), 2, "{:?}", run.kinds(1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_stack_with_one_matching_layer_the_trunk_passed_is_rebased() {
+    let run = up_to_date(|s| {
+        s.add_stack(10, &[1, 2], &[2]);
+        s.add_migrations = vec![1];
+        s.on_commit_messages.push_back(Box::new(|s: &mut State| {
+            let head = s.head(2);
+            s.trunk = "outside".into();
+            s.behind.push(head);
+        }));
+    });
+    run.drain().await;
+    assert_eq!(run.merged(), [1, 2]);
+    assert_eq!(run.rebase.count(), 2, "{:?}", run.kinds(1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_matching_pr_the_trunk_keeps_passing_is_never_ejected_for_it() {
+    let run = up_to_date(|s| {
+        s.add_pr(1);
+        s.add_migrations = vec![1];
+        for to in ["outside-1", "outside-2", "outside-3"] {
+            s.on_commit_messages.push_back(trunk_moves(to));
+        }
+    });
+    run.drain().await;
+    assert_eq!(run.merged(), [1], "{:?}", run.kinds(1));
+    assert_eq!(run.rebase.count(), 4);
+    assert!(!run.kinds(1).iter().any(|k| k == "ejected"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_held_back_merge_does_not_count_toward_the_two_moves_that_eject() {
+    let run = up_to_date(|s| {
+        s.add_pr(1);
+        s.add_migrations = vec![1];
+        s.on_commit_messages.push_back(trunk_moves("outside-1"));
+    });
+    // Once more while the rebased head's checks run.
+    for _ in 0..10 {
+        run.gh.then(|s| {
+            let head = s.head(1);
+            if s.trunk == "outside-1" && !s.behind.contains(&head) {
+                s.checks_on
+                    .insert(head, [("ci".into(), CheckState::Pending)].into());
+                s.trunk = "outside-2".into();
+            }
+        });
+    }
+    run.drain().await;
+    assert_eq!(run.merged(), [1], "{:?}", run.kinds(1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_resumed_merge_of_a_matching_pr_behind_the_trunk_rebases_first() {
+    let run = up_to_date(|s| {
+        s.add_pr(1);
+        s.add_migrations = vec![1];
+    });
+    cut_short_while_merging(&run, MergeHang::Pending).await;
+    run.gh.with_mut(|s| trunk_moves("outside")(s));
+    run.drain().await;
+    assert_eq!(run.merged(), [1]);
+    assert_eq!(run.rebase.count(), 2, "{:?}", run.kinds(1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_matching_pr_runs_alone_not_in_a_batch() {
+    let run = Run::batching_on_the_lane(Fake::new(|s| {
+        s.config = Some("version: 1\nup_to_date_paths: ['alembic/versions/**']\n".into());
+        for n in 1..=4 {
+            s.add_pr(n);
+        }
+        s.add_migrations = vec![3, 4];
+        s.behind = vec!["pr-4-v0".into()];
+    }));
+    run.drain().await;
+    assert_eq!(run.merged(), [1, 2, 3, 4]);
+    let batched = |n| run.kinds(n).iter().any(|k| k == "batch");
+    assert_eq!(
+        [1, 2, 3, 4].map(batched),
+        [true, true, false, false],
+        "{:?}",
+        run.kinds(4)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_pr_after_a_resumed_merge_runs_on_the_settings_it_landed() {
+    let run = Run::on_the_lane(Fake::new(|s| {
+        s.config = Some("version: 1\nbatch_size: 1\n".into());
+        s.add_pr(1);
+        s.add_pr(2);
+        s.add_migrations = vec![2];
+        s.behind = vec!["pr-2-v0".into()];
+        // #1 turns the protection on.
+        s.on_merge = Some(Box::new(|s| {
+            s.config = Some(
+                "version: 1\nbatch_size: 1\nup_to_date_paths: ['alembic/versions/**']\n".into(),
+            );
+        }));
+    }));
+    cut_short_while_merging(&run, MergeHang::Pending).await;
+    run.drain().await;
+    assert_eq!(run.merged(), [1, 2]);
+    assert!(
+        !run.kinds(2).iter().any(|k| k == "rebase-skipped"),
+        "{:?}",
+        run.kinds(2)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_fork_pr_with_more_files_than_github_lists_is_not_taken_to_change_workflows() {
+    let run = Run::on_the_lane(Fake::new(|s| {
+        s.strict = true;
+        s.add_fork_pr(1);
+        s.behind = vec!["pr-1-v0".into()];
+        s.cut_lists = vec![1];
+    }));
+    run.drain().await;
+    assert_eq!(run.merged(), [1], "{:?}", run.kinds(1));
 }
 
 #[tokio::test(start_paused = true)]

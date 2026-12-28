@@ -241,6 +241,13 @@ export class State {
   changeWorkflows: Array<PrNumber> = [];
   /** PRs that add a file under `alembic/versions/`. */
   addMigrations: Array<PrNumber> = [];
+  /** PRs with more files than GitHub lists. */
+  cutLists: Array<PrNumber> = [];
+  /**
+   * One runs per `commitMessages` call: the queue's last read between a PR's checks passing and
+   * its merge.
+   */
+  onCommitMessages: Array<(s: State) => void> = [];
   /** The checks are GitHub Actions jobs, in one workflow run per commit, which may run again. */
   actions = false;
   /** The commits of those workflow runs, by run id from 1: a second workflow's as `<sha>#2`. */
@@ -1190,12 +1197,13 @@ export class Fake {
           return Option.some(s.history.get(head) ?? [head]);
         }),
       awaitingApproval: (_, sha) => ok(() => s.awaitingApproval.includes(sha)),
-      changesMatching: (_, number, patterns) =>
+      changesMatching: (_, number, patterns, ifCut) =>
         ok(() => {
           const [pattern] = patterns;
-          if (pattern === ".github/workflows/") return s.changeWorkflows.includes(number);
+          const cut = ifCut && s.cutLists.includes(number);
+          if (pattern === ".github/workflows/") return s.changeWorkflows.includes(number) || cut;
           if (pattern !== "alembic/versions/**") throw new Error(`changesMatching ${patterns}`);
-          return s.addMigrations.includes(number);
+          return s.addMigrations.includes(number) || cut;
         }),
       // The rules of the branch asked: a PR's own branch has none, as on GitHub.
       branchRules: (_, branch) =>
@@ -1271,7 +1279,11 @@ export class Fake {
           if (s.otherWorkflows.includes(sha)) workflowRuns.push(run(2, 2, "push", "waiting", 2));
           return { checkRuns, workflowRuns };
         }),
-      commitMessages: (_, number) => ok(() => [...(s.commitMessages.get(number) ?? [])]),
+      commitMessages: (_, number) =>
+        ok(() => {
+          s.onCommitMessages.shift()?.(s);
+          return [...(s.commitMessages.get(number) ?? [])];
+        }),
       prBody: (_, number) => ok(() => s.prs.get(number)?.body ?? ""),
       unresolvedThreads: (_, number) =>
         ok(() => s.liveThreads.get(number) ?? s.prs.get(number)?.unresolvedThreads ?? 0),

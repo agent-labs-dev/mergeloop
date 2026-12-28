@@ -57,18 +57,38 @@ impl CodeOwners {
     }
 
     /// Whether a changed file still needs its owner's approval. An approval counts for a file
-    /// owned by a team or an email address: the App cannot read who is in them.
-    pub fn awaits_review(&self, files: &[String], approvers: &[&str]) -> bool {
+    /// owned by a team or an email address: the App cannot read who is in them. A PR author
+    /// cannot approve their own PR, so GitHub requires no code-owner review for a file whose only
+    /// code owner is the PR's author.
+    pub fn awaits_review(
+        &self,
+        files: &[String],
+        approvers: &[&str],
+        author: Option<&str>,
+    ) -> bool {
         files.iter().any(|path| {
-            let owners = self.owners(path);
-            !owners.is_empty()
-                && !owners.iter().any(|owner| match owner.strip_prefix('@') {
+            let mut eligible = self
+                .owners(path)
+                .iter()
+                .filter(|owner| !matches_user(owner, author))
+                .peekable();
+            eligible.peek().is_some()
+                && !eligible.any(|owner| match owner.strip_prefix('@') {
                     Some(login) if !login.contains('/') => {
                         approvers.iter().any(|a| a.eq_ignore_ascii_case(login))
                     }
                     _ => !approvers.is_empty(),
                 })
         })
+    }
+}
+
+fn matches_user(owner: &str, login: Option<&str>) -> bool {
+    match (owner.strip_prefix('@'), login) {
+        (Some(owner_login), Some(user)) if !owner_login.contains('/') => {
+            owner_login.eq_ignore_ascii_case(user)
+        }
+        _ => false,
     }
 }
 
@@ -170,29 +190,50 @@ mod tests {
     fn an_owned_file_awaits_one_of_its_owners() {
         let owners = CodeOwners::parse("main", NEBULA);
         let workflow = files(&[".github/workflows/maintainability.yml"]);
-        assert!(owners.awaits_review(&workflow, &[]));
-        assert!(owners.awaits_review(&workflow, &["someone-else"]));
-        assert!(!owners.awaits_review(&workflow, &["JNSDLS"]));
+        assert!(owners.awaits_review(&workflow, &[], None));
+        assert!(owners.awaits_review(&workflow, &["someone-else"], None));
+        assert!(!owners.awaits_review(&workflow, &["JNSDLS"], None));
         // Every owned file needs one of its own owners.
         let both = files(&[".github/x.yml", "cloudbuild.yaml"]);
-        assert!(owners.awaits_review(&both, &["cjber"]));
-        assert!(!owners.awaits_review(&both, &["jnsdls"]));
+        assert!(owners.awaits_review(&both, &["cjber"], None));
+        assert!(!owners.awaits_review(&both, &["jnsdls"], None));
+    }
+
+    #[test]
+    fn a_sole_code_owner_author_awaits_no_review() {
+        let owners = CodeOwners::parse(
+            "main",
+            "/gates/ @joaquim-verges\n/shared/ @joaquim-verges @graeme\n/team/ @joaquim-verges @org/team\n",
+        );
+        let gates = files(&["gates/onboarding.tsx"]);
+        assert!(!owners.awaits_review(&gates, &[], Some("joaquim-verges")));
+        assert!(!owners.awaits_review(&gates, &["merge-loop"], Some("JOAQUIM-VERGES")));
+        assert!(owners.awaits_review(&gates, &[], Some("cjber")));
+        // Another eligible owner still has to approve.
+        let shared = files(&["shared/a.ts"]);
+        assert!(owners.awaits_review(&shared, &[], Some("joaquim-verges")));
+        assert!(owners.awaits_review(&shared, &["joaquim-verges"], Some("joaquim-verges")));
+        assert!(!owners.awaits_review(&shared, &["graeme"], Some("joaquim-verges")));
+        // A team alongside the author still needs an approval.
+        let team = files(&["team/a.ts"]);
+        assert!(owners.awaits_review(&team, &[], Some("joaquim-verges")));
+        assert!(!owners.awaits_review(&team, &["teammate"], Some("joaquim-verges")));
     }
 
     #[test]
     fn files_without_an_owner_await_no_one() {
         let owners = CodeOwners::parse("main", NEBULA);
-        assert!(!owners.awaits_review(&files(&["src/models/postgres/user.py"]), &[]));
+        assert!(!owners.awaits_review(&files(&["src/models/postgres/user.py"]), &[], None));
         // The last match wins, and it can name no owner.
-        assert!(!owners.awaits_review(&files(&["apps/public/a.ts"]), &[]));
+        assert!(!owners.awaits_review(&files(&["apps/public/a.ts"]), &[], None));
     }
 
     #[test]
     fn any_approval_counts_for_a_team() {
         let owners = CodeOwners::parse("main", NEBULA);
         let app = files(&["apps/a.ts"]);
-        assert!(owners.awaits_review(&app, &[]));
-        assert!(!owners.awaits_review(&app, &["ann"]));
+        assert!(owners.awaits_review(&app, &[], None));
+        assert!(!owners.awaits_review(&app, &["ann"], None));
     }
 
     #[test]

@@ -2,6 +2,12 @@
   {
     "slug": "fix-commit-files",
     "title": "CI fixes leave downloads and check output out of your pull request",
+    "date": "2026-12-28",
+    "kind": "fixed"
+  },
+  {
+    "slug": "sole-code-owner-author-unblocked",
+    "title": "PRs authored by a file's sole code owner are no longer held for review",
     "date": "2026-12-25",
     "kind": "fixed"
   },

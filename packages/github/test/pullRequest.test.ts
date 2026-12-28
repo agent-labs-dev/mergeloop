@@ -53,6 +53,20 @@ describe("pullRequest", () => {
     expect(PullRequest.summary(pr).reviewDecision).toEqual(Option.some("REVIEW_REQUIRED"));
   });
 
+  it("aPrAuthoredByItsSoleCodeOwnerIsNotHeld", () => {
+    const soleOwner = Option.some(CodeOwners.parse("main", "/.github/ @joaquim-verges\n"));
+    const bySoleOwner: PullRequest.PullRequest = {
+      ...UNREVIEWED,
+      details: {
+        ...UNREVIEWED.details,
+        author: Option.some({ login: "joaquim-verges", avatarUrl: "a", typename: "User" }),
+      },
+    };
+    const pr = read(bySoleOwner, soleOwner);
+    expect(PullRequest.holdReason(pr)).toEqual(Option.none());
+    expect(PullRequest.summary(pr).reviewDecision).toEqual(Option.none());
+  });
+
   /**
    * Whether the author's own approval may stand: GitHub takes none from them, so it stands only
    * while GitHub asks no approval before it merges.

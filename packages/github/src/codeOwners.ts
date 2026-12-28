@@ -27,20 +27,29 @@ export const parse = (branch: string, text: string): CodeOwners => ({
 export const owners = (codeOwners: CodeOwners, path: string): ReadonlyArray<string> =>
   codeOwners.lines.findLast(([pattern]) => matches(pattern, path))?.[1] ?? [];
 
+const matchesUser = (owner: string, login: string | undefined): boolean => {
+  if (login === undefined || !owner.startsWith("@")) return false;
+  const ownerLogin = owner.slice(1);
+  return !ownerLogin.includes("/") && Str.eqIgnoreAsciiCase(ownerLogin, login);
+};
+
 /**
  * Whether a changed file still needs its owner's approval. An approval counts for a file owned
- * by a team or an email address: the App cannot read who is in them.
+ * by a team or an email address: the App cannot read who is in them. A PR author cannot approve
+ * their own PR, so GitHub requires no code-owner review for a file whose only code owner is the
+ * PR's author.
  */
 export const awaitsReview = (
   codeOwners: CodeOwners,
   files: ReadonlyArray<string>,
   approvers: ReadonlyArray<string>,
+  author?: string,
 ): boolean =>
   files.some((path) => {
-    const of = owners(codeOwners, path);
+    const eligible = owners(codeOwners, path).filter((owner) => !matchesUser(owner, author));
     return (
-      of.length > 0 &&
-      !of.some((owner) => {
+      eligible.length > 0 &&
+      !eligible.some((owner) => {
         const login = owner.startsWith("@") ? owner.slice(1) : undefined;
         return login !== undefined && !login.includes("/")
           ? approvers.some((a) => Str.eqIgnoreAsciiCase(a, login))

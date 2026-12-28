@@ -196,11 +196,12 @@ export const checkCodeOwners = (
   const approvers = pr.details.latestOpinionatedReviews
     .filter((r) => r.state === "APPROVED")
     .flatMap((r) => (Option.isSome(r.author) ? [r.author.value.login] : []));
+  const author = Option.getOrUndefined(Option.map(pr.details.author, (a) => a.login));
   const awaitsCodeOwner = Option.match(
     Option.filter(owners, (o) => o.branch === mergesInto(pr)),
     {
       onNone: () => false,
-      onSome: (o) => CodeOwners.awaitsReview(o, pr.files, approvers),
+      onSome: (o) => CodeOwners.awaitsReview(o, pr.files, approvers, author),
     },
   );
   return { ...pr, awaitsCodeOwner };

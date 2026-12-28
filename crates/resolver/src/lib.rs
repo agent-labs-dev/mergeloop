@@ -278,7 +278,7 @@ pub fn new_files(text: &str) -> Result<Option<Vec<String>>> {
     text.lines()
         .find_map(|l| l.trim().strip_prefix(NEW_FILES))
         .map(|list| {
-            serde_json::from_str(list).with_context(|| {
+            serde_json::from_str(list.trim()).with_context(|| {
                 format!("the agent's {NEW_FILES} line is not a JSON list of paths")
             })
         })
@@ -1248,6 +1248,8 @@ mod retitle_tests {
         let text =
             "Added it.\n  MERGELOOP_NEW_FILES: [\"src/a b.rs\", \"c.rs\"]\nMERGELOOP_COMMIT: x";
         assert_eq!(new_files(text).unwrap().unwrap(), ["src/a b.rs", "c.rs"]);
+        let nbsp = new_files("MERGELOOP_NEW_FILES:\u{a0}[\"c.rs\"]");
+        assert_eq!(nbsp.unwrap().unwrap(), ["c.rs"]);
         assert_eq!(new_files("Fixed.").unwrap(), None);
         assert!(new_files("MERGELOOP_NEW_FILES: src/a.rs").is_err());
     }

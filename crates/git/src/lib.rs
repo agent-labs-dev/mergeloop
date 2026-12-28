@@ -627,22 +627,32 @@ impl Git {
         // A path ending in `/` is a repository the agent cloned.
         let (new, rest): (Vec<_>, Vec<_>) = named
             .into_iter()
+            .map(|f| f.strip_prefix("./").map(str::to_owned).unwrap_or(f))
             .partition(|f| left.contains(f) && !f.ends_with('/'));
         if !rest.is_empty() {
             let tracked = self.paths(wt, &["ls-files"]).await?;
-            if let Some(f) = rest.iter().find(|f| !tracked.contains(f)) {
+            let deleted = self.paths(wt, &["ls-files", "--deleted"]).await?;
+            let lost = |f: &&String| !tracked.contains(*f) || deleted.contains(*f);
+            if let Some(f) = rest.iter().find(lost) {
                 bail!("the agent names a new file that is not there to commit: {f}");
             }
         }
         self.add(wt, &new).await?;
         self.run(wt, &["clean", "-ffdq"]).await?;
+        self.run(wt, &["reset", "-q"]).await?;
+        let mut kept = self.untracked_files(wt).await?;
+        // A deleted `.gitignore` may have been what kept git from ignoring it.
+        if let Some(f) = new.iter().find(|f| !kept.contains(f)) {
+            bail!(
+                "git ignores a new file the agent names, once the files it does not name are gone: {f}"
+            );
+        }
         // Git keeps a directory in place of a tracked file, and what a deleted `.gitignore` ignored.
-        let kept = self.untracked_files(wt).await?;
+        kept.retain(|f| !new.contains(f));
         if !kept.is_empty() {
             let some = kept[..kept.len().min(5)].join(", ");
             bail!("the agent left new files its fix does not name: {some}");
         }
-        self.run(wt, &["reset", "-q"]).await?;
         Ok(new)
     }
 

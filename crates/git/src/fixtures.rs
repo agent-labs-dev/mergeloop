@@ -121,7 +121,13 @@ async fn run(wt: &mut PathBuf, tmp: &Path, bundle: &Path, s: &[Value]) -> anyhow
         "commitMessage" => json!(git.commit_message(wt, a(1)).await?),
         "revParse" => json!(git.rev_parse(wt, a(1)).await?),
         "write" => {
-            std::fs::write(wt.join(a(1)), a(2))?;
+            let file = wt.join(a(1));
+            std::fs::create_dir_all(file.parent().expect("a file"))?;
+            std::fs::write(file, a(2))?;
+            Value::Null
+        }
+        "remove" => {
+            std::fs::remove_file(wt.join(a(1)))?;
             Value::Null
         }
         "bundle" => {

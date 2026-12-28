@@ -181,32 +181,41 @@ const add = async (wt: string, added: ReadonlyArray<string>) => {
  * Deletes the new files a fix leaves but does not name, and tells the ones it names, where
  * `undefined` is an agent that does not say: `crates/git`'s `keep_fix`.
  */
-export const keepFix = async (wt: string, named: ReadonlyArray<string> | undefined) => {
+export const keepFix = async (wt: string, answer: ReadonlyArray<string> | undefined) => {
   await git(wt, fixed("reset", "-q"));
   const left = await untrackedFiles(wt);
-  if (named === undefined) {
+  if (answer === undefined) {
     if (left.length === 0) return left;
     const some = left.slice(0, 5).join(", ");
     throw new Error(`the agent left new files without saying which its fix needs: ${some}`);
   }
+  const named = answer.map((f) => (f.startsWith("./") ? f.slice(2) : f));
   // A path ending in `/` is a repository the agent cloned.
   const isNew = (f: string) => left.includes(f) && !f.endsWith("/");
   const added = named.filter(isNew);
   if (added.length < named.length) {
     const tracked = await paths(wt, fixed("ls-files"));
-    const lost = named.find((f) => !isNew(f) && !tracked.includes(f));
+    const deleted = await paths(wt, fixed("ls-files", "--deleted"));
+    const lost = named.find((f) => !isNew(f) && (!tracked.includes(f) || deleted.includes(f)));
     if (lost !== undefined)
       throw new Error(`the agent names a new file that is not there to commit: ${lost}`);
   }
   await add(wt, added);
   await git(wt, fixed("clean", "-ffdq"));
+  await git(wt, fixed("reset", "-q"));
+  const after = await untrackedFiles(wt);
+  // A deleted `.gitignore` may have been what kept git from ignoring it.
+  const ignored = added.find((f) => !after.includes(f));
+  if (ignored !== undefined)
+    throw new Error(
+      `git ignores a new file the agent names, once the files it does not name are gone: ${ignored}`,
+    );
   // Git keeps a directory in place of a tracked file, and what a deleted `.gitignore` ignored.
-  const kept = await untrackedFiles(wt);
+  const kept = after.filter((f) => !added.includes(f));
   if (kept.length > 0)
     throw new Error(
       `the agent left new files its fix does not name: ${kept.slice(0, 5).join(", ")}`,
     );
-  await git(wt, fixed("reset", "-q"));
   return added;
 };
 

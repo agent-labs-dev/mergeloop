@@ -2656,9 +2656,17 @@ async fn resume_merge(
             && u.top().head_ref_oid == merge.head
             && u.prs() == merge.prs
             && u.hold_reason().is_none()
+            // Retargeted since, it would merge into a branch it was not checked for.
+            && u.layers[0].merges_into() == key.trunk
     });
     let sha = if open {
-        match merge_allowed(gh, settings, key, snap, &merge, 0).await? {
+        // A failed read keeps the intent: GitHub may have accepted the ask it was cut short on.
+        let asked = if trunk_passed(gh, settings, key, &merge.prs, &merge.head).await? {
+            None
+        } else {
+            merge_allowed(gh, settings, key, snap, &merge, 0).await?
+        };
+        match asked {
             Some(MergeOutcome::Merged { sha }) => Some(sha),
             Some(MergeOutcome::Rejected(_)) => None,
             // Its job runs again, and rebases it.
@@ -3157,9 +3165,14 @@ async fn merge_batch(
         }
         let top = tested.top();
         carry_closing_issues(gh, key, snap, &now, &head_shas(tested)).await;
-        let merge = start_merge(ctx, key, lane, &now, &top.head_ref_oid).await?;
-        let Some(asked) = merge_allowed(gh, settings, key, snap, &merge, MERGE_RETRIES).await?
-        else {
+        // Before the intent: a read that fails here then leaves none, and counts as a failure.
+        let asked = if trunk_passed(gh, settings, key, &now.prs(), &top.head_ref_oid).await? {
+            None
+        } else {
+            let merge = start_merge(ctx, key, lane, &now, &top.head_ref_oid).await?;
+            merge_allowed(gh, settings, key, snap, &merge, MERGE_RETRIES).await?
+        };
+        let Some(asked) = asked else {
             // Its paths were listed after the batch formed: it runs alone.
             lane.merging = None;
             ctx.store.save_lane(key, lane).await?;
@@ -3426,15 +3439,6 @@ async fn merge_allowed(
     retries: u32,
 ) -> Result<Option<MergeOutcome>> {
     let (number, head) = (merge.top, merge.head.as_str());
-    // The trunk may have moved since the checks passed, or since a restart cut the merge short.
-    if !settings.up_to_date_paths.is_empty() {
-        let trunk = gh.branch_sha(&key.repo, &key.trunk).await?;
-        if gh.behind(&key.repo, &trunk, head).await?
-            && changes_up_to_date(gh, &key.repo, settings, &merge.prs).await?
-        {
-            return Ok(None);
-        }
-    }
     let method = merge_method(gh, key, snap).await?;
     let outcome = merge_retrying(gh, &key.repo, number, head, &method, retries).await?;
     let MergeOutcome::Rejected(r) = &outcome else {
@@ -3447,10 +3451,38 @@ async fn merge_allowed(
     let now = gh.snapshot(&key.repo, &settings.labels()).await?;
     match merge_method(gh, key, &now).await? {
         again if again == method => Ok(Some(outcome)),
-        again => merge_retrying(gh, &key.repo, number, head, &again, retries)
-            .await
-            .map(Some),
+        again => {
+            // GitHub refused the first ask, so a read that fails can hold the merge back: the
+            // next turn's reads count it as the job's failure.
+            let passed = trunk_passed(gh, settings, key, &merge.prs, head).await;
+            if passed.unwrap_or_else(|e| {
+                tracing::warn!(repo = %key.repo, error = %format!("{e:#}"), "could not check the trunk before a merge");
+                true
+            }) {
+                return Ok(None);
+            }
+            merge_retrying(gh, &key.repo, number, head, &again, retries)
+                .await
+                .map(Some)
+        }
     }
+}
+
+/// Whether the trunk has passed a unit that changes an `up_to_date_paths` file, since its checks
+/// passed or a restart cut its merge short.
+async fn trunk_passed(
+    gh: &dyn GitHub,
+    settings: &RepoSettings,
+    key: &LaneKey,
+    prs: &[PrNumber],
+    head: &str,
+) -> Result<bool> {
+    if settings.up_to_date_paths.is_empty() {
+        return Ok(false);
+    }
+    let trunk = gh.fresh_branch_sha(&key.repo, &key.trunk).await?;
+    Ok(gh.behind(&key.repo, &trunk, head).await?
+        && changes_up_to_date(gh, &key.repo, settings, prs).await?)
 }
 
 /// Whether GitHub refused the merge for its method: "Merge commits are not allowed on this
@@ -4001,8 +4033,15 @@ async fn run_job(
                     Event::OnHold(reason)
                 } else {
                     carry_closing_issues(gh, key, snap, &now, &heads).await;
-                    let merge = start_merge(ctx, key, lane, &now, head).await?;
-                    match merge_allowed(gh, settings, key, snap, &merge, 0).await? {
+                    // Before the intent: a read that fails here then leaves none, and counts
+                    // as the job's failure.
+                    let asked = if trunk_passed(gh, settings, key, &now.prs(), head).await? {
+                        None
+                    } else {
+                        let merge = start_merge(ctx, key, lane, &now, head).await?;
+                        merge_allowed(gh, settings, key, snap, &merge, 0).await?
+                    };
+                    match asked {
                         Some(MergeOutcome::Merged { sha }) => return Ok(Outcome::Merged(sha)),
                         // The job ends rather than take `BaseMoved`, whose second would eject
                         // the PR for what others pushed: the next turn rebases it.

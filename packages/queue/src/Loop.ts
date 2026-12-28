@@ -3118,7 +3118,18 @@ const mergeAnswered = (
         const again = yield* mergeMethod(repo, trunk, now.mergeMethod, now.mergeMethods);
         if (again === method) return outcome;
         // The first ask reached GitHub: whatever wait it was in is over.
-        const second = yield* askMerge(repo, trunk, settings, lane, merge, again, Option.none(), p);
+        // GitHub refused the first, so it has accepted no ask of this merge.
+        const second = yield* askMerge(
+          repo,
+          trunk,
+          settings,
+          lane,
+          merge,
+          again,
+          Option.none(),
+          p,
+          true,
+        );
         return yield* mergeAnswered(repo, trunk, settings, lane, merge, second, again, true, p);
       }
     }
@@ -3284,6 +3295,33 @@ type Asked =
 const TRUNK_MOVED = "the trunk moved outside the queue";
 
 /**
+ * Rust's `trunk_passed`: whether the trunk has passed a unit that changes an `up_to_date_paths`
+ * file, since its checks passed or a restart cut its merge short. A failed read before any ask
+ * GitHub may have accepted drops the intent, so the job runs again and the failure counts; after
+ * one, the intent stands, for the merge it may yet see land.
+ */
+const trunkPassed = (
+  repo: RepoName,
+  trunk: string,
+  settings: RepoConfig.RepoSettings,
+  merge: Lane.PendingMerge,
+  unasked: boolean,
+): Effect.Effect<boolean, GitHubError | MergeNotAsked, GitHub> => {
+  if (settings.up_to_date_paths.length === 0) return Effect.succeed(false);
+  const read = Effect.gen(function* () {
+    const gh = yield* GitHub;
+    const trunkSha = yield* gh.branchSha(repo, trunk);
+    return (
+      (yield* gh.behind(repo, trunkSha, merge.head)) &&
+      (yield* changesUpToDate(repo, settings, merge.prs))
+    );
+  });
+  if (!unasked) return read;
+  const notAsked = (e: GitHubError) => Effect.fail(new MergeNotAsked({ reason: describe(e) }));
+  return read.pipe(Effect.catchTags({ GitHubFailed: notAsked, GitHubNotFound: notAsked }));
+};
+
+/**
  * Every ask of a merge: `up_to_date_paths`, `mayMerge`, then GitHub. Every way it ends without GitHub asked, but a wait
  * for the gate's rows, says nothing of its PRs that the step held for after its commit: refused
  * by the screening, by a gate (`NotPorted`), failed before the ask (`MergeNotAsked`), or failed.
@@ -3298,18 +3336,12 @@ const askMerge = (
   /** The heads the merge already waited at for the gate's rows, in the wait it is in: none outside one. */
   waited: Option.Option<string>,
   p: Pending,
+  /** Whether GitHub is sure to have accepted no earlier ask of this merge. */
+  unasked: boolean,
 ): Effect.Effect<Asked, LoopError, LoopEnv> =>
   Effect.gen(function* () {
-    // The trunk may have moved since the checks passed, or since a restart cut the merge short.
-    if (settings.up_to_date_paths.length > 0) {
-      const gh = yield* GitHub;
-      const trunkSha = yield* gh.branchSha(repo, trunk);
-      if (
-        (yield* gh.behind(repo, trunkSha, merge.head)) &&
-        (yield* changesUpToDate(repo, settings, merge.prs))
-      ) {
-        return { kind: "behind" } as const;
-      }
+    if (yield* trunkPassed(repo, trunk, settings, merge, unasked)) {
+      return { kind: "behind" } as const;
     }
     const screened = yield* mayMerge(repo, trunk, settings, lane, merge, p);
     if (screened.kind === "refused") return { kind: "screened", why: screened.why } as const;
@@ -3419,6 +3451,7 @@ const resumeAsked = (
           method,
           Option.fromUndefinedOr(merge.waited),
           p,
+          false,
         ).pipe(
           // A gate refusing drops the intent: the sync after it ejects the unit, saying why.
           Effect.catchTag("NotPorted", refuse),
@@ -3449,6 +3482,7 @@ const resumeAsked = (
         // the unit. The retry asks in no wait (GitHub was asked since): it waits, if it must,
         // never fails one.
         Effect.catchTag("NotPorted", refuse),
+        Effect.catchTag("MergeNotAsked", notAsked),
       );
       if (outcome.kind === "committing") {
         p.saveLane(trunk, { ...lane0, merging: Option.some({ ...merge, waited: outcome.heads }) });
@@ -4969,6 +5003,7 @@ const mergeAsk = (c: Ctx): Effect.Effect<StepResult, LoopError, LoopEnv> =>
         ? Option.fromUndefinedOr(c.run.waiting.waited)
         : Option.none(),
       c.p,
+      true,
     );
     const answered = yield* mergeAnswered(
       c.repo,

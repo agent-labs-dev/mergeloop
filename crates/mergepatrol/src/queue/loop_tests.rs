@@ -47,6 +47,12 @@ type Action = Box<dyn FnOnce(&mut State) + Send>;
 
 #[derive(Default)]
 struct State {
+    /// What `branch_sha` still says of the trunk, as a cache no push webhook reached does.
+    cached_trunk: Option<String>,
+    /// PRs whose file list GitHub fails to read.
+    failing_files: Vec<PrNumber>,
+    /// Runs once, as GitHub refuses a merge for its method.
+    on_refused_method: Option<Action>,
     /// Runs once, as the next merge lands.
     on_merge: Option<Action>,
     /// One runs per `commit_messages` call: the queue's last read between a PR's checks passing and
@@ -400,6 +406,9 @@ impl Fake {
             .chain(&s.merge_methods)
             .any(|m| !m.iter().any(|m| m == method))
         {
+            if let Some(action) = s.on_refused_method.take() {
+                action(&mut s);
+            }
             return Ok(MergeOutcome::Rejected(format!(
                 "{method} merges are not allowed on this repository"
             )));
@@ -551,7 +560,17 @@ impl GitHub for Fake {
     }
 
     async fn branch_sha(&self, _: &RepoName, branch: &str) -> Result<String> {
-        Ok(self.state.lock().unwrap().trunk_of(branch))
+        let s = self.state.lock().unwrap();
+        Ok(match &s.cached_trunk {
+            Some(sha) if branch == "main" => sha.clone(),
+            _ => s.trunk_of(branch),
+        })
+    }
+
+    async fn fresh_branch_sha(&self, _: &RepoName, branch: &str) -> Result<String> {
+        let mut s = self.state.lock().unwrap();
+        s.cached_trunk = None;
+        Ok(s.trunk_of(branch))
     }
 
     async fn pull_head(&self, _: &RepoName, number: PrNumber) -> Result<String> {
@@ -585,6 +604,7 @@ impl GitHub for Fake {
         if_cut: bool,
     ) -> Result<bool> {
         let s = self.state.lock().unwrap();
+        anyhow::ensure!(!s.failing_files.contains(&number), "502 Bad Gateway");
         let changed = match patterns {
             [p] if p == ".github/workflows/" => &s.change_workflows,
             _ => {
@@ -2129,6 +2149,88 @@ async fn a_resumed_merge_of_a_matching_pr_behind_the_trunk_rebases_first() {
     run.drain().await;
     assert_eq!(run.merged(), [1]);
     assert_eq!(run.rebase.count(), 2, "{:?}", run.kinds(1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_trunk_a_merge_is_held_to_is_read_past_the_cache() {
+    let run = up_to_date(|s| {
+        s.add_pr(1);
+        s.add_migrations = vec![1];
+        s.on_commit_messages.push_back(Box::new(|s: &mut State| {
+            s.cached_trunk = Some(s.trunk.clone());
+            trunk_moves("outside")(s);
+        }));
+    });
+    run.drain().await;
+    assert_eq!(run.merged(), [1]);
+    assert_eq!(run.rebase.count(), 2, "{:?}", run.kinds(1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_merge_tried_again_with_another_method_is_held_to_the_trunk_too() {
+    let run = up_to_date(|s| {
+        s.add_pr(1);
+        s.add_migrations = vec![1];
+        s.on_refused_method = Some(trunk_moves("outside"));
+    });
+    run.gh
+        .then(|s| s.repo_merge_methods = Some(vec!["squash".into()]));
+    run.drain().await;
+    assert_eq!(run.merged(), [1]);
+    assert_eq!(run.rebase.count(), 2, "{:?}", run.kinds(1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_merge_resumed_on_a_pr_retargeted_since_is_not_asked() {
+    let run = Run::on_the_lane(Fake::new(|s| s.add_pr(1)));
+    cut_short_while_merging(&run, MergeHang::Pending).await;
+    run.gh.with_mut(|s| {
+        s.add_branch("side");
+        s.retarget(1, "side");
+    });
+    run.drain().await;
+    assert_eq!(run.merged(), [] as [PrNumber; 0], "{:?}", run.kinds(1));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_guard_that_keeps_failing_ejects_the_pr_and_frees_the_lane() {
+    let run = up_to_date(|s| {
+        s.add_pr(1);
+        s.add_pr(2);
+        s.on_commit_messages.push_back(Box::new(|s: &mut State| {
+            trunk_moves("outside")(s);
+            s.failing_files = vec![1];
+        }));
+    });
+    assert!(run.try_tick().await.is_err());
+    for _ in 0..3 {
+        tokio::time::advance(JOB_ERRORS_FOR).await;
+        let _ = run.try_tick().await;
+    }
+    run.drain().await;
+    assert_eq!(run.labels(1), [FAILED], "{:?}", run.kinds(1));
+    assert_eq!(run.merged(), [2]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_guard_failing_after_a_refused_method_does_not_strand_the_lane() {
+    let run = up_to_date(|s| {
+        s.add_pr(1);
+        s.add_pr(2);
+        s.on_refused_method = Some(Box::new(|s: &mut State| {
+            trunk_moves("outside")(s);
+            s.failing_files = vec![1];
+        }));
+    });
+    run.gh
+        .then(|s| s.repo_merge_methods = Some(vec!["squash".into()]));
+    for _ in 0..4 {
+        let _ = run.try_tick().await;
+        tokio::time::advance(JOB_ERRORS_FOR).await;
+    }
+    run.drain().await;
+    assert_eq!(run.labels(1), [FAILED], "{:?}", run.kinds(1));
+    assert_eq!(run.merged(), [2]);
 }
 
 #[tokio::test(start_paused = true)]

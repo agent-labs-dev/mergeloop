@@ -19,6 +19,8 @@ pub trait GitHub: Send + Sync {
     /// The open PRs of a stack, bottom to top.
     async fn stack_layers(&self, repo: &RepoName, stack: PrNumber) -> Result<Vec<PrNumber>>;
     async fn branch_sha(&self, repo: &RepoName, branch: &str) -> Result<String>;
+    /// `branch`'s head as GitHub has it now, past any cache: for the last check before a merge.
+    async fn fresh_branch_sha(&self, repo: &RepoName, branch: &str) -> Result<String>;
     /// A PR's head, from its pull ref: where a fork PR's head shows in the repo.
     async fn pull_head(&self, repo: &RepoName, number: PrNumber) -> Result<String>;
     /// Whether `head` needs a rebase onto `base`.
@@ -151,6 +153,9 @@ impl GitHub for Installation {
         Installation::stack_layers(self, repo, stack).await
     }
     async fn branch_sha(&self, repo: &RepoName, branch: &str) -> Result<String> {
+        Installation::branch_sha(self, repo, branch).await
+    }
+    async fn fresh_branch_sha(&self, repo: &RepoName, branch: &str) -> Result<String> {
         Installation::branch_sha(self, repo, branch).await
     }
     async fn pull_head(&self, repo: &RepoName, number: PrNumber) -> Result<String> {

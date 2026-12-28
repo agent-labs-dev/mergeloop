@@ -186,6 +186,32 @@ describe("loop_tests", () => {
   );
 
   test(
+    "aGuardThatKeepsFailingEjectsThePrAndFreesTheLane",
+    () =>
+      upToDate((s) => {
+        s.addPr(1);
+        s.addPr(2);
+        s.onCommitMessages = [
+          (s) => {
+            trunkMoves("outside")(s);
+            s.failingAlways = ["changesMatching"];
+          },
+        ];
+      }),
+    (run) =>
+      Effect.gen(function* () {
+        expect(Result.isFailure(yield* run.tryTick())).toBe(true);
+        for (let i = 0; i < 3; i++) {
+          yield* TestClock.adjust(Loop.JOB_ERRORS_FOR);
+          yield* run.tryTick();
+        }
+        yield* run.drain();
+        expect(run.labels(1), String(yield* run.kinds(1))).toEqual([FAILED]);
+        expect(run.merged()).toEqual([2]);
+      }),
+  );
+
+  test(
     "aHeldBackMergeDoesNotCountTowardTheTwoMovesThatEject",
     () => {
       const run = upToDate((s) => {

@@ -330,6 +330,13 @@ impl GitHub for Cached<'_> {
             .value(repo, key, Some(READ_ALL_EVERY), SETTLE, read)
             .await
     }
+    /// The kept head of `branch` may be from before a push no webhook told of, so it is marked to
+    /// be read anew.
+    async fn fresh_branch_sha(&self, repo: &RepoName, branch: &str) -> Result<String> {
+        let sha = GitHub::branch_sha(self.gh, repo, branch).await;
+        self.marking(repo, vec![key(format!("ref:{branch}"))], sha)
+            .await
+    }
     async fn pull_head(&self, repo: &RepoName, number: PrNumber) -> Result<String> {
         let read = GitHub::pull_head(self.gh, repo, number);
         let key = format!("pull:{number}");

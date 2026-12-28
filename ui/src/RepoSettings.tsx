@@ -479,7 +479,7 @@ export function RepoSettings({
         <Field
           id={`${id}-up-to-date`}
           label="Up-to-date paths"
-          hint="One pattern per line. A PR that changes a matching file and is behind its branch is rebased and tested again before it merges."
+          hint="One pattern per line. A PR that changes a matching file and is behind its branch is rebased and tested again before it merges"
         >
           <textarea
             id={`${id}-up-to-date`}

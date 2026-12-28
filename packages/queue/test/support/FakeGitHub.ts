@@ -239,6 +239,8 @@ export class State {
   awaitingApproval: Array<string> = [];
   /** PRs that change workflow files. */
   changeWorkflows: Array<PrNumber> = [];
+  /** PRs that add a file under `alembic/versions/`. */
+  addMigrations: Array<PrNumber> = [];
   /** The checks are GitHub Actions jobs, in one workflow run per commit, which may run again. */
   actions = false;
   /** The commits of those workflow runs, by run id from 1: a second workflow's as `<sha>#2`. */
@@ -1188,10 +1190,12 @@ export class Fake {
           return Option.some(s.history.get(head) ?? [head]);
         }),
       awaitingApproval: (_, sha) => ok(() => s.awaitingApproval.includes(sha)),
-      changesUnder: (_, number, dir) =>
+      changesMatching: (_, number, patterns) =>
         ok(() => {
-          if (dir !== ".github/workflows/") throw new Error(`changesUnder ${dir}`);
-          return s.changeWorkflows.includes(number);
+          const [pattern] = patterns;
+          if (pattern === ".github/workflows/") return s.changeWorkflows.includes(number);
+          if (pattern !== "alembic/versions/**") throw new Error(`changesMatching ${patterns}`);
+          return s.addMigrations.includes(number);
         }),
       // The rules of the branch asked: a PR's own branch has none, as on GitHub.
       branchRules: (_, branch) =>

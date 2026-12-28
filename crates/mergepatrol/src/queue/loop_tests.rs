@@ -157,6 +157,8 @@ struct State {
     awaiting_approval: Vec<String>,
     /// PRs that change workflow files.
     change_workflows: Vec<PrNumber>,
+    /// PRs that add a file under `alembic/versions/`.
+    add_migrations: Vec<PrNumber>,
     /// The checks are GitHub Actions jobs, in one workflow run per commit, which may run its
     /// failed jobs again once.
     actions: bool,
@@ -570,14 +572,21 @@ impl GitHub for Fake {
         Ok(s.awaiting_approval.iter().any(|h| h == sha))
     }
 
-    async fn changes_under(&self, _: &RepoName, number: PrNumber, dir: &str) -> Result<bool> {
-        assert_eq!(dir, ".github/workflows/");
-        Ok(self
-            .state
-            .lock()
-            .unwrap()
-            .change_workflows
-            .contains(&number))
+    async fn changes_matching(
+        &self,
+        _: &RepoName,
+        number: PrNumber,
+        patterns: &[String],
+    ) -> Result<bool> {
+        let s = self.state.lock().unwrap();
+        let changed = match patterns {
+            [p] if p == ".github/workflows/" => &s.change_workflows,
+            _ => {
+                assert_eq!(patterns, ["alembic/versions/**"]);
+                &s.add_migrations
+            }
+        };
+        Ok(changed.contains(&number))
     }
 
     async fn branch_rules(&self, _: &RepoName, _: &str) -> Result<BranchRules> {
@@ -1835,6 +1844,7 @@ fn ctx(store: Arc<Mem>) -> Ctx {
                 verify: Vec::new(),
                 fix_ci: Default::default(),
                 branches: Vec::new(),
+                up_to_date_paths: Vec::new(),
                 review: Default::default(),
             },
             data_dir: PathBuf::new(),
@@ -1988,6 +1998,26 @@ async fn a_green_pr_that_merges_cleanly_skips_the_rebase() {
     assert_eq!(run.merged(), [1]);
     assert_eq!(run.rebase.count(), 0);
     assert_eq!(run.kinds(1), ["enqueued", "rebase-skipped", "merged"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pr_changing_an_up_to_date_path_is_rebased_though_it_merges_cleanly() {
+    // #1 and #2 each add a migration. #2 and #3 are behind once #1 merges; #3 adds none.
+    let run = Run::on_the_lane(Fake::new(|s| {
+        s.config = Some(
+            "version: 1\nbatch_size: 1\nup_to_date_paths: ['alembic/versions/**']\n".into(),
+        );
+        for n in 1..=3 {
+            s.add_pr(n);
+        }
+        s.add_migrations = vec![1, 2];
+        s.behind = vec!["pr-2-v0".into(), "pr-3-v0".into()];
+    }));
+    run.drain().await;
+    assert_eq!(run.merged(), [1, 2, 3]);
+    assert!(run.kinds(2).iter().any(|k| k == "rebasing"), "{:?}", run.kinds(2));
+    assert!(!run.kinds(2).iter().any(|k| k == "rebase-skipped"), "{:?}", run.kinds(2));
+    assert_eq!(run.kinds(3), ["enqueued", "rebase-skipped", "merged"]);
 }
 
 #[tokio::test(start_paused = true)]

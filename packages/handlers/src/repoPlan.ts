@@ -174,6 +174,8 @@ export const BOUNDS = {
   branches: 50,
   /** Git's own limit on a ref's name, near enough. */
   branch: 255,
+  paths: 50,
+  path: 255,
 } as const;
 
 /** A character no label, model or branch holds: a control character, or a line separator. */
@@ -185,7 +187,7 @@ const isControl = (x: string): boolean =>
 
 /**
  * Why the request's settings are past what a config file sensibly holds, if they are: each
- * string and list within `BOUNDS`, and no control character in a label, a model or a branch.
+ * string and list within `BOUNDS`, and no control character in a label, a model, a branch or a path.
  * Differs on purpose: the Rust's `check` bounds none of them.
  */
 export const outOfBounds = (s: RepoConfig.RepoSettings): Option.Option<string> => {
@@ -211,8 +213,14 @@ export const outOfBounds = (s: RepoConfig.RepoSettings): Option.Option<string> =
   if (s.branches.some((b) => b.length > BOUNDS.branch)) {
     return Option.some(`branches: a name of at most ${BOUNDS.branch} characters`);
   }
-  if ([s.label, ...models, ...s.branches].some(isControl)) {
-    return Option.some("label, model and branches hold no control character or line break");
+  if (s.up_to_date_paths.length > BOUNDS.paths) {
+    return Option.some(`up_to_date_paths: at most ${BOUNDS.paths}`);
+  }
+  if (s.up_to_date_paths.some((p) => p.length > BOUNDS.path)) {
+    return Option.some(`up_to_date_paths: a path of at most ${BOUNDS.path} characters`);
+  }
+  if ([s.label, ...models, ...s.branches, ...s.up_to_date_paths].some(isControl)) {
+    return Option.some("label, model, branches and paths hold no control character or line break");
   }
   return Option.none();
 };
@@ -284,6 +292,10 @@ export const settingsList = (settings: RepoConfig.RepoSettings): string => {
     settings.branches.length === 0
       ? "the default branch only"
       : `the default branch, ${settings.branches.map(code).join(", ")}`;
+  const paths =
+    settings.up_to_date_paths.length === 0
+      ? ""
+      : `\n- Up-to-date paths: ${settings.up_to_date_paths.map(code).join(", ")}`;
   const r = settings.agent;
   const overrides = (
     [
@@ -298,7 +310,7 @@ export const settingsList = (settings: RepoConfig.RepoSettings): string => {
         : [],
     )
     .join("");
-  return `- Trigger label: ${code(settings.label)}\n- Batch size: ${settings.batch_size}\n- Default model: ${Provider.name(r.provider)} ${code(r.model)}, effort ${code(r.effort)}${overrides}\n- Verify commands: ${verify}\n- Fix failed checks: ${fixCi}\n- Queues: ${branches}`;
+  return `- Trigger label: ${code(settings.label)}\n- Batch size: ${settings.batch_size}\n- Default model: ${Provider.name(r.provider)} ${code(r.model)}, effort ${code(r.effort)}${overrides}\n- Verify commands: ${verify}\n- Fix failed checks: ${fixCi}\n- Queues: ${branches}${paths}`;
 };
 
 /** `config_pr`: the title and body of the PR that writes the config file from the dashboard. */
@@ -390,6 +402,7 @@ export const settingsOf = (v: SettingsIn): RepoConfig.RepoSettings => {
     verify: kept(v.verify),
     fix_ci: { enabled: v.fix_ci, attempts: v.fix_ci_attempts },
     branches: kept(v.branches),
+    up_to_date_paths: kept(v.up_to_date_paths),
     review: {
       enabled: Option.fromNullishOr(v.review?.enabled),
       bars,
@@ -418,6 +431,7 @@ export const settingsView = (s: RepoConfig.RepoSettings): ApiViews.RepoSettingsV
   fix_ci: s.fix_ci.enabled,
   fix_ci_attempts: s.fix_ci.attempts,
   branches: s.branches,
+  up_to_date_paths: s.up_to_date_paths,
   review: {
     enabled: Option.getOrNull(s.review.enabled),
     bars: barViews(s.review.bars),

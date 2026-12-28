@@ -36,7 +36,7 @@ pub const DOCS: &[Doc] = &[
     Doc {
         slug: "configuration",
         title: "Configuration: .mergeloop/mergeloop.yml",
-        description: "Every setting in a repo's .mergeloop/mergeloop.yml: the label, batch size, the agent's model, verify commands, CI fixes, extra branches and review bars.",
+        description: "Every setting in a repo's .mergeloop/mergeloop.yml: the label, batch size, the agent's model, verify commands, CI fixes, extra branches, up-to-date paths and review bars.",
         sections: &["Repo settings"],
     },
     Doc {

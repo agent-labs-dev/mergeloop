@@ -196,14 +196,14 @@ export const FIX_CI_MAX_ATTEMPTS = 5;
 /** How many fixes a PR gets: none when off. */
 export const fixCiAllowed = (fixCi: FixCiSettings): number => (fixCi.enabled ? fixCi.attempts : 0);
 
-/** `#[serde(default, skip_serializing_if = "Vec::is_empty")]` on `branches`. */
-const branchesField = Schema.optionalKey(Schema.Array(Schema.String)).pipe(
+/** `#[serde(default, skip_serializing_if = "Vec::is_empty")]` on `branches` and `up_to_date_paths`. */
+const listField = Schema.optionalKey(Schema.Array(Schema.String)).pipe(
   Schema.decodeTo(Schema.Array(Schema.String), {
     decode: SchemaGetter.transformOptional((o: Option.Option<ReadonlyArray<string>>) =>
       Option.some(Option.getOrElse(o, (): ReadonlyArray<string> => [])),
     ),
     encode: SchemaGetter.transformOptional((o: Option.Option<ReadonlyArray<string>>) =>
-      Option.filter(o, (branches) => branches.length > 0),
+      Option.filter(o, (list) => list.length > 0),
     ),
   }),
 );
@@ -237,7 +237,12 @@ export const RepoSettings = Schema.Struct({
    * The branches with a queue besides the default branch, which always has one. A PR into any
    * other branch is held.
    */
-  branches: branchesField,
+  branches: listField,
+  /**
+   * Paths, as CODEOWNERS patterns, whose PRs never merge behind their branch: one that changes a
+   * matching file is rebased and its checks run again.
+   */
+  up_to_date_paths: listField,
   /** The agent's review, over the workspace's settings. */
   review: reviewField,
 });
@@ -271,8 +276,9 @@ export const labelSpecs = (labels: Labels): readonly [LabelSpec, LabelSpec, Labe
 ];
 
 /**
- * What a workspace sets for every repo that leaves it out of its config file. A repo's `verify`
- * and `branches` name its own commands and branches, so they have no workspace value.
+ * What a workspace sets for every repo that leaves it out of its config file. A repo's `verify`,
+ * `branches` and `up_to_date_paths` name its own commands, branches and files, so they have no
+ * workspace value.
  */
 export const WorkspaceDefaults = Schema.Struct({
   label: Schema.String,
@@ -370,6 +376,7 @@ export const fromFileAt = (
       attempts: config.fix_ci.attempts ?? defaults.fix_ci.attempts,
     },
     branches: config.branches ?? defaults.branches,
+    up_to_date_paths: config.up_to_date_paths ?? defaults.up_to_date_paths,
     review: config.review ?? defaults.review,
   };
   const problem = check(settings);
@@ -446,6 +453,13 @@ export const check = (s: RepoSettings): Option.Option<string> => {
     (b) => b === "" || trim(b) !== b || ["*", "?", "[", " "].some((c) => b.includes(c)),
   );
   if (bad !== undefined) return Option.some(`branches: ${debugStr(bad)} is not a branch name`);
+  // Outer spaces, a bare `/` and a `!` negation would match nothing, without a word.
+  const badPath = s.up_to_date_paths.find(
+    (p) => trim(p) !== p || /^\/*$/.test(p) || p.startsWith("!"),
+  );
+  if (badPath !== undefined) {
+    return Option.some(`up_to_date_paths: ${debugStr(badPath)} is not a path pattern`);
+  }
   return Option.none();
 };
 
@@ -511,6 +525,9 @@ export const toYaml = (s: RepoSettings, defaults: RepoSettings): string => {
   if (!arraysEqual(s.branches, defaults.branches)) {
     entries.push(["branches", outSeq(s.branches.map(str))]);
   }
+  if (!arraysEqual(s.up_to_date_paths, defaults.up_to_date_paths)) {
+    entries.push(["up_to_date_paths", outSeq(s.up_to_date_paths.map(str))]);
+  }
   if (!reviewIsEmpty(s.review)) entries.push(["review", reviewOut(s.review)]);
   return `# MergeLoop reads this file from the default branch. ${HEADER_END}\n${emit(outMap(entries))}`;
 };
@@ -556,6 +573,7 @@ interface RepoConfig {
   readonly verify: ReadonlyArray<string> | undefined;
   readonly fix_ci: FixCiConfig;
   readonly branches: ReadonlyArray<string> | undefined;
+  readonly up_to_date_paths: ReadonlyArray<string> | undefined;
   readonly review: ReviewOverrides | undefined;
 }
 
@@ -597,6 +615,7 @@ const EMPTY_CONFIG: RepoConfig = {
   verify: undefined,
   fix_ci: { enabled: undefined, attempts: undefined },
   branches: undefined,
+  up_to_date_paths: undefined,
   review: undefined,
 };
 
@@ -1390,6 +1409,7 @@ const deRepoConfig = (node: Node, ctx: Ctx): RepoConfig => {
       ["verify"],
       ["fix_ci"],
       ["branches"],
+      ["up_to_date_paths"],
       ["review"],
     ],
     (field, v, vctx) => {
@@ -1414,6 +1434,9 @@ const deRepoConfig = (node: Node, ctx: Ctx): RepoConfig => {
           break;
         case "branches":
           c.branches = deOption(v, vctx, (n, c2) => deSeq(n, c2, deString));
+          break;
+        case "up_to_date_paths":
+          c.up_to_date_paths = deOption(v, vctx, (n, c2) => deSeq(n, c2, deString));
           break;
         default:
           c.review = deOption(v, vctx, deReview);

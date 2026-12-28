@@ -371,17 +371,18 @@ describe("hardening", () => {
     }),
   );
 
-  // Mutation: `changesUnder` without its cap of 30 pages, GitHub's 3000 files, reads on.
-  it.effect("changesUnderReadsAtMost30Pages", () =>
+  // Mutation: `changesMatching` without its cap of 30 pages, GitHub's 3000 files, reads on; or
+  // one that takes a list cut at the cap for a whole one.
+  it.effect("aListCutAt30PagesCountsAsMatching", () =>
     Effect.gen(function* () {
       const fake = answeredBy(() =>
         ok(JSON.stringify(Array.from({ length: 100 }, (_, i) => ({ filename: `src/${i}.ts` })))),
       );
       const layer = clientLayer(fake.http);
-      const under = yield* GitHub.use((gh) => gh.changesUnder(repo(), 7, "infra/")).pipe(
+      const matches = yield* GitHub.use((gh) => gh.changesMatching(repo(), 7, ["infra/"])).pipe(
         Effect.provide(layer),
       );
-      expect(under).toBe(false);
+      expect(matches).toBe(true);
       expect(fake.calls.length).toBe(30);
       expect(fake.calls[29]?.path).toBe("/repos/o/r/pulls/7/files?per_page=100&page=30");
     }),
@@ -581,7 +582,7 @@ describe("hardening", () => {
         (gh) => gh.diffId(repo(), "a", "b"),
         (gh) => gh.commits(repo(), "a", "b"),
         (gh) => gh.awaitingApproval(repo(), "s"),
-        (gh) => gh.changesUnder(repo(), 7, "x/"),
+        (gh) => gh.changesMatching(repo(), 7, ["x/"]),
         (gh) => gh.branchRules(repo(), "main"),
         (gh) => gh.checks(repo(), "s"),
         (gh) => gh.workflowsRunning(repo(), "s"),

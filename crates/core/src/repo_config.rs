@@ -86,6 +86,10 @@ pub struct RepoSettings {
     /// any other branch is held.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub branches: Vec<String>,
+    /// Paths, as CODEOWNERS patterns, whose PRs never merge behind their branch: one that changes
+    /// a matching file is rebased and its checks run again.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub up_to_date_paths: Vec<String>,
     /// The agent's review, over the workspace's settings.
     #[serde(default, skip_serializing_if = "ReviewOverrides::is_empty")]
     pub review: ReviewOverrides,
@@ -219,8 +223,9 @@ impl Labels {
     }
 }
 
-/// What a workspace sets for every repo that leaves it out of its config file. A repo's `verify`
-/// and `branches` name its own commands and branches, so they have no workspace value.
+/// What a workspace sets for every repo that leaves it out of its config file. A repo's `verify`,
+/// `branches` and `up_to_date_paths` name its own commands, branches and files, so they have no
+/// workspace value.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceDefaults {
     pub label: String,
@@ -267,6 +272,7 @@ struct RepoConfig {
     #[serde(default)]
     fix_ci: FixCiConfig,
     branches: Option<Vec<String>>,
+    up_to_date_paths: Option<Vec<String>>,
     review: Option<ReviewOverrides>,
 }
 
@@ -340,6 +346,8 @@ struct Written<'a> {
     fix_ci: WrittenFixCi,
     #[serde(skip_serializing_if = "Option::is_none")]
     branches: Option<&'a [String]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    up_to_date_paths: Option<&'a [String]>,
     #[serde(skip_serializing_if = "ReviewOverrides::is_empty")]
     review: &'a ReviewOverrides,
 }
@@ -482,6 +490,9 @@ impl RepoSettings {
                 attempts: config.fix_ci.attempts.unwrap_or(defaults.fix_ci.attempts),
             },
             branches: config.branches.unwrap_or_else(|| defaults.branches.clone()),
+            up_to_date_paths: config
+                .up_to_date_paths
+                .unwrap_or_else(|| defaults.up_to_date_paths.clone()),
             review: config.review.unwrap_or_else(|| defaults.review.clone()),
         };
         settings.check().map_err(|e| format!("{path}: {e}"))?;
@@ -545,6 +556,12 @@ impl RepoSettings {
         {
             return Err(format!("branches: {b:?} is not a branch name"));
         }
+        // Outer spaces, a bare `/` and a `!` negation would match nothing, without a word.
+        if let Some(p) = self.up_to_date_paths.iter().find(|p| {
+            p.trim() != p.as_str() || p.trim_matches('/').is_empty() || p.starts_with('!')
+        }) {
+            return Err(format!("up_to_date_paths: {p:?} is not a path pattern"));
+        }
         Ok(())
     }
 
@@ -587,6 +604,8 @@ impl RepoSettings {
                     .then_some(self.fix_ci.attempts),
             },
             branches: (self.branches != defaults.branches).then_some(&self.branches),
+            up_to_date_paths: (self.up_to_date_paths != defaults.up_to_date_paths)
+                .then_some(&self.up_to_date_paths),
             review: &self.review,
         })
         .expect("settings serialize");
@@ -642,6 +661,7 @@ mod tests {
             verify: vec![],
             fix_ci: FixCiSettings::default(),
             branches: vec![],
+            up_to_date_paths: vec![],
             review: ReviewOverrides::default(),
         }
     }
@@ -794,6 +814,7 @@ agent:
             }),
         };
         s.branches = vec!["release".into(), "release/2026-10".into()];
+        s.up_to_date_paths = vec!["alembic/versions/**".into(), "*.lock".into()];
         s.review = ReviewOverrides {
             enabled: Some(true),
             bars: [(crate::Kind::Security, crate::Bar::Always)].into(),
@@ -1032,6 +1053,11 @@ agent:
             "version: 1\nbranches: ['release/*']\n",
             "version: 1\nbranches: ['']\n",
             "version: 1\nbranches: release\n",
+            "version: 1\nup_to_date_paths: ['']\n",
+            "version: 1\nup_to_date_paths: ['/']\n",
+            "version: 1\nup_to_date_paths: ['!docs/**']\n",
+            "version: 1\nup_to_date_paths: [' docs/**']\n",
+            "version: 1\nup_to_date_paths: docs\n",
             "version: 1\nreview: { bars: { other: 30 } }\n",
             "version: 1\nreview: { level: high }\n",
             "{",

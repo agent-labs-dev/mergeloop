@@ -2107,7 +2107,7 @@ async fn fork_block(
         ))),
         Some(false)
             if gh
-                .changes_under(repo, pr.number, ".github/workflows/")
+                .changes_matching(repo, pr.number, &[".github/workflows/".to_owned()])
                 .await? =>
         {
             Some(Block::Eject(format!(

@@ -405,5 +405,6 @@ export const defaultSettings = (label = RepoConfig.DEFAULT_LABEL): RepoConfig.Re
   verify: [],
   fix_ci: RepoConfig.FIX_CI_DEFAULT,
   branches: [],
+  up_to_date_paths: [],
   review: ReviewSettings.NO_OVERRIDES,
 });

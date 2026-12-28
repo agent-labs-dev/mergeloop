@@ -33,7 +33,12 @@ pub trait GitHub: Send + Sync {
     /// Whether workflow runs on `sha` wait for a maintainer's approval.
     async fn awaiting_approval(&self, repo: &RepoName, sha: &str) -> Result<bool>;
     /// Whether PR `number` changes a file under `dir`.
-    async fn changes_under(&self, repo: &RepoName, number: PrNumber, dir: &str) -> Result<bool>;
+    async fn changes_matching(
+        &self,
+        repo: &RepoName,
+        number: PrNumber,
+        patterns: &[String],
+    ) -> Result<bool>;
     async fn branch_rules(&self, repo: &RepoName, branch: &str) -> Result<BranchRules>;
     async fn checks(&self, repo: &RepoName, sha: &str) -> Result<Checks>;
     /// Whether a workflow run on `sha` has yet to finish: queued, waiting for an approval, or
@@ -167,8 +172,13 @@ impl GitHub for Installation {
     async fn awaiting_approval(&self, repo: &RepoName, sha: &str) -> Result<bool> {
         Installation::awaiting_approval(self, repo, sha).await
     }
-    async fn changes_under(&self, repo: &RepoName, number: PrNumber, dir: &str) -> Result<bool> {
-        Installation::changes_under(self, repo, number, dir).await
+    async fn changes_matching(
+        &self,
+        repo: &RepoName,
+        number: PrNumber,
+        patterns: &[String],
+    ) -> Result<bool> {
+        Installation::changes_matching(self, repo, number, patterns).await
     }
     async fn branch_rules(&self, repo: &RepoName, branch: &str) -> Result<BranchRules> {
         Installation::branch_rules(self, repo, branch).await

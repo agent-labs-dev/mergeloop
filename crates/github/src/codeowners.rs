@@ -95,7 +95,7 @@ fn matches_user(owner: &str, login: Option<&str>) -> bool {
 /// Whether a CODEOWNERS pattern matches a file. As in `.gitignore`, a pattern with a `/` before
 /// its end is anchored at the root, and one that matches a directory matches all under it. Unlike
 /// it, a pattern that ends in `/*` matches only the directory's own files.
-fn matches(pattern: &str, path: &str) -> bool {
+pub(crate) fn matches(pattern: &str, path: &str) -> bool {
     let (pattern, dir_only) = match pattern.strip_suffix('/') {
         Some(p) => (p, true),
         None => (pattern, false),

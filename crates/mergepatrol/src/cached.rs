@@ -365,8 +365,13 @@ impl GitHub for Cached<'_> {
             .value(repo, key, Some(READ_ALL_EVERY), SETTLE, read)
             .await
     }
-    async fn changes_under(&self, repo: &RepoName, number: PrNumber, dir: &str) -> Result<bool> {
-        GitHub::changes_under(self.gh, repo, number, dir).await
+    async fn changes_matching(
+        &self,
+        repo: &RepoName,
+        number: PrNumber,
+        patterns: &[String],
+    ) -> Result<bool> {
+        GitHub::changes_matching(self.gh, repo, number, patterns).await
     }
     async fn branch_rules(&self, repo: &RepoName, branch: &str) -> Result<BranchRules> {
         let read = GitHub::branch_rules(self.gh, repo, branch);

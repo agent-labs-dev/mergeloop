@@ -139,15 +139,16 @@ export class GitHub extends Context.Service<
      */
     readonly awaitingApproval: (repo: RepoName, sha: string) => Effect.Effect<boolean, GitHubError>;
     /**
-     * Whether PR `number` changes a file under `dir`.
+     * Whether PR `number` changes a file that one of `patterns` matches, under its old or new
+     * name.
      *
-     * Requests: 1 to 30: a page per 100 files. GitHub lists no more than 3000, so a 30th page is
-     * the last there is, and the answer is whole.
+     * Requests: 1 to 30: a page per 100 files. GitHub lists no more than 3000, so a PR that fills
+     * the 30th page counts as matching.
      */
-    readonly changesUnder: (
+    readonly changesMatching: (
       repo: RepoName,
       number: PrNumber,
-      dir: string,
+      patterns: ReadonlyArray<string>,
     ) => Effect.Effect<boolean, GitHubError>;
     /**
      * What the branch's rulesets and classic protection ask of a merge into it, from

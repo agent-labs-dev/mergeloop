@@ -1916,6 +1916,7 @@ const forkBlock = (
   trunk: string,
   trunkSha: string,
   pr: PullRequest.PullRequest,
+  settings: RepoConfig.RepoSettings,
 ): Effect.Effect<Option.Option<Block>, GitHubError, GitHub> =>
   Effect.gen(function* () {
     const gh = yield* GitHub;
@@ -1923,7 +1924,7 @@ const forkBlock = (
       return Option.some<Block>({ kind: "hold", hold: { kind: "workflow_approval" } });
     }
     if (!(yield* gh.behind(repo, trunkSha, pr.headRefOid))) return Option.none();
-    if (yield* greenAndClean(repo, trunk, pr)) return Option.none();
+    if (yield* greenAndClean(repo, trunk, pr, settings)) return Option.none();
     const rebaseIt = `rebase it onto \`${trunk}\` yourself`;
     const eject = (why: string) => Option.some<Block>({ kind: "eject", why });
     if (Option.isNone(pr.headRepository)) {
@@ -1936,7 +1937,7 @@ const forkBlock = (
         `it is behind \`${trunk}\`, and MergeLoop cannot push to a fork that an organization owns: ${rebaseIt}`,
       );
     }
-    if (yield* gh.changesUnder(repo, pr.number, ".github/workflows/")) {
+    if (yield* gh.changesMatching(repo, pr.number, [".github/workflows/"])) {
       return eject(
         `it is behind \`${trunk}\`, and it changes workflow files, which GitHub does not let MergeLoop push to a fork: ${rebaseIt}`,
       );
@@ -2764,7 +2765,7 @@ const syncLane = (
         if (Option.isNone(hold)) hold = unitHold(unit);
         if (Option.isNone(hold) && isFork(unit)) {
           const trunkSha = yield* laneTrunkSha(repo, read, trunk, us0);
-          const block = yield* forkBlock(repo, trunk, trunkSha, t);
+          const block = yield* forkBlock(repo, trunk, trunkSha, t, settings);
           if (Option.isSome(block) && block.value.kind === "hold")
             hold = Option.some(block.value.hold);
           if (Option.isSome(block) && block.value.kind === "eject") {
@@ -3968,11 +3969,15 @@ const iterate = (c: Ctx): Effect.Effect<StepResult, LoopError, LoopEnv> =>
     }
   });
 
-/** Rust's `green_and_clean`: a PR that merges into `trunk` as it is, its checks passed. */
+/**
+ * Rust's `green_and_clean`: whether a PR behind `trunk` merges as it is: no conflict, a trunk that
+ * is not strict, its checks passed, and no change to an `up_to_date_paths` file.
+ */
 const greenAndClean = (
   repo: RepoName,
   trunk: string,
   pr: PullRequest.PullRequest,
+  settings: RepoConfig.RepoSettings,
 ): Effect.Effect<boolean, GitHubError, GitHub> =>
   Effect.gen(function* () {
     if (pr.conflicting) return false;
@@ -3981,7 +3986,11 @@ const greenAndClean = (
     if (rules.strict) return false;
     // With none required, an empty list of checks would pass: CI may not have started.
     const checks = yield* gh.checks(repo, pr.headRefOid);
-    return checks.byName.size > 0 && Checks.verdict(checks, rules.checks)[0] === "Passed";
+    if (checks.byName.size === 0 || Checks.verdict(checks, rules.checks)[0] !== "Passed") {
+      return false;
+    }
+    const paths = settings.up_to_date_paths;
+    return paths.length === 0 || !(yield* gh.changesMatching(repo, pr.number, paths));
   });
 
 /** Rust's `merges_as_is`. */
@@ -3993,7 +4002,7 @@ const mergesAsIs = (c: Ctx, unit: Unit): Effect.Effect<boolean, GitHubError, Git
     const gh = yield* GitHub;
     const trunk = yield* gh.branchSha(c.repo, c.trunk);
     if (!(yield* gh.behind(c.repo, trunk, pr.headRefOid))) return false;
-    return yield* greenAndClean(c.repo, c.trunk, pr);
+    return yield* greenAndClean(c.repo, c.trunk, pr, c.settings);
   });
 
 const rebasing = (c: Ctx, now: Unit): Effect.Effect<StepResult, LoopError, LoopEnv> =>
@@ -4022,7 +4031,7 @@ const rebasing = (c: Ctx, now: Unit): Effect.Effect<StepResult, LoopError, LoopE
     }
     if (isFork(now)) {
       const trunk = yield* gh.branchSha(c.repo, c.trunk);
-      const block = yield* forkBlock(c.repo, c.trunk, trunk, top(now));
+      const block = yield* forkBlock(c.repo, c.trunk, trunk, top(now), c.settings);
       if (Option.isSome(block) && block.value.kind === "eject") {
         const reason: Job.EjectReason = { kind: "Fork", reason: block.value.why };
         return yield* finish(c, Option.some(now), {

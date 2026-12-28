@@ -96,6 +96,30 @@ describe("loop_tests", () => {
   );
 
   test(
+    "aPrChangingAnUpToDatePathIsRebasedThoughItMergesCleanly",
+    () =>
+      // #1 and #2 each add a migration. #2 and #3 are behind once #1 merges; #3 adds none.
+      Run.onTheLane(
+        new Fake((s) => {
+          s.config = Option.some(
+            "version: 1\nbatch_size: 1\nup_to_date_paths: ['alembic/versions/**']\n",
+          );
+          for (const n of [1, 2, 3]) s.addPr(n);
+          s.addMigrations = [1, 2];
+          s.behind = ["pr-2-v0", "pr-3-v0"];
+        }),
+      ),
+    (run) =>
+      Effect.gen(function* () {
+        yield* run.drain();
+        expect(run.merged()).toEqual([1, 2, 3]);
+        expect(yield* run.kinds(2)).toContain("rebasing");
+        expect(yield* run.kinds(2)).not.toContain("rebase-skipped");
+        expect(yield* run.kinds(3)).toEqual(["enqueued", "rebase-skipped", "merged"]);
+      }),
+  );
+
+  test(
     "aPrOnAStrictTrunkIsRebasedThoughItMergesCleanly",
     () =>
       Run.onTheLane(

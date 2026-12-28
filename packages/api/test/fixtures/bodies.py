@@ -50,6 +50,7 @@ repo_review = {"enabled": None, "bars": bars, "require_resolved": True, "depth":
 settings = {"label": "mergeloop", "batch_size": 4, "provider": "anthropic", "model": "claude-sonnet-4-5", "effort": "high",
             "overrides": {"rebase": None, "fix": {"provider": "openai", "model": "gpt-5"}, "review": None},
             "verify": ["cargo test"], "fix_ci": True, "fix_ci_attempts": 2, "branches": ["main", "release"],
+            "up_to_date_paths": ["alembic/versions/**"],
             "review": repo_review}
 defaults_settings = {**settings, "review": {"enabled": True, "bars": []}}
 pr_ref = {"number": 41, "url": "https://github.com/o/r/pull/41"}

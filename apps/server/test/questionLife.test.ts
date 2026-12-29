@@ -224,6 +224,9 @@ describe("a question's take over the runners' port", () => {
         // Asked a minute apart for its whole day, each later start taking the earlier's count back.
         expect([counted.length - takenBack.length, starts.length]).toEqual([1, counted.length]);
       }).pipe(Effect.provide(Layer.fresh(stores))),
+    // Drives 1,440 minute-by-minute SQLite + JobRunner takes (~3.4 s idle), which exceeds Vitest's
+    // 5 s default when all 69 unit files run concurrently on CI.
+    { timeout: 30_000 },
   );
 
   for (const [label, hasKey, full, why] of [

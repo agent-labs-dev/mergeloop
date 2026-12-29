@@ -204,8 +204,11 @@ describe("every way out of the handler lets go of what the call took (review 4, 
           expect(r.said).toContain("the job has ended");
         // Nothing recorded that did not happen: no refusal, and a cap only where the wait ran out
         // before the CLI went (the event already being written).
-        // (A provider that could not be reached is its refusal: that happened.)
-        expect(r.memory.refusals).toBe(at === "fetch" && way === "fails" ? 1 : 0);
+        // (A provider that could not be reached is its refusal: that happened. So is a credential
+        // that could not be given: the proxy's own 401, nothing sent.)
+        const refusedAt = way === "fails" && (at === "fetch" || at === "credential");
+        expect(r.memory.refusals).toBe(refusedAt ? 1 : 0);
+        if (at === "credential" && way === "fails") expect([r.status, r.fetched]).toEqual([401, 0]);
         const caps = r.memory.events.filter((e) => e.kind === "proxy-cap");
         if (at !== "event" || way === "fails") expect(caps).toEqual([]);
       });

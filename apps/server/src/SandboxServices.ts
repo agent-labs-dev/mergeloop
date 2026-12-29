@@ -83,7 +83,15 @@ export const workspaceCredential = (id: number, provider: Provider) =>
   Effect.gen(function* () {
     const credentials = yield* ModelCredentials;
     return forProxy(yield* credentials.credential(Scope.installation(id), provider));
-  });
+  }).pipe(
+    // The proxy answers it as its own 401 and says nothing of it: logged here, by its tag alone,
+    // never its text.
+    Effect.tapError((e) =>
+      Effect.logWarning("a workspace's model credential could not be given").pipe(
+        Effect.annotateLogs({ installationId: id, provider, failure: e._tag }),
+      ),
+    ),
+  );
 
 /**
  * The one writer of a workspace's login renewals: whatever reaches it from every isolate reaches

@@ -101,6 +101,12 @@ async fn run(wt: &mut PathBuf, tmp: &Path, bundle: &Path, s: &[Value]) -> anyhow
         }
         "unmerged" => json!(git.unmerged_files(wt).await?),
         "untracked" => json!(git.untracked_files(wt).await?),
+        "keepFix" => {
+            let named = s
+                .get(1)
+                .map(|_| s[1..].iter().map(|f| f.as_str().unwrap().into()).collect());
+            json!(git.keep_fix(wt, named).await?)
+        }
         "changedFiles" => json!(git.changed_files(wt, a(1), a(2)).await?),
         "isDirty" => json!(git.is_dirty(wt).await?),
         "hasMerges" => json!(git.has_merges(wt, a(1), a(2)).await?),
@@ -115,7 +121,13 @@ async fn run(wt: &mut PathBuf, tmp: &Path, bundle: &Path, s: &[Value]) -> anyhow
         "commitMessage" => json!(git.commit_message(wt, a(1)).await?),
         "revParse" => json!(git.rev_parse(wt, a(1)).await?),
         "write" => {
-            std::fs::write(wt.join(a(1)), a(2))?;
+            let file = wt.join(a(1));
+            std::fs::create_dir_all(file.parent().expect("a file"))?;
+            std::fs::write(file, a(2))?;
+            Value::Null
+        }
+        "remove" => {
+            std::fs::remove_file(wt.join(a(1)))?;
             Value::Null
         }
         "bundle" => {

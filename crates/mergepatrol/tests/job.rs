@@ -298,7 +298,10 @@ fn with_fake_claude_running(dir: &Path, shell: &str, answer: &str) -> LocalExecu
             },
         }}),
     ];
-    let lines: String = events.iter().map(|e| format!("echo '{e}'\n")).collect();
+    let lines: String = events
+        .iter()
+        .map(|e| format!("cat <<'EVENT'\n{e}\nEVENT\n"))
+        .collect();
     let lines = format!("{shell}\n{lines}");
     // A script this test writes, which a process then executes, can be "Text file busy"
     // (ETXTBSY): another test of this binary that forks while the file is written holds its
@@ -331,7 +334,8 @@ async fn a_fix_that_fails_still_tells_what_it_spent() {
             "MERGEPATROL_GIVE_UP: a flaky test",
             "the agent gave up: a flaky test",
         ),
-        ("Fixed.", "the agent changed nothing"),
+        ("Fixed.", "without saying which its fix needs: tool.whl"),
+        ("MERGELOOP_NEW_FILES: []", "the agent changed nothing"),
     ] {
         let tmp = tempfile::tempdir().unwrap();
         let origin = tmp.path().join("origin");
@@ -351,7 +355,7 @@ async fn a_fix_that_fails_still_tells_what_it_spent() {
             }],
         };
         let out = tmp.path().join("out");
-        let result = with_fake_claude(tmp.path(), answer)
+        let result = with_fake_claude_running(tmp.path(), "echo download > tool.whl", answer)
             .run("t5", &spec, &out)
             .await
             .unwrap();
@@ -446,9 +450,12 @@ async fn a_rebase_agent_with_a_shell_may_regenerate_but_not_move_head() {
     assert!(!bundled);
 }
 
-/// Runs a fix of `feature.txt` whose agent runs `shell` and answers `answer`, then MergeLoop runs
-/// `verify`: the fix commit's message, and the files it changed.
-async fn fixed_with(shell: &str, answer: &str, verify: &[&str]) -> (String, String) {
+/// Runs the normal fix job and fetches its result into `tmp/check` on success.
+async fn fixed_with(
+    shell: &str,
+    answer: &str,
+    verify: &[&str],
+) -> Result<tempfile::TempDir, String> {
     let tmp = tempfile::tempdir().unwrap();
     let origin = tmp.path().join("origin");
     std::fs::create_dir(&origin).unwrap();
@@ -470,31 +477,25 @@ async fn fixed_with(shell: &str, answer: &str, verify: &[&str]) -> (String, Stri
     };
     let out = tmp.path().join("out");
     let result = executor.run("t-fix", &spec, &out).await.unwrap();
-    assert!(matches!(result.outcome, JobOutcome::Done), "{result:?}");
-
-    let check = tmp.path().join("check");
-    std::fs::create_dir(&check).unwrap();
-    git(&check, &["init", "-q"]);
-    git(&check, &["fetch", "-q", origin.to_str().unwrap(), "pr"]);
-    git(
-        &check,
-        &[
-            "fetch",
-            "-q",
-            out.join(BUNDLE_FILE).to_str().unwrap(),
-            "refs/heads/result:refs/heads/result",
-        ],
-    );
-    (
-        git(&check, &["log", "-1", "--format=%B", "result"]),
-        git(&check, &["diff", "--name-only", "result~1", "result"]),
-    )
+    if let JobOutcome::Failed { reason } = result.outcome {
+        assert!(!out.join(BUNDLE_FILE).exists());
+        return Err(reason);
+    }
+    assert_eq!(result.outcome, JobOutcome::Done, "{result:?}");
+    fetched_result(tmp.path(), &origin, &out);
+    Ok(tmp)
 }
 
 #[tokio::test]
 async fn a_fix_is_committed_with_the_subject_the_agent_writes() {
     let answer = "MERGELOOP_COMMIT: fix(auth): stop exporting Session";
-    let (message, _) = fixed_with("echo fixed > feature.txt", answer, &[]).await;
+    let tmp = fixed_with("echo fixed > feature.txt", answer, &[])
+        .await
+        .unwrap();
+    let message = git(
+        &tmp.path().join("check"),
+        &["log", "-1", "--format=%B", "result"],
+    );
     assert!(
         message.starts_with("fix(auth): stop exporting Session\n\nFixed-by: mergeloop"),
         "{message}"
@@ -503,15 +504,68 @@ async fn a_fix_is_committed_with_the_subject_the_agent_writes() {
 
 #[tokio::test]
 async fn a_fix_without_a_subject_names_the_check() {
-    let (message, _) = fixed_with("echo fixed > feature.txt", "done", &[]).await;
+    let tmp = fixed_with("echo fixed > feature.txt", "done", &[])
+        .await
+        .unwrap();
+    let message = git(
+        &tmp.path().join("check"),
+        &["log", "-1", "--format=%B", "result"],
+    );
     assert!(message.starts_with("Fix Desktop Knip\n\n"), "{message}");
 }
 
 #[tokio::test]
-async fn a_fix_keeps_the_agents_new_files_but_not_what_the_checks_leave() {
-    let shell = "echo fixed > feature.txt && echo new > added.txt";
-    let (_, files) = fixed_with(shell, "done", &["echo junk > coverage.out"]).await;
-    assert_eq!(files, "added.txt\nfeature.txt");
+async fn a_fix_commits_named_files_and_excludes_output_staged_in_both_checks() {
+    let verify =
+        "test -f \"$(cat feature.txt)\" && echo report > output.rs && git add -- output.rs";
+    let shell = format!(
+        "set -e\necho module.rs > feature.txt\necho raw > module.rs\necho download > tool.whl\n{verify}"
+    );
+    let tmp = fixed_with(
+        &shell,
+        "MERGELOOP_NEW_FILES: [\"module.rs\"]\nMERGELOOP_COMMIT: fix: include the module",
+        &[verify, "echo formatted > module.rs"],
+    )
+    .await
+    .unwrap();
+    let check = tmp.path().join("check");
+    assert_eq!(
+        git(&check, &["diff", "--name-only", "result~1", "result"]),
+        "feature.txt\nmodule.rs"
+    );
+    assert_eq!(git(&check, &["show", "result:module.rs"]), "formatted");
+    assert_eq!(git(&check, &["show", "result:feature.txt"]), "module.rs");
+}
+
+#[tokio::test]
+async fn a_fix_is_checked_with_the_dependencies_the_agent_installed() {
+    let shell = "set -e\necho fixed > feature.txt\necho node_modules > .gitignore\n\
+        mkdir node_modules\necho dep > node_modules/dep.js";
+    let answer = "MERGELOOP_NEW_FILES: [\".gitignore\"]";
+    let tmp = fixed_with(shell, answer, &["test -f node_modules/dep.js"])
+        .await
+        .unwrap();
+    assert_eq!(
+        git(
+            &tmp.path().join("check"),
+            &["diff", "--name-only", "result~1", "result"]
+        ),
+        ".gitignore\nfeature.txt"
+    );
+}
+
+#[tokio::test]
+async fn a_fix_missing_a_required_new_module_fails_verification_without_a_bundle() {
+    let verify = "test -f \"$(cat feature.txt)\"";
+    let shell =
+        format!("set -e\necho module.rs > feature.txt\necho required > module.rs\n{verify}");
+    let reason = fixed_with(&shell, "MERGELOOP_NEW_FILES: []", &[verify])
+        .await
+        .unwrap_err();
+    assert!(
+        reason.contains(&format!("`{verify}` failed after the fix")),
+        "{reason}"
+    );
 }
 
 #[tokio::test]
@@ -735,7 +789,6 @@ async fn a_review_writes_what_the_agent_found_with_the_code_it_is_about() {
         max_turns: None,
     };
     let out = tmp.path().join("out");
-    // The fake CLI echoes its answer, so one line: `echo` would break a `\n`.
     let result = with_fake_claude(tmp.path(), &format!("Here it is: {answer}"))
         .run("t6", &spec, &out)
         .await

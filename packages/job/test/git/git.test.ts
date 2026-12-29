@@ -5,14 +5,16 @@ import { execFileSync } from "node:child_process";
 import {
   chmodSync,
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   realpathSync,
+  rmSync,
   writeFileSync,
 } from "node:fs";
 import { createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { describe, expect, it } from "@effect/vitest";
 import { Trailers } from "@mergeloop/core";
 import * as Git from "../../src/git/git.ts";
@@ -90,6 +92,8 @@ const run = async (
       return Git.unmergedFiles(wt);
     case "untracked":
       return Git.untrackedFiles(wt);
+    case "keepFix":
+      return Git.keepFix(wt, s.length > 1 ? s.slice(1) : undefined);
     case "changedFiles":
       return Git.changedFiles(wt, a, b);
     case "isDirty":
@@ -111,7 +115,11 @@ const run = async (
     case "revParse":
       return Git.revParse(wt, a);
     case "write":
+      mkdirSync(dirname(join(wt, a)), { recursive: true });
       writeFileSync(join(wt, a), b);
+      return null;
+    case "remove":
+      rmSync(join(wt, a));
       return null;
     case "bundle": {
       const file = join(env.tmp, "out.bundle");

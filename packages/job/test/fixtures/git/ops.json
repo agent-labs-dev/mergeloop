@@ -235,5 +235,45 @@
       ["untracked"],
       ["isDirty"]
     ]
+  },
+  {
+    "name": "a fix keeps the new files it names, and refuses a name that is not one or no answer",
+    "repo": "review",
+    "steps": [
+      ["checkout", "origin/pr"],
+      ["write", "a.txt", "fixed\n"],
+      ["keepFix"],
+      ["write", "made.txt", "made by the fix\n"],
+      ["write", "[m].txt", "a name like a pattern\n"],
+      ["write", "m.txt", "not named\n"],
+      ["keepFix"],
+      ["keepFix", "."],
+      ["keepFix", "missing/.."],
+      ["keepFix", "missing.txt"],
+      ["untracked"],
+      ["keepFix", "made.txt", "[m].txt", "a.txt"],
+      ["untracked"],
+      ["isDirty"],
+      ["write", ".gitignore", "deps\n"],
+      ["write", "deps", "ignored until the fix leaves out .gitignore\n"],
+      ["keepFix", "a.txt"]
+    ]
+  },
+  {
+    "name": "a fix never loses a new file it names, or one it renames, without a word",
+    "repo": "review",
+    "steps": [
+      ["checkout", "origin/pr"],
+      ["write", "sub/made.txt", "made by the fix\n"],
+      ["keepFix", "./sub/made.txt"],
+      ["remove", "a.txt"],
+      ["write", "b.txt", "a.txt, renamed\n"],
+      ["keepFix", "a.txt"],
+      ["untracked"],
+      ["write", ".gitignore", "*.snap\n"],
+      ["write", "sub/.gitignore", "!case.snap\n"],
+      ["write", "sub/case.snap", "ignored once sub/.gitignore is gone\n"],
+      ["keepFix", ".gitignore", "sub/case.snap"]
+    ]
   }
 ]

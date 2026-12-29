@@ -376,6 +376,7 @@ mod tests {
                 verify: Vec::new(),
                 fix_ci: Default::default(),
                 branches: Vec::new(),
+                up_to_date_paths: Vec::new(),
                 review: Default::default(),
             },
             analytics: Analytics::default(),

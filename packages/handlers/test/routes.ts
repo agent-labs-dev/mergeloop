@@ -300,6 +300,7 @@ const REPO_SETTINGS = {
   ...DEFAULTS,
   verify: [],
   branches: [],
+  up_to_date_paths: [],
 };
 
 /** `propose_repo_config`'s request, which its variants share. */

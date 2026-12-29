@@ -283,6 +283,7 @@ export interface RepoSettingsView {
   readonly fix_ci: boolean;
   readonly fix_ci_attempts: number;
   readonly branches: ReadonlyArray<string>;
+  readonly up_to_date_paths: ReadonlyArray<string>;
   readonly review: RepoReviewView;
 }
 export const RepoSettingsView: Schema.Codec<RepoSettingsView> = Schema.Struct({
@@ -296,6 +297,7 @@ export const RepoSettingsView: Schema.Codec<RepoSettingsView> = Schema.Struct({
   fix_ci: Schema.Boolean,
   fix_ci_attempts: U32,
   branches: Schema.Array(Schema.String),
+  up_to_date_paths: Schema.Array(Schema.String),
   review: RepoReviewView,
 });
 
@@ -311,6 +313,7 @@ export const RepoSettingsIn = Schema.Struct({
   fix_ci: Schema.Boolean,
   fix_ci_attempts: U32,
   branches: Schema.Array(Schema.String),
+  up_to_date_paths: Schema.Array(Schema.String),
   review: Schema.optionalKey(RepoReviewIn),
 });
 

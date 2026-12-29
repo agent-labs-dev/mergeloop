@@ -332,6 +332,7 @@ describe("Settings", () => {
         verify: ["make"],
         fix_ci: RepoConfig.FIX_CI_DEFAULT,
         branches: ["release"],
+        up_to_date_paths: [],
         review: ReviewSettings.NO_OVERRIDES,
       };
       // None saved: the instance's.

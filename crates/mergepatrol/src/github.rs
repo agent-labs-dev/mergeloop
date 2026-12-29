@@ -19,6 +19,8 @@ pub trait GitHub: Send + Sync {
     /// The open PRs of a stack, bottom to top.
     async fn stack_layers(&self, repo: &RepoName, stack: PrNumber) -> Result<Vec<PrNumber>>;
     async fn branch_sha(&self, repo: &RepoName, branch: &str) -> Result<String>;
+    /// `branch`'s head as GitHub has it now, past any cache: for the last check before a merge.
+    async fn fresh_branch_sha(&self, repo: &RepoName, branch: &str) -> Result<String>;
     /// A PR's head, from its pull ref: where a fork PR's head shows in the repo.
     async fn pull_head(&self, repo: &RepoName, number: PrNumber) -> Result<String>;
     /// Whether `head` needs a rebase onto `base`.
@@ -33,7 +35,13 @@ pub trait GitHub: Send + Sync {
     /// Whether workflow runs on `sha` wait for a maintainer's approval.
     async fn awaiting_approval(&self, repo: &RepoName, sha: &str) -> Result<bool>;
     /// Whether PR `number` changes a file under `dir`.
-    async fn changes_under(&self, repo: &RepoName, number: PrNumber, dir: &str) -> Result<bool>;
+    async fn changes_matching(
+        &self,
+        repo: &RepoName,
+        number: PrNumber,
+        patterns: &[String],
+        if_cut: bool,
+    ) -> Result<bool>;
     async fn branch_rules(&self, repo: &RepoName, branch: &str) -> Result<BranchRules>;
     async fn checks(&self, repo: &RepoName, sha: &str) -> Result<Checks>;
     /// Whether a workflow run on `sha` has yet to finish: queued, waiting for an approval, or
@@ -147,6 +155,9 @@ impl GitHub for Installation {
     async fn branch_sha(&self, repo: &RepoName, branch: &str) -> Result<String> {
         Installation::branch_sha(self, repo, branch).await
     }
+    async fn fresh_branch_sha(&self, repo: &RepoName, branch: &str) -> Result<String> {
+        Installation::branch_sha(self, repo, branch).await
+    }
     async fn pull_head(&self, repo: &RepoName, number: PrNumber) -> Result<String> {
         Installation::pull_head(self, repo, number).await
     }
@@ -167,8 +178,14 @@ impl GitHub for Installation {
     async fn awaiting_approval(&self, repo: &RepoName, sha: &str) -> Result<bool> {
         Installation::awaiting_approval(self, repo, sha).await
     }
-    async fn changes_under(&self, repo: &RepoName, number: PrNumber, dir: &str) -> Result<bool> {
-        Installation::changes_under(self, repo, number, dir).await
+    async fn changes_matching(
+        &self,
+        repo: &RepoName,
+        number: PrNumber,
+        patterns: &[String],
+        if_cut: bool,
+    ) -> Result<bool> {
+        Installation::changes_matching(self, repo, number, patterns, if_cut).await
     }
     async fn branch_rules(&self, repo: &RepoName, branch: &str) -> Result<BranchRules> {
         Installation::branch_rules(self, repo, branch).await

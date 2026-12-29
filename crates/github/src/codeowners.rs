@@ -95,7 +95,7 @@ fn matches_user(owner: &str, login: Option<&str>) -> bool {
 /// Whether a CODEOWNERS pattern matches a file. As in `.gitignore`, a pattern with a `/` before
 /// its end is anchored at the root, and one that matches a directory matches all under it. Unlike
 /// it, a pattern that ends in `/*` matches only the directory's own files.
-fn matches(pattern: &str, path: &str) -> bool {
+pub(crate) fn matches(pattern: &str, path: &str) -> bool {
     let (pattern, dir_only) = match pattern.strip_suffix('/') {
         Some(p) => (p, true),
         None => (pattern, false),
@@ -103,7 +103,7 @@ fn matches(pattern: &str, path: &str) -> bool {
     let anchored = pattern.contains('/');
     let pattern: Vec<&str> = pattern.trim_start_matches('/').split('/').collect();
     let path: Vec<&str> = path.split('/').collect();
-    let below = pattern.last() != Some(&"*");
+    let below = dir_only || pattern.last() != Some(&"*");
     if anchored {
         segments(&pattern, &path, dir_only, below)
     } else {
@@ -157,6 +157,9 @@ mod tests {
             ("/build/logs/", "src/build/logs/y.log", false),
             ("docs/*", "docs/getting-started.md", true),
             ("docs/*", "docs/build-app/troubleshooting.md", false),
+            ("migrations/*/", "migrations/core/new.sql", true),
+            ("migrations/*/", "migrations/core/deep/new.sql", true),
+            ("migrations/*/", "migrations/new.sql", false),
             ("apps/", "web/apps/x.ts", true),
             ("apps/", "apps", false),
             ("/docs/", "docs/a/b.md", true),

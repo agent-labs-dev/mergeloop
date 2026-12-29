@@ -33,6 +33,7 @@ const SETTINGS = {
   fix_ci_attempts: 2,
   verify: [],
   branches: [],
+  up_to_date_paths: [],
 };
 
 const asUser = (method: string, path: string, body?: unknown) =>

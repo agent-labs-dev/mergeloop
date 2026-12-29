@@ -24,8 +24,8 @@ describe("a fork PR whose forkBlock read fails persistently in syncLane", () => 
     ).withForksLabeled();
     run.onCall = (_, name, args) =>
       Effect.sync(() => {
-        if (name === "changesUnder" && args[1] === 1) {
-          run.gh.state.failNext.push("changesUnder");
+        if (name === "changesMatching" && args[1] === 1) {
+          run.gh.state.failNext.push("changesMatching");
         }
       });
     return Effect.provide(

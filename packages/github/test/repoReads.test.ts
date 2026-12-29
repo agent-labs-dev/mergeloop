@@ -556,8 +556,8 @@ describe("repo reads", () => {
     }),
   );
 
-  // Not in the Rust suite: the PR's files page by page, until one is under `dir`, or a short page.
-  it.effect("changesUnderReadsPagesUntilItFindsOne", () =>
+  // Not in the Rust suite: the PR's files page by page, until one matches, or a short page.
+  it.effect("changesMatchingReadsPagesUntilItFindsOne", () =>
     Effect.gen(function* () {
       const page = (prefix: string, n: number) =>
         JSON.stringify(Array.from({ length: n }, (_, i) => ({ filename: `${prefix}/${i}.ts` })));
@@ -569,8 +569,8 @@ describe("repo reads", () => {
         ],
         (gh) =>
           Effect.gen(function* () {
-            expect(yield* gh.changesUnder(repo(), 7, "infra/")).toBe(true);
-            expect(yield* gh.changesUnder(repo(), 7, "infra/")).toBe(false);
+            expect(yield* gh.changesMatching(repo(), 7, ["infra/**"], true)).toBe(true);
+            expect(yield* gh.changesMatching(repo(), 7, ["infra/**"], true)).toBe(false);
           }),
       );
       yield* effect;

@@ -89,6 +89,7 @@ const SETTINGS = {
   fix_ci_attempts: 2,
   verify: [],
   branches: [],
+  up_to_date_paths: [],
 };
 
 describe("crates/web/src/lib.rs", () => {
@@ -207,7 +208,7 @@ describe("crates/web/src/lib.rs", () => {
 
 /** The settings form's PUT body, as the browser sent it: `FORM` of the Rust's tests. */
 const FORM =
-  '{"label":"mergeloop","batch_size":8,"provider":"anthropic","model":"claude-sonnet-5-5","effort":"medium","overrides":{"rebase":{"provider":"openai","model":"gpt-6-luna"},"fix":null,"review":{"provider":"anthropic","model":"claude-fable-5-1"}},"verify":["cargo check"],"fix_ci":true,"fix_ci_attempts":2,"branches":["release"],"review":{"enabled":null,"bars":[]}}';
+  '{"label":"mergeloop","batch_size":8,"provider":"anthropic","model":"claude-sonnet-5-5","effort":"medium","overrides":{"rebase":{"provider":"openai","model":"gpt-6-luna"},"fix":null,"review":{"provider":"anthropic","model":"claude-fable-5-1"}},"verify":["cargo check"],"fix_ci":true,"fix_ci_attempts":2,"branches":["release"],"up_to_date_paths":["alembic/versions/**"],"review":{"enabled":null,"bars":[]}}';
 const FORM_OVERRIDES =
   '"overrides":{"rebase":{"provider":"openai","model":"gpt-6-luna"},"fix":null,"review":{"provider":"anthropic","model":"claude-fable-5-1"}},';
 const view = (json: string) =>

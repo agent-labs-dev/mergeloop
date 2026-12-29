@@ -24,6 +24,7 @@ export const RUST_DEFAULTS: RepoConfig.RepoSettings = {
   verify: [],
   fix_ci: RepoConfig.FIX_CI_DEFAULT,
   branches: [],
+  up_to_date_paths: [],
   review: NO_REVIEW,
 };
 

@@ -1,5 +1,11 @@
 [
   {
+    "slug": "up-to-date-paths",
+    "title": "Require an up-to-date branch for chosen files only",
+    "date": "2026-12-28",
+    "kind": "new"
+  },
+  {
     "slug": "fix-commit-files",
     "title": "CI fixes leave downloads and check output out of your pull request",
     "date": "2026-12-28",

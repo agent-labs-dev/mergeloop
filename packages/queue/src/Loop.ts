@@ -1916,6 +1916,7 @@ const forkBlock = (
   trunk: string,
   trunkSha: string,
   pr: PullRequest.PullRequest,
+  settings: RepoConfig.RepoSettings,
 ): Effect.Effect<Option.Option<Block>, GitHubError, GitHub> =>
   Effect.gen(function* () {
     const gh = yield* GitHub;
@@ -1923,7 +1924,7 @@ const forkBlock = (
       return Option.some<Block>({ kind: "hold", hold: { kind: "workflow_approval" } });
     }
     if (!(yield* gh.behind(repo, trunkSha, pr.headRefOid))) return Option.none();
-    if (yield* greenAndClean(repo, trunk, pr)) return Option.none();
+    if (yield* greenAndClean(repo, trunk, pr, settings)) return Option.none();
     const rebaseIt = `rebase it onto \`${trunk}\` yourself`;
     const eject = (why: string) => Option.some<Block>({ kind: "eject", why });
     if (Option.isNone(pr.headRepository)) {
@@ -1936,7 +1937,7 @@ const forkBlock = (
         `it is behind \`${trunk}\`, and MergeLoop cannot push to a fork that an organization owns: ${rebaseIt}`,
       );
     }
-    if (yield* gh.changesUnder(repo, pr.number, ".github/workflows/")) {
+    if (yield* gh.changesMatching(repo, pr.number, [".github/workflows/"], false)) {
       return eject(
         `it is behind \`${trunk}\`, and it changes workflow files, which GitHub does not let MergeLoop push to a fork: ${rebaseIt}`,
       );
@@ -2456,6 +2457,8 @@ const tickLane = (
     // A unit whose merge a newer read than the tick's refused: the sync leaves it as it is, for
     // the next tick's read, rather than act on the older.
     const kept: Array<PrNumber> = [];
+    // Whether a resumed merge landed in this tick.
+    let landed = false;
     if (Option.isSome(lane.merging)) {
       const merge = lane.merging.value;
       const resumed = yield* resumeMerge(repo, read, trunk, lane, us, merge, p);
@@ -2466,7 +2469,10 @@ const tickLane = (
       // The review's rows commit with this step, and the next tick merges from them, at once.
       if (resumed === "committing") return [true, false] as const;
       lane = yield* p.loadLane(trunk);
-      if (resumed === true) us = us.filter((u) => u.number !== merge.number);
+      if (resumed === true) {
+        us = us.filter((u) => u.number !== merge.number);
+        landed = true;
+      }
       if (resumed === "screened") kept.push(merge.number);
     }
     const [synced, more, aside] = yield* syncLane(repo, read, trunk, lane, us, kept, p, true);
@@ -2474,7 +2480,9 @@ const tickLane = (
     asideOut.push(...aside);
     // Its entry is still the lane's active one, of a read the refusal was newer than: no job is
     // chosen from it. The next tick, at once, reads the PR again.
-    if (kept.length > 0) return [true, true] as const;
+    // What a resumed merge landed may be the config file: no job starts on the settings read before
+    // it. The next tick, at once, reads them again.
+    if (kept.length > 0 || landed) return [true, true] as const;
     if (Option.isSome(lane.batchBranch)) {
       return yield* new NotPorted({ feature: "batches", where: "a batch a restart cut short" });
     }
@@ -2764,7 +2772,7 @@ const syncLane = (
         if (Option.isNone(hold)) hold = unitHold(unit);
         if (Option.isNone(hold) && isFork(unit)) {
           const trunkSha = yield* laneTrunkSha(repo, read, trunk, us0);
-          const block = yield* forkBlock(repo, trunk, trunkSha, t);
+          const block = yield* forkBlock(repo, trunk, trunkSha, t, settings);
           if (Option.isSome(block) && block.value.kind === "hold")
             hold = Option.some(block.value.hold);
           if (Option.isSome(block) && block.value.kind === "eject") {
@@ -3071,6 +3079,8 @@ type Merging =
   | { readonly kind: "rejected"; readonly reason: string }
   /** `mayMerge` refused the ask: GitHub was not asked. */
   | { readonly kind: "screened"; readonly why: string }
+  /** The trunk passed a unit that changes an `up_to_date_paths` file: GitHub was not asked. */
+  | { readonly kind: "behind" }
   /** The review's rows commit first, at `heads`: GitHub was not asked, and the intent stands. */
   | { readonly kind: "committing"; readonly heads: string }
   | {
@@ -3095,6 +3105,7 @@ const mergeAnswered = (
     switch (outcome.kind) {
       case "merged":
       case "screened":
+      case "behind":
       case "committing":
         return outcome;
       case "pending":
@@ -3107,7 +3118,18 @@ const mergeAnswered = (
         const again = yield* mergeMethod(repo, trunk, now.mergeMethod, now.mergeMethods);
         if (again === method) return outcome;
         // The first ask reached GitHub: whatever wait it was in is over.
-        const second = yield* askMerge(repo, trunk, settings, lane, merge, again, Option.none(), p);
+        // GitHub refused the first, so it has accepted no ask of this merge.
+        const second = yield* askMerge(
+          repo,
+          trunk,
+          settings,
+          lane,
+          merge,
+          again,
+          Option.none(),
+          p,
+          true,
+        );
         return yield* mergeAnswered(repo, trunk, settings, lane, merge, second, again, true, p);
       }
     }
@@ -3259,16 +3281,48 @@ const screenLayers = (
   });
 
 /**
- * What an ask of a merge came to: GitHub's answer; `screened`, `mayMerge` refusing it; or
- * `committing`, a review the step decided on rows yet to commit, which the next step merges from.
+ * What an ask of a merge came to: GitHub's answer; `screened`, `mayMerge` refusing it; `behind`, a
+ * unit that changes an `up_to_date_paths` file and that the trunk has passed; or `committing`, a
+ * review the step decided on rows yet to commit, which the next step merges from.
  */
 type Asked =
   | PullRequest.MergeOutcome
+  | { readonly kind: "behind" }
   | { readonly kind: "screened"; readonly why: string }
   | { readonly kind: "committing"; readonly heads: string };
 
+/** Recorded when a merge is held back because the trunk passed the head that was checked. */
+const TRUNK_MOVED = "the trunk moved outside the queue";
+
 /**
- * Every ask of a merge: `mayMerge`, then GitHub. Every way it ends without GitHub asked, but a wait
+ * Rust's `trunk_passed`: whether the trunk has passed a unit that changes an `up_to_date_paths`
+ * file, since its checks passed or a restart cut its merge short. A failed read before any ask
+ * GitHub may have accepted drops the intent, so the job runs again and the failure counts; after
+ * one, the intent stands, for the merge it may yet see land.
+ */
+const trunkPassed = (
+  repo: RepoName,
+  trunk: string,
+  settings: RepoConfig.RepoSettings,
+  merge: Lane.PendingMerge,
+  unasked: boolean,
+): Effect.Effect<boolean, GitHubError | MergeNotAsked, GitHub> => {
+  if (settings.up_to_date_paths.length === 0) return Effect.succeed(false);
+  const read = Effect.gen(function* () {
+    const gh = yield* GitHub;
+    const trunkSha = yield* gh.branchSha(repo, trunk);
+    return (
+      (yield* gh.behind(repo, trunkSha, merge.head)) &&
+      (yield* changesUpToDate(repo, settings, merge.prs))
+    );
+  });
+  if (!unasked) return read;
+  const notAsked = (e: GitHubError) => Effect.fail(new MergeNotAsked({ reason: describe(e) }));
+  return read.pipe(Effect.catchTags({ GitHubFailed: notAsked, GitHubNotFound: notAsked }));
+};
+
+/**
+ * Every ask of a merge: `up_to_date_paths`, `mayMerge`, then GitHub. Every way it ends without GitHub asked, but a wait
  * for the gate's rows, says nothing of its PRs that the step held for after its commit: refused
  * by the screening, by a gate (`NotPorted`), failed before the ask (`MergeNotAsked`), or failed.
  */
@@ -3282,8 +3336,13 @@ const askMerge = (
   /** The heads the merge already waited at for the gate's rows, in the wait it is in: none outside one. */
   waited: Option.Option<string>,
   p: Pending,
+  /** Whether GitHub is sure to have accepted no earlier ask of this merge. */
+  unasked: boolean,
 ): Effect.Effect<Asked, LoopError, LoopEnv> =>
   Effect.gen(function* () {
+    if (yield* trunkPassed(repo, trunk, settings, merge, unasked)) {
+      return { kind: "behind" } as const;
+    }
     const screened = yield* mayMerge(repo, trunk, settings, lane, merge, p);
     if (screened.kind === "refused") return { kind: "screened", why: screened.why } as const;
     // A review decided on rows yet to commit: the merge waits for them, and for what GitHub is
@@ -3301,7 +3360,11 @@ const askMerge = (
     }
     return yield* (yield* GitHub).merge(repo, merge.top, merge.head, method);
   }).pipe(
-    Effect.tap((asked) => Effect.sync(() => asked.kind === "screened" && p.drop(merge.prs))),
+    Effect.tap((asked) =>
+      Effect.sync(
+        () => (asked.kind === "screened" || asked.kind === "behind") && p.drop(merge.prs),
+      ),
+    ),
     Effect.tapError(() => Effect.sync(() => p.drop(merge.prs))),
   );
 
@@ -3388,6 +3451,7 @@ const resumeAsked = (
           method,
           Option.fromUndefinedOr(merge.waited),
           p,
+          false,
         ).pipe(
           // A gate refusing drops the intent: the sync after it ejects the unit, saying why.
           Effect.catchTag("NotPorted", refuse),
@@ -3418,12 +3482,19 @@ const resumeAsked = (
         // the unit. The retry asks in no wait (GitHub was asked since): it waits, if it must,
         // never fails one.
         Effect.catchTag("NotPorted", refuse),
+        Effect.catchTag("MergeNotAsked", notAsked),
       );
       if (outcome.kind === "committing") {
         p.saveLane(trunk, { ...lane0, merging: Option.some({ ...merge, waited: outcome.heads }) });
         return "committing";
       }
       if (outcome.kind === "screened") screened = true;
+      if (outcome.kind === "behind") {
+        // Its own merge commit passes the head, if it landed and the read still shows it open.
+        sha = yield* gh.mergedAs(repo, merge.top, merge.head);
+        // Else its job runs again, and rebases it.
+        if (Option.isNone(sha)) recordAll(p, merge.prs, "base-moved", TRUNK_MOVED);
+      }
       if (outcome.kind === "pending") {
         // GitHub was asked: the intent waits on GitHub now, and no more on the gate's rows.
         const { waited: _, ...asked } = merge;
@@ -3968,11 +4039,15 @@ const iterate = (c: Ctx): Effect.Effect<StepResult, LoopError, LoopEnv> =>
     }
   });
 
-/** Rust's `green_and_clean`: a PR that merges into `trunk` as it is, its checks passed. */
+/**
+ * Rust's `green_and_clean`: whether a PR behind `trunk` merges as it is: no conflict, a trunk that
+ * is not strict, its checks passed, and no change to an `up_to_date_paths` file.
+ */
 const greenAndClean = (
   repo: RepoName,
   trunk: string,
   pr: PullRequest.PullRequest,
+  settings: RepoConfig.RepoSettings,
 ): Effect.Effect<boolean, GitHubError, GitHub> =>
   Effect.gen(function* () {
     if (pr.conflicting) return false;
@@ -3981,7 +4056,30 @@ const greenAndClean = (
     if (rules.strict) return false;
     // With none required, an empty list of checks would pass: CI may not have started.
     const checks = yield* gh.checks(repo, pr.headRefOid);
-    return checks.byName.size > 0 && Checks.verdict(checks, rules.checks)[0] === "Passed";
+    if (checks.byName.size === 0 || Checks.verdict(checks, rules.checks)[0] !== "Passed") {
+      return false;
+    }
+    return !(yield* changesUpToDate(repo, settings, [pr.number]));
+  });
+
+/**
+ * Rust's `changes_up_to_date`: whether one of `prs` changes an `up_to_date_paths` file: it then
+ * merges only on checks that ran on the trunk as it is.
+ */
+const changesUpToDate = (
+  repo: RepoName,
+  settings: RepoConfig.RepoSettings,
+  prs: ReadonlyArray<PrNumber>,
+): Effect.Effect<boolean, GitHubError, GitHub> =>
+  Effect.gen(function* () {
+    const paths = settings.up_to_date_paths;
+    if (paths.length === 0) return false;
+    const gh = yield* GitHub;
+    for (const number of prs) {
+      // A list GitHub cut may hide a match.
+      if (yield* gh.changesMatching(repo, number, paths, true)) return true;
+    }
+    return false;
   });
 
 /** Rust's `merges_as_is`. */
@@ -3993,7 +4091,7 @@ const mergesAsIs = (c: Ctx, unit: Unit): Effect.Effect<boolean, GitHubError, Git
     const gh = yield* GitHub;
     const trunk = yield* gh.branchSha(c.repo, c.trunk);
     if (!(yield* gh.behind(c.repo, trunk, pr.headRefOid))) return false;
-    return yield* greenAndClean(c.repo, c.trunk, pr);
+    return yield* greenAndClean(c.repo, c.trunk, pr, c.settings);
   });
 
 const rebasing = (c: Ctx, now: Unit): Effect.Effect<StepResult, LoopError, LoopEnv> =>
@@ -4022,7 +4120,7 @@ const rebasing = (c: Ctx, now: Unit): Effect.Effect<StepResult, LoopError, LoopE
     }
     if (isFork(now)) {
       const trunk = yield* gh.branchSha(c.repo, c.trunk);
-      const block = yield* forkBlock(c.repo, c.trunk, trunk, top(now));
+      const block = yield* forkBlock(c.repo, c.trunk, trunk, top(now), c.settings);
       if (Option.isSome(block) && block.value.kind === "eject") {
         const reason: Job.EjectReason = { kind: "Fork", reason: block.value.why };
         return yield* finish(c, Option.some(now), {
@@ -4909,6 +5007,7 @@ const mergeAsk = (c: Ctx): Effect.Effect<StepResult, LoopError, LoopEnv> =>
         ? Option.fromUndefinedOr(c.run.waiting.waited)
         : Option.none(),
       c.p,
+      true,
     );
     const answered = yield* mergeAnswered(
       c.repo,
@@ -5023,6 +5122,18 @@ const mergeOutcome = (
         c.lane = { ...c.lane, merging: Option.none() };
         c.p.saveLane(c.trunk, c.lane);
         return save(c, { waiting: { kind: "poll" } }, c.p.now + ms(CHECKS_POLL));
+      case "behind":
+        recordAll(
+          c.p,
+          c.run.unit.layers.map((l) => l.number),
+          "base-moved",
+          TRUNK_MOVED,
+        );
+        c.lane = { ...c.lane, merging: Option.none() };
+        c.p.saveLane(c.trunk, c.lane);
+        // The job ends rather than take `BaseMoved`, whose second would eject the PR for what
+        // others pushed: the next tick rebases it.
+        return yield* finish(c, Option.none(), { kind: "restarted", why: TRUNK_MOVED });
       case "pending":
         return save(
           c,
@@ -5395,6 +5506,8 @@ const resumeStep = (
     }
     const before = yield* p.loadLane(trunk);
     let lane: Lane.Lane = { ...before, merging: Option.none() };
+    // Its job runs again, and rebases it.
+    if (answered.kind === "behind") recordAll(p, merge.prs, "base-moved", TRUNK_MOVED);
     if (answered.kind === "merged") {
       const summaries = new Map<PrNumber, Lane.PrSummary>();
       yield* entrySummaries(lane.entries, summaries);

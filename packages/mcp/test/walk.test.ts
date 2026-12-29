@@ -44,6 +44,7 @@ const BODIES: Record<string, unknown> = {
     fix_ci: true,
     fix_ci_attempts: 2,
     branches: ["main"],
+    up_to_date_paths: [],
     review: { enabled: null, bars: [{ kind: "security", bar: 70 }], depth: "deep" },
   },
   set_repo_defaults: {

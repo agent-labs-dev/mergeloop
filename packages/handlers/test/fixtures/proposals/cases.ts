@@ -23,6 +23,7 @@ const INSTANCE: RepoConfig.RepoSettings = {
   verify: [],
   fix_ci: RepoConfig.FIX_CI_DEFAULT,
   branches: [],
+  up_to_date_paths: [],
   review: {
     enabled: Option.none(),
     bars: {},
@@ -67,6 +68,7 @@ const FORM = {
   fix_ci: true,
   fix_ci_attempts: 2,
   branches: ["release"],
+  up_to_date_paths: ["alembic/versions/**", "*.lock"],
   review: { enabled: null, bars: [] },
 };
 
@@ -98,6 +100,7 @@ export const FORMS: ReadonlyArray<string> = [
     fix_ci: true,
     fix_ci_attempts: 3,
     branches: [],
+    up_to_date_paths: [],
   },
   {
     label: "ship",
@@ -110,6 +113,7 @@ export const FORMS: ReadonlyArray<string> = [
     fix_ci: false,
     fix_ci_attempts: 2,
     branches: [],
+    up_to_date_paths: [],
   },
   {
     ...FORM,
@@ -117,6 +121,7 @@ export const FORMS: ReadonlyArray<string> = [
     model: " claude-opus-5-5 ",
     verify: ["  npm test ", "", "  "],
     branches: [" next ", ""],
+    up_to_date_paths: [" docs/** ", ""],
   },
   {
     ...FORM,

@@ -29,6 +29,7 @@ const SETTINGS = {
   fix_ci_attempts: 2,
   verify: [],
   branches: [],
+  up_to_date_paths: [],
 };
 
 const asUser = (method: string, path: string, body?: unknown) =>
@@ -360,6 +361,14 @@ describe("the survivors of the review's pass", () => {
       overrides: { fix: { provider: "anthropic", model: "a\nb" } },
     } as Parameters<typeof settingsOf>[0];
     expect(outOfBounds(settingsOf(control))._tag).toBe("Some");
+  });
+
+  it("up-to-date paths are bounded by the config's check alone, as the Rust's are", () => {
+    const form = {
+      ...SETTINGS,
+      up_to_date_paths: ["p".repeat(256), ...Array.from({ length: 50 }, (_, i) => `d${i}/`)],
+    } as Parameters<typeof settingsOf>[0];
+    expect(outOfBounds(settingsOf(form))._tag).toBe("None");
   });
 
   it.effect(

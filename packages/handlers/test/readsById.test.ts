@@ -24,6 +24,7 @@ const SETTINGS = {
   fix_ci_attempts: 2,
   verify: [],
   branches: [],
+  up_to_date_paths: [],
 };
 const COOKIE = { cookie: "mp_session=tok" };
 const get = (path: string, headers: Record<string, string> = COOKIE) =>

@@ -38,7 +38,7 @@ A labeled PR keeps its place in line, on hold, until GitHub would merge it and t
 - With **Automatic review** on, the agent's review holds nothing, and every review thread on the PR is resolved: its author fixed or answered each comment, and a human answered anything the review asked.
 - On the hosted MergeLoop, a private repo has a subscription, and a public repo's workspace is under the [fair-use limit](#pricing).
 
-Then it runs alone or tested in a [batch](#batches), and merges once its checks pass. Alone, it is rebased unless GitHub can already merge it as it is: its checks passed on its head, it has no conflict, it is not a stack, and the branch is not strict about being up to date. That skips a run of CI, at the cost of merging a PR that was not tested with the branch's newest commits. Turn on "Require branches to be up to date" to always rebase. Only the base branch's required checks count. A branch with no required checks counts every check on the commit, so turn on required checks for CI that must pass. The merge uses the repo's default merge method on GitHub. The PR's comment and the dashboard say what holds a PR.
+Then it runs alone or tested in a [batch](#batches), and merges once its checks pass. Alone, it is rebased unless GitHub can already merge it as it is: its checks passed on its head, it has no conflict, it is not a stack, the branch is not strict about being up to date, and it changes no file in `up_to_date_paths`. That skips a run of CI, at the cost of merging a PR that was not tested with the branch's newest commits. Turn on "Require branches to be up to date" to always rebase, or list in [`up_to_date_paths`](#repo-settings) the files whose PRs must be, such as database migrations. Only the base branch's required checks count. A branch with no required checks counts every check on the commit, so turn on required checks for CI that must pass. The merge uses the repo's default merge method on GitHub. The PR's comment and the dashboard say what holds a PR.
 
 When a rebase has conflicts, an agent resolves them. Claude is the default. A plain `git rebase` runs first, so the agent runs only on real conflicts. A conflict found in the queue goes back to getting ready, keeping its place, so the agent holds up no other PR.
 
@@ -252,6 +252,8 @@ fix_ci:
   attempts: 3      # 1 to 5 fixes of its checks before the PR is ejected
 branches:          # queues besides the default branch's: exact names
   - release
+up_to_date_paths:  # a PR that changes a match is up to date before it merges
+  - alembic/versions/**
 review:            # over the workspace's automatic review settings
   enabled: true
   bars:            # how sure the agent must be to send a change back to the author: 50 to 100, or always_ask
@@ -262,6 +264,8 @@ review:            # over the workspace's automatic review settings
 ```
 
 The agent runs Claude Code for Anthropic's models, and Codex for OpenAI's, with the workspace's key for the provider from **Settings**. A workspace signed in to ChatGPT runs Codex on its plan instead of the OpenAI key. A file that sets another provider than the instance's default must set its model too.
+
+Two PRs can each pass their checks and still break the branch together, as two database migrations with the same parent do. List such files in `up_to_date_paths`, as [CODEOWNERS patterns](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/customizing-your-repository/about-code-owners#codeowners-syntax): a PR that changes a matching file and is behind its branch is rebased, and its checks run again, before it merges. It runs alone, never in a [batch](#batches). A renamed file counts under its old and new path, and a PR with more than the 3000 files GitHub lists counts as matching.
 
 The agent has three tasks: resolving a rebase's conflicts, fixing failed checks, and reviewing. Each runs the default model unless `agent.overrides` gives it its own. A task that sets another provider than the default's must set its model too. The dashboard offers each provider's current models by name; the file takes the model's API id, and may name any model the provider serves. A file that still says `resolver:`, the section's old name, reads as `agent:`.
 

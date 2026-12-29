@@ -870,12 +870,15 @@ impl Installation {
         Ok(r["total_count"].as_u64().unwrap_or(0) > 0)
     }
 
-    /// Whether PR `number` changes a file under `dir`.
-    pub async fn changes_under(
+    /// Whether PR `number` changes a file that one of `patterns` matches, as CODEOWNERS reads a
+    /// pattern. A renamed file counts under both its names. `if_cut` answers for a PR whose files
+    /// fill all GitHub lists, with none listed matching.
+    pub async fn changes_matching(
         &self,
         repo: &RepoName,
         number: PrNumber,
-        dir: &str,
+        patterns: &[String],
+        if_cut: bool,
     ) -> Result<bool> {
         // GitHub lists at most 3000 files, 100 a page.
         for page in 1..=30 {
@@ -887,19 +890,14 @@ impl Installation {
                 )
                 .await?;
             let files = files.as_array().context("PR files")?;
-            let under = |f: &Value| {
-                [&f["filename"], &f["previous_filename"]]
-                    .iter()
-                    .any(|n| n.as_str().is_some_and(|n| n.starts_with(dir)))
-            };
-            if files.iter().any(under) {
+            if files.iter().any(|f| file_matches(f, patterns)) {
                 return Ok(true);
             }
             if files.len() < 100 {
-                break;
+                return Ok(false);
             }
         }
-        Ok(false)
+        Ok(if_cut)
     }
 
     /// Creates `name`, a full ref outside `refs/heads/`, so that no workflow runs on it.
@@ -1744,6 +1742,15 @@ impl Installation {
     }
 }
 
+/// Whether an entry of a PR's file list is at a path that one of `patterns` matches, or was before
+/// a rename.
+fn file_matches(file: &Value, patterns: &[String]) -> bool {
+    [&file["filename"], &file["previous_filename"]]
+        .iter()
+        .filter_map(|n| n.as_str())
+        .any(|n| patterns.iter().any(|p| codeowners::matches(p, n)))
+}
+
 /// The most files GitHub's compare lists: a diff with this many may have more.
 const COMPARE_FILES: usize = 300;
 
@@ -2433,6 +2440,22 @@ mod tests {
         );
         assert_eq!(s.checks.as_deref(), Some("PENDING"));
         assert_eq!(s.fixes, 1);
+    }
+
+    #[test]
+    fn a_renamed_file_matches_under_either_name() {
+        let patterns = ["alembic/versions/**".to_owned()];
+        let file =
+            |now: &str, before: &str| json!({ "filename": now, "previous_filename": before });
+        assert!(file_matches(
+            &file("alembic/versions/a.py", "a.py"),
+            &patterns
+        ));
+        assert!(file_matches(
+            &file("a.py", "alembic/versions/a.py"),
+            &patterns
+        ));
+        assert!(!file_matches(&file("src/a.py", "src/b.py"), &patterns));
     }
 
     fn compare(files: Value) -> Value {

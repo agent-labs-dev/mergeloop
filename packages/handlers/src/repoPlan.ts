@@ -284,6 +284,10 @@ export const settingsList = (settings: RepoConfig.RepoSettings): string => {
     settings.branches.length === 0
       ? "the default branch only"
       : `the default branch, ${settings.branches.map(code).join(", ")}`;
+  const paths =
+    settings.up_to_date_paths.length === 0
+      ? ""
+      : `\n- Up-to-date paths: ${settings.up_to_date_paths.map(code).join(", ")}`;
   const r = settings.agent;
   const overrides = (
     [
@@ -298,7 +302,7 @@ export const settingsList = (settings: RepoConfig.RepoSettings): string => {
         : [],
     )
     .join("");
-  return `- Trigger label: ${code(settings.label)}\n- Batch size: ${settings.batch_size}\n- Default model: ${Provider.name(r.provider)} ${code(r.model)}, effort ${code(r.effort)}${overrides}\n- Verify commands: ${verify}\n- Fix failed checks: ${fixCi}\n- Queues: ${branches}`;
+  return `- Trigger label: ${code(settings.label)}\n- Batch size: ${settings.batch_size}\n- Default model: ${Provider.name(r.provider)} ${code(r.model)}, effort ${code(r.effort)}${overrides}\n- Verify commands: ${verify}\n- Fix failed checks: ${fixCi}\n- Queues: ${branches}${paths}`;
 };
 
 /** `config_pr`: the title and body of the PR that writes the config file from the dashboard. */
@@ -390,6 +394,7 @@ export const settingsOf = (v: SettingsIn): RepoConfig.RepoSettings => {
     verify: kept(v.verify),
     fix_ci: { enabled: v.fix_ci, attempts: v.fix_ci_attempts },
     branches: kept(v.branches),
+    up_to_date_paths: kept(v.up_to_date_paths),
     review: {
       enabled: Option.fromNullishOr(v.review?.enabled),
       bars,
@@ -418,6 +423,7 @@ export const settingsView = (s: RepoConfig.RepoSettings): ApiViews.RepoSettingsV
   fix_ci: s.fix_ci.enabled,
   fix_ci_attempts: s.fix_ci.attempts,
   branches: s.branches,
+  up_to_date_paths: s.up_to_date_paths,
   review: {
     enabled: Option.getOrNull(s.review.enabled),
     bars: barViews(s.review.bars),

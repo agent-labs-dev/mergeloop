@@ -239,8 +239,8 @@ function DefaultsForm({
   );
 }
 
-/** What a repo sets over the workspace, in words. Verify commands and branches have no workspace
- * value to differ from. */
+/** What a repo sets over the workspace, in words. Verify commands, branches and up-to-date paths
+ * have no workspace value to differ from. */
 export function overrides(
   s: RepoSettingsView,
   d: RepoSettingsView,
@@ -473,6 +473,22 @@ export function RepoSettings({
             onChange={(e) => set({ branches: e.target.value ? e.target.value.split("\n") : [] })}
             rows={2}
             placeholder="release"
+            className={`${field} h-auto w-full py-2 font-mono`}
+          />
+        </Field>
+        <Field
+          id={`${id}-up-to-date`}
+          label="Up-to-date paths"
+          hint="One pattern per line. A PR that changes a matching file and is behind its branch is rebased and tested again before it merges"
+        >
+          <textarea
+            id={`${id}-up-to-date`}
+            value={s.up_to_date_paths.join("\n")}
+            onChange={(e) =>
+              set({ up_to_date_paths: e.target.value ? e.target.value.split("\n") : [] })
+            }
+            rows={2}
+            placeholder="alembic/versions/**"
             className={`${field} h-auto w-full py-2 font-mono`}
           />
         </Field>

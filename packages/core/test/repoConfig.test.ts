@@ -27,6 +27,7 @@ const defaults = (): C.RepoSettings => ({
   verify: [],
   fix_ci: C.FIX_CI_DEFAULT,
   branches: [],
+  up_to_date_paths: [],
   review: NO_OVERRIDES,
 });
 
@@ -168,6 +169,7 @@ agent:
         },
       },
       branches: ["release", "release/2026-10"],
+      up_to_date_paths: [],
       review: {
         enabled: Option.some(true),
         bars: { security: { kind: "always" } },
@@ -342,6 +344,11 @@ agent:
       "version: 1\nbranches: ['release/*']\n",
       "version: 1\nbranches: ['']\n",
       "version: 1\nbranches: release\n",
+      "version: 1\nup_to_date_paths: ['']\n",
+      "version: 1\nup_to_date_paths: ['/']\n",
+      "version: 1\nup_to_date_paths: ['!docs/**']\n",
+      "version: 1\nup_to_date_paths: [' docs/**']\n",
+      "version: 1\nup_to_date_paths: docs\n",
       "version: 1\nreview: { bars: { other: 30 } }\n",
       "version: 1\nreview: { level: high }\n",
       "{",
@@ -525,7 +532,7 @@ agent:
     it("anUnknownFieldIsAnErrorAtEveryLevel", () => {
       errors(
         "x: 1\n",
-        "unknown field `x`, expected one of `version`, `label`, `batch_size`, `agent`, `resolver`, `verify`, `fix_ci`, `branches`, `review`",
+        "unknown field `x`, expected one of `version`, `label`, `batch_size`, `agent`, `resolver`, `verify`, `fix_ci`, `branches`, `up_to_date_paths`, `review`",
       );
       errors(
         "agent: { x: 1 }\n",
@@ -940,7 +947,7 @@ agent:
           [
             "Label: 1\nbranches: []\n agent:\n provider: ~\n",
             {
-              err: "unknown field `Label`, expected one of `version`, `label`, `batch_size`, `agent`, `resolver`, `verify`, `fix_ci`, `branches`, `review`",
+              err: "unknown field `Label`, expected one of `version`, `label`, `batch_size`, `agent`, `resolver`, `verify`, `fix_ci`, `branches`, `up_to_date_paths`, `review`",
             },
           ],
         ]);
@@ -1046,13 +1053,13 @@ agent:
           [
             "x: *a:\n!--- x\n",
             {
-              err: "unknown field `x`, expected one of `version`, `label`, `batch_size`, `agent`, `resolver`, `verify`, `fix_ci`, `branches`, `review`",
+              err: "unknown field `x`, expected one of `version`, `label`, `batch_size`, `agent`, `resolver`, `verify`, `fix_ci`, `branches`, `up_to_date_paths`, `review`",
             },
           ],
           [
             "x: &a 70\nreview:\n  require_resolved: *a:\n  depth: quick\n!--- x\n",
             {
-              err: "unknown field `x`, expected one of `version`, `label`, `batch_size`, `agent`, `resolver`, `verify`, `fix_ci`, `branches`, `review`",
+              err: "unknown field `x`, expected one of `version`, `label`, `batch_size`, `agent`, `resolver`, `verify`, `fix_ci`, `branches`, `up_to_date_paths`, `review`",
             },
           ],
         ]);
@@ -1098,6 +1105,7 @@ agent:
         verify: ["cargo check", "pnpm test -- --run"],
         fix_ci: { enabled: false, attempts: 4 },
         branches: ["release", "release/2026-10"],
+        up_to_date_paths: [],
         review: {
           enabled: Option.some(true),
           bars: { security: { kind: "always" }, other: { kind: "from", percent: 70 } },
@@ -1116,6 +1124,7 @@ agent:
         label: "123",
         verify: ["true", "~", "007", "a: b", "#x", "it's", "multi\nline", "", "é 😀", "x\u0085"],
         branches: ["1.5"],
+        up_to_date_paths: [],
       };
       expect(C.toYaml(s, defaults())).toBe(
         "# MergeLoop reads this file from the default branch. The dashboard opens a PR to change it.\nversion: 1\nlabel: '123'\nverify:\n- 'true'\n- '~'\n- '007'\n- 'a: b'\n- '#x'\n- it's\n- |-\n  multi\n  line\n- ''\n- é 😀\n- \"x\\N\"\nbranches:\n- '1.5'\n",
@@ -1156,6 +1165,7 @@ agent:
       verify: ["cargo check", "pnpm test -- --run"],
       fix_ci: { enabled: false, attempts: 4 },
       branches: ["release", "release/2026-10"],
+      up_to_date_paths: [],
       review: {
         enabled: Option.some(true),
         bars: { security: { kind: "always" }, other: { kind: "from", percent: 70 } },

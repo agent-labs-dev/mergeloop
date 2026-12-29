@@ -30,6 +30,8 @@ pub struct RepoSettingsView {
     pub fix_ci_attempts: u32,
     /// The branches with a queue besides the default branch.
     pub branches: Vec<String>,
+    /// Paths, as CODEOWNERS patterns, whose PRs never merge behind their branch.
+    pub up_to_date_paths: Vec<String>,
     /// The agent's review, over the workspace's settings.
     #[serde(default)]
     pub review: RepoReviewView,
@@ -102,6 +104,7 @@ impl From<RepoSettings> for RepoSettingsView {
             fix_ci: s.fix_ci.enabled,
             fix_ci_attempts: s.fix_ci.attempts,
             branches: s.branches,
+            up_to_date_paths: s.up_to_date_paths,
             review: s.review.into(),
         }
     }
@@ -134,6 +137,12 @@ impl From<RepoSettingsView> for RepoSettings {
                 .iter()
                 .map(|b| b.trim().to_owned())
                 .filter(|b| !b.is_empty())
+                .collect(),
+            up_to_date_paths: v
+                .up_to_date_paths
+                .iter()
+                .map(|p| p.trim().to_owned())
+                .filter(|p| !p.is_empty())
                 .collect(),
             review: v.review.into(),
         }
@@ -392,6 +401,15 @@ pub(crate) fn settings_list(settings: &RepoSettings) -> String {
         true => "the default branch only".to_owned(),
         false => format!("the default branch, {}", branches.join(", ")),
     };
+    let paths: Vec<String> = settings
+        .up_to_date_paths
+        .iter()
+        .map(|p| format!("`{p}`"))
+        .collect();
+    let paths = match paths.is_empty() {
+        true => String::new(),
+        false => format!("\n- Up-to-date paths: {}", paths.join(", ")),
+    };
     let r = &settings.agent;
     let overrides: String = [
         ("Rebase conflicts", r.overrides.rebase.as_ref()),
@@ -408,7 +426,7 @@ pub(crate) fn settings_list(settings: &RepoSettings) -> String {
     })
     .collect();
     format!(
-        "- Trigger label: `{}`\n- Batch size: {}\n- Default model: {} `{}`, effort `{}`{overrides}\n- Verify commands: {verify}\n- Fix failed checks: {fix_ci}\n- Queues: {branches}",
+        "- Trigger label: `{}`\n- Batch size: {}\n- Default model: {} `{}`, effort `{}`{overrides}\n- Verify commands: {verify}\n- Fix failed checks: {fix_ci}\n- Queues: {branches}{paths}",
         settings.label,
         settings.batch_size,
         r.provider.name(),

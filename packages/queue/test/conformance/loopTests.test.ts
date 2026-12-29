@@ -4,7 +4,7 @@
 import { describe, expect, it } from "@effect/vitest";
 import { Hold, Job, Lane, Steps } from "@mergeloop/core";
 import { GettingReady, Loop, Pending, type StepFailed } from "@mergeloop/queue";
-import { RepoStore } from "@mergeloop/store";
+import { QueueStore, RepoStore } from "@mergeloop/store";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -28,6 +28,23 @@ const now = TestClock.testClockWith((c) => Effect.succeed(c.currentTimeMillisUns
 const pending = (s: State, head: string) => s.checksOn.set(head, new Map([["ci", "Pending"]]));
 
 /** One PR behind the trunk, whose checks passed. */
+/** The trunk moves past the head that was checked: PR `number`'s head is behind it. */
+const trunkMoves =
+  (to: string, number = 1) =>
+  (s: State) => {
+    s.behind.push(s.head(number));
+    s.trunk = to;
+  };
+
+/** A queue with up-to-date paths, on a GitHub as `setup` leaves it. */
+const upToDate = (setup: (s: State) => void) =>
+  Run.onTheLane(
+    new Fake((s) => {
+      s.config = Option.some("version: 1\nup_to_date_paths: ['alembic/versions/**']\n");
+      setup(s);
+    }),
+  );
+
 const behindAndGreen = (s: State) => {
   s.addPr(1);
   s.behind.push("pr-1-v0");
@@ -92,6 +109,219 @@ describe("loop_tests", () => {
         expect(run.merged()).toEqual([1]);
         expect(run.rebase.rebases).toBe(0);
         expect(yield* run.kinds(1)).toEqual(["enqueued", "rebase-skipped", "merged"]);
+      }),
+  );
+
+  test(
+    "aPrChangingAnUpToDatePathIsRebasedThoughItMergesCleanly",
+    () =>
+      // #1 and #2 each add a migration. #2 and #3 are behind once #1 merges; #3 adds none.
+      Run.onTheLane(
+        new Fake((s) => {
+          s.config = Option.some(
+            "version: 1\nbatch_size: 1\nup_to_date_paths: ['alembic/versions/**']\n",
+          );
+          for (const n of [1, 2, 3]) s.addPr(n);
+          s.addMigrations = [1, 2];
+          s.behind = ["pr-2-v0", "pr-3-v0"];
+        }),
+      ),
+    (run) =>
+      Effect.gen(function* () {
+        yield* run.drain();
+        expect(run.merged()).toEqual([1, 2, 3]);
+        expect(yield* run.kinds(2)).toContain("rebasing");
+        expect(yield* run.kinds(2)).not.toContain("rebase-skipped");
+        expect(yield* run.kinds(3)).toEqual(["enqueued", "rebase-skipped", "merged"]);
+      }),
+  );
+
+  test(
+    "aMatchingPrTheTrunkPassedAfterItsChecksIsRebased",
+    () =>
+      upToDate((s) => {
+        s.addPr(1);
+        s.addMigrations = [1];
+        s.onCommitMessages = [trunkMoves("outside")];
+      }),
+    (run) =>
+      Effect.gen(function* () {
+        yield* run.drain();
+        expect(run.merged()).toEqual([1]);
+        expect(run.rebase.rebases, String(yield* run.kinds(1))).toBe(2);
+      }),
+  );
+
+  test(
+    "aStackWithOneMatchingLayerTheTrunkPassedIsRebased",
+    () =>
+      upToDate((s) => {
+        s.addStack(10, [1, 2], [2]);
+        s.addMigrations = [1];
+        s.onCommitMessages = [trunkMoves("outside", 2)];
+      }),
+    (run) =>
+      Effect.gen(function* () {
+        yield* run.drain();
+        expect(run.merged()).toEqual([1, 2]);
+        expect(run.rebase.rebases, String(yield* run.kinds(1))).toBe(2);
+      }),
+  );
+
+  test(
+    "aMatchingPrTheTrunkKeepsPassingIsNeverEjectedForIt",
+    () =>
+      upToDate((s) => {
+        s.addPr(1);
+        s.addMigrations = [1];
+        s.onCommitMessages = ["outside-1", "outside-2", "outside-3"].map((to) => trunkMoves(to));
+      }),
+    (run) =>
+      Effect.gen(function* () {
+        yield* run.drain();
+        expect(run.merged(), String(yield* run.kinds(1))).toEqual([1]);
+        expect(run.rebase.rebases).toBe(4);
+        expect(yield* run.kinds(1)).not.toContain("ejected");
+      }),
+  );
+
+  test(
+    "aGuardThatKeepsFailingEjectsThePrAndFreesTheLane",
+    () =>
+      upToDate((s) => {
+        s.addPr(1);
+        s.addPr(2);
+        s.onCommitMessages = [
+          (s) => {
+            trunkMoves("outside")(s);
+            s.failingAlways = ["changesMatching"];
+          },
+        ];
+      }),
+    (run) =>
+      Effect.gen(function* () {
+        expect(Result.isFailure(yield* run.tryTick())).toBe(true);
+        for (let i = 0; i < 3; i++) {
+          yield* TestClock.adjust(Loop.JOB_ERRORS_FOR);
+          yield* run.tryTick();
+        }
+        yield* run.drain();
+        expect(run.labels(1), String(yield* run.kinds(1))).toEqual([FAILED]);
+        expect(run.merged()).toEqual([2]);
+      }),
+  );
+
+  test(
+    "aResumedMergeThatLandedWhileItsPrReadsOpenIsRecordedAsMerged",
+    () =>
+      upToDate((s) => {
+        s.addPr(1);
+        s.addMigrations = [1];
+      }),
+    (run) =>
+      Effect.gen(function* () {
+        yield* cutShortWhileMerging(run, "merged");
+        yield* seed((yield* QueueStore).deleteRun("main"));
+        // The read lags behind the merge, whose commit the head is now behind.
+        run.gh.state.merged = [];
+        run.gh.state.pr(1).state = "OPEN";
+        run.gh.state.behind.push(run.gh.state.head(1));
+        yield* run.tick();
+        expect(yield* run.kinds(1)).toEqual(["enqueued", "rebasing", "published", "merged"]);
+      }),
+  );
+
+  test(
+    "aHeldBackMergeDoesNotCountTowardTheTwoMovesThatEject",
+    () => {
+      const run = upToDate((s) => {
+        s.addPr(1);
+        s.addMigrations = [1];
+        s.onCommitMessages = [trunkMoves("outside-1")];
+      });
+      // Once more while the rebased head's checks run.
+      for (let i = 0; i < 10; i++) {
+        run.gh.andThen((s) => {
+          if (s.trunk === "outside-1" && !s.behind.includes(s.head(1))) {
+            pending(s, s.head(1));
+            s.trunk = "outside-2";
+          }
+        });
+      }
+      return run;
+    },
+    (run) =>
+      Effect.gen(function* () {
+        yield* run.drain();
+        expect(run.merged(), String(yield* run.kinds(1))).toEqual([1]);
+      }),
+  );
+
+  test(
+    "aResumedMergeOfAMatchingPrBehindTheTrunkRebasesFirst",
+    () =>
+      upToDate((s) => {
+        s.addPr(1);
+        s.addMigrations = [1];
+      }),
+    (run) =>
+      Effect.gen(function* () {
+        yield* cutShortWhileMerging(run, "pending");
+        yield* seed((yield* QueueStore).deleteRun("main"));
+        trunkMoves("outside")(run.gh.state);
+        yield* run.drain();
+        expect(run.merged()).toEqual([1]);
+        expect(run.rebase.rebases, String(yield* run.kinds(1))).toBe(2);
+      }),
+  );
+
+  test(
+    "thePrAfterAResumedMergeRunsOnTheSettingsItLanded",
+    () =>
+      Run.onTheLane(
+        new Fake((s) => {
+          s.config = Option.some("version: 1\nbatch_size: 1\n");
+          s.addPr(1);
+          s.addPr(2);
+          s.addMigrations = [2];
+          s.behind = ["pr-2-v0"];
+          // #1 turns the protection on.
+          const protect = (s: State) => {
+            s.config = Option.some(
+              "version: 1\nbatch_size: 1\nup_to_date_paths: ['alembic/versions/**']\n",
+            );
+          };
+          s.onMerge = Option.some(protect);
+        }),
+      ),
+    (run) =>
+      Effect.gen(function* () {
+        yield* cutShortWhileMerging(run, "pending");
+        yield* seed((yield* QueueStore).deleteRun("main"));
+        // The resume's tick starts no job: the one it arms at once runs #2.
+        yield* run.tick();
+        expect(run.merged()).toEqual([1]);
+        yield* run.drain();
+        expect(run.merged()).toEqual([1, 2]);
+        expect(yield* run.kinds(2)).not.toContain("rebase-skipped");
+      }),
+  );
+
+  test(
+    "aForkPrWithMoreFilesThanGitHubListsIsNotTakenToChangeWorkflows",
+    () =>
+      Run.onTheLane(
+        new Fake((s) => {
+          s.strict = true;
+          s.addForkPr(1);
+          s.behind = ["pr-1-v0"];
+          s.cutLists = [1];
+        }),
+      ).withForksLabeled(),
+    (run) =>
+      Effect.gen(function* () {
+        yield* run.drain();
+        expect(run.merged(), String(yield* run.kinds(1))).toEqual([1]);
       }),
   );
 

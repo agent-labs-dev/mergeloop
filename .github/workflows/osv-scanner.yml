@@ -1,0 +1,52 @@
+name: OSV-Scanner
+
+# Delta-only PR dependency vulnerability gate + weekly full scan on main.
+# Pull requests fail ONLY on advisories newly introduced by the PR (known
+# leftovers on main never block unrelated PRs).
+# Mirrors agent-labs-dev/nebula/.github/workflows/osv-scanner.yml.
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    branches: [main]
+    paths:
+      - "**/Cargo.lock"
+      - "**/Cargo.toml"
+      - "**/pnpm-lock.yaml"
+      - "**/package-lock.json"
+      - "**/package.json"
+      - ".github/workflows/osv-scanner.yml"
+  schedule:
+    - cron: "3 7 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  pr-scan:
+    name: New vulnerabilities in changed dependencies
+    if: ${{ github.event_name == 'pull_request' && !github.event.pull_request.draft }}
+    uses: google/osv-scanner-action/.github/workflows/osv-scanner-reusable-pr.yml@b063649de1d90608953d3544d68935524358a428 # v2.8.1
+    permissions:
+      actions: read
+      contents: read
+    with:
+      runs-on: ubuntu-24.04
+      upload-sarif: false
+
+  scheduled-scan:
+    name: Full dependency scan
+    if: github.event_name != 'pull_request'
+    uses: google/osv-scanner-action/.github/workflows/osv-scanner-reusable.yml@b063649de1d90608953d3544d68935524358a428 # v2.8.1
+    permissions:
+      actions: read
+      contents: read
+    with:
+      runs-on: ubuntu-24.04
+      upload-sarif: false
+      fail-on-vuln: false

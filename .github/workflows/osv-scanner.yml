@@ -35,6 +35,9 @@ jobs:
     permissions:
       actions: read
       contents: read
+      # The called workflow requests this, and GitHub refuses to start the run without it, even
+      # with `upload-sarif: false`.
+      security-events: write
     with:
       runs-on: ubuntu-24.04
       upload-sarif: false
@@ -46,6 +49,7 @@ jobs:
     permissions:
       actions: read
       contents: read
+      security-events: write
     with:
       runs-on: ubuntu-24.04
       upload-sarif: false
